@@ -102,6 +102,29 @@ internal static class CompanionProtocol
         internal const string RecordingBusy = "recording_busy";
         internal const string MediaIncomplete = "media_incomplete";
         internal const string DigestMismatch = "digest_mismatch";
+        internal const string SetupExpired = "setup_expired";
+        internal const string SetupInvalid = "setup_invalid";
+        internal const string WrongInstance = "wrong_instance";
+        internal const string EnrollmentConflict = "enrollment_conflict";
+        internal const string EnrollmentRevoked = "enrollment_revoked";
+        internal const string IssuancePending = "issuance_pending";
+        internal const string KeyUnavailable = "key_unavailable";
+        internal const string CertificateInvalid = "certificate_invalid";
+        internal const string CertificateExpired = "certificate_expired";
+        internal const string ClockError = "clock_error";
+        internal const string ProofInvalid = "proof_invalid";
+        internal const string ChallengeExpired = "challenge_expired";
+        internal const string RenewalConflict = "renewal_conflict";
+        internal const string ServerUntrusted = "server_untrusted";
+        internal const string HostnameMismatch = "hostname_mismatch";
+        internal const string ServerUnreachable = "server_unreachable";
+        internal const string TrustApprovalRequired = "trust_approval_required";
+        internal const string TrustRepairRequired = "trust_repair_required";
+        internal const string TrustHelperOutdated = "trust_helper_outdated";
+        internal const string RootTransitionBlocked = "root_transition_blocked";
+        internal const string UpdateFailed = "update_failed";
+        internal const string UpdateBlocked = "update_blocked";
+        internal const string UpdateUnavailable = "update_unavailable";
     }
 
     internal static class Methods
@@ -540,6 +563,7 @@ internal sealed record CompanionDeviceStateFrame(
     [property: JsonPropertyName("update")] CompanionUpdateState? Update,
     [property: JsonPropertyName("trust")] CompanionTrustState? Trust,
     [property: JsonPropertyName("companion_url_ack")] string? CompanionUrlAck,
+    [property: JsonPropertyName("companion_url_error")] string? CompanionUrlError,
     [property: JsonPropertyName("server_cert")] CompanionServerCertSeen? ServerCert);
 
 internal sealed record CompanionDesktopLostFrame(

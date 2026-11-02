@@ -26,7 +26,11 @@
     "permission_required","no_interactive_desktop","desktop_busy","desktop_session_invalid","display_changed","coordinates_invalid","frame_unknown","input_failed",
     "executable_missing","cwd_invalid","job_limit","job_unknown","output_truncated","termination_failed",
     "path_not_found","path_invalid","path_is_directory","file_too_large","file_changed","file_io_error",
-    "artifact_unknown","artifact_expired","storage_limit","recording_failed","recording_busy","media_incomplete","digest_mismatch"
+    "artifact_unknown","artifact_expired","storage_limit","recording_failed","recording_busy","media_incomplete","digest_mismatch",
+    "setup_expired","setup_invalid","wrong_instance","enrollment_conflict","enrollment_revoked","issuance_pending",
+    "key_unavailable","certificate_invalid","certificate_expired","clock_error","proof_invalid","challenge_expired","renewal_conflict",
+    "server_untrusted","hostname_mismatch","server_unreachable","trust_approval_required","trust_repair_required","trust_helper_outdated","root_transition_blocked",
+    "update_failed","update_blocked","update_unavailable"
   ],
   "structs": {
     "Origin": { "agent": "string?", "conversation": "string?" },
@@ -100,7 +104,7 @@
     "result": { "call_id": "string", "status": "string", "result": "json?", "error": "ErrorBody?" },
     "cancel": { "call_id": "string" },
     "job_state": { "job_id": "string", "state": "string", "exit_code": "int?", "signal": "int?", "reason": "string?" },
-    "device_state": { "hostname": "string?", "desktop": "DesktopReadiness?", "agent_stopped": "bool?", "update": "UpdateState?", "trust": "TrustState?", "companion_url_ack": "string?", "server_cert": "ServerCertSeen?" },
+    "device_state": { "hostname": "string?", "desktop": "DesktopReadiness?", "agent_stopped": "bool?", "update": "UpdateState?", "trust": "TrustState?", "companion_url_ack": "string?", "companion_url_error": "string?", "server_cert": "ServerCertSeen?" },
     "desktop_lost": { "desktop_session_id": "string", "reason": "string" },
     "artifact_ack": { "transfer_id": "string", "next_offset": "long" }
   },

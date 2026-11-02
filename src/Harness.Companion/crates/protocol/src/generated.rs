@@ -98,6 +98,29 @@ pub mod errors {
     pub const RECORDING_BUSY: &str = "recording_busy";
     pub const MEDIA_INCOMPLETE: &str = "media_incomplete";
     pub const DIGEST_MISMATCH: &str = "digest_mismatch";
+    pub const SETUP_EXPIRED: &str = "setup_expired";
+    pub const SETUP_INVALID: &str = "setup_invalid";
+    pub const WRONG_INSTANCE: &str = "wrong_instance";
+    pub const ENROLLMENT_CONFLICT: &str = "enrollment_conflict";
+    pub const ENROLLMENT_REVOKED: &str = "enrollment_revoked";
+    pub const ISSUANCE_PENDING: &str = "issuance_pending";
+    pub const KEY_UNAVAILABLE: &str = "key_unavailable";
+    pub const CERTIFICATE_INVALID: &str = "certificate_invalid";
+    pub const CERTIFICATE_EXPIRED: &str = "certificate_expired";
+    pub const CLOCK_ERROR: &str = "clock_error";
+    pub const PROOF_INVALID: &str = "proof_invalid";
+    pub const CHALLENGE_EXPIRED: &str = "challenge_expired";
+    pub const RENEWAL_CONFLICT: &str = "renewal_conflict";
+    pub const SERVER_UNTRUSTED: &str = "server_untrusted";
+    pub const HOSTNAME_MISMATCH: &str = "hostname_mismatch";
+    pub const SERVER_UNREACHABLE: &str = "server_unreachable";
+    pub const TRUST_APPROVAL_REQUIRED: &str = "trust_approval_required";
+    pub const TRUST_REPAIR_REQUIRED: &str = "trust_repair_required";
+    pub const TRUST_HELPER_OUTDATED: &str = "trust_helper_outdated";
+    pub const ROOT_TRANSITION_BLOCKED: &str = "root_transition_blocked";
+    pub const UPDATE_FAILED: &str = "update_failed";
+    pub const UPDATE_BLOCKED: &str = "update_blocked";
+    pub const UPDATE_UNAVAILABLE: &str = "update_unavailable";
 }
 
 pub mod methods {
@@ -732,6 +755,8 @@ pub struct DeviceStateFrame {
     pub trust: Option<TrustState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_url_ack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_url_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_cert: Option<ServerCertSeen>,
 }
