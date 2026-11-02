@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "1fe16d409fa3"
   annotations:
-    harness.openclaw.dev/source-commit: c821e543147a61803f3c12db0c704c4ab0a84135
+    harness.openclaw.dev/source-commit: 65bcd87dc6dc2dcfbb80e2d01b143bd226e4b368
     harness.openclaw.dev/rebuilt-at: "2026-10-26T00:04:21.070671+00:00"
 spec:
   replicas: 1
@@ -27,14 +27,14 @@ spec:
         app.kubernetes.io/part-of: harness
         app.kubernetes.io/version: "1fe16d409fa3"
       annotations:
-        harness.openclaw.dev/source-commit: c821e543147a61803f3c12db0c704c4ab0a84135
+        harness.openclaw.dev/source-commit: 65bcd87dc6dc2dcfbb80e2d01b143bd226e4b368
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:c821e543147a
+          image: harness-server:65bcd87dc6dc
           imagePullPolicy: IfNotPresent
           command:
             - /bin/bash
@@ -115,7 +115,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:c821e543147a
+          image: harness-server:65bcd87dc6dc
           imagePullPolicy: IfNotPresent
           # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS; setting
           # ASPNETCORE_URLS as well only makes ASP.NET Core log an override warning.
@@ -356,7 +356,7 @@ spec:
               mountPath: /var/run/harness-ca
               readOnly: true
         - name: exec-runtime
-          image: harness-exec-runtime:c821e543147a
+          image: harness-exec-runtime:65bcd87dc6dc
           imagePullPolicy: IfNotPresent
           env:
             - name: HARNESS_EXEC_WORKSPACE_ROOT
