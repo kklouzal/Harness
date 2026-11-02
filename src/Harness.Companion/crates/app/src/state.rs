@@ -12,7 +12,6 @@ pub enum RegistrationState {
     EnrollmentPending,
     Active,
     Removed,
-    RepairRequired,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -73,6 +72,14 @@ pub struct Config {
     pub agent_stopped: bool,
     pub start_at_sign_in: bool,
     pub last_authenticated_state: Option<String>,
+}
+
+impl Config {
+    /// Enrollment material nothing has been bound to yet. Harness replaces a pending setup's secret
+    /// on every download, so a newer file must replace it here too, or the two could never match.
+    pub fn enrollment_unbound(&self) -> bool {
+        self.state == RegistrationState::EnrollmentPending && self.enrollment.as_ref().is_some_and(|e| e.operation_id.is_none())
+    }
 }
 
 pub const CONFIG_SCHEMA: u32 = 1;

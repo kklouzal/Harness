@@ -162,9 +162,6 @@ pub fn apply_repair(store: &ConfigStore, registration: &Registration) -> Result<
         config.companion_url_ack_pending = None;
         config.trust_generation = registration.trust_generation;
         config.root_fingerprints = fingerprints;
-        if config.state == RegistrationState::RepairRequired {
-            config.state = RegistrationState::Active;
-        }
     })
 }
 

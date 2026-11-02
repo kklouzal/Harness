@@ -31,6 +31,8 @@ pub struct SetupOptions {
     pub replace: bool,
     /// Skip launching after setup, for headless verification.
     pub no_launch: bool,
+    /// Skip the elevation prompt. The connection stays blocked until a run that approves it.
+    pub no_trust_prompt: bool,
 }
 
 /// True for the layout of an installed launcher or version slot, wherever HOME points. Those are
@@ -61,7 +63,8 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
     let now = harness_companion_trust::now_unix();
     let keys = keystore::platform_store(&paths);
 
-    let repair = existing.state != RegistrationState::Unconfigured && existing.instance_id == registration.instance_id && !options.replace;
+    let replaces_pending = existing.enrollment_unbound() && existing.instance_id == registration.instance_id;
+    let repair = existing.state != RegistrationState::Unconfigured && existing.instance_id == registration.instance_id && !options.replace && !replaces_pending;
     if existing.state != RegistrationState::Unconfigured && existing.instance_id != registration.instance_id && !options.replace {
         // A valid installed identity survives an installer for another instance (spec 7.3).
         return Err(Failure::new(codes::WRONG_INSTANCE, "This computer is registered with another Harness. Nothing was changed. To replace that registration, run this file with --replace."));
@@ -192,6 +195,9 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
     });
     if up_to_date {
         return Ok("The Harness root is already installed.".to_string());
+    }
+    if options.no_trust_prompt {
+        return Ok(format!("The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.", codes::TRUST_APPROVAL_REQUIRED));
     }
     let mut args: Vec<String> = vec!["trust-apply".to_string()];
     if !from_trailer {

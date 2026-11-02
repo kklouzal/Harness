@@ -253,7 +253,7 @@ mod platform {
                 }
             }
             self.group = None;
-            Ok(self.child.try_wait()?.map(|status| ExitInfo { code: Some(status.exit_code() as i32), signal: status.signal().and_then(|s| signal_number(&s)) }))
+            Ok(self.child.try_wait()?.map(|status| ExitInfo { code: Some(status.exit_code() as i32), signal: status.signal().and_then(signal_number) }))
         }
         fn terminate(&mut self) {
             self.ending = true;

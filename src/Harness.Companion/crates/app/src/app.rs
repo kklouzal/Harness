@@ -294,11 +294,6 @@ impl App {
                     self.pause(None).await;
                     continue;
                 }
-                RegistrationState::RepairRequired => {
-                    self.set_connection(Connection::RepairRequired);
-                    self.pause(None).await;
-                    continue;
-                }
                 RegistrationState::EnrollmentPending => self.step_enrollment().await,
                 RegistrationState::Active => self.step_connect(&mut backoff).await,
             };
@@ -335,7 +330,11 @@ impl App {
 
     fn set_reconnecting(&self) {
         let mut status = self.status.lock().expect("status lock");
-        if status.connection != Connection::TrustPending && status.connection != Connection::EnrollmentPending {
+        let repair = status.last_error.as_ref().is_some_and(|e| e.code == codes::SERVER_UNTRUSTED || e.code == codes::TRUST_REPAIR_REQUIRED);
+        if repair {
+            // Automatic recovery may still arrive through the helper; until then, this is what to do.
+            status.connection = Connection::RepairRequired;
+        } else if status.connection != Connection::TrustPending && status.connection != Connection::EnrollmentPending {
             status.connection = Connection::Reconnecting;
         }
     }
@@ -963,8 +962,6 @@ impl App {
         }
         self.set_connection(Connection::Exiting);
         let finished = self.cancel_owned_work_threads("The companion is exiting.");
-        self.shutdown.notify_one();
-        self.wake.notify_one();
         let this = self.clone();
         let _ = std::thread::Builder::new().name("exit".into()).spawn(move || {
             let until = Instant::now() + Duration::from_secs(wire::SHUTDOWN_DEADLINE_SECONDS as u64);
@@ -974,6 +971,9 @@ impl App {
                     break;
                 }
             }
+            // Step 5, after owned work: close the connection, without waiting on the network.
+            this.shutdown.notify_one();
+            this.wake.notify_one();
             this.exit_done.store(true, Ordering::SeqCst);
         });
     }
@@ -1051,7 +1051,7 @@ impl App {
             computer_name: self.hostname.lock().expect("hostname lock").0.clone(),
             harness_url: config.harness_url.clone(),
             instance_id: config.instance_id.clone(),
-            registration: format!("{:?}", config.state),
+            registration: format!("{:?}; device key in {}", config.state, self.options.keys.backend()),
             connection,
             last_error,
             certificate_expiry: config.credential.as_ref().map(|c| format_time(c.not_after)),
@@ -1183,7 +1183,7 @@ impl App {
             ));
         }
         match config.state {
-            RegistrationState::Unconfigured => {
+            _ if config.state == RegistrationState::Unconfigured || (config.enrollment_unbound() && config.instance_id == registration.instance_id) => {
                 credentials::begin_enrollment(&self.config, &registration, self.options.keys.backend(), now()).map_err(|f| f.message)?;
                 self.wake.notify_one();
                 Ok("Registration accepted. The companion is enrolling.".to_string())

@@ -162,7 +162,8 @@ mod tests {
     fn challenge_for_anything_else_is_refused_before_signing() {
         let (key, dir) = key();
         let good = sample(key.as_ref());
-        let mutations: [(&str, fn(&mut Challenge)); 7] = [
+        type Mutation = (&'static str, fn(&mut Challenge));
+        let mutations: [Mutation; 7] = [
             ("instance", |c| c.instance_id = "x".into()),
             ("device", |c| c.device_id = "x".into()),
             ("operation", |c| c.operation_id = "x".into()),

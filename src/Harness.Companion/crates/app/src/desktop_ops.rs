@@ -1134,7 +1134,7 @@ mod tests {
     fn batch_rejects_bad_shapes_before_anything_runs() {
         let f = frame(100, 100, 100, 100, (0, 0));
         let check = |a: Action, code: &str| {
-            assert_eq!(validate_batch(&[a.clone()], Some(&f), &caps(), fifteen()).unwrap_err().code, code, "{a:?}");
+            assert_eq!(validate_batch(std::slice::from_ref(&a), Some(&f), &caps(), fifteen()).unwrap_err().code, code, "{a:?}");
         };
         check(Action { x: Some(100), y: Some(0), ..action("click") }, codes::COORDINATES_INVALID);
         check(action("click"), codes::INVALID_PARAMS);
@@ -1159,13 +1159,13 @@ mod tests {
     #[test]
     fn a70_total_duration_and_text_limits_are_prevalidated() {
         let wait = Action { duration_ms: Some(10_000), ..action("wait") };
-        assert!(validate_batch(&[wait.clone()], None, &caps(), fifteen()).is_ok());
+        assert!(validate_batch(std::slice::from_ref(&wait), None, &caps(), fifteen()).is_ok());
         let error = validate_batch(&[wait.clone(), wait], None, &caps(), fifteen()).unwrap_err();
         assert!(error.message.contains("ms"), "{}", error.message);
 
         // Typing at 100 keys per second: 2,000 characters need 20 seconds.
         let typed = Action { text: Some("x".repeat(2000)), method: Some("type".into()), ..action("text") };
-        assert!(validate_batch(&[typed.clone()], None, &caps(), fifteen()).is_err(), "type refused if it cannot finish in time");
+        assert!(validate_batch(std::slice::from_ref(&typed), None, &caps(), fifteen()).is_err(), "type refused if it cannot finish in time");
         assert!(validate_batch(&[typed], None, &caps(), Duration::from_secs(30)).is_ok());
 
         // `auto` types small text and pastes above the threshold.

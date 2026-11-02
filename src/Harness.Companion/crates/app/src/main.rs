@@ -57,6 +57,7 @@ fn run_setup(args: &[String]) -> Result<(), Failure> {
             "--registration" => options.registration = iter.next().map(Into::into),
             "--replace" => options.replace = true,
             "--no-launch" => options.no_launch = true,
+            "--no-trust-prompt" => options.no_trust_prompt = true,
             other => return Err(Failure::new(codes::INVALID_PARAMS, format!("Unknown setup option {other}."))),
         }
     }

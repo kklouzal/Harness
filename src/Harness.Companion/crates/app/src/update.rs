@@ -509,7 +509,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a53_crash_timeout_and_rejection_roll_back_and_mark_bad() {
-        let cases: Vec<(&str, Box<dyn Fn(&Paths) -> String>, Duration)> = vec![
+        type Case = (&'static str, Box<dyn Fn(&Paths) -> String>, Duration);
+        let cases: Vec<Case> = vec![
             ("crash", Box::new(|_| "exit 3".to_string()), Duration::from_secs(20)),
             ("timeout", Box::new(|_| "sleep 30".to_string()), Duration::from_millis(400)),
             ("rejected", Box::new(|p| healthy_body(p, "2.0.0", "rejected")), Duration::from_secs(20)),

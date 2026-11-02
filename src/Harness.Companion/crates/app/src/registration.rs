@@ -232,3 +232,134 @@ impl ClassifyText for serde_json::Error {
         format!("{:?} at line {} column {}", self.classify(), self.line(), self.column())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    fn root_pem() -> String {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.self_signed(&key).unwrap().pem()
+    }
+
+    fn registration() -> Registration {
+        Registration {
+            schema: 1,
+            instance_id: "6f3e1a44-5c0e-4f6a-9d7e-111111111111".into(),
+            device_id: "6f3e1a44-5c0e-4f6a-9d7e-222222222222".into(),
+            enrollment_id: "6f3e1a44-5c0e-4f6a-9d7e-333333333333".into(),
+            harness_url: "https://harness.example.com".into(),
+            companion_url: "https://companion.example.com".into(),
+            control_url: "wss://companion.example.com/api/companion/connect".into(),
+            trust_generation: 1,
+            root_certificates_pem: vec![root_pem()],
+            enrollment_secret: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 32]),
+            expires_at: "2099-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn a_good_file_parses_and_every_field_is_validated() {
+        let good = registration();
+        assert_eq!(Registration::parse(&serde_json::to_vec(&good).unwrap()).unwrap(), good);
+        type Mutation = (&'static str, Box<dyn Fn(&mut Registration)>);
+        let mutations: Vec<Mutation> = vec![
+            ("schema", Box::new(|r| r.schema = 2)),
+            ("instance", Box::new(|r| r.instance_id = "not-a-uuid".into())),
+            ("uppercase uuid", Box::new(|r| r.device_id = "6F3E1A44-5C0E-4F6A-9D7E-222222222222".into())),
+            ("http origin", Box::new(|r| r.harness_url = "http://harness.example.com".into())),
+            ("embedded credentials", Box::new(|r| r.companion_url = "https://user:pw@companion.example.com".into())),
+            ("a path", Box::new(|r| r.harness_url = "https://harness.example.com/x".into())),
+            ("a query", Box::new(|r| r.harness_url = "https://harness.example.com/?x=1".into())),
+            ("another control host", Box::new(|r| r.control_url = "wss://evil.example.com/api/companion/connect".into())),
+            ("control path", Box::new(|r| r.control_url = "wss://companion.example.com/other".into())),
+            ("plain ws", Box::new(|r| r.control_url = "ws://companion.example.com/api/companion/connect".into())),
+            ("generation", Box::new(|r| r.trust_generation = 0)),
+            ("no roots", Box::new(|r| r.root_certificates_pem.clear())),
+            ("not a certificate", Box::new(|r| r.root_certificates_pem = vec!["nope".into()])),
+            ("too many roots", Box::new(|r| r.root_certificates_pem = vec![r.root_certificates_pem[0].clone(); 9])),
+            ("short secret", Box::new(|r| r.enrollment_secret = "AAAA".into())),
+            ("expiry", Box::new(|r| r.expires_at = "tomorrow".into())),
+        ];
+        for (name, mutate) in mutations {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            let failure = Registration::parse(&serde_json::to_vec(&bad).unwrap()).expect_err(name);
+            assert_eq!(failure.code, codes::SETUP_INVALID, "{name}");
+        }
+        // A leaf is not a root.
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut bad = good.clone();
+        bad.root_certificates_pem = vec![rcgen::CertificateParams::new(vec!["x.example".to_string()]).unwrap().self_signed(&key).unwrap().pem()];
+        assert_eq!(Registration::parse(&serde_json::to_vec(&bad).unwrap()).unwrap_err().code, codes::SETUP_INVALID);
+    }
+
+    #[test]
+    fn errors_and_debug_output_never_carry_the_secret() {
+        let good = registration();
+        assert!(!format!("{good:?}").contains(&good.enrollment_secret));
+        let mut text = serde_json::to_string(&good).unwrap();
+        text.push('x');
+        let failure = Registration::parse(text.as_bytes()).unwrap_err();
+        assert!(!failure.message.contains(&good.enrollment_secret));
+    }
+
+    #[test]
+    fn expiry_is_read_from_the_file() {
+        let mut registration = registration();
+        registration.expires_at = format_time(1000);
+        assert!(registration.expired(1000));
+        assert!(!registration.expired(999));
+    }
+
+    fn temp_file(bytes: &[u8]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("harness-trailer-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn a45_the_trailer_round_trips_and_detects_corruption() {
+        let json = serde_json::to_vec(&registration()).unwrap();
+        let binary = vec![0xABu8; 4096];
+        let setup = append_trailer(&binary, &json);
+        let path = temp_file(&setup);
+        assert_eq!(read_trailer(&path).unwrap().unwrap(), registration_from(&json));
+        assert_eq!(payload_length(&path).unwrap(), 4096, "installed copies drop the secret-bearing trailer");
+        std::fs::remove_file(&path).unwrap();
+
+        // No trailer: the generic form.
+        let path = temp_file(&binary);
+        assert!(read_trailer(&path).unwrap().is_none());
+        assert_eq!(payload_length(&path).unwrap(), 4096);
+        std::fs::remove_file(&path).unwrap();
+
+        // One flipped byte of the JSON: detected. This is corruption detection, not authentication:
+        // anyone can recompute the digest, as spec 6.2 states.
+        let mut tampered = setup.clone();
+        tampered[4096 + 10] ^= 1;
+        let path = temp_file(&tampered);
+        assert_eq!(read_trailer(&path).unwrap_err().code, codes::SETUP_INVALID);
+        std::fs::remove_file(&path).unwrap();
+
+        // An impossible declared length.
+        let mut lying = setup.clone();
+        let length_at = setup.len() - TRAILER_FIXED as usize;
+        lying[length_at..length_at + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+        let path = temp_file(&lying);
+        assert_eq!(read_trailer(&path).unwrap_err().code, codes::SETUP_INVALID);
+        std::fs::remove_file(&path).unwrap();
+
+        // A file too short for any trailer.
+        let path = temp_file(b"tiny");
+        assert!(read_trailer(&path).unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn registration_from(json: &[u8]) -> Registration {
+        serde_json::from_slice(json).unwrap()
+    }
+}

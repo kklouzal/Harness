@@ -1,0 +1,228 @@
+//! The real binary in its roles, in a private XDG environment (spec 6.3, 18.3). No machine state is
+//! touched: `--no-trust-prompt` stands in for the person declining the elevation prompt.
+#![cfg(unix)]
+mod common;
+
+use common::{DEVICE, FakeHarness, INSTANCE, now, secret};
+use harness_companion::registration::append_trailer;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_harness-companion");
+
+struct Env {
+    root: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("hc-e2e-{}", &uuid::Uuid::new_v4().to_string()[..12]));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("downloads")).unwrap();
+        Self { root }
+    }
+
+    fn command(&self, program: &Path) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::null());
+        command
+    }
+
+    fn install_root(&self) -> PathBuf {
+        self.root.join("data/harness-companion")
+    }
+
+    fn setup_file(&self, name: &str, registration_json: &[u8]) -> PathBuf {
+        let bytes = append_trailer(&std::fs::read(BIN).unwrap(), registration_json);
+        let path = self.root.join("downloads").join(name);
+        std::fs::write(&path, bytes).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn run_setup(&self, setup: &Path, extra: &[&str]) -> Output {
+        self.command(setup).args(["setup", "--no-launch", "--no-trust-prompt"]).args(extra).output().unwrap()
+    }
+
+    fn version(&self) -> String {
+        let output = Command::new(BIN).arg("print-version").output().unwrap();
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    fn config(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(self.install_root().join("state/config.json")).unwrap()).unwrap()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[tokio::test]
+async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_survives() {
+    let harness = FakeHarness::start().await;
+    let env = Env::new();
+    let version = env.version();
+    assert!(version.contains('+'), "semantic version plus a source hash: {version}");
+    let json = serde_json::to_vec(&harness.registration(now() + 3600)).unwrap();
+
+    // A corrupted trailer installs nothing.
+    let mut tampered = append_trailer(&std::fs::read(BIN).unwrap(), &json);
+    let at = tampered.len() - json.len() - 40;
+    tampered[at] ^= 1;
+    let corrupt = env.root.join("downloads/corrupt");
+    std::fs::write(&corrupt, tampered).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = env.run_setup(&corrupt, &[]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("setup_invalid"), "{}", stderr(&output));
+    assert!(!env.install_root().join("harness-companion").exists());
+
+    // A good setup file installs as this user, with no secret in the installed copies.
+    let setup = env.setup_file("harness-companion-setup-1-x86_64", &json);
+    let output = env.run_setup(&setup, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("trust_approval_required"), "{}", stderr(&output));
+    let launcher = env.install_root().join("harness-companion");
+    let slot = env.install_root().join("versions").join(&version).join("harness-companion");
+    for path in [&launcher, &slot] {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(!contains(&bytes, secret().as_bytes()), "{} carries the secret", path.display());
+        assert_eq!(bytes, std::fs::read(BIN).unwrap(), "{} is the payload exactly", path.display());
+    }
+    let config = env.config();
+    assert_eq!(config["state"], "enrollment_pending");
+    assert_eq!(config["device_id"], DEVICE);
+    assert_eq!(config["instance_id"], INSTANCE);
+    assert_eq!(config["enrollment"]["operation_id"], serde_json::Value::Null);
+    let mode = std::fs::metadata(env.install_root().join("state/config.json")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the file holding the secret is owner-only");
+    let autostart = std::fs::read_to_string(env.root.join("config/autostart/harness-companion.desktop")).unwrap();
+    assert!(autostart.contains("launcher"));
+    assert!(autostart.contains(launcher.to_str().unwrap()));
+
+    // Downloading again replaces the secret on Harness, so an unbound enrollment takes the new one.
+    let mut redownload = harness.registration(now() + 3600);
+    use base64::Engine;
+    redownload.enrollment_secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([9u8; 32]);
+    let second = env.setup_file("second-download", &serde_json::to_vec(&redownload).unwrap());
+    let output = env.run_setup(&second, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.config()["enrollment"]["secret"], redownload.enrollment_secret.as_str());
+    let output = env.run_setup(&setup, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.config()["device_id"], DEVICE);
+
+    // Once enrollment has bound an operation, a later file repairs and the transaction stays exact.
+    let mut bound = env.config();
+    bound["enrollment"]["operation_id"] = serde_json::json!("6f3e1a44-5c0e-4f6a-9d7e-444444444444");
+    bound["enrollment"]["csr_der_b64"] = serde_json::json!("AAAA");
+    std::fs::write(env.install_root().join("state/config.json"), serde_json::to_vec(&bound).unwrap()).unwrap();
+    let output = env.run_setup(&second, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.config()["enrollment"]["operation_id"], "6f3e1a44-5c0e-4f6a-9d7e-444444444444");
+    assert_ne!(env.config()["enrollment"]["secret"], redownload.enrollment_secret.as_str());
+
+    // An expired file over a valid install repairs, and never disturbs the identity.
+    let expired = serde_json::to_vec(&harness.registration(now() - 100)).unwrap();
+    let old = env.setup_file("expired", &expired);
+    let output = env.run_setup(&old, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.config()["device_id"], DEVICE);
+
+    // Another Harness's file is refused without an explicit replacement.
+    let mut other = harness.registration(now() + 3600);
+    other.instance_id = "6f3e1a44-5c0e-4f6a-9d7e-999999999999".into();
+    let foreign = env.setup_file("foreign", &serde_json::to_vec(&other).unwrap());
+    let output = env.run_setup(&foreign, &[]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("wrong_instance"), "{}", stderr(&output));
+    assert_eq!(env.config()["instance_id"], INSTANCE);
+    // With the explicit replacement, the identity is new.
+    let output = env.run_setup(&foreign, &["--replace"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.config()["instance_id"], "6f3e1a44-5c0e-4f6a-9d7e-999999999999");
+}
+
+#[tokio::test]
+async fn a05_an_expired_setup_on_a_fresh_computer_is_refused() {
+    let harness = FakeHarness::start().await;
+    let env = Env::new();
+    let setup = env.setup_file("expired", &serde_json::to_vec(&harness.registration(now() - 100)).unwrap());
+    let output = env.run_setup(&setup, &[]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("setup_expired"), "{}", stderr(&output));
+    assert!(!env.install_root().join("harness-companion").exists());
+}
+
+#[tokio::test]
+async fn a02_the_generic_installer_takes_a_registration_file() {
+    let harness = FakeHarness::start().await;
+    let env = Env::new();
+    let generic = env.root.join("downloads/generic");
+    std::fs::copy(BIN, &generic).unwrap();
+
+    // Without a file and with nobody to ask, it says what it needs.
+    let output = env.command(&generic).args(["setup", "--no-launch", "--no-trust-prompt"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("registration"), "{}", stderr(&output));
+
+    let file = env.root.join("downloads/registration.json");
+    std::fs::write(&file, serde_json::to_vec(&harness.registration(now() + 3600)).unwrap()).unwrap();
+    let output = env.command(&generic).args(["setup", "--no-launch", "--no-trust-prompt", "--registration"]).arg(&file).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(env.config()["device_id"], DEVICE);
+}
+
+#[tokio::test]
+async fn a73a_a_slot_or_launcher_can_neither_run_setup_nor_the_trust_step() {
+    let harness = FakeHarness::start().await;
+    let env = Env::new();
+    let setup = env.setup_file("setup", &serde_json::to_vec(&harness.registration(now() + 3600)).unwrap());
+    assert!(env.run_setup(&setup, &[]).status.success());
+    let version = env.version();
+    let slot = env.install_root().join("versions").join(&version).join("harness-companion");
+    let launcher = env.install_root().join("harness-companion");
+    for binary in [&slot, &launcher] {
+        for args in [vec!["trust-apply"], vec!["setup", "--no-trust-prompt", "--no-launch"]] {
+            let output = env.command(binary).args(&args).output().unwrap();
+            assert!(!output.status.success(), "{} {args:?}", binary.display());
+            assert!(stderr(&output).contains("trust_approval_required"), "{} {args:?}: {}", binary.display(), stderr(&output));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a48_uninstall_works_offline_and_preserves_user_files() {
+    let harness = FakeHarness::start().await;
+    let env = Env::new();
+    let setup = env.setup_file("setup", &serde_json::to_vec(&harness.registration(now() + 3600)).unwrap());
+    assert!(env.run_setup(&setup, &[]).status.success());
+    let project = env.root.join("home/project.txt");
+    std::fs::write(&project, b"mine").unwrap();
+    let launcher = env.install_root().join("harness-companion");
+    let output = env.command(&launcher).args(["uninstall", "--keep-trust"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!env.install_root().exists());
+    assert!(!env.root.join("config/autostart/harness-companion.desktop").exists());
+    assert_eq!(std::fs::read(&project).unwrap(), b"mine");
+}

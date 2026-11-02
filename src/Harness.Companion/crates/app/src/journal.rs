@@ -74,7 +74,7 @@ pub enum Reservation {
     /// First sight of this call: execute it.
     New,
     /// Same call and same request: report what is known, execute nothing.
-    Duplicate(Record),
+    Duplicate(Box<Record>),
     /// Same call ID, different request.
     Conflict,
 }
@@ -198,7 +198,7 @@ impl Journal {
             if existing.digest != digest || existing.method != method {
                 return Ok(Reservation::Conflict);
             }
-            return Ok(Reservation::Duplicate(existing.clone()));
+            return Ok(Reservation::Duplicate(Box::new(existing.clone())));
         }
         if inner.records.len() >= MAX_RECORDS || inner.log_bytes >= MAX_LOG_BYTES {
             self.compact(&mut inner, now)?;

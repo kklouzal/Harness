@@ -56,9 +56,9 @@ pub struct Dispatcher {
     inflight: Mutex<HashMap<String, CancelToken>>,
 }
 
-/// Reconciliation and already-owned work stay available while new work is refused.
+/// Reconciliation and cleanup stay available while new work is refused: none of it starts anything.
 fn allowed_while_stopped(method: &str) -> bool {
-    matches!(method, methods::CALL_INSPECT | methods::PROCESS_INSPECT | methods::RECORDING_INSPECT | methods::ARTIFACT_READ | methods::ARTIFACT_DELETE)
+    matches!(method, methods::CALL_INSPECT | methods::PROCESS_INSPECT | methods::PROCESS_CANCEL | methods::RECORDING_INSPECT | methods::RECORDING_STOP | methods::DESKTOP_RELEASE | methods::ARTIFACT_READ | methods::ARTIFACT_DELETE)
 }
 
 fn allowed_while_draining(method: &str) -> bool {
