@@ -37,46 +37,63 @@ const filters = (() => {
   })
 })()
 
-// Decimation-in-time FFT for 400 = 5 * 5 * 2 * 2 * 2 * 2 with a shared twiddle table. Scratch is
-// used only after both recursive calls return, so one set of buffers serves every level.
-const twiddleCos = Float64Array.from({ length: FFT_SIZE }, (_, index) => Math.cos(2 * Math.PI * index / FFT_SIZE))
-const twiddleSin = Float64Array.from({ length: FFT_SIZE }, (_, index) => -Math.sin(2 * Math.PI * index / FFT_SIZE))
-const outputReal = new Float64Array(FFT_SIZE)
-const outputImaginary = new Float64Array(FFT_SIZE)
+// The 400-point real FFT, as a 200-point complex FFT over even and odd samples. Each frame needs
+// only the power spectrum, and this runs 800 times per score. Radix order 5, 5, 2, 2, 2, iterative,
+// with the input order and twiddles worked out once.
+const HALF_SIZE = FFT_SIZE / 2
+const twiddleCos = Float64Array.from({ length: HALF_SIZE }, (_, index) => Math.cos(2 * Math.PI * index / HALF_SIZE))
+const twiddleSin = Float64Array.from({ length: HALF_SIZE }, (_, index) => -Math.sin(2 * Math.PI * index / HALF_SIZE))
+const unpackCos = Float64Array.from({ length: SPECTRUM_BINS }, (_, index) => Math.cos(2 * Math.PI * index / FFT_SIZE))
+const unpackSin = Float64Array.from({ length: SPECTRUM_BINS }, (_, index) => -Math.sin(2 * Math.PI * index / FFT_SIZE))
+const inputOrder = new Uint16Array(HALF_SIZE)
+{
+  const radixes = [5, 5, 2, 2, 2]
+  let next = 0
+  const place = (offset, stride, level) => {
+    if (level === radixes.length) { inputOrder[next++] = offset; return }
+    for (let index = 0; index < radixes[level]; index++) place(offset + index * stride, stride * radixes[level], level + 1)
+  }
+  place(0, 1, 0)
+}
+const real = new Float64Array(HALF_SIZE)
+const imaginary = new Float64Array(HALF_SIZE)
 const scratchReal = new Float64Array(5)
 const scratchImaginary = new Float64Array(5)
 
-function fft(input, size, stride, outputOffset, inputOffset) {
-  if (size === 1) {
-    outputReal[outputOffset] = input[inputOffset]
-    outputImaginary[outputOffset] = 0
-    return
-  }
-  const radix = size % 5 === 0 ? 5 : 2
-  const part = size / radix
-  for (let index = 0; index < radix; index++)
-    fft(input, part, stride * radix, outputOffset + index * part, inputOffset + index * stride)
-  const step = FFT_SIZE / size
-  const radixStep = FFT_SIZE / radix
-  for (let bin = 0; bin < part; bin++) {
-    for (let index = 0; index < radix; index++) {
-      const angle = (index * bin * step) % FFT_SIZE
-      const cos = twiddleCos[angle], sin = twiddleSin[angle]
-      const real = outputReal[outputOffset + index * part + bin]
-      const imaginary = outputImaginary[outputOffset + index * part + bin]
-      scratchReal[index] = real * cos - imaginary * sin
-      scratchImaginary[index] = real * sin + imaginary * cos
-    }
-    for (let target = 0; target < radix; target++) {
-      let real = 0, imaginary = 0
-      for (let index = 0; index < radix; index++) {
-        const angle = (index * target * radixStep) % FFT_SIZE
-        const cos = twiddleCos[angle], sin = twiddleSin[angle]
-        real += scratchReal[index] * cos - scratchImaginary[index] * sin
-        imaginary += scratchReal[index] * sin + scratchImaginary[index] * cos
+function halfSizeFft() {
+  for (const [radix, size] of [[2, 2], [2, 4], [2, 8], [5, 40], [5, 200]]) {
+    const part = size / radix
+    const step = HALF_SIZE / size
+    for (let block = 0; block < HALF_SIZE; block += size) {
+      for (let bin = 0; bin < part; bin++) {
+        if (radix === 2) {
+          const low = block + bin, high = low + part
+          const cos = twiddleCos[bin * step], sin = twiddleSin[bin * step]
+          const highReal = real[high] * cos - imaginary[high] * sin
+          const highImaginary = real[high] * sin + imaginary[high] * cos
+          real[high] = real[low] - highReal
+          imaginary[high] = imaginary[low] - highImaginary
+          real[low] += highReal
+          imaginary[low] += highImaginary
+          continue
+        }
+        for (let index = 0; index < radix; index++) {
+          const angle = (index * bin * step) % HALF_SIZE
+          const position = block + index * part + bin
+          scratchReal[index] = real[position] * twiddleCos[angle] - imaginary[position] * twiddleSin[angle]
+          scratchImaginary[index] = real[position] * twiddleSin[angle] + imaginary[position] * twiddleCos[angle]
+        }
+        for (let target = 0; target < radix; target++) {
+          let sumReal = 0, sumImaginary = 0
+          for (let index = 0; index < radix; index++) {
+            const angle = (index * target * HALF_SIZE / radix) % HALF_SIZE
+            sumReal += scratchReal[index] * twiddleCos[angle] - scratchImaginary[index] * twiddleSin[angle]
+            sumImaginary += scratchReal[index] * twiddleSin[angle] + scratchImaginary[index] * twiddleCos[angle]
+          }
+          real[block + target * part + bin] = sumReal
+          imaginary[block + target * part + bin] = sumImaginary
+        }
       }
-      outputReal[outputOffset + target * part + bin] = real
-      outputImaginary[outputOffset + target * part + bin] = imaginary
     }
   }
 }
@@ -92,9 +109,22 @@ function melColumn(samples, center) {
     else if (position >= samples.length) position = 2 * samples.length - 2 - position
     frame[index] = samples[position] * hann[index]
   }
-  fft(frame, FFT_SIZE, 1, 0, 0)
-  for (let bin = 0; bin < SPECTRUM_BINS; bin++)
-    power[bin] = outputReal[bin] * outputReal[bin] + outputImaginary[bin] * outputImaginary[bin]
+  for (let index = 0; index < HALF_SIZE; index++) {
+    const source = inputOrder[index]
+    real[index] = frame[2 * source]
+    imaginary[index] = frame[2 * source + 1]
+  }
+  halfSizeFft()
+  for (let bin = 0; bin < SPECTRUM_BINS; bin++) {
+    const mirror = bin === 0 || bin === HALF_SIZE ? 0 : HALF_SIZE - bin
+    const at = bin === HALF_SIZE ? 0 : bin
+    const evenReal = (real[at] + real[mirror]) / 2, evenImaginary = (imaginary[at] - imaginary[mirror]) / 2
+    const oddReal = (imaginary[at] + imaginary[mirror]) / 2, oddImaginary = (real[mirror] - real[at]) / 2
+    const cos = unpackCos[bin], sin = unpackSin[bin]
+    const outReal = evenReal + oddReal * cos - oddImaginary * sin
+    const outImaginary = evenImaginary + oddReal * sin + oddImaginary * cos
+    power[bin] = outReal * outReal + outImaginary * outImaginary
+  }
   for (let band = 0; band < TURN_MEL_BINS; band++) {
     const { first, weights } = filters[band]
     let energy = 0
@@ -103,12 +133,16 @@ function melColumn(samples, center) {
   }
 }
 
+// Reused across calls: one thread computes one window at a time, and this is 1.5 MB per score.
+const samples = new Float64Array(TURN_WINDOW_SAMPLES)
+const logMel = new Float64Array(TURN_MEL_BINS * TURN_MEL_FRAMES)
+
 // Takes 16-bit PCM and returns a Float32Array of TURN_MEL_BINS * TURN_MEL_FRAMES, row by mel band.
 export function turnFeatures(pcm) {
   if (!(pcm instanceof Int16Array)) throw new Error('Smart Turn features need 16-bit PCM.')
   const count = Math.min(pcm.length, TURN_WINDOW_SAMPLES)
-  const samples = new Float64Array(TURN_WINDOW_SAMPLES)
   const padding = TURN_WINDOW_SAMPLES - count
+  samples.fill(0, 0, padding)
   for (let index = 0; index < count; index++) samples[padding + index] = pcm[pcm.length - count + index] / 32_768
   // Normalized over the whole window, padding included, as the training pipeline does.
   let mean = 0
@@ -120,7 +154,6 @@ export function turnFeatures(pcm) {
   const deviation = Math.sqrt(variance + 1e-7)
   for (let index = 0; index < samples.length; index++) samples[index] = (samples[index] - mean) / deviation
 
-  const logMel = new Float64Array(TURN_MEL_BINS * TURN_MEL_FRAMES)
   let maximum = -Infinity
   // Every frame wholly inside the padding is the same constant signal: compute it once.
   const constantFrames = Math.max(0, Math.floor((padding - FFT_SIZE / 2) / HOP) + 1)

@@ -224,7 +224,7 @@ test('the newest score of a pause stands', async () => {
   worker.answer(worker.scoreRequests[0], 0.9)
   worker.scoreProbability = 0.2
   play(1_000, { level: 0 })
-  assert.equal(results.length, 0, 'the 750 ms rescore said not finished')
+  assert.equal(results.length, 0, 'the 650 ms rescore said not finished')
 })
 
 test('a rescore on its way can overturn the call, so the turn waits for it', async () => {
@@ -234,7 +234,7 @@ test('a rescore on its way can overturn the call, so the turn waits for it', asy
   play(320, { level: 0 })
   worker.answer(worker.scoreRequests[0], 0.9)
   play(TURN_MINIMUM_SILENCE_MS, { level: 0 })
-  assert.equal(worker.scoreRequests.length, 2, 'the 750 ms rescore is out')
+  assert.equal(worker.scoreRequests.length, 2, 'the 650 ms rescore is out')
   assert.equal(results.length, 0, 'past the minimum, but the rescore has not landed')
   worker.answer(worker.scoreRequests[1], 0.2)
   play(100, { level: 0 })
@@ -485,6 +485,36 @@ test('a worker that stops answering VAD is treated as lost, long before its queu
   models.feed('speaker', 1, FRAME * 2, new Int16Array(FRAME), false)
   assert.equal(models.failed, true)
   assert.equal(failures.length, 1)
+})
+
+test('lost models come back after a backoff, and events from the old worker are ignored', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const workers = []
+  const failures = []
+  const models = new VoiceTurnModels({ mode: 'live', directory: '', onUnavailable: reason => failures.push(reason),
+    createWorker: () => { const worker = new FakeWorker(); workers.push(worker); return worker } })
+  await Promise.resolve()
+  assert.equal(models.available, true)
+  workers[0].emit('error', new Error('native failure'))
+  assert.equal(models.available, false)
+  t.mock.timers.tick(29_999)
+  assert.equal(workers.length, 1)
+  t.mock.timers.tick(1)
+  assert.equal(workers.length, 2)
+  await Promise.resolve()
+  assert.equal(models.available, true, 'the replacement is ready')
+  workers[0].emit('exit')
+  assert.equal(models.available, true, 'the old worker leaving means nothing')
+  assert.equal(failures.length, 1)
+  workers[1].emit('error', new Error('again'))
+  t.mock.timers.tick(30_000)
+  assert.equal(workers.length, 2, 'a second loss in a row waits longer')
+  t.mock.timers.tick(30_000)
+  assert.equal(workers.length, 3)
+  workers[2].emit('error', new Error('again'))
+  await models.close()
+  t.mock.timers.tick(10 * 60_000)
+  assert.equal(workers.length, 3, 'closing cancels the retry')
 })
 
 test('off runs no worker and leaves segmentation as it was', async () => {

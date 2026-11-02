@@ -2,26 +2,24 @@
 // on, and the bridge's main thread carries every speaker's audio. Both models run here, one at a
 // time, in arrival order. Scores are only meaningful for the exact runtime, model files and session
 // options below; the self-test and voice-turn.test.mjs catch a change in any of them.
-import { createHash } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parentPort, workerData, isMainThread } from 'node:worker_threads'
 import { turnFeatures, TURN_MEL_BINS, TURN_MEL_FRAMES } from './voice-turn-features.mjs'
 
+// The image build and voice-turn-selftest.mjs check these digests. Loading does not repeat that:
+// it would read 34 MB into memory on every attach to re-prove a read-only image.
 export const VOICE_TURN_MODELS = Object.freeze({
   turn: { file: 'smart-turn-v3.2-gpu.onnx', sha256: 'ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be' },
   vad: { file: 'silero_vad.onnx', sha256: '1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3' },
 })
 const VAD_WINDOW = 512
 const VAD_CONTEXT = 64
-// Upstream's Silero wrappers reset its recurrent state about every 5 seconds.
+// Upstream's Silero wrappers reset its recurrent state about every 5 seconds. Here that waits for a
+// window that is not speech, so a reset cannot land inside a word and read as a pause.
 const VAD_RESET_WINDOWS = 156
+const VAD_RESET_BELOW = 0.35
 
 export async function loadVoiceTurnModels(directory) {
-  for (const { file, sha256 } of Object.values(VOICE_TURN_MODELS)) {
-    const actual = createHash('sha256').update(await readFile(join(directory, file))).digest('hex')
-    if (actual !== sha256) throw new Error(`Voice model ${file} does not match its pinned hash.`)
-  }
   // This build otherwise reports to Microsoft's telemetry service when it loads. The native library
   // reads the real environment: a worker inherits it from VoiceTurnModels, which sets it first.
   if (isMainThread) process.env.ORT_DISABLE_TELEMETRY = '1'
@@ -44,10 +42,12 @@ export async function loadVoiceTurnModels(directory) {
     },
     createVad() {
       const rate = new ort.Tensor('int64', BigInt64Array.from([16_000n]), [])
-      let state, input, filled, windows
+      const input = new Float32Array(VAD_CONTEXT + VAD_WINDOW)
+      const inputTensor = new ort.Tensor('float32', input, [1, input.length])
+      let state, filled, windows
       const reset = () => {
         state = new ort.Tensor('float32', new Float32Array(2 * 128), [2, 1, 128])
-        input = new Float32Array(VAD_CONTEXT + VAD_WINDOW)
+        input.fill(0)
         filled = 0
         windows = 0
       }
@@ -60,14 +60,15 @@ export async function loadVoiceTurnModels(directory) {
           for (let index = 0; index < pcm.length; index++) {
             input[VAD_CONTEXT + filled++] = pcm[index] / 32_768
             if (filled < VAD_WINDOW) continue
-            const output = await vad.run({ input: new ort.Tensor('float32', input.slice(), [1, input.length]), state, sr: rate })
+            // Awaited before the buffer next changes, so the tensor can view it without a copy.
+            const output = await vad.run({ input: inputTensor, state, sr: rate })
             const probability = output.output.data[0]
             if (!(probability >= 0 && probability <= 1)) throw new Error('Silero VAD returned an invalid probability.')
             results.push([index + 1, probability])
             input.copyWithin(0, VAD_WINDOW, VAD_WINDOW + VAD_CONTEXT)
             filled = 0
             state = output.stateN
-            if (++windows >= VAD_RESET_WINDOWS) {
+            if (++windows >= VAD_RESET_WINDOWS && probability < VAD_RESET_BELOW) {
               state = new ort.Tensor('float32', new Float32Array(2 * 128), [2, 1, 128])
               windows = 0
             }

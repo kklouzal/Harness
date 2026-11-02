@@ -2151,7 +2151,9 @@ async function detachVoiceMedia() {
   if (frameCloseFailure) failures.push(frameCloseFailure)
   try { await voiceReceiveTask } catch (reason) { failures.push(reason) }
   // The models exist only while attached: no voice room, no worker and no model sessions.
-  try { await voiceTurnModels?.close() } catch (reason) { failures.push(reason) }
+  // A worker slow to stop still leaves by itself and holds no voice state, so detach does not fail.
+  try { await voiceTurnModels?.close() }
+  catch (reason) { emit({ type: 'diagnostic', message: `voice turn models: ${safeError(reason)}`.slice(0, 4_000) }) }
   voiceTurnModels = null
   try { await voiceInputOwner?.cleanup() }
   catch (reason) {
@@ -2285,7 +2287,7 @@ async function attachVoiceMedia(connection) {
     voiceTurnModels = new VoiceTurnModels({ mode: voiceTurnMode, directory: voiceTurnDirectory,
       onUnavailable: reason => {
         countVoiceDiagnostic('turn-models-unavailable')
-        emit({ type: 'diagnostic', message: `voice turn models unavailable, using the fixed silence rule: ${safeError(reason)}`.slice(0, 4_000) })
+        emit({ type: 'diagnostic', message: `voice turn models unavailable, using the fixed silence rule and retrying: ${safeError(reason)}`.slice(0, 4_000) })
       } })
     voiceReceiveTask = consumeVoiceFrames(observeVoiceInputFailure(receiver, inputOwner.failure), speakerAllowed,
       (identity, pcm, timing) => spoolVoiceUtterance(session, connection, identity, pcm, bufferBudget, timing),

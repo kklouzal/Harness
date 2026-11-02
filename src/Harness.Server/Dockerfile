@@ -72,7 +72,7 @@ COPY src/Harness.CloakAdapter/voice-turn-worker.mjs ./voice-turn-worker.mjs
 COPY src/Harness.CloakAdapter/voice-turn-selftest.mjs ./voice-turn-selftest.mjs
 COPY src/Harness.CloakAdapter/voice-turn-models/NOTICE.md ./voice-turn-models/NOTICE.md
 # Pinned by revision and digest. Scores depend on these exact files and this exact runtime, so the
-# build fails here if either moved; voice-turn-worker.mjs checks the same digests when it loads.
+# build fails here if either moved; voice-turn-selftest.mjs below checks digests and scores.
 # ADD from a URL defaults to 0600, which the unprivileged runtime user could not read.
 ADD --chmod=0644 --checksum=sha256:ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be \
     https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx \

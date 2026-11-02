@@ -15,8 +15,9 @@ const VAD_STOP = 0.35
 const TURN_DONE_PROBABILITY = 0.5
 // Silence at which a pause is scored; the newest score stands. Rescoring lets a wrong "not
 // finished" end before the cap. Scores below the minimum are recorded so that minimum can be
-// lowered on evidence: the clip stays open, so a speaker resuming proves a score wrong.
-const TURN_SCORE_SILENCE_MS = Object.freeze([300, 750, 1_500, 3_000])
+// lowered on evidence: the clip stays open, so a speaker resuming proves a score wrong. The second
+// point leaves a score time to land before the minimum, so it does not delay a finished turn.
+const TURN_SCORE_SILENCE_MS = Object.freeze([300, 650, 1_500, 3_000])
 // A "finished" call waits for this much silence, chosen by the owner. Production pause lengths put
 // false finishes near 1% here (review/voice-turn-detection-20261102); not yet measured directly.
 export const TURN_MINIMUM_SILENCE_MS = 800
@@ -33,6 +34,9 @@ export const TURN_RETAINED_SILENCE_MS = 500
 const VAD_LINGER_MS = 300
 const MAXIMUM_LOGGED_SCORES = 16
 const WORKER_RESPONSE_DEADLINE_MS = 2_000
+// Voice sessions last hours, so one bad moment must not cost the models for the rest of a session.
+const WORKER_RESTART_MINIMUM_MS = 30_000
+const WORKER_RESTART_MAXIMUM_MS = 5 * 60_000
 // Chunks queued on the worker across all speakers. Beyond this the worker cannot keep up.
 const MAXIMUM_QUEUED_CHUNKS = 2_048
 
@@ -50,6 +54,10 @@ export class VoiceTurnModels {
   #clock
   #vadWaitingSince = null
   #onUnavailable
+  #create
+  #restartTimer = null
+  #restartDelay = WORKER_RESTART_MINIMUM_MS
+  #readySince = 0
 
   constructor({ mode, directory, onUnavailable = () => {}, createWorker = null, clock = () => performance.now() } = {}) {
     if (!VOICE_TURN_MODES.includes(mode)) throw new Error('Invalid voice turn detection mode.')
@@ -62,22 +70,30 @@ export class VoiceTurnModels {
     if (mode === 'off') return
     // Set on the real environment before the worker can load the native library; see the worker.
     process.env.ORT_DISABLE_TELEMETRY = '1'
-    const create = createWorker ?? (() => new Worker(new URL('./voice-turn-worker.mjs', import.meta.url),
+    this.#create = createWorker ?? (() => new Worker(new URL('./voice-turn-worker.mjs', import.meta.url),
       { workerData: { voiceTurnWorker: true, directory }, name: 'voice-turn' }))
-    try { this.#worker = create() }
+    this.#start()
+  }
+
+  // Events from a worker that has been replaced no longer mean anything.
+  #start() {
+    let worker
+    try { worker = this.#create() }
     catch (reason) { this.#fail(reason); return }
-    this.#worker.on('message', message => this.#receive(message))
-    this.#worker.on('error', reason => this.#fail(reason))
-    this.#exited = new Promise(resolve => this.#worker.once('exit', resolve))
-    this.#worker.on('exit', () => this.#fail(new Error('The voice model worker exited.')))
-    this.#worker.unref?.()
+    this.#worker = worker
+    const current = () => this.#worker === worker
+    worker.on('message', message => { if (current()) this.#receive(message) })
+    worker.on('error', reason => { if (current()) this.#fail(reason) })
+    this.#exited = new Promise(resolve => worker.once('exit', resolve))
+    worker.on('exit', () => { if (current()) this.#fail(new Error('The voice model worker exited.')) })
+    worker.unref?.()
   }
 
   get available() { return this.ready && !this.failed }
 
   #receive(message) {
     if (this.failed || this.closed) return
-    if (message.op === 'ready') { this.ready = true; return }
+    if (message.op === 'ready') { this.ready = true; this.#readySince = this.#clock(); return }
     const speaker = this.#speakers.get(message.speaker)
     if (message.op === 'vad') {
       this.#queued--
@@ -99,7 +115,24 @@ export class VoiceTurnModels {
     this.#deadlines.clear()
     this.#stopWorker()
     for (const speaker of this.#speakers.values()) speaker.modelsLost()
+    // Fixed rule meanwhile. A worker that had been healthy for a while starts the backoff afresh.
+    if (this.#readySince > 0 && this.#clock() - this.#readySince >= WORKER_RESTART_MAXIMUM_MS)
+      this.#restartDelay = WORKER_RESTART_MINIMUM_MS
+    this.#readySince = 0
+    this.#restartTimer = setTimeout(() => this.#restart(), this.#restartDelay)
+    this.#restartTimer.unref?.()
+    this.#restartDelay = Math.min(this.#restartDelay * 2, WORKER_RESTART_MAXIMUM_MS)
     this.#onUnavailable(reason instanceof Error ? reason : new Error(String(reason)))
+  }
+
+  #restart() {
+    this.#restartTimer = null
+    if (this.closed) return
+    this.failed = false
+    this.ready = false
+    this.#queued = 0
+    this.#vadWaitingSince = null
+    this.#start()
   }
 
   // Asks the worker to stop once its current model run returns. Never Worker.terminate(): if a run
@@ -147,6 +180,8 @@ export class VoiceTurnModels {
   async close() {
     this.closed = true
     this.ready = false
+    clearTimeout(this.#restartTimer)
+    this.#restartTimer = null
     for (const deadline of this.#deadlines.values()) clearTimeout(deadline)
     this.#deadlines.clear()
     this.#speakers.clear()
@@ -188,6 +223,7 @@ class VoiceTurnSpeaker {
     this.done = false
     this.#clearUtterance()
     this.#clearNoise()
+    this.#clearQuiet()
   }
 
   // Live: the models decide. Shadow or unavailable: loudness decides, and the models only record.
@@ -202,6 +238,8 @@ class VoiceTurnSpeaker {
     this.longestScoreMs = 0
   }
 
+  #clearQuiet() { this.quietSamples = 0 }
+
   #clearNoise() {
     this.noiseBursts = 0
     this.noiseSamples = 0
@@ -212,6 +250,7 @@ class VoiceTurnSpeaker {
   // Called once per frame, before the segmenter uses `speaking`. Nothing runs while it is quiet.
   observe(pcm, loud, active) {
     const end = this.#position + pcm.length
+    this.quietSamples = loud ? 0 : this.quietSamples + pcm.length
     if (!this.#models.available) { this.#position = end; return }
     if (loud) this.#lingerUntil = end + Math.ceil(VAD_LINGER_MS * this.#sampleRate / 1_000)
     if (loud || active || end <= this.#lingerUntil) {
@@ -305,6 +344,7 @@ class VoiceTurnSpeaker {
       end,
       speechMs: ms(speechSamples, this.#sampleRate),
       silenceMs: ms(silenceSamples, this.#sampleRate),
+      quietMs: ms(this.quietSamples, this.#sampleRate),
       vadSpeechMs: ms(this.vadSpeechSamples, this.#sampleRate),
       scores: this.scores,
       scoreCount: this.scoreCount,
