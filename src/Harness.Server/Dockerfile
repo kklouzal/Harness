@@ -73,10 +73,11 @@ COPY src/Harness.CloakAdapter/voice-turn-selftest.mjs ./voice-turn-selftest.mjs
 COPY src/Harness.CloakAdapter/voice-turn-models/NOTICE.md ./voice-turn-models/NOTICE.md
 # Pinned by revision and digest. Scores depend on these exact files and this exact runtime, so the
 # build fails here if either moved; voice-turn-worker.mjs checks the same digests when it loads.
-ADD --checksum=sha256:ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be \
+# ADD from a URL defaults to 0600, which the unprivileged runtime user could not read.
+ADD --chmod=0644 --checksum=sha256:ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be \
     https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx \
     ./voice-turn-models/smart-turn-v3.2-gpu.onnx
-ADD --checksum=sha256:1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3 \
+ADD --chmod=0644 --checksum=sha256:1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3 \
     https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.3/src/silero_vad/data/silero_vad.onnx \
     ./voice-turn-models/silero_vad.onnx
 # Only this image's platform: the package ships every platform's native libraries (about 250 MB).

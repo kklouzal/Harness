@@ -2,7 +2,7 @@
 // with zeros. This reproduces transformers' WhisperFeatureExtractor(chunk_length=8) with
 // do_normalize=True, which the model was trained on. voice-turn.test.mjs checks it against values
 // from the Python implementation; the two must agree or the model's scores mean nothing.
-export const TURN_SAMPLE_RATE = 16_000
+const TURN_SAMPLE_RATE = 16_000
 export const TURN_WINDOW_SAMPLES = 8 * TURN_SAMPLE_RATE
 export const TURN_MEL_BINS = 80
 export const TURN_MEL_FRAMES = 800

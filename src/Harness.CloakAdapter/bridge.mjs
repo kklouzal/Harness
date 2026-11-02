@@ -12,7 +12,7 @@ import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
 import { VisibleNameCache, cleanName, createNamedLane, createVisibleNameResolver, visibleName } from './visible-names.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
-import { TURN_MAXIMUM_SILENCE_MS, TURN_MINIMUM_SILENCE_MS, TURN_RETAINED_SILENCE_MS, VOICE_TURN_MODES, VoiceTurnModels } from './voice-turn.mjs'
+import { TURN_MAXIMUM_SILENCE_MS, TURN_MINIMUM_SILENCE_MS, TURN_MINIMUM_SPEECH_MS, TURN_RETAINED_SILENCE_MS, VOICE_TURN_MODES, VoiceTurnModels } from './voice-turn.mjs'
 import { TURN_WINDOW_SAMPLES } from './voice-turn-features.mjs'
 import { MUSIC_QUEUE_MAX, createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createYtDlpDownloader, createYtDlpPlaylistReader, createYtDlpSearch, firstPlayable, formatMusicTime, formatNowPlaying, formatQueue, musicPlaylistUrl, musicWatchUrl, youtubeLink, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
@@ -2150,7 +2150,7 @@ async function detachVoiceMedia() {
   const frameCloseFailure = await framesClosed
   if (frameCloseFailure) failures.push(frameCloseFailure)
   try { await voiceReceiveTask } catch (reason) { failures.push(reason) }
-  // The models exist only while attached: no voice room, no worker and no model memory.
+  // The models exist only while attached: no voice room, no worker and no model sessions.
   try { await voiceTurnModels?.close() } catch (reason) { failures.push(reason) }
   voiceTurnModels = null
   try { await voiceInputOwner?.cleanup() }
@@ -2435,7 +2435,7 @@ export class PcmBufferBudget {
   }
 }
 
-// An active utterance only grows: chunks are appended and read whole by toBuffer.
+// An active utterance only grows: chunks are appended and read back by toBuffer and tailSamples.
 class PcmByteAccumulator {
   #chunks = []
   #tailLength = 0
@@ -2678,6 +2678,7 @@ export class PcmUtteranceSegmenter {
     this.turn = turn
     this.turnHoldSamples = millisecondsToSamples(TURN_MAXIMUM_SILENCE_MS, sampleRate)
     this.turnMinimumSilenceSamples = millisecondsToSamples(TURN_MINIMUM_SILENCE_MS, sampleRate)
+    this.turnMinimumSpeechSamples = millisecondsToSamples(TURN_MINIMUM_SPEECH_MS, sampleRate)
     this.turnRetainedSilenceSamples = millisecondsToSamples(TURN_RETAINED_SILENCE_MS, sampleRate)
     this.completedTurn = null
     this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes, bufferBudget)
@@ -2773,7 +2774,7 @@ export class PcmUtteranceSegmenter {
       const reachedMaximum = this.active.totalSamples >= this.maximumUtteranceSamples
       const reachedSilence = this.active.silenceSamples >= silenceLimit
       turn?.maybeScore(() => this.active.pcm.tailSamples(VOICE_TURN_WINDOW_BYTES))
-      const called = decides && turn.done && !speech
+      const called = decides && turn.done && !turn.scoring
         && this.active.silenceSamples >= this.turnMinimumSilenceSamples
       if (reachedMaximum || reachedSilence || called) {
         const completed = this.finish(reachedMaximum ? 'max_length' : called ? 'smart_turn'
@@ -2789,16 +2790,18 @@ export class PcmUtteranceSegmenter {
   finish(end = 'source_end') {
     const completed = this.active
     try {
-      if (!completed || !completed.admitted
-          && completed.speechSamples < this.minimumSpeechSamples) {
+      const minimumSpeech = this.turn?.decides ? this.turnMinimumSpeechSamples : this.minimumSpeechSamples
+      if (!completed || !completed.admitted && completed.speechSamples < minimumSpeech) {
         if (completed) this.turn?.noteDropped(completed.totalSamples)
         return null
       }
       this.completedTurn = this.turn?.summarize({ end, speechSamples: completed.speechSamples,
         silenceSamples: completed.silenceSamples }) ?? null
-      // A wait for the speaker ends in silence that speech-to-text need not read.
-      const excess = end === 'hold_cap' || end === 'smart_turn'
-        ? Math.max(0, completed.silenceSamples - this.turnRetainedSilenceSamples) : 0
+      // A wait for the speaker ends in silence that speech-to-text need not read. Any other ending
+      // can also land during a wait; it keeps what the fixed rule would have.
+      const retained = end === 'hold_cap' || end === 'smart_turn'
+        ? this.turnRetainedSilenceSamples : this.trailingSilenceSamples
+      const excess = Math.max(0, completed.silenceSamples - retained)
       // The accumulator's append already bounds it by MAX_VOICE_PCM_BYTES.
       return completed.pcm.toBuffer((completed.totalSamples - excess) * this.bytesPerSample)
     } finally { this.discard() }

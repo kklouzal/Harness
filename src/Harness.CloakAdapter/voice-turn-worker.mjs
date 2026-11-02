@@ -98,7 +98,9 @@ if (!isMainThread && parentPort && workerData?.voiceTurnWorker === true) {
   const models = await loadVoiceTurnModels(workerData.directory)
   const speakers = new Map()
   let tail = Promise.resolve()
+  let closing = false
   const handle = async message => {
+    if (closing) return
     if (message.op === 'forget') { speakers.delete(message.speaker); return }
     if (message.op === 'score') {
       const started = performance.now()
@@ -112,9 +114,15 @@ if (!isMainThread && parentPort && workerData?.voiceTurnWorker === true) {
     if (message.reset) vad.reset()
     const results = await vad.push(message.pcm)
     parentPort.postMessage({ op: 'vad', speaker: message.speaker, session: message.session,
-      position: message.position, count: message.pcm.length, results })
+      position: message.position, results })
   }
   parentPort.on('message', message => {
+    if (message.op === 'close') {
+      // Anything still queued is dropped. With the port closed the thread ends by itself.
+      if (!closing) tail = tail.then(() => parentPort.close())
+      closing = true
+      return
+    }
     // A model failure ends the worker: the owner treats that as the models being unavailable.
     tail = tail.then(() => handle(message)).catch(reason => { setImmediate(() => { throw reason }) })
   })
