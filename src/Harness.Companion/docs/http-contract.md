@@ -197,4 +197,6 @@ trailer removed, so no slot or launcher carries a secret.
 ## Registration file
 
 Exactly the JSON of spec 6.1. `root_certificates_pem` is an array of PEM strings, one certificate
-each, at most 8 entries of at most 16 KiB. `enrollment_secret` decodes to 32 bytes.
+each, at most 8 entries of at most 16 KiB, ascending by generation: the last entry is generation
+`trust_generation`, so during a staged transition a new setup carries both roots with
+`trust_generation` set to the successor's. `enrollment_secret` decodes to 32 bytes.

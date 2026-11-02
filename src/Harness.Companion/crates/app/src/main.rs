@@ -1,1 +1,156 @@
-fn main() {}
+//! One executable, several roles, by command line (spec 6.3).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+use harness_companion::app::{self, App, AppOptions, UiBridge};
+use harness_companion::failure::{Failure, codes};
+use harness_companion::install::{self, SetupOptions, UninstallOptions};
+use harness_companion::ipc::{self, Reply, Verb};
+use harness_companion::paths::Paths;
+use harness_companion::registration::read_trailer;
+use harness_companion::tls::TrustSource;
+use harness_companion::update::{self, LauncherOutcome};
+use harness_companion::{VERSION, keystore, platform};
+use harness_companion_trust::MachinePaths;
+use std::sync::Arc;
+
+const TITLE: &str = "Harness Companion";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let role = args.first().map(String::as_str);
+    let rest = args.get(1..).unwrap_or_default();
+    let result = match role {
+        Some("print-version") => {
+            println!("{VERSION}");
+            Ok(())
+        }
+        Some("app") => run_app(),
+        Some("launcher") => run_launcher(rest),
+        Some("setup") | Some("repair") => run_setup(rest),
+        Some("trust-apply") => install::trust_apply(rest),
+        Some("uninstall") => run_uninstall(rest),
+        Some("uninstall-finish") => install::uninstall_finish(),
+        Some(other) => Err(Failure::new(codes::INVALID_PARAMS, format!("Unknown command {other}."))),
+        None => run_default(),
+    };
+    if let Err(failure) = result {
+        platform::notify_user(TITLE, &format!("{} ({})", failure.message, failure.code));
+        std::process::exit(1);
+    }
+}
+
+/// With no arguments: a setup file installs; the installed launcher launches; a generic copy elsewhere
+/// is the generic installer and asks for a registration file.
+fn run_default() -> Result<(), Failure> {
+    let executable = std::env::current_exe().map_err(|e| Failure::io("this program's path", e))?;
+    if install::is_installed_layout(&executable) {
+        return run_launcher(&[]);
+    }
+    read_trailer(&executable)?;
+    run_setup(&[])
+}
+
+fn run_setup(args: &[String]) -> Result<(), Failure> {
+    let mut options = SetupOptions::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--registration" => options.registration = iter.next().map(Into::into),
+            "--replace" => options.replace = true,
+            "--no-launch" => options.no_launch = true,
+            other => return Err(Failure::new(codes::INVALID_PARAMS, format!("Unknown setup option {other}."))),
+        }
+    }
+    let message = install::run_setup(&options)?;
+    platform::notify_user(TITLE, &message);
+    Ok(())
+}
+
+fn run_uninstall(args: &[String]) -> Result<(), Failure> {
+    let mut options = UninstallOptions::default();
+    for arg in args {
+        match arg.as_str() {
+            "--remove-trust" => options.remove_trust = Some(true),
+            "--keep-trust" => options.remove_trust = Some(false),
+            other => return Err(Failure::new(codes::INVALID_PARAMS, format!("Unknown uninstall option {other}."))),
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| Failure::io("runtime", e))?;
+    let message = runtime.block_on(install::run_uninstall(&options))?;
+    platform::notify_user(TITLE, &message);
+    Ok(())
+}
+
+fn run_launcher(args: &[String]) -> Result<(), Failure> {
+    let paths = Paths::for_user()?;
+    let handoff = args.iter().any(|a| a == "--handoff");
+    if handoff {
+        app::wait_for_handoff(&paths);
+    } else if ipc::instance_running(&paths) {
+        return show_running_settings(&paths);
+    }
+    match update::run_launcher(&paths, update::default_health_deadline())? {
+        LauncherOutcome::NothingInstalled => Err(Failure::new(codes::SETUP_INVALID, "No version is installed. Run a setup file.")),
+        LauncherOutcome::RolledBack { version, reason, .. } => {
+            eprintln!("version {version} failed and was rolled back: {reason}");
+            Ok(())
+        }
+        LauncherOutcome::Started(_) | LauncherOutcome::Promoted(_) => Ok(()),
+    }
+}
+
+fn show_running_settings(paths: &Paths) -> Result<(), Failure> {
+    match ipc::send(paths, Verb::ShowSettings) {
+        Ok(Reply::Done) => Ok(()),
+        Ok(Reply::OtherSession) => {
+            platform::notify_user(TITLE, "Harness Companion is running in another session of this user. Use it there.");
+            Ok(())
+        }
+        Err(e) => Err(Failure::new(codes::FILE_IO_ERROR, format!("The running companion did not answer: {e}"))),
+    }
+}
+
+/// The app role: runtime on other threads, the UI on this one (spec 12.2).
+fn run_app() -> Result<(), Failure> {
+    let paths = Paths::for_user()?;
+    let Some(_instance) = ipc::try_acquire(&paths).map_err(|e| Failure::io("instance lock", e))? else {
+        return show_running_settings(&paths);
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(harness_companion_protocol::PENDING_CALLS as usize + 8)
+        .enable_all()
+        .build()
+        .map_err(|e| Failure::io("runtime", e))?;
+    let backend = harness_companion_desktop::open_backend().map(Arc::from).map_err(|e| e.to_string());
+    let options = AppOptions {
+        keys: keystore::platform_store(&paths),
+        paths: paths.clone(),
+        machine: MachinePaths::system(),
+        trust: TrustSource::Platform,
+        backend,
+        version: VERSION.to_string(),
+    };
+    let app = App::new(options, runtime.handle().clone())?;
+    let ipc_app = app.clone();
+    ipc::serve(
+        &paths,
+        Arc::new(move |verb| match verb {
+            Verb::ShowSettings => ipc_app.request_show_settings(),
+            Verb::Exit => ipc_app.begin_exit(),
+        }),
+    )
+    .map_err(|e| Failure::io("instance endpoint", e))?;
+    app.start();
+    let ui_result = harness_companion_ui::run(Arc::new(UiBridge(app.clone())));
+    if let Err(error) = &ui_result {
+        // A UI that cannot start must not leave an invisible, uncontrollable agent behind.
+        platform::notify_user(TITLE, &format!("The window could not open: {error}. Exiting."));
+    }
+    app.begin_exit();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(harness_companion_protocol::SHUTDOWN_DEADLINE_SECONDS as u64);
+    while !app.exit_finished() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    ui_result.map_err(|e| Failure::new(codes::NO_INTERACTIVE_DESKTOP, e.to_string()))
+}

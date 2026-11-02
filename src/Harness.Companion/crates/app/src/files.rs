@@ -1,0 +1,376 @@
+//! Device file methods (spec 15.1, 15.4). Paths belong to this device and must be absolute; Harness
+//! resolves relative ones against the conversation's working directory. A path is not a sandbox.
+use crate::cancel::CancelToken;
+use crate::failure::{CallError, codes, invalid};
+use crate::registration::format_time;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use harness_companion_protocol::{ListEntry, ListParams, ListResult, ReadParams, ReadResult, SearchMatch, SearchParams, SearchResult, StatParams, StatResult, WriteParams, WriteResult};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Raw bytes in one `file.read`; base64 and JSON overhead still fit a control message.
+pub const READ_MAX_BYTES: usize = 128 * 1024;
+/// Largest `file.write` body the control-message limit allows after base64.
+pub const WRITE_MAX_BYTES: usize = 180 * 1024;
+/// Whole-file digests are computed up to this size; above it `sha256` is empty.
+pub const DIGEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const LIST_DEFAULT: i32 = 1000;
+const LIST_MAX: i32 = 10_000;
+const SEARCH_DEFAULT: i32 = 200;
+const SEARCH_MAX: i32 = 2000;
+const SEARCH_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const SEARCH_LINE_CHARS: usize = 1000;
+/// Encoded reply budget, keeping a list or search result inside one control message.
+const REPLY_BUDGET_BYTES: usize = 200 * 1024;
+
+fn absolute(path: &str) -> Result<PathBuf, CallError> {
+    if path.is_empty() || path.contains('\0') {
+        return Err(CallError::new(codes::PATH_INVALID, "The path is empty or contains NUL."));
+    }
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(CallError::new(codes::PATH_INVALID, format!("{} is not an absolute path.", path.display())));
+    }
+    Ok(path)
+}
+
+fn io_error(path: &Path, error: std::io::Error) -> CallError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => CallError::new(codes::PATH_NOT_FOUND, format!("{} does not exist on this device.", path.display())),
+        std::io::ErrorKind::IsADirectory => CallError::new(codes::PATH_IS_DIRECTORY, format!("{} is a directory.", path.display())),
+        _ => CallError::new(codes::FILE_IO_ERROR, format!("{}: {error}", path.display())),
+    }
+}
+
+fn kind_of(metadata: &std::fs::Metadata) -> &'static str {
+    if metadata.is_dir() {
+        "directory"
+    } else if metadata.is_file() {
+        "file"
+    } else if metadata.file_type().is_symlink() {
+        "symlink"
+    } else {
+        "other"
+    }
+}
+
+fn modified(metadata: &std::fs::Metadata) -> Option<String> {
+    let at = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format_time(at.as_secs() as i64))
+}
+
+fn digest_within(path: &Path, size: u64) -> Option<String> {
+    (size <= DIGEST_MAX_BYTES).then(|| crate::artifacts::digest_file(path).ok().map(|(_, d)| d)).flatten()
+}
+
+pub fn stat(params: &StatParams) -> Result<StatResult, CallError> {
+    let path = absolute(&params.path)?;
+    let metadata = std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
+    let sha256 = if metadata.is_file() { digest_within(&path, metadata.len()) } else { None };
+    Ok(StatResult { path: params.path.clone(), kind: kind_of(&metadata).to_string(), size: metadata.len() as i64, modified_at: modified(&metadata), sha256 })
+}
+
+/// A range of a file, with the whole file's size and digest (empty above DIGEST_MAX_BYTES).
+pub fn read(params: &ReadParams) -> Result<ReadResult, CallError> {
+    let path = absolute(&params.path)?;
+    let offset = params.offset.unwrap_or(0);
+    if offset < 0 {
+        return Err(invalid("The offset is negative."));
+    }
+    let max = params.max_bytes.unwrap_or(READ_MAX_BYTES as i32);
+    if max < 0 || max as usize > READ_MAX_BYTES {
+        return Err(invalid(format!("max_bytes must be 0 to {READ_MAX_BYTES}.")));
+    }
+    let metadata = std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
+    if metadata.is_dir() {
+        return Err(CallError::new(codes::PATH_IS_DIRECTORY, format!("{} is a directory.", path.display())));
+    }
+    let mut file = std::fs::File::open(&path).map_err(|e| io_error(&path, e))?;
+    file.seek(SeekFrom::Start(offset as u64)).map_err(|e| io_error(&path, e))?;
+    let mut data = Vec::new();
+    file.take(max as u64).read_to_end(&mut data).map_err(|e| io_error(&path, e))?;
+    Ok(ReadResult {
+        path: params.path.clone(),
+        data_b64: STANDARD.encode(&data),
+        offset,
+        size: metadata.len() as i64,
+        sha256: digest_within(&path, metadata.len()).unwrap_or_default(),
+    })
+}
+
+pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Result<ListResult, CallError> {
+    let path = absolute(&params.path)?;
+    let max = params.max_entries.unwrap_or(LIST_DEFAULT);
+    if !(1..=LIST_MAX).contains(&max) {
+        return Err(invalid(format!("max_entries must be 1 to {LIST_MAX}.")));
+    }
+    let metadata = std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
+    if !metadata.is_dir() {
+        return Err(CallError::new(codes::PATH_INVALID, format!("{} is not a directory.", path.display())));
+    }
+    let mut walker = walkdir::WalkDir::new(&path).min_depth(1).sort_by_file_name();
+    if params.recursive != Some(true) {
+        walker = walker.max_depth(1);
+    }
+    let mut entries = Vec::new();
+    let mut budget = REPLY_BUDGET_BYTES;
+    let mut truncated = false;
+    for entry in walker {
+        if cancel.is_cancelled() {
+            return Err(CallError::new(codes::CANCELLED, "Listing cancelled."));
+        }
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let text = entry.path().display().to_string();
+        let cost = text.len() + 48;
+        if entries.len() >= max as usize || cost > budget {
+            truncated = true;
+            break;
+        }
+        budget -= cost;
+        let metadata = entry.metadata().ok();
+        entries.push(ListEntry {
+            path: text,
+            kind: metadata.as_ref().map(kind_of).unwrap_or("other").to_string(),
+            size: metadata.as_ref().map(|m| m.len() as i64).unwrap_or(0),
+        });
+    }
+    Ok(ListResult { entries, truncated })
+}
+
+pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) -> Result<SearchResult, CallError> {
+    let path = absolute(&params.path)?;
+    let max = params.max_matches.unwrap_or(SEARCH_DEFAULT);
+    if !(1..=SEARCH_MAX).contains(&max) {
+        return Err(invalid(format!("max_matches must be 1 to {SEARCH_MAX}.")));
+    }
+    if params.pattern.is_empty() || params.pattern.len() > 4096 {
+        return Err(invalid("The pattern must be 1 to 4096 bytes."));
+    }
+    let source = if params.regex == Some(true) { params.pattern.clone() } else { regex::escape(&params.pattern) };
+    let pattern = regex::RegexBuilder::new(&source).size_limit(4 * 1024 * 1024).build().map_err(|e| invalid(format!("Invalid pattern: {e}")))?;
+    let filter = match params.glob.as_deref() {
+        Some(glob) => Some(globset::Glob::new(glob).map_err(|e| invalid(format!("Invalid glob: {e}")))?.compile_matcher()),
+        None => None,
+    };
+    std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
+    let mut matches = Vec::new();
+    let mut budget = REPLY_BUDGET_BYTES;
+    let mut truncated = false;
+    'files: for entry in walkdir::WalkDir::new(&path).sort_by_file_name() {
+        if cancel.is_cancelled() {
+            return Err(CallError::new(codes::CANCELLED, "Search cancelled."));
+        }
+        if Instant::now() >= deadline {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Some(filter) = &filter
+            && !filter.is_match(entry.file_name())
+        {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else { continue };
+        if metadata.len() > SEARCH_FILE_MAX_BYTES {
+            truncated = true;
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        // Binary files have no lines worth reporting.
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        for (index, line) in text.lines().enumerate() {
+            if pattern.is_match(line) {
+                let shown: String = line.chars().take(SEARCH_LINE_CHARS).collect();
+                let file = entry.path().display().to_string();
+                let cost = file.len() + shown.len() * 2 + 48;
+                if matches.len() >= max as usize || cost > budget {
+                    truncated = true;
+                    break 'files;
+                }
+                budget -= cost;
+                matches.push(SearchMatch { path: file, line: index as i64 + 1, text: shown });
+            }
+        }
+    }
+    Ok(SearchResult { matches, truncated })
+}
+
+/// Atomic replacement with optional compare-and-swap on the current digest (spec 15.1).
+pub fn write(params: &WriteParams) -> Result<WriteResult, CallError> {
+    let path = absolute(&params.path)?;
+    let data = STANDARD.decode(&params.data_b64).map_err(|_| invalid("data_b64 is not base64."))?;
+    if data.len() > WRITE_MAX_BYTES {
+        return Err(CallError::new(codes::FILE_TOO_LARGE, format!("One write carries at most {WRITE_MAX_BYTES} bytes; use an artifact transfer for more.")));
+    }
+    check_preconditions(&path, params.expected_sha256.as_deref(), params.create_only == Some(true))?;
+    let temp = temp_beside(&path)?;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = create_temp(&temp, &path)?;
+        file.write_all(&data)?;
+        file.sync_all()
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(io_error(&path, error));
+    }
+    publish(&temp, &path, params.create_only == Some(true))?;
+    Ok(WriteResult { path: params.path.clone(), size: data.len() as i64, sha256: harness_companion_trust::sha256_hex(&data) })
+}
+
+pub fn check_preconditions(path: &Path, expected: Option<&str>, create_only: bool) -> Result<(), CallError> {
+    if path.is_dir() {
+        return Err(CallError::new(codes::PATH_IS_DIRECTORY, format!("{} is a directory.", path.display())));
+    }
+    if create_only && path.exists() {
+        return Err(CallError::new(codes::FILE_CHANGED, format!("{} already exists.", path.display())));
+    }
+    if let Some(expected) = expected {
+        let (_, current) = crate::artifacts::digest_file(path).map_err(|e| io_error(path, e))?;
+        if !current.eq_ignore_ascii_case(expected) {
+            return Err(CallError::new(codes::FILE_CHANGED, format!("{} changed: its SHA-256 is {current}.", path.display())));
+        }
+    }
+    Ok(())
+}
+
+pub fn temp_beside(path: &Path) -> Result<PathBuf, CallError> {
+    let parent = path.parent().ok_or_else(|| CallError::new(codes::PATH_INVALID, "The path has no parent."))?;
+    if !parent.is_dir() {
+        return Err(CallError::new(codes::PATH_NOT_FOUND, format!("{} does not exist on this device.", parent.display())));
+    }
+    Ok(parent.join(format!(".harness-{}.tmp", uuid::Uuid::new_v4())))
+}
+
+/// A new temp file carrying the permissions of the file it will replace, if any.
+pub fn create_temp(temp: &Path, target: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).open(temp)?;
+    if let Ok(existing) = std::fs::metadata(target) {
+        let _ = file.set_permissions(existing.permissions());
+    }
+    Ok(file)
+}
+
+/// Renames into place, or for create-only links so an existing file is never replaced.
+pub fn publish(temp: &Path, target: &Path, create_only: bool) -> Result<(), CallError> {
+    let result = if create_only {
+        std::fs::hard_link(temp, target).and_then(|()| std::fs::remove_file(temp))
+    } else {
+        std::fs::rename(temp, target)
+    };
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(temp);
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(CallError::new(codes::FILE_CHANGED, format!("{} already exists.", target.display())));
+        }
+        return Err(io_error(target, error));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = target.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("harness-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+
+    fn write_params(path: &Path, data: &[u8]) -> WriteParams {
+        WriteParams { path: path.display().to_string(), data_b64: STANDARD.encode(data), expected_sha256: None, create_only: None }
+    }
+
+    #[test]
+    fn write_read_and_stat_round_trip_with_digests() {
+        let dir = dir();
+        let path = dir.join("a.txt");
+        let written = write(&write_params(&path, b"hello world")).unwrap();
+        assert_eq!(written.sha256, harness_companion_trust::sha256_hex(b"hello world"));
+        let read_back = read(&ReadParams { path: path.display().to_string(), offset: Some(6), max_bytes: Some(3) }).unwrap();
+        assert_eq!(STANDARD.decode(read_back.data_b64).unwrap(), b"wor");
+        assert_eq!(read_back.size, 11);
+        assert_eq!(read_back.sha256, written.sha256, "the digest covers the whole file");
+        let info = stat(&StatParams { path: path.display().to_string() }).unwrap();
+        assert_eq!((info.kind.as_str(), info.size), ("file", 11));
+        assert_eq!(info.sha256.as_deref(), Some(written.sha256.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_preconditions_are_explicit() {
+        let dir = dir();
+        let path = dir.join("a.txt");
+        write(&write_params(&path, b"one")).unwrap();
+        let mut only = write_params(&path, b"two");
+        only.create_only = Some(true);
+        assert_eq!(write(&only).unwrap_err().code, codes::FILE_CHANGED);
+        let mut stale = write_params(&path, b"two");
+        stale.expected_sha256 = Some(harness_companion_trust::sha256_hex(b"other"));
+        assert_eq!(write(&stale).unwrap_err().code, codes::FILE_CHANGED);
+        let mut fresh = write_params(&path, b"two");
+        fresh.expected_sha256 = Some(harness_companion_trust::sha256_hex(b"one"));
+        write(&fresh).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(leftovers.len(), 1, "no temp file remains");
+        assert_eq!(write(&write_params(Path::new("relative.txt"), b"x")).unwrap_err().code, codes::PATH_INVALID);
+        assert_eq!(write(&write_params(&dir, b"x")).unwrap_err().code, codes::PATH_IS_DIRECTORY);
+        assert_eq!(write(&write_params(&dir.join("missing/x"), b"x")).unwrap_err().code, codes::PATH_NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_and_search_are_bounded() {
+        let dir = dir();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.rs"), "needle one\nother\n").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "a needle two\n").unwrap();
+        std::fs::write(dir.join("c.bin"), b"needle\0binary").unwrap();
+        let token = CancelToken::default();
+        let shallow = list(&ListParams { path: dir.display().to_string(), max_entries: None, recursive: None }, deadline(), &token).unwrap();
+        assert_eq!(shallow.entries.len(), 3);
+        let limited = list(&ListParams { path: dir.display().to_string(), max_entries: Some(2), recursive: Some(true) }, deadline(), &token).unwrap();
+        assert_eq!(limited.entries.len(), 2);
+        assert!(limited.truncated);
+
+        let base = SearchParams { path: dir.display().to_string(), pattern: "needle".into(), regex: None, glob: None, max_matches: None };
+        let all = search(&base, deadline(), &token).unwrap();
+        assert_eq!(all.matches.len(), 2, "binary files are skipped");
+        assert_eq!(all.matches[0].line, 1);
+        let filtered = search(&SearchParams { glob: Some("*.rs".into()), ..base.clone() }, deadline(), &token).unwrap();
+        assert_eq!(filtered.matches.len(), 1);
+        let regex = search(&SearchParams { pattern: "needle (one|two)$".into(), regex: Some(true), ..base.clone() }, deadline(), &token).unwrap();
+        assert_eq!(regex.matches.len(), 2);
+        let literal = search(&SearchParams { pattern: "needle (one|two)$".into(), ..base.clone() }, deadline(), &token).unwrap();
+        assert!(literal.matches.is_empty(), "a literal pattern is literal");
+        let one = search(&SearchParams { max_matches: Some(1), ..base.clone() }, deadline(), &token).unwrap();
+        assert!(one.truncated && one.matches.len() == 1);
+        token.cancel();
+        assert_eq!(search(&base, deadline(), &token).unwrap_err().code, codes::CANCELLED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

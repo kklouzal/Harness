@@ -1,0 +1,1270 @@
+//! The running companion: state, the connection supervisor, periodic maintenance, Stop Agent, Exit,
+//! and the UI's view of all of it (spec 3.3, 12).
+use crate::activity::Activity;
+use crate::artifacts::ArtifactStore;
+use crate::credentials::{self, DeviceFacts};
+use crate::desktop_ops::DesktopManager;
+use crate::exec::{Dispatcher, Services, WorkGate};
+use crate::failure::{Failure, codes};
+use crate::http::HttpClient;
+use crate::jobs::JobManager;
+use crate::journal::Journal;
+use crate::keystore::{DeviceKey, KeyStore};
+use crate::machine_trust::{self, TrustDocument};
+use crate::paths::Paths;
+use crate::platform;
+use crate::registration::{Registration, check_origin, control_url_for, format_time};
+use crate::session::{self, Backoff, RetryPolicy, SessionEnd, policy_for};
+use crate::state::{ConfigStore, RegistrationState};
+use crate::tls::{PresentedCert, TrustSource};
+use crate::update::{self, ApplyAction, Manifest, ReadyVersion, UpdateFailure, UpdateRecord, plan_apply, wants_offer};
+use harness_companion_desktop::DesktopBackend;
+use harness_companion_protocol as wire;
+use harness_companion_protocol::{DesktopReadiness, DeviceStateFrame, Frame, HelloFrame, ServerCertSeen, TrustState, UpdateState};
+use harness_companion_trust::MachinePaths;
+use harness_companion_ui::{ActivitySnapshot, SettingsSnapshot, TrayState, UiHost};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, mpsc};
+
+const SLOW_RETRY: Duration = Duration::from_secs(300);
+const TRUST_POLL: Duration = Duration::from_secs(30);
+const TRUST_REFRESH_SECONDS: i64 = 3600;
+const RENEWAL_CHECK_SECONDS: i64 = 3600;
+const HOSTNAME_REFRESH_SECONDS: i64 = 600;
+const URL_RETRY_SECONDS: i64 = 600;
+const MAINTENANCE_TICK: Duration = Duration::from_secs(15);
+/// A required validity deadline outranks draining: stop admitting this long before it…
+const DRAIN_BEFORE_EXPIRY_SECONDS: i64 = 4200;
+/// …and reconnect regardless, cancelling what remains, this long before it (spec 8.6).
+const RECONNECT_BEFORE_EXPIRY_SECONDS: i64 = 600;
+const DIAGNOSTIC_EVENTS: usize = 256;
+const HANDOFF_WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Unconfigured,
+    TrustPending,
+    EnrollmentPending,
+    Connecting,
+    Connected,
+    Reconnecting,
+    RenewalPending,
+    RegistrationRemoved,
+    RepairRequired,
+    Exiting,
+}
+
+impl Connection {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "Not set up",
+            Self::TrustPending => "Waiting for trust approval",
+            Self::EnrollmentPending => "Enrollment pending",
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+            Self::Reconnecting => "Reconnecting",
+            Self::RenewalPending => "Renewing the certificate",
+            Self::RegistrationRemoved => "Registration removed",
+            Self::RepairRequired => "Repair required",
+            Self::Exiting => "Exiting",
+        }
+    }
+}
+
+struct Status {
+    connection: Connection,
+    last_error: Option<Failure>,
+    session_id: Option<String>,
+    server_cert: Option<PresentedCert>,
+    url_error: Option<String>,
+    session_leaf_not_after: i64,
+    session_serial: String,
+}
+
+/// Bounded, secret-free events for diagnostics (spec 19). Never commands, text or screen content.
+#[derive(Debug, Clone)]
+struct DiagEvent {
+    at: i64,
+    operation: &'static str,
+    detail: String,
+}
+
+/// What differs between production and a test.
+pub struct AppOptions {
+    pub paths: Paths,
+    pub machine: MachinePaths,
+    pub trust: TrustSource,
+    pub backend: Result<Arc<dyn DesktopBackend>, String>,
+    pub keys: Box<dyn KeyStore>,
+    pub version: String,
+}
+
+pub struct App {
+    pub options: AppOptions,
+    pub config: ConfigStore,
+    pub gate: Arc<WorkGate>,
+    dispatcher: Arc<Dispatcher>,
+    jobs: Arc<JobManager>,
+    desktop: Arc<DesktopManager>,
+    artifacts: Arc<ArtifactStore>,
+    journal: Arc<Journal>,
+    activity: Arc<Activity>,
+    link: Arc<Mutex<Option<mpsc::Sender<Frame>>>>,
+    status: Mutex<Status>,
+    /// Retry, or a configuration change the supervisor should see at once.
+    wake: Notify,
+    shutdown: Arc<Notify>,
+    planned_reconnect: Arc<Notify>,
+    exit_done: AtomicBool,
+    show_settings: AtomicBool,
+    update_record: Mutex<UpdateRecord>,
+    update_state: Mutex<UpdateState>,
+    update_check_at: Mutex<i64>,
+    update_interval: Mutex<i64>,
+    maintaining: AtomicBool,
+    health_reported: AtomicBool,
+    started: Instant,
+    trust_document: Mutex<Option<TrustDocument>>,
+    trust_refresh_at: Mutex<i64>,
+    renewal_check_at: Mutex<i64>,
+    hostname: Mutex<(String, i64)>,
+    url_retry_at: Mutex<i64>,
+    diagnostics: Mutex<VecDeque<DiagEvent>>,
+    runtime: tokio::runtime::Handle,
+}
+
+fn jitter() -> f64 {
+    f64::from(uuid::Uuid::new_v4().as_bytes()[0]) / 256.0
+}
+
+fn now() -> i64 {
+    harness_companion_trust::now_unix()
+}
+
+impl App {
+    pub fn new(options: AppOptions, runtime: tokio::runtime::Handle) -> Result<Arc<Self>, Failure> {
+        let config = ConfigStore::load(&options.paths)?;
+        let journal = Arc::new(Journal::open(&options.paths.journal(), now())?);
+        let artifacts = ArtifactStore::open(&options.paths.artifacts())?;
+        let link: Arc<Mutex<Option<mpsc::Sender<Frame>>>> = Arc::new(Mutex::new(None));
+        let activity = Arc::new(Activity::default());
+        let gate = Arc::new(WorkGate::default());
+        gate.stopped.store(config.get().agent_stopped, Ordering::SeqCst);
+
+        let job_link = link.clone();
+        let job_journal = journal.clone();
+        let job_events: Arc<dyn Fn(wire::JobStateFrame) + Send + Sync> = Arc::new(move |frame| {
+            if frame.state != "running" {
+                job_journal.job_finished(&frame.job_id);
+            }
+            if let Some(sender) = job_link.lock().expect("link lock").as_ref() {
+                // Advisory: a lost event is reconciled by inspection.
+                let _ = sender.try_send(Frame::JobState(frame));
+            }
+        });
+        let jobs = Arc::new(JobManager::open(&options.paths.jobs(), artifacts.clone(), job_events, now())?);
+
+        let lost_link = link.clone();
+        let lost: Arc<dyn Fn(wire::DesktopLostFrame) + Send + Sync> = Arc::new(move |frame| {
+            if let Some(sender) = lost_link.lock().expect("link lock").as_ref() {
+                let _ = sender.try_send(Frame::DesktopLost(frame));
+            }
+        });
+        let desktop = Arc::new(DesktopManager::new(options.backend.as_ref().map(Arc::clone).map_err(Clone::clone), artifacts.clone(), lost));
+        let services = Services { journal: journal.clone(), artifacts: artifacts.clone(), jobs: jobs.clone(), desktop: desktop.clone(), activity: activity.clone(), gate: gate.clone() };
+        let record = UpdateRecord::load(&options.paths)?;
+        let update_state = initial_update_state(&record, &options.version);
+        Ok(Arc::new(Self {
+            options,
+            config,
+            gate,
+            dispatcher: Arc::new(Dispatcher::new(services)),
+            jobs,
+            desktop,
+            artifacts,
+            journal,
+            activity,
+            link,
+            status: Mutex::new(Status { connection: Connection::Unconfigured, last_error: None, session_id: None, server_cert: None, url_error: None, session_leaf_not_after: 0, session_serial: String::new() }),
+            wake: Notify::new(),
+            shutdown: Arc::new(Notify::new()),
+            planned_reconnect: Arc::new(Notify::new()),
+            exit_done: AtomicBool::new(false),
+            show_settings: AtomicBool::new(false),
+            update_record: Mutex::new(record),
+            update_state: Mutex::new(update_state),
+            update_check_at: Mutex::new(0),
+            update_interval: Mutex::new(wire::UPDATE_CHECK_SECONDS),
+            maintaining: AtomicBool::new(false),
+            health_reported: AtomicBool::new(false),
+            started: Instant::now(),
+            trust_document: Mutex::new(None),
+            trust_refresh_at: Mutex::new(0),
+            renewal_check_at: Mutex::new(0),
+            hostname: Mutex::new((platform::hostname(), 0)),
+            url_retry_at: Mutex::new(0),
+            diagnostics: Mutex::new(VecDeque::new()),
+            runtime,
+        }))
+    }
+
+    /// Starts the background work: the connection supervisor and the off-network timer thread.
+    pub fn start(self: &Arc<Self>) {
+        let this = self.clone();
+        self.runtime.spawn(async move { this.supervise().await });
+        let this = self.clone();
+        let _ = std::thread::Builder::new().name("companion-ticks".into()).spawn(move || this.ticks());
+    }
+
+    fn http(&self) -> HttpClient {
+        HttpClient { trust: self.options.trust.clone() }
+    }
+
+    fn set_connection(&self, connection: Connection) {
+        self.status.lock().expect("status lock").connection = connection;
+    }
+
+    fn record_error(&self, operation: &'static str, failure: &Failure) {
+        self.status.lock().expect("status lock").last_error = Some(failure.clone());
+        self.diag(operation, format!("{}: {}", failure.code, failure.message));
+    }
+
+    fn clear_error(&self) {
+        self.status.lock().expect("status lock").last_error = None;
+    }
+
+    fn diag(&self, operation: &'static str, detail: String) {
+        let mut events = self.diagnostics.lock().expect("diagnostics lock");
+        events.push_back(DiagEvent { at: now(), operation, detail: detail.chars().take(300).collect() });
+        if events.len() > DIAGNOSTIC_EVENTS {
+            events.pop_front();
+        }
+    }
+
+    pub fn connection(&self) -> Connection {
+        self.status.lock().expect("status lock").connection
+    }
+
+    pub fn last_error(&self) -> Option<Failure> {
+        self.status.lock().expect("status lock").last_error.clone()
+    }
+
+    fn device_facts(&self) -> DeviceFacts {
+        DeviceFacts { hostname: self.hostname.lock().expect("hostname lock").0.clone(), platform: platform::OS_NAME.to_string(), arch: platform::ARCH.to_string(), os_version: platform::os_version(), version: self.options.version.clone() }
+    }
+
+    fn exiting(&self) -> bool {
+        self.gate.exiting.load(Ordering::SeqCst)
+    }
+
+    /// Sleeps, or returns early for Retry, a configuration change or Exit.
+    async fn pause(&self, duration: Option<Duration>) {
+        let woken = self.wake.notified();
+        match duration {
+            Some(duration) => {
+                let _ = tokio::time::timeout(duration, woken).await;
+            }
+            None => woken.await,
+        }
+    }
+
+    // ---- Supervisor (spec 12.2) ----------------------------------------------------------------
+
+    async fn supervise(self: Arc<Self>) {
+        let mut backoff = Backoff::default();
+        loop {
+            if self.exiting() {
+                return;
+            }
+            let state = self.config.get().state;
+            let outcome = match state {
+                RegistrationState::Unconfigured => {
+                    self.set_connection(Connection::Unconfigured);
+                    self.report_health("server_unreachable", None);
+                    self.pause(None).await;
+                    continue;
+                }
+                RegistrationState::Removed => {
+                    self.set_connection(Connection::RegistrationRemoved);
+                    self.pause(None).await;
+                    continue;
+                }
+                RegistrationState::RepairRequired => {
+                    self.set_connection(Connection::RepairRequired);
+                    self.pause(None).await;
+                    continue;
+                }
+                RegistrationState::EnrollmentPending => self.step_enrollment().await,
+                RegistrationState::Active => self.step_connect(&mut backoff).await,
+            };
+            let Err(failure) = outcome else { continue };
+            if self.exiting() {
+                return;
+            }
+            self.record_error("connection", &failure);
+            self.apply_terminal_state(&failure);
+            let policy = policy_for(&failure.code, failure.retryable);
+            self.report_failure_health(&failure);
+            match policy {
+                RetryPolicy::Backoff => {
+                    self.set_reconnecting();
+                    self.pause(Some(backoff.next_delay(jitter()))).await;
+                }
+                RetryPolicy::Renew => {
+                    // The server refused this credential; the next pass renews it.
+                    let _ = self.config.update(|c| c.credential = None);
+                    self.pause(Some(backoff.next_delay(jitter()))).await;
+                }
+                RetryPolicy::Slow => {
+                    self.set_reconnecting();
+                    // A person may be approving trust right now, so that one is checked sooner.
+                    let wait = if failure.code == codes::TRUST_APPROVAL_REQUIRED { TRUST_POLL } else { SLOW_RETRY };
+                    self.pause(Some(wait)).await;
+                }
+                RetryPolicy::Stop => {
+                    self.pause(None).await;
+                }
+            }
+        }
+    }
+
+    fn set_reconnecting(&self) {
+        let mut status = self.status.lock().expect("status lock");
+        if status.connection != Connection::TrustPending && status.connection != Connection::EnrollmentPending {
+            status.connection = Connection::Reconnecting;
+        }
+    }
+
+    /// Permanent server answers change local state: nothing auto-enrolls or checks updates after this.
+    fn apply_terminal_state(&self, failure: &Failure) {
+        if failure.code == codes::REGISTRATION_REMOVED || failure.code == codes::ENROLLMENT_REVOKED {
+            let _ = self.config.update(|c| {
+                c.state = RegistrationState::Removed;
+                c.enrollment = None;
+                c.renewal = None;
+            });
+            self.set_connection(Connection::RegistrationRemoved);
+        }
+    }
+
+    async fn step_enrollment(&self) -> Result<(), Failure> {
+        self.set_connection(Connection::EnrollmentPending);
+        self.require_trust()?;
+        credentials::run_enrollment(&self.http(), &self.config, self.options.keys.as_ref(), &self.device_facts(), now()).await?;
+        self.diag("enrollment", "completed".into());
+        self.clear_error();
+        Ok(())
+    }
+
+    fn require_trust(&self) -> Result<(), Failure> {
+        let config = self.config.get();
+        if self.options.trust.contains_fingerprint(&config.root_fingerprints) {
+            return Ok(());
+        }
+        // An installed root that authorized a newer one still validates, through the cross-certificate.
+        let view = machine_trust::read_machine_view(&self.options.machine, &config.instance_id);
+        if view.fingerprints.iter().any(|f| self.options.trust.contains_fingerprint(std::slice::from_ref(f))) {
+            return Ok(());
+        }
+        self.set_connection(Connection::TrustPending);
+        Err(Failure::new(codes::TRUST_APPROVAL_REQUIRED, "The Harness root certificate is not installed on this computer. Run the setup file again to approve it."))
+    }
+
+    async fn step_connect(self: &Arc<Self>, backoff: &mut Backoff) -> Result<(), Failure> {
+        // Step 4: required trust, and any pending trust document.
+        self.require_trust()?;
+        let _ = tokio::time::timeout(Duration::from_secs(10), self.refresh_trust()).await;
+
+        // Step 5: renew or recover before control.
+        let key = self.options.keys.open()?.ok_or_else(|| Failure::new(codes::KEY_UNAVAILABLE, "The device key is missing. Remove this device and enroll it again."))?;
+        let config = self.config.get();
+        let forced = config.renew_for_device_ca.is_some();
+        if forced || credentials::renewal_due(config.credential.as_ref(), now()) {
+            self.set_connection(Connection::RenewalPending);
+            match credentials::run_renewal(&self.http(), &self.config, &key, now()).await {
+                Ok(()) => {
+                    self.diag("renewal", "completed".into());
+                    self.clear_error();
+                }
+                Err(failure) => {
+                    // A still-valid credential keeps working; the retry comes with maintenance.
+                    let usable = self.config.get().credential.is_some_and(|c| c.not_after > now());
+                    if !usable || policy_for(&failure.code, failure.retryable) == RetryPolicy::Stop {
+                        return Err(failure);
+                    }
+                    self.record_error("renewal", &failure);
+                }
+            }
+        }
+        let config = self.config.get();
+        let credential = config.credential.clone().ok_or_else(|| Failure::retryable(codes::CERTIFICATE_EXPIRED, "No device certificate is available yet."))?;
+        if credential.not_after <= now() {
+            return Err(Failure::retryable(codes::CERTIFICATE_EXPIRED, "The device certificate has expired and could not be renewed yet."));
+        }
+
+        // Step 6: connect and exchange capabilities.
+        {
+            let mut status = self.status.lock().expect("status lock");
+            if status.connection != Connection::Reconnecting {
+                status.connection = Connection::Connecting;
+            }
+        }
+        let identity = credentials::identity_of(&credential, key.clone())?;
+        let (socket, server_cert) = session::connect_socket(&config.control_url, &self.options.trust, &identity).await?;
+        let hello = self.build_hello(&credential.serial, server_cert.as_ref());
+        let established = session::handshake(socket, hello, server_cert.clone()).await?;
+        let welcome = established.welcome.clone();
+        let channels = session::channels(&welcome.session_id);
+        *self.link.lock().expect("link lock") = Some(channels.link.control.clone());
+        {
+            let mut status = self.status.lock().expect("status lock");
+            status.connection = Connection::Connected;
+            status.session_id = Some(welcome.session_id.clone());
+            status.server_cert = server_cert;
+            status.session_leaf_not_after = credential.not_after;
+            status.session_serial = credential.serial.clone();
+            status.last_error = None;
+        }
+        self.gate.draining.store(false, Ordering::SeqCst);
+        self.diag("session", format!("connected {} protocol {}", welcome.session_id, welcome.protocol));
+
+        // Step 7: only a real authenticated session is `Connected` to the launcher.
+        self.report_health("connected", None);
+        self.on_welcome(&welcome);
+
+        let maintenance = {
+            let this = self.clone();
+            self.runtime.spawn(async move { this.maintain_while_connected().await })
+        };
+        let connected_at = Instant::now();
+        let end = session::run(established, channels, self.dispatcher.clone(), self.shutdown.clone(), self.planned_reconnect.clone()).await;
+        maintenance.abort();
+        *self.link.lock().expect("link lock") = None;
+        self.status.lock().expect("status lock").session_id = None;
+        self.gate.draining.store(false, Ordering::SeqCst);
+        if connected_at.elapsed() >= Duration::from_secs(wire::RECONNECT_RESET_SECONDS as u64) {
+            backoff.reset();
+        }
+        if !self.exiting() {
+            self.cancel_owned_work("The connection to Harness was lost.");
+        }
+        match end {
+            SessionEnd::Shutdown => Ok(()),
+            SessionEnd::Reconnect => {
+                self.set_connection(Connection::Reconnecting);
+                Ok(())
+            }
+            SessionEnd::Failure(failure) => Err(failure),
+        }
+    }
+
+    fn build_hello(&self, credential_serial: &str, cert: Option<&PresentedCert>) -> HelloFrame {
+        let config = self.config.get();
+        let facts = self.device_facts();
+        let mut capabilities: Vec<String> = ["process", "pty", "file", "artifact"].iter().map(|s| s.to_string()).collect();
+        if self.options.backend.is_ok() {
+            capabilities.push("desktop".into());
+            capabilities.push("recording".into());
+        }
+        HelloFrame {
+            protocol_min: wire::MINIMUM_REVISION,
+            protocol_max: wire::REVISION,
+            hostname: facts.hostname,
+            os: facts.platform,
+            os_version: facts.os_version,
+            arch: facts.arch,
+            version: facts.version,
+            capabilities,
+            desktop: self.desktop.readiness(),
+            shells: crate::jobs::discover_shells(),
+            credential_serial: credential_serial.to_string(),
+            trust: self.trust_state(),
+            server_cert: cert_seen(cert),
+            agent_stopped: self.gate.stopped.load(Ordering::SeqCst),
+            update: self.update_state.lock().expect("update lock").clone(),
+            home: crate::paths::home_dir().map(|p| p.display().to_string()).unwrap_or_default(),
+            companion_url: config.companion_url,
+        }
+    }
+
+    fn trust_state(&self) -> TrustState {
+        let config = self.config.get();
+        let view = machine_trust::read_machine_view(&self.options.machine, &config.instance_id);
+        let document = self.trust_document.lock().expect("trust lock").clone();
+        let installed = document.as_ref().and_then(TrustDocument::highest_step_generation).filter(|g| view.generation.is_some_and(|have| have >= *g));
+        let in_use = document.as_ref().and_then(|d| d.device_ca.staged_generation).filter(|g| config.credential.as_ref().is_some_and(|c| c.device_ca_generation >= *g));
+        let error = if view.helper_outdated { Some(codes::TRUST_HELPER_OUTDATED.to_string()) } else { None };
+        TrustState { generation: view.generation.unwrap_or(config.trust_generation).max(config.trust_generation), successor_root_installed: installed, successor_credential_in_use: in_use, error }
+    }
+
+    fn send_state(&self, frame: DeviceStateFrame) {
+        if let Some(sender) = self.link.lock().expect("link lock").as_ref() {
+            let _ = sender.try_send(Frame::DeviceState(frame));
+        }
+    }
+
+    fn empty_state() -> DeviceStateFrame {
+        DeviceStateFrame { hostname: None, desktop: None, agent_stopped: None, update: None, trust: None, companion_url_ack: None, companion_url_error: None, server_cert: None }
+    }
+
+    /// Applies what `welcome` announced (spec 8.2, 8.6, 18.1).
+    fn on_welcome(self: &Arc<Self>, welcome: &wire::WelcomeFrame) {
+        let config = self.config.get();
+        if config.companion_url_ack_pending.as_deref() == Some(config.companion_url.as_str()) {
+            let mut state = Self::empty_state();
+            state.companion_url_ack = Some(config.companion_url.clone());
+            self.send_state(state);
+            let _ = self.config.update(|c| c.companion_url_ack_pending = None);
+        }
+        if welcome.companion_url != config.companion_url {
+            *self.url_retry_at.lock().expect("url lock") = 0;
+            let this = self.clone();
+            let url = welcome.companion_url.clone();
+            self.runtime.spawn(async move { this.verify_companion_url(&url).await });
+        }
+        if welcome.trust_generation > config.trust_generation {
+            *self.trust_refresh_at.lock().expect("trust lock") = 0;
+        }
+        if welcome.update.is_some() {
+            *self.update_check_at.lock().expect("update lock") = 0;
+        }
+    }
+
+    /// Verifies the new address with full TLS checks and only then persists it (spec 8.2 step 2).
+    pub async fn verify_companion_url(self: &Arc<Self>, url: &str) {
+        let config = self.config.get();
+        let result: Result<(), Failure> = async {
+            let origin = check_origin(url, "https").map_err(|e| Failure::new(codes::SETUP_INVALID, e))?;
+            let (document, _) = machine_trust::fetch(&self.http(), url, &config.instance_id, 0).await?;
+            if document.instance_id != config.instance_id {
+                return Err(Failure::new(codes::WRONG_INSTANCE, "The new address answers for another Harness."));
+            }
+            let control = control_url_for(&origin);
+            self.config.update(|c| {
+                c.companion_url = url.to_string();
+                c.control_url = control;
+                c.companion_url_ack_pending = Some(url.to_string());
+            })?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.status.lock().expect("status lock").url_error = None;
+                self.diag("hostname", format!("moved to {url}"));
+                self.planned_reconnect.notify_one();
+            }
+            Err(failure) => {
+                *self.url_retry_at.lock().expect("url lock") = now() + URL_RETRY_SECONDS;
+                let message = format!("{url}: {}", failure.message);
+                self.status.lock().expect("status lock").url_error = Some(message.clone());
+                self.diag("hostname", message.clone());
+                let mut state = Self::empty_state();
+                state.companion_url_error = Some(message);
+                self.send_state(state);
+            }
+        }
+    }
+
+    /// Fetches the trust document, spools it for the helper and works out what to acknowledge.
+    pub async fn refresh_trust(&self) {
+        let config = self.config.get();
+        match machine_trust::fetch(&self.http(), &config.companion_url, &config.instance_id, config.trust_generation).await {
+            Ok((document, bytes)) => {
+                let view = machine_trust::read_machine_view(&self.options.machine, &config.instance_id);
+                let file = self.options.paths.spool_file_name(&config.device_id);
+                if let Err(failure) = machine_trust::sync_spool(&self.options.machine, &file, &document, &bytes, &view) {
+                    self.record_error("trust", &failure);
+                }
+                let installed = document.highest_step_generation().filter(|g| view.generation.is_some_and(|have| have >= *g));
+                let staged = document.device_ca.staged_generation;
+                let credential_generation = config.credential.as_ref().map(|c| c.device_ca_generation).unwrap_or(0);
+                let new_generation = view.generation.unwrap_or(config.trust_generation).max(config.trust_generation);
+                let move_credential = match (staged, installed) {
+                    (Some(g), Some(_)) if g > credential_generation => Some(g),
+                    _ => None,
+                };
+                let _ = self.config.update(|c| {
+                    c.trust_generation = new_generation;
+                    c.successor_root_acknowledged = installed.or(c.successor_root_acknowledged);
+                    if move_credential.is_some() {
+                        c.renew_for_device_ca = move_credential;
+                    }
+                });
+                *self.trust_document.lock().expect("trust lock") = Some(document);
+                let mut state = Self::empty_state();
+                state.trust = Some(self.trust_state());
+                self.send_state(state);
+            }
+            Err(failure) => self.diag("trust", format!("{}: {}", failure.code, failure.message)),
+        }
+    }
+
+    // ---- Periodic work while connected --------------------------------------------------------
+
+    async fn maintain_while_connected(self: Arc<Self>) {
+        let mut ticker = tokio::time::interval(MAINTENANCE_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if self.exiting() {
+                return;
+            }
+            self.maintenance_pass().await;
+        }
+    }
+
+    pub async fn maintenance_pass(self: &Arc<Self>) {
+        if self.maintaining.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let time = now();
+        let due = |slot: &Mutex<i64>, every: i64| {
+            let mut at = slot.lock().expect("timer lock");
+            if time >= *at {
+                *at = time + every;
+                true
+            } else {
+                false
+            }
+        };
+        if due(&self.trust_refresh_at, TRUST_REFRESH_SECONDS) {
+            self.refresh_trust().await;
+        }
+        if due(&self.renewal_check_at, RENEWAL_CHECK_SECONDS) || self.config.get().renew_for_device_ca.is_some() {
+            self.renew_if_due().await;
+        }
+        self.plan_credential_reconnect();
+        self.refresh_hostname(time);
+        self.retry_url(time).await;
+        let interval = *self.update_interval.lock().expect("update lock");
+        if due(&self.update_check_at, interval) {
+            self.check_updates().await;
+        }
+        self.plan_update();
+        self.maintaining.store(false, Ordering::SeqCst);
+    }
+
+    async fn renew_if_due(&self) {
+        let config = self.config.get();
+        if config.renew_for_device_ca.is_none() && !credentials::renewal_due(config.credential.as_ref(), now()) {
+            return;
+        }
+        let key = match self.options.keys.open() {
+            Ok(Some(key)) => key,
+            Ok(None) => return,
+            Err(failure) => {
+                self.record_error("renewal", &failure);
+                return;
+            }
+        };
+        match credentials::run_renewal(&self.http(), &self.config, &key, now()).await {
+            Ok(()) => self.diag("renewal", "completed".into()),
+            Err(failure) => {
+                self.record_error("renewal", &failure);
+                self.apply_terminal_state(&failure);
+                if failure.code == codes::REGISTRATION_REMOVED {
+                    self.planned_reconnect.notify_one();
+                }
+            }
+        }
+    }
+
+    /// After a credential change, the session moves onto it when idle (spec 8.6). A required validity
+    /// deadline takes precedence over draining.
+    fn plan_credential_reconnect(&self) {
+        let (not_after, serial) = {
+            let status = self.status.lock().expect("status lock");
+            (status.session_leaf_not_after, status.session_serial.clone())
+        };
+        let left = not_after - now();
+        let replaced = self.config.get().credential.is_some_and(|c| c.serial != serial);
+        if left <= RECONNECT_BEFORE_EXPIRY_SECONDS {
+            self.planned_reconnect.notify_one();
+        } else if replaced {
+            if !self.is_busy() {
+                self.planned_reconnect.notify_one();
+            } else if left <= DRAIN_BEFORE_EXPIRY_SECONDS {
+                self.gate.draining.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn refresh_hostname(&self, time: i64) {
+        let changed = {
+            let mut slot = self.hostname.lock().expect("hostname lock");
+            if time < slot.1 {
+                return;
+            }
+            slot.1 = time + HOSTNAME_REFRESH_SECONDS;
+            let current = platform::hostname();
+            let changed = current != slot.0;
+            slot.0 = current.clone();
+            changed.then_some(current)
+        };
+        if let Some(hostname) = changed {
+            let mut state = Self::empty_state();
+            state.hostname = Some(hostname);
+            self.send_state(state);
+        }
+    }
+
+    async fn retry_url(self: &Arc<Self>, time: i64) {
+        let pending = self.status.lock().expect("status lock").url_error.clone();
+        let at = *self.url_retry_at.lock().expect("url lock");
+        if let Some(text) = pending
+            && time >= at
+            && let Some((url, _)) = text.split_once(": ")
+        {
+            self.verify_companion_url(url).await;
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        let (owner, recording) = self.desktop.owner_summary();
+        owner || recording || self.jobs.active_count() > 0 || self.dispatcher.inflight_count() > 0
+    }
+
+    fn set_update_state(&self, state: UpdateState) {
+        *self.update_state.lock().expect("update lock") = state.clone();
+        let mut frame = Self::empty_state();
+        frame.update = Some(state);
+        self.send_state(frame);
+    }
+
+    /// Checks the frozen manifest route and stages an offered version (spec 18.1).
+    pub async fn check_updates(self: &Arc<Self>) {
+        let config = self.config.get();
+        if config.state != RegistrationState::Active {
+            return;
+        }
+        let Some(credential) = config.credential.clone() else { return };
+        let key = match self.options.keys.open() {
+            Ok(Some(key)) => key,
+            _ => return,
+        };
+        let Ok(identity) = credentials::identity_of(&credential, key) else { return };
+        let path = format!("/api/companion/updates/manifest?platform={}&arch={}", platform::OS_NAME, platform::ARCH);
+        let manifest: Manifest = match self.http().get_json(&config.companion_url, &path, Some(&identity)).await {
+            Ok(manifest) => manifest,
+            Err(failure) if failure.code == codes::UPDATE_UNAVAILABLE => {
+                *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
+                return;
+            }
+            Err(failure) => {
+                self.update_check_failed(&failure);
+                return;
+            }
+        };
+        let record = self.update_record.lock().expect("update lock").clone();
+        if !wants_offer(&record, &self.options.version, &manifest.version) {
+            *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
+            return;
+        }
+        self.set_update_state(UpdateState { state: "downloading".into(), version: Some(manifest.version.clone()), error: None });
+        let staged = update::download(&self.http(), &config.companion_url, &identity, &manifest, &self.options.paths, |_| {}).await;
+        let staged = match staged {
+            Ok(staged) => staged,
+            Err(failure) => {
+                self.update_stage_failed(&manifest.version, &failure);
+                return;
+            }
+        };
+        let paths = self.options.paths.clone();
+        let version = manifest.version.clone();
+        let installed = tokio::task::spawn_blocking(move || update::install_slot(&paths, &version, &staged)).await;
+        let installed = installed.unwrap_or_else(|e| Err(Failure::io("update slot", e)));
+        if let Err(failure) = installed {
+            self.update_stage_failed(&manifest.version, &failure);
+            return;
+        }
+        let replace_launcher = manifest.launcher_contract != 0 && manifest.launcher_contract != update::LAUNCHER_CONTRACT;
+        let mut record = self.update_record.lock().expect("update lock").clone();
+        record.ready = Some(ReadyVersion { version: manifest.version.clone(), ready_at: now(), replace_launcher });
+        if let Err(failure) = record.save(&self.options.paths) {
+            self.record_error("update", &failure);
+            return;
+        }
+        *self.update_record.lock().expect("update lock") = record;
+        *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
+        self.set_update_state(UpdateState { state: "ready".into(), version: Some(manifest.version), error: None });
+    }
+
+    fn update_check_failed(&self, failure: &Failure) {
+        self.diag("update", format!("{}: {}", failure.code, failure.message));
+        // Back off, never a full-rate loop: 5 minutes, doubling to the normal 6-hour interval.
+        let mut interval = self.update_interval.lock().expect("update lock");
+        *interval = if *interval >= wire::UPDATE_CHECK_SECONDS { 300 } else { (*interval * 2).min(wire::UPDATE_CHECK_SECONDS) };
+        *self.update_check_at.lock().expect("update lock") = now() + *interval;
+    }
+
+    fn update_stage_failed(&self, version: &str, failure: &Failure) {
+        self.update_check_failed(failure);
+        let code = if failure.code == codes::UPDATE_BLOCKED { codes::UPDATE_BLOCKED } else { codes::UPDATE_FAILED };
+        self.set_update_state(UpdateState { state: code.to_string(), version: Some(version.to_string()), error: Some(failure.message.clone()) });
+        if failure.code == codes::UPDATE_BLOCKED {
+            let mut record = self.update_record.lock().expect("update lock");
+            record.bad.push(update::BadVersion { version: version.to_string(), reason: failure.message.clone() });
+            record.failure = Some(UpdateFailure { code: code.to_string(), version: version.to_string(), reason: failure.message.clone() });
+            let _ = record.save(&self.options.paths);
+        }
+    }
+
+    /// Step 4 and 5 of the update sequence: wait for idle, drain if needed, hand off to the launcher.
+    fn plan_update(self: &Arc<Self>) {
+        let ready = self.update_record.lock().expect("update lock").ready.clone();
+        let Some(ready) = ready else { return };
+        let busy = self.is_busy();
+        let idle_for = self.activity.last_work().unwrap_or(self.started).elapsed();
+        let since_ready = Duration::from_secs((now() - ready.ready_at).max(0) as u64);
+        match plan_apply(busy, idle_for, since_ready) {
+            ApplyAction::Wait => {}
+            ApplyAction::BeginDraining => {
+                if !self.gate.draining.swap(true, Ordering::SeqCst) {
+                    self.set_update_state(UpdateState { state: "draining".into(), version: Some(ready.version.clone()), error: None });
+                }
+            }
+            ApplyAction::Apply => self.apply_update(&ready),
+        }
+    }
+
+    fn apply_update(self: &Arc<Self>, ready: &ReadyVersion) {
+        let launcher = self.options.paths.launcher();
+        if !launcher.is_file() {
+            self.set_update_state(UpdateState { state: codes::UPDATE_FAILED.into(), version: Some(ready.version.clone()), error: Some("The launcher is missing. Run a setup file to repair this install.".into()) });
+            return;
+        }
+        let mut record = self.update_record.lock().expect("update lock").clone();
+        if record.current.is_none() {
+            record.current = Some(self.options.version.clone());
+        }
+        record.pending = Some(ready.version.clone());
+        record.replace_launcher = ready.replace_launcher;
+        record.ready = None;
+        if let Err(failure) = record.save(&self.options.paths) {
+            self.record_error("update", &failure);
+            return;
+        }
+        *self.update_record.lock().expect("update lock") = record;
+        self.set_update_state(UpdateState { state: "applying".into(), version: Some(ready.version.clone()), error: None });
+        let mut command = std::process::Command::new(&launcher);
+        command.args(["launcher", "--handoff"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        match command.spawn() {
+            Ok(_) => self.begin_exit(),
+            Err(e) => self.set_update_state(UpdateState { state: codes::UPDATE_BLOCKED.into(), version: Some(ready.version.clone()), error: Some(format!("The launcher could not start: {e}")) }),
+        }
+    }
+
+    /// Tells the launcher how a version under test is doing, once (spec 18.1).
+    fn report_health(&self, state: &str, reason: Option<&str>) {
+        let pending = self.update_record.lock().expect("update lock").pending.clone();
+        if pending.as_deref() == Some(self.options.version.as_str()) && !self.health_reported.swap(true, Ordering::SeqCst) {
+            let _ = update::write_health(&self.options.paths, &self.options.version, state, reason);
+        }
+    }
+
+    fn report_failure_health(&self, failure: &Failure) {
+        let rejected = matches!(
+            failure.code.as_str(),
+            codes::REGISTRATION_REMOVED | codes::REGISTRATION_REQUIRED | codes::CERTIFICATE_EXPIRED | codes::CERTIFICATE_INVALID | codes::PROTOCOL_UNSUPPORTED | codes::KEY_UNAVAILABLE | codes::WRONG_INSTANCE
+        );
+        if rejected {
+            self.report_health("rejected", Some(&failure.code));
+        } else {
+            self.report_health("server_unreachable", None);
+        }
+    }
+
+    // ---- Stop, Exit and owned work ------------------------------------------------------------
+
+    /// Cancels queued input, batches, recording and owned jobs, and releases held input (spec 12.4
+    /// steps 2 to 4). Runs off the network loop; `wait` bounds by the shared shutdown deadline.
+    fn cancel_owned_work_threads(self: &Arc<Self>, reason: &str) -> std::sync::mpsc::Receiver<()> {
+        self.dispatcher.cancel_all();
+        let grace = Duration::from_secs(wire::CANCEL_GRACE_SECONDS as u64);
+        let total = Duration::from_secs(wire::SHUTDOWN_DEADLINE_SECONDS as u64);
+        let start = Instant::now();
+        let (done, finished) = std::sync::mpsc::channel();
+        let desktop_done = done.clone();
+        let desktop = self.desktop.clone();
+        let desktop_reason = reason.to_string();
+        let _ = std::thread::Builder::new().name("end-desktop".into()).spawn(move || {
+            desktop.end_ownership(&desktop_reason, true);
+            let _ = desktop_done.send(());
+        });
+        let jobs = self.jobs.clone();
+        let job_reason = reason.to_string();
+        let _ = std::thread::Builder::new().name("end-jobs".into()).spawn(move || {
+            let left = jobs.cancel_all(start + grace, start + total, &job_reason);
+            if !left.is_empty() {
+                eprintln!("{} jobs did not end within the shutdown deadline", left.len());
+            }
+            let _ = done.send(());
+        });
+        finished
+    }
+
+    fn cancel_owned_work(self: &Arc<Self>, reason: &str) {
+        let _ = self.cancel_owned_work_threads(reason);
+    }
+
+    pub fn stop_agent(self: &Arc<Self>) {
+        // Durable first, so a restart cannot quietly hand control back.
+        self.gate.stopped.store(true, Ordering::SeqCst);
+        if let Err(failure) = self.config.update(|c| c.agent_stopped = true) {
+            self.record_error("stop agent", &failure);
+        }
+        self.activity.note("Agent stopped by the user", "ok");
+        self.cancel_owned_work("A person stopped the agent on this computer.");
+        let mut state = Self::empty_state();
+        state.agent_stopped = Some(true);
+        self.send_state(state);
+    }
+
+    pub fn resume_agent(self: &Arc<Self>) {
+        if let Err(failure) = self.config.update(|c| c.agent_stopped = false) {
+            self.record_error("resume agent", &failure);
+            return;
+        }
+        self.gate.stopped.store(false, Ordering::SeqCst);
+        self.activity.note("Agent resumed by the user", "ok");
+        let mut state = Self::empty_state();
+        state.agent_stopped = Some(false);
+        self.send_state(state);
+    }
+
+    /// Orderly Exit (spec 12.4). Bounded by the shared local deadline; it never waits on the network.
+    pub fn begin_exit(self: &Arc<Self>) {
+        if self.gate.exiting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.set_connection(Connection::Exiting);
+        let finished = self.cancel_owned_work_threads("The companion is exiting.");
+        self.shutdown.notify_one();
+        self.wake.notify_one();
+        let this = self.clone();
+        let _ = std::thread::Builder::new().name("exit".into()).spawn(move || {
+            let until = Instant::now() + Duration::from_secs(wire::SHUTDOWN_DEADLINE_SECONDS as u64);
+            for _ in 0..2 {
+                let left = until.saturating_duration_since(Instant::now());
+                if finished.recv_timeout(left).is_err() {
+                    break;
+                }
+            }
+            this.exit_done.store(true, Ordering::SeqCst);
+        });
+    }
+
+    pub fn exit_finished(&self) -> bool {
+        self.exit_done.load(Ordering::SeqCst)
+    }
+
+    fn ticks(self: Arc<Self>) {
+        let mut count: u64 = 0;
+        while !self.exit_done.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(250));
+            count += 1;
+            if let Some(readiness) = self.desktop.tick(count.is_multiple_of(8)) {
+                self.report_desktop(readiness);
+            }
+            if count.is_multiple_of(240) {
+                let time = now();
+                self.artifacts.sweep(time);
+                self.jobs.sweep(time);
+                let _ = self.journal.maintain(time);
+            }
+        }
+    }
+
+    fn report_desktop(&self, readiness: DesktopReadiness) {
+        let mut state = Self::empty_state();
+        state.desktop = Some(readiness);
+        self.send_state(state);
+    }
+
+    // ---- UI views -------------------------------------------------------------------------------
+
+    pub fn tray_state(&self) -> TrayState {
+        if self.gate.stopped.load(Ordering::SeqCst) {
+            return TrayState::Stopped;
+        }
+        if self.connection() != Connection::Connected {
+            return TrayState::Disconnected;
+        }
+        let (owner, recording) = self.desktop.owner_summary();
+        if owner || recording {
+            TrayState::Controlling
+        } else if self.jobs.active_count() > 0 || self.activity.current_count() > 0 {
+            TrayState::Working
+        } else {
+            TrayState::Idle
+        }
+    }
+
+    pub fn activity_snapshot(&self) -> ActivitySnapshot {
+        let (current, recent) = self.activity.snapshot();
+        ActivitySnapshot { current, recent, outputs: self.jobs.activity_outputs() }
+    }
+
+    fn tooltip(&self) -> String {
+        let status = self.status.lock().expect("status lock");
+        let stopped = self.gate.stopped.load(Ordering::SeqCst);
+        let base = if stopped { "Stopped: you stopped the agent on this computer" } else { status.connection.label() };
+        match (&status.last_error, status.connection) {
+            (Some(error), connection) if connection != Connection::Connected => format!("{base}: {}", error.message),
+            _ => base.to_string(),
+        }
+    }
+
+    pub fn settings_snapshot(&self) -> SettingsSnapshot {
+        let config = self.config.get();
+        let status = self.status.lock().expect("status lock");
+        let last_error = status.last_error.as_ref().map(|e| format!("{} ({})", e.message, e.code)).or_else(|| status.url_error.clone());
+        let connection = status.connection.label().to_string();
+        drop(status);
+        let readiness = self.desktop.readiness();
+        let update = self.update_state.lock().expect("update lock").clone();
+        SettingsSnapshot {
+            computer_name: self.hostname.lock().expect("hostname lock").0.clone(),
+            harness_url: config.harness_url.clone(),
+            instance_id: config.instance_id.clone(),
+            registration: format!("{:?}", config.state),
+            connection,
+            last_error,
+            certificate_expiry: config.credential.as_ref().map(|c| format_time(c.not_after)),
+            trust: self.trust_summary(&config.instance_id),
+            start_at_sign_in: platform::startup_for(&self.options.paths).is_enabled(),
+            desktop_readiness: match readiness {
+                DesktopReadiness { ready: true, backend, .. } => format!("Ready ({})", backend.unwrap_or_default()),
+                DesktopReadiness { reason, .. } => reason.unwrap_or_else(|| "Not ready".into()),
+            },
+            version: self.options.version.clone(),
+            update_state: match update.error {
+                Some(error) => format!("{}: {error}", update.state),
+                None => match update.version {
+                    Some(version) => format!("{} {version}", update.state),
+                    None => update.state,
+                },
+            },
+            agent_stopped: self.gate.stopped.load(Ordering::SeqCst),
+            tooltip: self.tooltip(),
+        }
+    }
+
+    fn trust_summary(&self, instance_id: &str) -> String {
+        let view = machine_trust::read_machine_view(&self.options.machine, instance_id);
+        let state = self.trust_state();
+        let document = self.trust_document.lock().expect("trust lock").clone();
+        let mut parts = vec![format!("Trust generation {}", state.generation)];
+        if !view.helper_installed {
+            parts.push("trust helper not installed".into());
+        } else if view.helper_outdated {
+            parts.push("the trust helper needs a freshly downloaded setup file".into());
+        }
+        if let Some(document) = document {
+            if document.phase == "blocked" {
+                parts.push(format!("root transition blocked ({})", codes::ROOT_TRANSITION_BLOCKED));
+            } else if document.phase != "stable" {
+                parts.push(format!("root transition: {}", document.phase));
+            }
+        }
+        if !view.policy_conflicts.is_empty() {
+            parts.push(format!("another browser policy also sets CACertificates: {}", view.policy_conflicts.join(", ")));
+        }
+        parts.join("; ")
+    }
+
+    /// Secret-free metadata for telling apart browser trust, native TLS trust, an expired identity,
+    /// clock problems, desktop permission and update state (spec 19). Never Activity data.
+    pub fn diagnostics_text(&self) -> String {
+        let config = self.config.get();
+        let view = machine_trust::read_machine_view(&self.options.machine, &config.instance_id);
+        let status = self.status.lock().expect("status lock");
+        let mut out = String::new();
+        let line = |out: &mut String, key: &str, value: String| {
+            out.push_str(key);
+            out.push_str(": ");
+            out.push_str(&value);
+            out.push('\n');
+        };
+        line(&mut out, "version", self.options.version.clone());
+        line(&mut out, "time", format_time(now()));
+        line(&mut out, "platform", format!("{} {} {}", platform::OS_NAME, platform::ARCH, platform::os_version()));
+        line(&mut out, "hostname", self.hostname.lock().expect("hostname lock").0.clone());
+        line(&mut out, "instance", config.instance_id.clone());
+        line(&mut out, "device", config.device_id.clone());
+        line(&mut out, "registration", format!("{:?}", config.state));
+        line(&mut out, "harness_url", config.harness_url.clone());
+        line(&mut out, "companion_url", config.companion_url.clone());
+        line(&mut out, "connection", status.connection.label().to_string());
+        line(&mut out, "session", status.session_id.clone().unwrap_or_default());
+        line(&mut out, "key_store", self.options.keys.backend().to_string());
+        if let Some(credential) = &config.credential {
+            line(&mut out, "certificate_serial", credential.serial.clone());
+            line(&mut out, "certificate_not_after", format_time(credential.not_after));
+            line(&mut out, "device_ca_generation", credential.device_ca_generation.to_string());
+        } else {
+            line(&mut out, "certificate", "none".to_string());
+        }
+        if let Some(cert) = &status.server_cert {
+            line(&mut out, "server_certificate_serial", cert.serial.clone());
+            line(&mut out, "server_certificate_not_after", cert.not_after_text.clone());
+        }
+        line(&mut out, "enrollment_pending", config.enrollment.is_some().to_string());
+        line(&mut out, "renewal_pending", config.renewal.is_some().to_string());
+        line(&mut out, "trust_generation", config.trust_generation.to_string());
+        line(&mut out, "native_tls_trusts_root", self.options.trust.contains_fingerprint(&config.root_fingerprints).to_string());
+        line(&mut out, "trust_helper_installed", view.helper_installed.to_string());
+        line(&mut out, "trust_helper_outdated", view.helper_outdated.to_string());
+        line(&mut out, "machine_generation", view.generation.map(|g| g.to_string()).unwrap_or_default());
+        line(&mut out, "machine_roots", view.fingerprints.join(","));
+        line(&mut out, "browser_policy_conflicts", view.policy_conflicts.join(","));
+        let readiness = self.desktop.readiness();
+        line(&mut out, "desktop_ready", readiness.ready.to_string());
+        line(&mut out, "desktop_backend", readiness.backend.unwrap_or_default());
+        line(&mut out, "desktop_reason", readiness.reason.unwrap_or_default());
+        line(&mut out, "agent_stopped", self.gate.stopped.load(Ordering::SeqCst).to_string());
+        let record = self.update_record.lock().expect("update lock").clone();
+        line(&mut out, "update_current", record.current.unwrap_or_default());
+        line(&mut out, "update_previous", record.previous.unwrap_or_default());
+        line(&mut out, "update_pending", record.pending.unwrap_or_default());
+        line(&mut out, "update_bad", record.bad.iter().map(|b| b.version.clone()).collect::<Vec<_>>().join(","));
+        let update = self.update_state.lock().expect("update lock").clone();
+        line(&mut out, "update_state", format!("{} {}", update.state, update.version.unwrap_or_default()));
+        if let Some(error) = &status.last_error {
+            line(&mut out, "last_error", format!("{}: {}", error.code, error.message));
+        }
+        drop(status);
+        out.push_str("events:\n");
+        for event in self.diagnostics.lock().expect("diagnostics lock").iter() {
+            out.push_str(&format!("  {} {} {}\n", format_time(event.at), event.operation, event.detail));
+        }
+        out
+    }
+
+    /// The Settings import (spec 3.2): repair by default, never adding a root by itself.
+    pub fn import_registration(self: &Arc<Self>, path: &std::path::Path) -> Result<String, String> {
+        let metadata = std::fs::metadata(path).map_err(|e| format!("The file cannot be read: {e}"))?;
+        if metadata.len() > crate::registration::MAX_REGISTRATION_BYTES {
+            return Err("That file is too large to be a registration file.".to_string());
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("The file cannot be read: {e}"))?;
+        let registration = Registration::parse(&bytes).map_err(|f| f.message)?;
+        let config = self.config.get();
+        let roots = registration.roots().map_err(|f| f.message)?;
+        let fingerprints: Vec<String> = roots.iter().map(|r| r.fingerprint.clone()).collect();
+        if !self.options.trust.contains_fingerprint(&fingerprints) {
+            return Err(format!(
+                "This file names a root certificate this computer does not trust ({}). It was not applied. Run a freshly downloaded setup file from the Add device page, and compare this fingerprint there.",
+                fingerprints.join(", ")
+            ));
+        }
+        match config.state {
+            RegistrationState::Unconfigured => {
+                credentials::begin_enrollment(&self.config, &registration, self.options.keys.backend(), now()).map_err(|f| f.message)?;
+                self.wake.notify_one();
+                Ok("Registration accepted. The companion is enrolling.".to_string())
+            }
+            RegistrationState::Removed => Err("This computer's registration was removed. Enroll it as a new device with a fresh setup file.".to_string()),
+            _ if config.instance_id != registration.instance_id => Err("This file belongs to another Harness. To replace this computer's registration, run that Harness's setup file with --replace.".to_string()),
+            _ => {
+                credentials::apply_repair(&self.config, &registration).map_err(|f| f.message)?;
+                self.wake.notify_one();
+                self.planned_reconnect.notify_one();
+                Ok("Connection details updated. The device identity is unchanged.".to_string())
+            }
+        }
+    }
+
+    pub fn set_start_at_sign_in(&self, enabled: bool) {
+        let startup = platform::startup_for(&self.options.paths);
+        let result = if enabled { startup.enable(&self.options.paths.launcher()) } else { startup.disable() };
+        if let Err(failure) = result.and_then(|()| self.config.update(|c| c.start_at_sign_in = enabled)) {
+            self.record_error("startup", &failure);
+        }
+    }
+
+    pub fn request_show_settings(&self) {
+        self.show_settings.store(true, Ordering::SeqCst);
+    }
+
+    pub fn wake_supervisor(&self) {
+        self.wake.notify_one();
+    }
+
+    pub fn device_key(&self) -> Result<Arc<dyn DeviceKey>, Failure> {
+        self.options.keys.open_or_create()
+    }
+}
+
+fn cert_seen(cert: Option<&PresentedCert>) -> ServerCertSeen {
+    match cert {
+        Some(cert) => ServerCertSeen { serial: cert.serial.clone(), not_after: cert.not_after_text.clone() },
+        None => ServerCertSeen { serial: String::new(), not_after: String::new() },
+    }
+}
+
+fn initial_update_state(record: &UpdateRecord, version: &str) -> UpdateState {
+    match &record.failure {
+        Some(failure) => UpdateState { state: failure.code.clone(), version: Some(failure.version.clone()), error: Some(failure.reason.clone()) },
+        None => UpdateState { state: "current".into(), version: Some(version.to_string()), error: None },
+    }
+}
+
+/// The UI's handle on the app. All calls return quickly.
+pub struct UiBridge(pub Arc<App>);
+
+impl UiHost for UiBridge {
+    fn tray_state(&self) -> TrayState {
+        self.0.tray_state()
+    }
+    fn activity(&self) -> ActivitySnapshot {
+        self.0.activity_snapshot()
+    }
+    fn settings(&self) -> SettingsSnapshot {
+        self.0.settings_snapshot()
+    }
+    fn stop_agent(&self) {
+        self.0.stop_agent();
+    }
+    fn resume_agent(&self) {
+        self.0.resume_agent();
+    }
+    fn exit(&self) {
+        self.0.begin_exit();
+    }
+    fn retry_connection(&self) {
+        self.0.wake_supervisor();
+    }
+    fn set_start_at_sign_in(&self, enabled: bool) {
+        self.0.set_start_at_sign_in(enabled);
+    }
+    fn import_registration(&self, path: &std::path::Path) -> Result<String, String> {
+        self.0.import_registration(path)
+    }
+    fn diagnostics(&self) -> String {
+        self.0.diagnostics_text()
+    }
+    fn should_exit(&self) -> bool {
+        self.0.exit_finished()
+    }
+    fn take_show_settings_request(&self) -> bool {
+        self.0.show_settings.swap(false, Ordering::SeqCst)
+    }
+}
+
+/// Waits for an exiting instance's lock, for a launcher started as part of a handoff.
+pub fn wait_for_handoff(paths: &Paths) {
+    let until = Instant::now() + HANDOFF_WAIT;
+    while crate::ipc::instance_running(paths) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

@@ -1,0 +1,391 @@
+//! Setup, repair, the elevated trust step and uninstall (spec 3.2, 6.3, 10.4, 11.1, 18.3).
+//!
+//! Which binary may elevate is the critical rule: only a setup binary the user just ran, never a
+//! version slot or the launcher, which an updater or agent command could replace.
+use crate::credentials;
+use crate::failure::{Failure, codes};
+use crate::http::HttpClient;
+use crate::ipc::{self, Verb};
+use crate::keystore::{self, KeyStore};
+use crate::paths::{EXE_NAME, Paths, ensure_private_dir};
+use crate::platform;
+use crate::registration::{Registration, payload_length, read_trailer};
+use crate::state::{ConfigStore, RegistrationState};
+use crate::tls::TrustSource;
+use crate::update::{UpdateRecord, make_runnable};
+use harness_companion_protocol::TRUST_HELPER_CONTRACT;
+use harness_companion_trust::ledger::Ledger;
+use harness_companion_trust::store::SystemStore;
+use harness_companion_trust::{MachinePaths, apply};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The trust helper built for this target, embedded so every first install ships it (spec 10.3).
+pub static TRUST_HELPER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trust-helper.bin"));
+
+#[derive(Debug, Default, Clone)]
+pub struct SetupOptions {
+    pub registration: Option<PathBuf>,
+    /// Deliberately replace an existing identity with this file's (spec 7.3).
+    pub replace: bool,
+    /// Skip launching after setup, for headless verification.
+    pub no_launch: bool,
+}
+
+/// True for the layout of an installed launcher or version slot, wherever HOME points. Those are
+/// exactly the binaries that must never take the elevated step.
+pub fn is_installed_layout(executable: &Path) -> bool {
+    let Some(parent) = executable.parent() else { return false };
+    let in_slot = parent.parent().and_then(Path::file_name).is_some_and(|n| n == "versions");
+    let is_launcher = executable.file_name().is_some_and(|n| n == EXE_NAME) && (parent.join("versions").is_dir() || parent.join("state").is_dir());
+    in_slot || is_launcher
+}
+
+fn current_exe() -> Result<PathBuf, Failure> {
+    std::env::current_exe().map_err(|e| Failure::io("this program's path", e))
+}
+
+/// Installs or repairs from this setup binary. Everything here runs as the desktop user, except the
+/// one prompted `trust-apply` of this same file.
+pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
+    let executable = current_exe()?;
+    if is_installed_layout(&executable) {
+        return Err(Failure::new(codes::TRUST_APPROVAL_REQUIRED, "An installed companion cannot run setup. Download a fresh setup file from the Add device page."));
+    }
+    let paths = Paths::for_user()?;
+    let machine = MachinePaths::system();
+    let (registration, from_trailer) = load_registration(&executable, options)?;
+    let store = ConfigStore::load(&paths)?;
+    let existing = store.get();
+    let now = harness_companion_trust::now_unix();
+    let keys = keystore::platform_store(&paths);
+
+    let repair = existing.state != RegistrationState::Unconfigured && existing.instance_id == registration.instance_id && !options.replace;
+    if existing.state != RegistrationState::Unconfigured && existing.instance_id != registration.instance_id && !options.replace {
+        // A valid installed identity survives an installer for another instance (spec 7.3).
+        return Err(Failure::new(codes::WRONG_INSTANCE, "This computer is registered with another Harness. Nothing was changed. To replace that registration, run this file with --replace."));
+    }
+    if existing.state == RegistrationState::Removed && repair {
+        return Err(Failure::new(codes::REGISTRATION_REMOVED, "This computer's registration was removed from Harness. A removed identity stays removed: nothing was changed. Enroll it as a new device with --replace."));
+    }
+    if !repair && registration.expired(now) {
+        return Err(Failure::new(codes::SETUP_EXPIRED, "This setup file has expired. Download a new one from the Add device page."));
+    }
+    if repair {
+        check_no_rollback(&machine, &registration)?;
+    }
+    ensure_private_dir(&paths.install_root)?;
+    if !platform::executable_filesystem(&paths.install_root)? {
+        return Err(Failure::new(codes::SETUP_INVALID, format!("{} is on a filesystem that cannot run programs (noexec).", paths.install_root.display())));
+    }
+
+    // Local files first: if installation is offline, enrollment resumes later (spec 3.2).
+    stop_running_instance(&paths);
+    install_files(&paths, &executable)?;
+
+    let trust_note = ensure_trust(&executable, options, &registration, from_trailer, repair, &machine)?;
+
+    if repair {
+        credentials::apply_repair(&store, &registration)?;
+    } else {
+        if options.replace && existing.state != RegistrationState::Unconfigured {
+            keys.delete()?;
+        }
+        credentials::begin_enrollment(&store, &registration, keys.backend(), now)?;
+    }
+    if store.get().start_at_sign_in {
+        platform::startup_for(&paths).enable(&paths.launcher())?;
+    }
+    platform::register_uninstall(&paths.launcher(), crate::VERSION)?;
+    if !options.no_launch {
+        spawn_launcher(&paths)?;
+    }
+    let verb = if repair { "repaired" } else { "installed" };
+    Ok(format!("Harness Companion {verb}. {trust_note}"))
+}
+
+fn load_registration(executable: &Path, options: &SetupOptions) -> Result<(Registration, bool), Failure> {
+    if let Some(registration) = read_trailer(executable)? {
+        return Ok((registration, true));
+    }
+    let path = match &options.registration {
+        Some(path) => path.clone(),
+        None => platform::pick_registration_file().ok_or_else(|| Failure::new(codes::SETUP_INVALID, "This is the generic installer: choose a registration file, or pass --registration <file>."))?,
+    };
+    Ok((read_registration_file(&path)?, false))
+}
+
+pub fn read_registration_file(path: &Path) -> Result<Registration, Failure> {
+    let bytes = std::fs::read(path).map_err(|e| Failure::new(codes::SETUP_INVALID, format!("{} cannot be read: {e}", path.display())))?;
+    Registration::parse(&bytes)
+}
+
+fn check_no_rollback(machine: &MachinePaths, registration: &Registration) -> Result<(), Failure> {
+    if let Ok(Some(ledger)) = Ledger::load(&machine.ledger)
+        && let Some(instance) = ledger.instance(&registration.instance_id)
+        && registration.trust_generation < instance.generation
+    {
+        return Err(Failure::new(codes::SETUP_INVALID, format!("This setup file carries trust generation {}, older than this computer's {}. Nothing was changed.", registration.trust_generation, instance.generation)));
+    }
+    Ok(())
+}
+
+fn stop_running_instance(paths: &Paths) {
+    if ipc::instance_running(paths) && ipc::send(paths, Verb::Exit).is_ok() {
+        let until = Instant::now() + Duration::from_secs(harness_companion_protocol::SHUTDOWN_DEADLINE_SECONDS as u64 + 2);
+        while ipc::instance_running(paths) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// Copies this binary without its trailer, as the launcher and the current version's slot.
+pub fn install_files(paths: &Paths, executable: &Path) -> Result<(), Failure> {
+    let length = payload_length(executable)?;
+    let slot = paths.slot(crate::VERSION);
+    let parent = slot.parent().ok_or_else(|| Failure::io("slot", "no parent"))?;
+    ensure_private_dir(parent)?;
+    write_payload(executable, length, &slot)?;
+    write_payload(executable, length, &paths.launcher())?;
+    let mut record = UpdateRecord::load(paths)?;
+    if record.current.as_deref() != Some(crate::VERSION) {
+        if record.current.is_some() {
+            record.previous = record.current.take();
+        }
+        record.current = Some(crate::VERSION.to_string());
+    }
+    record.pending = None;
+    record.ready = None;
+    record.save(paths)?;
+    crate::update::prune_slots(paths, &record);
+    Ok(())
+}
+
+fn write_payload(source: &Path, length: u64, target: &Path) -> Result<(), Failure> {
+    let temp = target.with_extension("installing");
+    let copy = (|| -> std::io::Result<()> {
+        let mut input = std::fs::File::open(source)?.take(length);
+        let mut output = std::fs::File::create(&temp)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()
+    })();
+    copy.map_err(|e| Failure::io(&target.display().to_string(), e))?;
+    make_runnable(&temp)?;
+    #[cfg(windows)]
+    if target.exists() {
+        // A running launcher cannot be overwritten, only renamed aside.
+        let aside = target.with_extension("old");
+        let _ = std::fs::remove_file(&aside);
+        std::fs::rename(target, &aside).map_err(|e| Failure::io(&target.display().to_string(), e))?;
+    }
+    std::fs::rename(&temp, target).map_err(|e| Failure::io(&target.display().to_string(), e))
+}
+
+/// Skips the prompt when the ledger already shows this root installed (spec 6.3). A declined prompt
+/// finishes the local install; the connection stays blocked with `trust_approval_required`.
+fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Registration, from_trailer: bool, repair: bool, machine: &MachinePaths) -> Result<String, Failure> {
+    let roots = registration.roots()?;
+    let ledger = Ledger::load(&machine.ledger).ok().flatten();
+    let up_to_date = ledger.as_ref().is_some_and(|l| {
+        l.helper_contract == TRUST_HELPER_CONTRACT && l.instance(&registration.instance_id).is_some_and(|i| roots.iter().all(|r| i.roots.iter().any(|e| e.fingerprint_sha256 == r.fingerprint && !e.pending)))
+    });
+    if up_to_date {
+        return Ok("The Harness root is already installed.".to_string());
+    }
+    let mut args: Vec<String> = vec!["trust-apply".to_string()];
+    if !from_trailer {
+        let path = options.registration.as_ref().map(|p| p.display().to_string()).ok_or_else(|| Failure::new(codes::SETUP_INVALID, "A registration file must be named on the command line for the elevated step."))?;
+        args.push("--registration".to_string());
+        args.push(path);
+    }
+    if repair {
+        args.push("--confirm".to_string());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    match platform::run_elevated(executable, &refs) {
+        Ok(true) => Ok("The Harness root was installed. Restart your browsers so they pick it up.".to_string()),
+        Ok(false) => Ok(format!(
+            "The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.",
+            codes::TRUST_APPROVAL_REQUIRED
+        )),
+        Err(failure) => Ok(format!("{} ({}) Run this setup file again to approve it.", failure.message, failure.code)),
+    }
+}
+
+/// The elevated step: this one binary, from its own trailer or a file the person confirms. It changes
+/// only those certificates and owned policy, installs the helper, updates the ledger and exits.
+pub fn trust_apply(args: &[String]) -> Result<(), Failure> {
+    let executable = current_exe()?;
+    if is_installed_layout(&executable) {
+        return Err(Failure::new(codes::TRUST_APPROVAL_REQUIRED, "Only a setup file a person just ran may install trust."));
+    }
+    let mut registration_path = None;
+    let mut force_confirm = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--registration" => registration_path = iter.next().cloned(),
+            "--confirm" => force_confirm = true,
+            other => return Err(Failure::new(codes::SETUP_INVALID, format!("Unknown argument {other}."))),
+        }
+    }
+    let (registration, confirm) = match read_trailer(&executable)? {
+        Some(registration) => (registration, force_confirm),
+        None => {
+            let path = registration_path.ok_or_else(|| Failure::new(codes::SETUP_INVALID, "This setup file has no registration. Name a registration file."))?;
+            (read_registration_file(Path::new(&path))?, true)
+        }
+    };
+    let roots = registration.roots()?;
+    if confirm {
+        let fingerprints: Vec<String> = roots.iter().map(|r| r.fingerprint.clone()).collect();
+        let question = format!(
+            "Install this Harness root certificate for every user of this computer?\n\nSHA-256: {}\n\nCompare it with the Add device page, from a computer that already trusts Harness.",
+            fingerprints.join("\n         ")
+        );
+        if !platform::confirm("Harness Companion", &question) {
+            return Err(Failure::new(codes::TRUST_APPROVAL_REQUIRED, "The root certificate was not confirmed. Run this from a terminal, or approve it."));
+        }
+    }
+    let machine = MachinePaths::system();
+    let mut store = SystemStore::new();
+    let ders: Vec<Vec<u8>> = roots.into_iter().map(|r| r.der).collect();
+    apply::install_helper(&machine, TRUST_HELPER).map_err(|e| Failure::new(codes::TRUST_APPROVAL_REQUIRED, e))?;
+    apply::trust_apply(&machine, &mut store, &apply::TrustApply { instance_id: &registration.instance_id, roots_der: &ders, generation: registration.trust_generation }, harness_companion_trust::now_unix())
+        .map_err(|e| Failure::new(codes::TRUST_APPROVAL_REQUIRED, e))
+}
+
+fn spawn_launcher(paths: &Paths) -> Result<(), Failure> {
+    let mut command = std::process::Command::new(paths.launcher());
+    command.arg("launcher").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn().map_err(|e| Failure::new(codes::UPDATE_BLOCKED, format!("The companion could not start: {e}")))?;
+    Ok(())
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct UninstallOptions {
+    pub remove_trust: Option<bool>,
+}
+
+/// Local uninstall (spec 18.3). Works offline; preserves user projects; removes trust only by choice.
+pub async fn run_uninstall(options: &UninstallOptions) -> Result<String, Failure> {
+    let paths = Paths::for_user()?;
+    stop_running_instance(&paths);
+    let keys = keystore::platform_store(&paths);
+    let store = ConfigStore::load(&paths)?;
+    attempt_remote_revocation(&store, keys.as_ref()).await;
+    platform::startup_for(&paths).disable()?;
+    platform::remove_uninstall();
+    keys.delete()?;
+
+    let machine = MachinePaths::system();
+    let mut report = String::from("Harness Companion was removed for this user. Your projects and files were not touched.");
+    let remove = options.remove_trust.unwrap_or_else(|| {
+        Ledger::load(&machine.ledger).ok().flatten().is_some()
+            && platform::confirm(
+                "Harness Companion",
+                "Also remove the Harness root certificate and trust helper from this computer? Other users and their browsers may still rely on them.",
+            )
+    });
+    if remove {
+        match platform::run_elevated(&machine.helper, &["trust-remove", "--remove-helper"]) {
+            Ok(true) => report.push_str(" The owned root certificates and the trust helper were removed."),
+            Ok(false) => report.push_str(" Trust removal was declined, so the root and the trust helper remain."),
+            Err(failure) => report.push_str(&format!(" Trust removal could not run: {}.", failure.message)),
+        }
+    }
+    remove_install_tree(&paths)?;
+    Ok(report)
+}
+
+/// Best effort with a short deadline: local uninstall never depends on the server.
+async fn attempt_remote_revocation(store: &ConfigStore, keys: &dyn KeyStore) {
+    let config = store.get();
+    let (Some(credential), Ok(Some(key))) = (config.credential.clone(), keys.open()) else { return };
+    let Ok(identity) = credentials::identity_of(&credential, key) else { return };
+    let http = HttpClient { trust: TrustSource::Platform };
+    let body = serde_json::json!({});
+    let call = http.post_empty(&config.companion_url, "/api/companion/unregister", &body, Some(&identity));
+    let _ = tokio::time::timeout(Duration::from_secs(5), call).await;
+}
+
+/// Everything under the install root and app data. The running launcher is the last to go.
+#[cfg(unix)]
+fn remove_install_tree(paths: &Paths) -> Result<(), Failure> {
+    for dir in [&paths.install_root, &paths.data, &paths.runtime] {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Failure::io(&dir.display().to_string(), e)),
+        }
+    }
+    Ok(())
+}
+
+/// Windows cannot delete a running image, so a temporary copy finishes after this process exits.
+#[cfg(windows)]
+fn remove_install_tree(_paths: &Paths) -> Result<(), Failure> {
+    let copy = std::env::temp_dir().join(format!("harness-companion-uninstall-{}.exe", std::process::id()));
+    std::fs::copy(current_exe()?, &copy).map_err(|e| Failure::io("uninstall helper copy", e))?;
+    platform::delete_at_next_signin(&copy);
+    std::process::Command::new(&copy).arg("uninstall-finish").arg(std::process::id().to_string()).spawn().map_err(|e| Failure::io("uninstall helper", e))?;
+    Ok(())
+}
+
+/// The temporary copy's job: wait for the launcher to exit, then remove the tree.
+pub fn uninstall_finish() -> Result<(), Failure> {
+    let paths = Paths::for_user()?;
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut clean = true;
+        for dir in [&paths.install_root, &paths.data] {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => clean = false,
+            }
+        }
+        if clean {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(Failure::new(codes::FILE_IO_ERROR, "Some companion files could not be removed."));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a73a_no_elevation_path_exists_from_an_installed_layout() {
+        let root = std::env::temp_dir().join(format!("harness-install-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::under(&root);
+        std::fs::create_dir_all(paths.slot("1.0.0").parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&paths.data).unwrap();
+        std::fs::write(paths.slot("1.0.0"), b"x").unwrap();
+        std::fs::write(paths.launcher(), b"x").unwrap();
+        assert!(is_installed_layout(&paths.slot("1.0.0")), "a version slot");
+        assert!(is_installed_layout(&paths.launcher()), "the launcher");
+        let downloaded = root.join("Downloads").join("harness-companion-setup-1.0.0-x86_64");
+        assert!(!is_installed_layout(&downloaded), "a downloaded setup file");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_embedded_helper_is_a_real_executable_for_this_target() {
+        assert!(TRUST_HELPER.len() > 100_000);
+        #[cfg(unix)]
+        assert_eq!(&TRUST_HELPER[..4], b"\x7fELF");
+        #[cfg(windows)]
+        assert_eq!(&TRUST_HELPER[..2], b"MZ");
+    }
+}
