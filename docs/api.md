@@ -428,6 +428,55 @@ Owner routes for [native companions](companion.md), called by the Devices page. 
 
 The `/api/companion/*` routes belong to the device, not the owner: they admit only the companion proxy's key and their wire shapes are [`http-contract.md`](../src/Harness.Companion/docs/http-contract.md).
 
+## Nodes
+
+A **node** is where a tool runs: `harness` or one enrolled device ([companion](companion.md#nodes), [execution](execution.md#nodes)). `id: null` always means Harness. These routes pass the proxy key and origin gate like every owner route. Errors are `{ error, code }`.
+
+A **node summary** is `{ id, kind, label, state, online, agentStopped, updating, removed, lastSeenAt, platform, capabilities, desktop }`:
+
+- Harness: `{ id: null, kind: "harness", label: "Harness", state: "active", online: true, agentStopped: false, updating: false, removed: false, lastSeenAt: null, platform: null, capabilities: [], desktop: null }`.
+- Device: `kind: "device"`; `label` is the unambiguous node label (`nodeLabel` in `GET /api/devices`); `state` is `active` or `revoked`; `removed` is `state == "revoked"`, which the UI shows as removed; `agentStopped` means a person chose Stop Agent; `updating` means it is draining or applying an update; `desktop` is `{ ready, backend, reason }` or null while offline.
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/nodes` | `?include=<uuid>` optional, repeatable at most 16 times | `{ nodes, hasActiveDevice }`: Harness first, then every active device by label. `include` adds that device even when revoked, so a binding or cron form can show a removed selection. Pending setups never appear. | [handler](../src/Harness.Server/Companion/NodeEndpoints.cs) |
+| `GET /api/conversations/{conversationId}/node-selection` | — | `{ conversationId, source, editable, reason, hidden, scope, nodeId, node, options }`, described below. `404` for a missing or foreign conversation. | [handler](../src/Harness.Server/Companion/NodeEndpoints.cs) |
+| `PUT /api/conversations/{conversationId}/node-selection` | `{ nodeId: uuid\|null }` | Replaces the idle web conversation's default and returns the same object; takes effect from the next run. `409 conversation_busy` while a run is active or turns are queued, `409 node_selection_fixed` when `editable` is false, `404 node_unknown` for an unknown device, `409 node_removed` when selecting a revoked device that is not already selected. Repeating the current value, revoked or not, is a no-op `200`. | [handler](../src/Harness.Server/Companion/NodeEndpoints.cs) |
+
+The node-selection object:
+
+- `source`: which row of the [resolution table](design/companion-implementation.md#172-choosing-the-node) applies: `web`, `coding`, `binding`, `cron` or `subagent`.
+- `editable`: true only for `web`. Otherwise the dropdown is disabled and `reason` says why in plain words (for `binding` and `cron`: change it in that binding's or job's settings; for `coding`: coding conversations stay on Harness in this release, because their worktree and git tools live there; for `subagent`: it follows its parent).
+- `hidden`: true only when no active device exists and the selection is Harness. The dropdown is never hidden while a removed device is selected, so that selection can be changed.
+- `scope`: what a model may name with `node`: `any_device`, or `fixed` for bindings and cron, or `none` for coding in Plan mode. It is informational.
+- `nodeId`, `node`: the selection and its summary, including a revoked one.
+- `options`: Harness, every active device, plus the current selection when revoked.
+
+The dropdown locks with `conversationSelectionLocked`, as the provider selection does. A conversation that points at a removed device keeps pointing there until the owner changes it; tool calls fail with `registration_removed` meanwhile, and nothing runs anywhere else.
+
+**Bindings and cron jobs** carry their node on their existing routes, and no other path can change it (not `cron_edit`, not a channel command):
+
+- `GET /api/channel-bindings` items gain `nodeId` (uuid or null) and `node` (a summary). `POST /api/channel-bindings` and `PUT /api/channel-bindings/{bindingId}` accept optional `nodeId`: omitted on `PUT` preserves it, omitted on `POST` means Harness, `null` means Harness. A revoked or unknown device that is not already selected answers `400` with code `node_removed` or `node_unknown`. The **Tools run on** control warns when `multiUser` is true and `nodeId` is a device: everyone allowed on the binding can then run commands on that computer.
+- `GET /api/agents/{agentId}/cron-jobs` items gain `nodeId` and `node`. `POST /api/agents/{agentId}/cron-jobs` and `PUT /api/cron-jobs/{jobId}` accept optional `nodeId` with the same rules.
+
+A change applies from the next run, because a run snapshots its default and scope at claim. Changing a binding's or job's node changes that conversation's tool catalog, which starts one new continuation; no other node event does.
+
+**Media limits for the composer.** `GET /api/providers/{providerId}/models` gains top-level `media: { ceilingBytes, maxFiles, turnBytes, defaultBytes, previewBytes }`, and each model gains `mediaLimits: { imageBytes, videoBytes, audioBytes, source }` with `source` one of `default`, `adapter` or `override`. Each value is `min(adapter/model limit, operator override, ceiling)` ([media](media.md#model-limits)). Whether the model takes a modality at all remains `inputModalities`. The composer:
+
+1. refuses a file above `ceilingBytes` before upload;
+2. accepts a file above the selected model's limit and at or below the ceiling, saying it will be compressed if still usable;
+3. does not treat that as a guarantee: the limit is checked again at admission, since the selection can change after staging.
+
+`POST /api/conversations/{conversationId}/attachments` answers `413` with code `media_over_ceiling` above the ceiling. A file that stays over the limit after compression fails the turn or tool with `media_unusable_after_compression`, naming the file, limit and floor reached. The tool path shows it in the tool receipt; the turn path records it as the run's failure.
+
+The provider configuration gains `mediaLimitBytes` in the plugin descriptors' `configurationFields`, an optional integer override for a server whose capacity only its operator knows.
+
+**Compression progress.** While a job runs, the `tool-progress` SSE event carries `{ toolExecutionId, message }` with `message` `Compressing <name> for this model…` for a tool, and `conversation-media-compressing` carries `{ conversationId, runId, name, attempt }` for a staged upload at turn admission. Both end when the tool or run event arrives.
+
+**Tool executions.** `GET /api/tool-executions/{id}/media` and `/media/content` also serve `desktop_view` and `desktop_record` previews. They answer `404` once a capture's preview has expired after 7 days, or when no preview was saved because the file is above 25 MiB; the tool receipt says which, and the file itself remains reachable through the workspace.
+
+**Exec jobs.** `GET /api/conversations/{conversationId}/exec-jobs` and its detail route gain `nodeId` and `nodeLabel` (null on Harness) for each job. **Status frame.** The runtime status frame sent to the model lists nodes, online state, default and scope; it is text, shown by Show Injections, and adds no HTTP fields.
+
 ## Steering an active run
 
 `POST /api/runs/{runId}/steer` adds user input to a queued or running run. The request ID makes it idempotent: an identical retry returns the recorded outcome, the same ID with other content is `409 request_content_conflict`.
