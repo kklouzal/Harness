@@ -205,14 +205,11 @@ internal static class AttachmentEndpoints
         if (declaredMediaType?.Length > 200 || declaredMediaType?.Any(char.IsControl) == true)
             return Invalid("Media type must not exceed 200 characters.");
 
-        byte[] bytes;
+        // One array of the exact size: at the ceiling, a growing copy would double this step's memory.
+        var bytes = new byte[file.Length];
         await using (var input = file.OpenReadStream())
-        await using (var buffer = new MemoryStream((int)file.Length))
-        {
-            await input.CopyToAsync(buffer, cancellationToken);
-            bytes = buffer.ToArray();
-        }
-        if (bytes.LongLength != file.Length) return Invalid("Uploaded file length changed during transfer.");
+            if (await input.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false, cancellationToken) != bytes.Length)
+                return Invalid("Uploaded file length changed during transfer.");
         try
         {
             var staged = await staging.StageAsync(identity.User.Id, conversationId, fileName, declaredMediaType, bytes, cancellationToken);

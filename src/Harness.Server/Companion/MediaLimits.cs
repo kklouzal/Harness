@@ -19,12 +19,19 @@ internal sealed record EffectiveMediaLimits(long ImageBytes, long VideoBytes, lo
 /// <summary>
 /// <c>effective_limit = min(adapter/model limit, operator override, deployment ceiling)</c>, and 25 MiB when
 /// neither is known. No adapter declares a limit yet, so an unconfigured provider keeps today's value.
+/// The ceiling on what reaches a model is lower than the ceiling on what Harness accepts and stores:
+/// <see cref="ModelCeilingBytes"/> and <see cref="CeilingBytes"/>.
 /// </summary>
 internal static class MediaLimits
 {
     internal const long DefaultBytes = 25L * 1024 * 1024;
-    // Measured against the server's 4 GiB memory limit: review/companion-20261102/media-ceiling.md.
+    // The most an upload, a stored attachment or a recording may be. Above the model ceiling such a file
+    // is only usable compressed. Measured: review/companion-20261102/media-ceiling.md.
     internal const long CeilingBytes = 256L * 1024 * 1024;
+    // The most one request may carry. Every adapter writes a data URL as one JSON string, and
+    // Utf8JsonWriter refuses a string over 166,666,666 characters: 119 MiB is the largest whole number of
+    // MiB whose base64 and prefix fit. It also keeps a request's memory well inside the server's limit.
+    internal const long ModelCeilingBytes = 119L * 1024 * 1024;
     // tool_media_previews keeps its 25 MiB CHECK: a larger file is viewed, not retained in PostgreSQL.
     internal const long PreviewBytes = 25L * 1024 * 1024;
     internal const string OverrideField = "mediaLimitBytes";
@@ -40,9 +47,9 @@ internal static class MediaLimits
     internal static (long Bytes, string Source) Effective(long? adapter, long? operatorOverride)
     {
         var known = new[] { adapter, operatorOverride }.Where(value => value is > 0).Select(value => value!.Value).ToArray();
-        if (known.Length == 0) return (Math.Min(DefaultBytes, CeilingBytes), SourceDefault);
+        if (known.Length == 0) return (Math.Min(DefaultBytes, ModelCeilingBytes), SourceDefault);
         var minimum = known.Min();
-        return (Math.Min(minimum, CeilingBytes), operatorOverride == minimum ? SourceOverride : SourceAdapter);
+        return (Math.Min(minimum, ModelCeilingBytes), operatorOverride == minimum ? SourceOverride : SourceAdapter);
     }
 
     internal static EffectiveMediaLimits Resolve(string configurationJson, ProviderMediaLimits? adapter)
@@ -222,22 +229,22 @@ internal static class MediaCompressionPlan
         switch (source.Kind)
         {
             case MediaKind.Image:
-            {
-                var longest = Math.Max(output.Width, output.Height);
-                if (longest < Math.Min(ImageFloorSide, Math.Max(source.Width, source.Height))) return $"its longest side is {longest} pixels";
-                if (output.Width > source.Width || output.Height > source.Height) return "it was upscaled";
-                if (Math.Abs((double)output.Width / output.Height - (double)source.Width / source.Height) > 0.02 * source.Width / source.Height + 2d / output.Height)
-                    return "its shape changed";
-                return null;
-            }
+                {
+                    var longest = Math.Max(output.Width, output.Height);
+                    if (longest < Math.Min(ImageFloorSide, Math.Max(source.Width, source.Height))) return $"its longest side is {longest} pixels";
+                    if (output.Width > source.Width || output.Height > source.Height) return "it was upscaled";
+                    if (Math.Abs((double)output.Width / output.Height - (double)source.Width / source.Height) > 0.02 * source.Width / source.Height + 2d / output.Height)
+                        return "its shape changed";
+                    return null;
+                }
             case MediaKind.Video:
-            {
-                var shortest = Math.Min(output.Width, output.Height);
-                // Even dimensions for the encoder can round a side down by one pixel.
-                if (shortest + 1 < Math.Min(VideoFloorShortSide, Math.Min(source.Width, source.Height))) return $"its shortest side is {shortest} pixels";
-                if (output.FrameRate is { } rate && rate + 0.5 < Math.Min(VideoFloorFps, source.FrameRate ?? VideoFloorFps)) return $"it has {rate:0.#} fps";
-                return TrimmedFrom(source, output);
-            }
+                {
+                    var shortest = Math.Min(output.Width, output.Height);
+                    // Even dimensions for the encoder can round a side down by one pixel.
+                    if (shortest + 1 < Math.Min(VideoFloorShortSide, Math.Min(source.Width, source.Height))) return $"its shortest side is {shortest} pixels";
+                    if (output.FrameRate is { } rate && rate + 0.5 < Math.Min(VideoFloorFps, source.FrameRate ?? VideoFloorFps)) return $"it has {rate:0.#} fps";
+                    return TrimmedFrom(source, output);
+                }
             default:
                 if (output.Channels != 1 && source.Channels != 1) return "it is not mono";
                 if (output.SampleRate < Math.Min(WavFloorRate, source.SampleRate)) return $"it has {output.SampleRate} Hz";

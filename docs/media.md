@@ -129,7 +129,7 @@ effective_limit = min(adapter/model limit, operator override, deployment ceiling
 - **Adapter/model limit:** what the adapter or model reports next to its modalities (`HarnessProviderModelSupport.MediaLimits`, `ProviderModel.MediaLimits`). No adapter declares one yet.
 - **Operator override:** the provider configuration field `mediaLimitBytes`, for a local server whose capacity only its operator knows. It is part of the provider's configuration, so changing it starts a new continuation.
 - **Default when nothing is known:** 25 MiB.
-- **Deployment ceiling:** 256 MiB. See [the measurement](../review/companion-20261102/media-ceiling.md).
+- **Deployment ceiling:** 119 MiB for what reaches a model, since every adapter writes a data URL as one JSON string and the .NET writer refuses a longer one. Harness accepts, stores and compresses files up to 256 MiB, so a larger file is usable when it compresses to the limit. See [the measurement](../review/companion-20261102/media-ceiling.md).
 
 What may be stored is decided by the file's content, not its declared type or name. Model media is what `media_view` can send: PNG, JPEG, WebP, MP4, Matroska, WebM and WAV, up to the ceiling. Everything else, including PDF and other documents, GIF, MP3 and QuickTime, is never sent to a model as media and keeps the 25 MiB file limit. A turn carries at most 6 files and 512 MiB. An upload answers `413` with `media_over_ceiling` or `file_too_large`. The same limits apply to [MCP](mcp.md#resources) resources and prompts, and channel inbound media.
 

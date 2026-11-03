@@ -136,8 +136,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         new("thinkingTopLevel", "Send thinking override at request top level", ProviderConfigurationFieldType.Boolean,
             HelpText: "Otherwise sent in chat_template_kwargs. Top-level overrides are limited to recognized reasoning fields."),
         new(MediaLimits.OverrideField, "Media size limit (bytes)", ProviderConfigurationFieldType.Integer,
-            HelpText: "Optional: the most this server accepts per image, video or audio file. Leave blank for the default of 25 MiB. At most 256 MiB. Changing it starts a new continuation.",
-            Minimum: 1, Maximum: (int)MediaLimits.CeilingBytes)
+            HelpText: "Optional: the most this server accepts per image, video or audio file. Leave blank for the default of 25 MiB. At most 119 MiB, the most one request can carry. Changing it starts a new continuation.",
+            Minimum: 1, Maximum: (int)MediaLimits.ModelCeilingBytes)
     ];
 
     public abstract ProviderPluginDescriptor Descriptor { get; }

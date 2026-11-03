@@ -22,8 +22,8 @@ public sealed class MediaLimitsTests
         Assert.Equal((10 * MiB, "adapter"), MediaLimits.Effective(10 * MiB, 50 * MiB));
         Assert.Equal((100 * MiB, "override"), MediaLimits.Effective(null, 100 * MiB));
         // An override can raise a local server above the default, never above the ceiling.
-        Assert.Equal((256 * MiB, "override"), MediaLimits.Effective(null, 1024 * MiB));
-        Assert.Equal((256 * MiB, "adapter"), MediaLimits.Effective(4096 * MiB, null));
+        Assert.Equal((119 * MiB, "override"), MediaLimits.Effective(null, 1024 * MiB));
+        Assert.Equal((119 * MiB, "adapter"), MediaLimits.Effective(4096 * MiB, null));
     }
 
     [Fact]
@@ -47,7 +47,19 @@ public sealed class MediaLimitsTests
         var field = OpenAiCompatibleProviderAdapter.ConfigurationFields.Single(item => item.Key == MediaLimits.OverrideField);
         Assert.Equal(ProviderConfigurationFieldType.Integer, field.Type);
         Assert.False(field.Required);
-        Assert.Equal((int)MediaLimits.CeilingBytes, field.Maximum);
+        Assert.Equal((int)MediaLimits.ModelCeilingBytes, field.Maximum);
+    }
+
+    [Fact]
+    public void AFileAtTheModelCeilingFitsOneJsonStringAndOneMoreMiBDoesNot()
+    {
+        // Utf8JsonWriter's documented maximum for a string it escapes; the opt-in measurement runs the real writer.
+        const long maxJsonCharacters = 166_666_666;
+        const int longestPrefix = 64;
+        static long Encoded(long bytes) => 4 * ((bytes + 2) / 3) + longestPrefix;
+        Assert.True(Encoded(MediaLimits.ModelCeilingBytes) <= maxJsonCharacters);
+        Assert.True(Encoded(MediaLimits.ModelCeilingBytes + MiB) > maxJsonCharacters);
+        Assert.True(MediaLimits.ModelCeilingBytes < MediaLimits.CeilingBytes);
     }
 
     [Fact]
@@ -55,7 +67,7 @@ public sealed class MediaLimitsTests
     {
         Assert.Equal(HarnessProviderLimits.MaxMediaInputBytes, MediaLimits.EncodedBudget(MediaLimits.DefaultBytes));
         Assert.Equal(HarnessProviderLimits.MaxMediaInputBytes, MediaLimits.EncodedBudget(5 * MiB));
-        foreach (var limit in new[] { 26 * MiB, 100 * MiB, MediaLimits.CeilingBytes })
+        foreach (var limit in new[] { 26 * MiB, 100 * MiB })
         {
             var budget = MediaLimits.EncodedBudget(limit);
             Assert.True(budget >= 4 * ((limit + 2) / 3) + "data:image/png;base64,".Length, $"{limit} does not fit {budget}.");

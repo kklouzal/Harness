@@ -74,8 +74,10 @@ public sealed class MediaCeilingMeasurementTests
 
             ResetPeak();
             clock.Restart();
-            var dataUrl = "data:image/png;base64," + Convert.ToBase64String(stored);
-            Row("Base64 data URL", ReadStatus("VmHWM"), clock.Elapsed.TotalSeconds, $"{dataUrl.Length / (1024 * 1024)} MiB of characters at 2 bytes each.");
+            // The largest file a request can carry: above this the JSON writer refuses the string.
+            var modelFile = bytes.AsSpan(0, (int)MediaLimits.ModelCeilingBytes);
+            var dataUrl = "data:image/png;base64," + Convert.ToBase64String(modelFile);
+            Row("Base64 data URL of a 119 MiB file", ReadStatus("VmHWM"), clock.Elapsed.TotalSeconds, $"{dataUrl.Length / (1024 * 1024)} MiB of characters at 2 bytes each.");
 
             ResetPeak();
             clock.Restart();
@@ -85,9 +87,10 @@ public sealed class MediaCeilingMeasurementTests
                 HarnessMessage.Assistant(null, [new("view", "media_view", "{\"path\":\"ceiling.png\"}")]),
                 HarnessMessage.ToolResult("view", "receipt", new HarnessImageInput(dataUrl))
             };
-            var request = OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, true, 64, mediaBudget: MediaLimits.EncodedBudget(MediaLimits.CeilingBytes));
-            Row("Provider request serialized", ReadStatus("VmHWM"), clock.Elapsed.TotalSeconds, $"{request.Length / (1024 * 1024)} MiB of UTF-8.");
+            var request = OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, true, 64, mediaBudget: MediaLimits.EncodedBudget(MediaLimits.ModelCeilingBytes));
+            Row("Provider request of that file, serialized", ReadStatus("VmHWM"), clock.Elapsed.TotalSeconds, $"{request.Length / (1024 * 1024)} MiB of UTF-8.");
 
+            GC.KeepAlive(request);
             ResetPeak();
             clock.Restart();
             var attachment = await client.GetAsync($"/api/conversations/{conversation.Id}/attachments", token);

@@ -884,7 +884,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             // Backstop only: each request kind is first bounded where it is built
             // (main-conversation or private/auxiliary request bound).
-            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxConversationRequestBytes + MediaLimits.EncodedBudget(MediaLimits.CeilingBytes) : HarnessProviderLimits.MaxConversationRequestBytes;
+            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxConversationRequestBytes + MediaLimits.EncodedBudget(MediaLimits.ModelCeilingBytes) : HarnessProviderLimits.MaxConversationRequestBytes;
             if (promptMeasurement && requestBytes.Length > maximumRequestBytes)
                 throw new ProviderPromptMeasurementTooLargeException(
                     $"{providerLabel} prompt-measurement request exceeded the provider request limit.");

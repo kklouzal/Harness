@@ -262,48 +262,48 @@ internal sealed partial class NodeRunSession
         switch (arguments!.Action)
         {
             case "start":
-            {
-                if (arguments.Seconds is not { } seconds || seconds < 1 || seconds > CompanionProtocol.RecordingSecondsMax)
-                    return Refuse($"desktop_record start needs seconds from 1 to {CompanionProtocol.RecordingSecondsMax}. Nothing was started.");
-                var fps = arguments.Fps ?? 5;
-                if (fps < 1 || fps > CompanionProtocol.RecordingFpsMax)
-                    return Refuse($"desktop_record fps must be 1 to {CompanionProtocol.RecordingFpsMax}. Nothing was started.");
-                var (desktop, failure) = await DesktopAsync(target, request.ExecutionId, cancellationToken);
-                if (failure is not null) return NodeToolOutcome.Failed(ToReceipt(target, failure, book, NodeTools.DesktopRecordName));
-                // With no video path the recording is still allowed, up to the default limit.
-                var cap = request.SupportsVideos ? Math.Min(CompanionProtocol.RecordingBytesMax, request.Limits.VideoBytes) : MediaLimits.DefaultBytes;
-                var started = await CallAsync(target, CompanionProtocol.Methods.RecordingStart,
-                    new CompanionRecordingStartParams(desktop!.SessionId, arguments.Display, arguments.Crop?.X, arguments.Crop?.Y, arguments.Crop?.Width, arguments.Crop?.Height,
-                        seconds, fps, (int)CompanionProtocol.RecordingWidthMax, (int)CompanionProtocol.RecordingHeightMax, cap),
-                    request.ExecutionId, null, cancellationToken);
-                if (!started.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, started, book, NodeTools.DesktopRecordName));
-                var recording = started.ResultAs<CompanionRecordingStartResult>() ?? throw new ProviderProtocolException("The device returned no recording.");
-                _recordings[recording.RecordingId] = new(recording.RecordingId, target.DeviceId!.Value);
-                return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
                 {
-                    status = "recording",
-                    node = target.Label,
-                    recording_id = recording.RecordingId,
-                    seconds,
-                    fps,
-                    byte_cap = cap,
-                    note = request.SupportsVideos
-                        ? "Call desktop_record with action stop to finish and view it. At the byte cap, it stops and keeps what it has."
-                        : "This model cannot see video: the recording will be saved, not shown to you, and stays available to the user and to attach_file."
-                }));
-            }
+                    if (arguments.Seconds is not { } seconds || seconds < 1 || seconds > CompanionProtocol.RecordingSecondsMax)
+                        return Refuse($"desktop_record start needs seconds from 1 to {CompanionProtocol.RecordingSecondsMax}. Nothing was started.");
+                    var fps = arguments.Fps ?? 5;
+                    if (fps < 1 || fps > CompanionProtocol.RecordingFpsMax)
+                        return Refuse($"desktop_record fps must be 1 to {CompanionProtocol.RecordingFpsMax}. Nothing was started.");
+                    var (desktop, failure) = await DesktopAsync(target, request.ExecutionId, cancellationToken);
+                    if (failure is not null) return NodeToolOutcome.Failed(ToReceipt(target, failure, book, NodeTools.DesktopRecordName));
+                    // With no video path the recording is still allowed, up to the default limit.
+                    var cap = request.SupportsVideos ? Math.Min(CompanionProtocol.RecordingBytesMax, request.Limits.VideoBytes) : MediaLimits.DefaultBytes;
+                    var started = await CallAsync(target, CompanionProtocol.Methods.RecordingStart,
+                        new CompanionRecordingStartParams(desktop!.SessionId, arguments.Display, arguments.Crop?.X, arguments.Crop?.Y, arguments.Crop?.Width, arguments.Crop?.Height,
+                            seconds, fps, (int)CompanionProtocol.RecordingWidthMax, (int)CompanionProtocol.RecordingHeightMax, cap),
+                        request.ExecutionId, null, cancellationToken);
+                    if (!started.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, started, book, NodeTools.DesktopRecordName));
+                    var recording = started.ResultAs<CompanionRecordingStartResult>() ?? throw new ProviderProtocolException("The device returned no recording.");
+                    _recordings[recording.RecordingId] = new(recording.RecordingId, target.DeviceId!.Value);
+                    return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
+                    {
+                        status = "recording",
+                        node = target.Label,
+                        recording_id = recording.RecordingId,
+                        seconds,
+                        fps,
+                        byte_cap = cap,
+                        note = request.SupportsVideos
+                            ? "Call desktop_record with action stop to finish and view it. At the byte cap, it stops and keeps what it has."
+                            : "This model cannot see video: the recording will be saved, not shown to you, and stays available to the user and to attach_file."
+                    }));
+                }
             case "inspect" or "stop":
-            {
-                if (arguments.RecordingId is not { Length: > 0 } id) return Refuse("desktop_record needs recording_id from start.");
-                var stop = arguments.Action == "stop";
-                var outcome = await CallAsync(target, stop ? CompanionProtocol.Methods.RecordingStop : CompanionProtocol.Methods.RecordingInspect,
-                    new CompanionRecordingParams(id), stop ? request.ExecutionId : Guid.Empty, TimeSpan.FromSeconds(60), cancellationToken);
-                if (!outcome.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, outcome, book, NodeTools.DesktopRecordName));
-                var result = outcome.ResultAs<CompanionRecordingResult>() ?? throw new ProviderProtocolException("The device returned no recording state.");
-                if (!stop || result.State == "recording") return NodeToolOutcome.Succeeded(RecordingReceipt(target, result, null, null).ToJsonString(ModelInputJson.Options));
-                _recordings.TryRemove(id, out _);
-                return await RecordingOutcomeAsync(target, result, request, book, cancellationToken);
-            }
+                {
+                    if (arguments.RecordingId is not { Length: > 0 } id) return Refuse("desktop_record needs recording_id from start.");
+                    var stop = arguments.Action == "stop";
+                    var outcome = await CallAsync(target, stop ? CompanionProtocol.Methods.RecordingStop : CompanionProtocol.Methods.RecordingInspect,
+                        new CompanionRecordingParams(id), stop ? request.ExecutionId : Guid.Empty, TimeSpan.FromSeconds(60), cancellationToken);
+                    if (!outcome.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, outcome, book, NodeTools.DesktopRecordName));
+                    var result = outcome.ResultAs<CompanionRecordingResult>() ?? throw new ProviderProtocolException("The device returned no recording state.");
+                    if (!stop || result.State == "recording") return NodeToolOutcome.Succeeded(RecordingReceipt(target, result, null, null).ToJsonString(ModelInputJson.Options));
+                    _recordings.TryRemove(id, out _);
+                    return await RecordingOutcomeAsync(target, result, request, book, cancellationToken);
+                }
             default:
                 return Refuse("desktop_record action must be start, inspect or stop. Nothing was done.");
         }
