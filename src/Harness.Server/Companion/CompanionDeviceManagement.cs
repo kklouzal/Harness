@@ -62,7 +62,7 @@ internal sealed class CompanionDeviceManagement(
         var secret = RandomNumberGenerator.GetBytes(32);
         try
         {
-            var roots = document.Generations.OrderBy(item => item.Generation).Select(item => item.RootPem).ToArray();
+            var roots = document.RootsForNewInstalls();
             var json = JsonSerializer.SerializeToUtf8Bytes(new CompanionRegistrationFile(
                 1, instance.InstanceId, enrollment.DeviceId, enrollment.Id,
                 instance.HarnessUrl, instance.CompanionUrl, instance.ControlUrl!,

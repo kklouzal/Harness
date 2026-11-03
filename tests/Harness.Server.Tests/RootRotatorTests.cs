@@ -49,6 +49,18 @@ public sealed class RootRotatorTests : IDisposable
 
     // A76: a day with nothing due does nothing at all.
     [Fact]
+    public void ASetupFileLeavesOutARootWithAPublishedRetirement()
+    {
+        var bundle = _pki.Bundle(Instance);
+        var old = bundle.Generations[0];
+        var staged = bundle with { Generations = [old, new TrustBundleGeneration(2, "new root", null, "cross", null)] };
+        Assert.Equal([old.RootPem, "new root"], staged.RootsForNewInstalls());
+        // The real rehearsal: a machine whose helper had retired the old root was asked for elevation to add it back.
+        var retired = bundle with { Generations = [old with { RetirementPem = "retirement" }, new TrustBundleGeneration(2, "new root", null, "cross", null)] };
+        Assert.Equal(["new root"], retired.RootsForNewInstalls());
+    }
+
+    [Fact]
     public async Task ADayWithNothingDueWritesNothing()
     {
         var rotator = Rotator(new Clock(DateTimeOffset.UtcNow));

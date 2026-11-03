@@ -96,6 +96,13 @@ internal sealed record TrustBundleDocument(
         if (Staged is { } staged) yield return staged;
     }
 
+    /// <summary>
+    /// What a setup file installs. Not a root with a signed retirement: helpers are removing those, a machine that
+    /// already did would be asked for elevation again to no purpose, and the served chain reaches the newer root anyway.
+    /// </summary>
+    internal string[] RootsForNewInstalls() =>
+        [.. Generations.Where(item => item.RetirementPem is null).OrderBy(item => item.Generation).Select(item => item.RootPem)];
+
     internal string RenderClientRoots() =>
         string.Concat(AcceptedClientGenerations().Select(item => EnsureTrailingNewline(item.RootPem)));
 
