@@ -1125,7 +1125,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
         let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0)));
         let manager = DesktopManager::new(Ok(backend.clone()), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
-        let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None).err().expect("no desktop until permission");
+        let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None).expect_err("no desktop until permission");
         assert_eq!(refused.code, codes::PERMISSION_REQUIRED);
         assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1, "reading the layout is what raises the dialog");
         let _ = std::fs::remove_dir_all(&dir);
