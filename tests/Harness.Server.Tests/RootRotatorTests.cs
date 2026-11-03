@@ -200,6 +200,25 @@ public sealed class RootRotatorTests : IDisposable
             Assert.False(_api.Objects.ContainsKey(removed), removed);
         // Never the new generation.
         Assert.True(_api.Objects.ContainsKey(CompanionFakeKubernetes.Certificate("harness-local-ca-g2")));
+
+        // The old keys go too, and after their Certificates: cert-manager would recreate them otherwise.
+        var deletes = _api.Requests.Where(request => request.StartsWith("DELETE ", StringComparison.Ordinal)).ToArray();
+        var rootSecret = Array.FindIndex(deletes, request => request.EndsWith("/secrets/harness-local-ca", StringComparison.Ordinal));
+        var deviceSecret = Array.FindIndex(deletes, request => request.EndsWith("/secrets/harness-device-ca", StringComparison.Ordinal));
+        Assert.True(rootSecret >= 0 && deviceSecret >= 0, string.Join("\n", deletes));
+        Assert.True(rootSecret > Array.FindIndex(deletes, request => request.EndsWith("/certificates/harness-local-ca", StringComparison.Ordinal)));
+        Assert.True(deviceSecret > Array.FindIndex(deletes, request => request.EndsWith("/certificates/harness-device-ca", StringComparison.Ordinal)));
+        Assert.DoesNotContain(deletes, request => request.Contains("-g2", StringComparison.Ordinal) && request.Contains("/secrets/", StringComparison.Ordinal));
+        // The server's record of the active generation, which admission compares, is untouched by this run.
+        Assert.Equal("2", _api.BundleData(TrustBundleDocument.ActiveGenerationKey));
+    }
+
+    [Fact]
+    public async Task TheBundleCarriesTheActiveGenerationForAdmission()
+    {
+        Assert.Equal("1", _pki.Bundle(Instance).RenderData()[TrustBundleDocument.ActiveGenerationKey]);
+        await CutOverAsync(DateTimeOffset.UtcNow, TimeSpan.Zero);
+        Assert.Equal("2", _api.ReadBundle()!.RenderData()[TrustBundleDocument.ActiveGenerationKey]);
     }
 
     [Fact]

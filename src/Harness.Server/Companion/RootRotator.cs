@@ -272,7 +272,7 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
                 generations[generations.IndexOf(old)] = retired;
                 changed = true;
             }
-            await DeleteGenerationObjectsAsync(old.Generation, cancellationToken);
+            await DeleteGenerationObjectsAsync(old.Generation, document, cancellationToken);
             using var root = X509Certificate2.CreateFromPem(old.RootPem);
             if (new DateTimeOffset(root.NotAfter.ToUniversalTime()) <= now)
             {
@@ -313,14 +313,22 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
         return certificate;
     }
 
-    private async Task DeleteGenerationObjectsAsync(int generation, CancellationToken cancellationToken)
+    // The keys go last: cert-manager would recreate a Secret whose Certificate still exists, and a run
+    // killed part-way resumes here. The admission policy holds this same line against a bug or a stolen
+    // token, by the active generation only the server can change.
+    private async Task DeleteGenerationObjectsAsync(int generation, TrustBundleDocument document, CancellationToken cancellationToken)
     {
+        if (generation >= document.ActiveGeneration || generation == document.TransitionGeneration)
+            throw new InvalidOperationException(
+                $"Refusing to delete generation {generation}: generation {document.ActiveGeneration} is active and {document.TransitionGeneration?.ToString() ?? "none"} is staged.");
         var rootName = CompanionTrustView.RootIssuerName(generation);
         var deviceCaName = generation == 1 ? HttpsAutomationSettings.DeviceCaName : DeviceCaName(generation);
         await api.DeleteAsync($"{IssuerCollection}/{CompanionTrustView.DeviceIssuerName(generation)}", cancellationToken);
         await api.DeleteAsync($"{CertificateCollection}/{deviceCaName}", cancellationToken);
         await api.DeleteAsync($"{IssuerCollection}/{rootName}", cancellationToken);
         await api.DeleteAsync($"{CertificateCollection}/{rootName}", cancellationToken);
+        await api.DeleteAsync($"api/v1/{Namespaced}/secrets/{deviceCaName}", cancellationToken);
+        await api.DeleteAsync($"api/v1/{Namespaced}/secrets/{rootName}", cancellationToken);
     }
 
     // A failed Job is reported through the bundle, which the Settings page shows.

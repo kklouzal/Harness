@@ -611,7 +611,28 @@ public sealed class DeploymentConfigurationTests
         var secrets = Regex.Match(role, @"(?s)resources:\s+- secrets\s+resourceNames:\s+(?<names>(?:- \S+\s+)+)verbs:\s+- get\s").Groups["names"].Value;
         Assert.Equal(Enumerable.Range(2, 8).Select(generation => $"harness-local-ca-g{generation}").ToArray(),
             Regex.Matches(secrets, @"- (\S+)").Select(match => match.Groups[1].Value).ToArray());
-        Assert.Single(Regex.Matches(role, @"- secrets\b"));
+        // Two rules touch Secrets: reading future roots' keys, and deleting retired generations' keys.
+        Assert.Equal(2, Regex.Matches(role, @"- secrets\b").Count);
+        var deletable = Regex.Match(role, @"(?s)resources:\s+- secrets\s+resourceNames:\s+(?<names>(?:- \S+\s+)+)verbs:\s+- delete\s").Groups["names"].Value;
+        string[] expectedDeletable = ["harness-local-ca", .. Enumerable.Range(2, 7).Select(generation => $"harness-local-ca-g{generation}"),
+            "harness-device-ca", .. Enumerable.Range(2, 7).Select(generation => $"harness-device-ca-g{generation}")];
+        Assert.Equal(expectedDeletable, Regex.Matches(deletable, @"- (\S+)").Select(match => match.Groups[1].Value).ToArray());
+        // Nothing allows reading a key it may delete, and generation 9 can never be retired.
+        Assert.DoesNotContain("g9", deletable, StringComparison.Ordinal);
+
+        // A key is deleted only below the active generation, which this account cannot change.
+        var secretsPolicy = Kind(rotator, "ValidatingAdmissionPolicy", "harness-root-rotator-secrets");
+        Assert.Contains("failurePolicy: Fail", secretsPolicy, StringComparison.Ordinal);
+        Assert.Contains("paramKind:", secretsPolicy, StringComparison.Ordinal);
+        Assert.Contains("- DELETE", secretsPolicy, StringComparison.Ordinal);
+        Assert.Contains("request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'", secretsPolicy, StringComparison.Ordinal);
+        Assert.Contains("variables.generation < int(params.data['active-generation'])", secretsPolicy, StringComparison.Ordinal);
+        var secretsBinding = Kind(rotator, "ValidatingAdmissionPolicyBinding", "harness-root-rotator-secrets");
+        Assert.Contains("name: harness-trust-bundle", secretsBinding, StringComparison.Ordinal);
+        // Deny here would refuse every Secret delete in the namespace, for everyone, while the bundle is absent.
+        Assert.Contains("parameterNotFoundAction: Allow", secretsBinding, StringComparison.Ordinal);
+        Assert.Contains("object.data['active-generation'] == oldObject.data['active-generation']",
+            Kind(rotator, "ValidatingAdmissionPolicy", "harness-root-rotator"), StringComparison.Ordinal);
         Assert.DoesNotContain("harness-local-ca\n    verbs:\n      - get\n  # Kubernetes", role, StringComparison.Ordinal);
 
         var cronJob = Kind(rotator, "CronJob", "harness-root-rotator");

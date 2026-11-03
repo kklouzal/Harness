@@ -40,6 +40,32 @@ rules:
       - harness-local-ca-g9
     verbs:
       - get
+  # A retired generation's keys, which cleanup removes after that generation's Certificates. The
+  # policy harness-root-rotator-secrets below admits only a generation older than the active one, as
+  # the server records it: this list alone would also reach the active root.
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      - harness-local-ca
+      - harness-local-ca-g2
+      - harness-local-ca-g3
+      - harness-local-ca-g4
+      - harness-local-ca-g5
+      - harness-local-ca-g6
+      - harness-local-ca-g7
+      - harness-local-ca-g8
+      - harness-device-ca
+      - harness-device-ca-g2
+      - harness-device-ca-g3
+      - harness-device-ca-g4
+      - harness-device-ca-g5
+      - harness-device-ca-g6
+      - harness-device-ca-g7
+      - harness-device-ca-g8
+    verbs:
+      - delete
   # Kubernetes cannot scope create by name; the policy below pins every object to its exact form.
   - apiGroups:
       - cert-manager.io
@@ -258,6 +284,13 @@ spec:
     - expression: >-
         variables.kind != 'configmaps' || (request.operation == 'UPDATE' && variables.name == 'harness-trust-bundle')
       message: The only ConfigMap this account may change is the existing harness-trust-bundle.
+    # The active generation decides which keys harness-root-rotator-secrets lets this account delete,
+    # so only the server, which records a cutover, may change it.
+    - expression: >-
+        variables.kind != 'configmaps' || (has(oldObject.data) && has(object.data)
+        && 'active-generation' in oldObject.data && 'active-generation' in object.data
+        && object.data['active-generation'] == oldObject.data['active-generation'])
+      message: This account may not change the trust bundle's active generation.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -271,6 +304,76 @@ spec:
   policyName: harness-root-rotator
   validationActions:
     - Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: harness
+---
+# Separation of duties for deleting a CA key: the rotator holds the right to delete, and only the
+# server can say which generation is active. A compromised rotator alone can delete only keys already
+# retired, and a compromised server cannot delete anything. Limits the rotator's own refusal
+# (RootRotator) does not replace.
+#
+# parameterNotFoundAction is Allow because Deny would stop everyone: the API server looks up the
+# parameter before it evaluates matchConditions, so with no bundle it refuses every Secret delete in
+# the namespace, from an administrator or the namespace controller too. This was seen on a real cluster.
+# The cost: with no bundle, the rotator's delete rule is limited only by its exact names. The rotator
+# cannot remove the bundle itself, and only the moments before the server's first write have none.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: harness-root-rotator-secrets
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - DELETE
+        resources:
+          - secrets
+  matchConditions:
+    - name: harness-root-rotator-only
+      expression: request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'
+  variables:
+    - name: name
+      expression: oldObject.metadata.name
+    - name: generation
+      expression: >-
+        variables.name in ['harness-local-ca', 'harness-device-ca'] ? 1
+        : variables.name.matches('^harness-(local|device)-ca-g[2-8]$') ? int(variables.name.substring(variables.name.size() - 1)) : 0
+  validations:
+    - expression: >-
+        variables.generation > 0 && 'active-generation' in params.data
+        && variables.generation < int(params.data['active-generation'])
+      message: This account may delete only the key of a generation older than the active one.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: harness-root-rotator-secrets
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+spec:
+  policyName: harness-root-rotator-secrets
+  validationActions:
+    - Deny
+  paramRef:
+    name: harness-trust-bundle
+    namespace: harness
+    parameterNotFoundAction: Allow
   matchResources:
     namespaceSelector:
       matchLabels:
