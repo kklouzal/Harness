@@ -29,6 +29,8 @@ fn main() {
         Some("trust-apply") => install::trust_apply(rest),
         Some("uninstall") => run_uninstall(rest),
         Some("uninstall-finish") => install::uninstall_finish(),
+        // The options setup itself tells people to use, such as `./setup-file --replace`.
+        Some(option) if option.starts_with("--") => run_setup(&args),
         Some(other) => Err(Failure::new(codes::INVALID_PARAMS, format!("Unknown command {other}."))),
         None => run_default(),
     };

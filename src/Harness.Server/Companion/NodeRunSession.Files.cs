@@ -56,7 +56,7 @@ internal sealed partial class NodeRunSession
         try
         {
             await Router.CallAsync(target.DeviceId!.Value, new CompanionCall(CompanionProtocol.Methods.ArtifactDelete,
-                new CompanionArtifactDeleteParams(artifactId), RunId: Claim.Id), deadline.Token);
+                new CompanionArtifactDeleteParams(artifactId), RunId: Claim.Id, Origin: _origin), deadline.Token);
         }
         catch (OperationCanceledException)
         {

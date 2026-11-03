@@ -297,7 +297,7 @@ impl Dispatcher {
         let result = tokio::time::timeout_at(admitted.deadline.into(), self.execute(call, link, cancel.clone(), &admitted)).await;
         let outcome = match result {
             Ok(Ok(value)) => Outcome { status: "ok", result: value, error: None },
-            Ok(Err(error)) => Outcome::from_error(error),
+            Ok(Err(error)) => Outcome::from_error(self.because_of_stop(error)),
             Err(_) => {
                 // The effect may continue a little longer; its token stops it.
                 cancel.cancel();
@@ -313,6 +313,14 @@ impl Dispatcher {
         self.record_finish(&call_id, state, outcome.status, outcome.result.clone(), outcome.error.clone()).await;
         self.services.activity.end(&call_id, outcome.status);
         outcome
+    }
+
+    /// A call Stop Agent cut short says so, so the model can tell the person (spec 3.3, 17.4).
+    fn because_of_stop(&self, error: CallError) -> CallError {
+        if !self.services.gate.stopped.load(Ordering::SeqCst) || (error.code != codes::CANCELLED && error.code != codes::DESKTOP_SESSION_INVALID) {
+            return error;
+        }
+        CallError { code: codes::DEVICE_STOPPED_BY_USER, message: "A person stopped the agent on this computer. Tell them; only they can resume it, on this computer.".into(), ..error }
     }
 
     async fn record_finish(&self, call_id: &str, state: CallState, status: &str, result: Option<serde_json::Value>, error: Option<ErrorBody>) {

@@ -405,7 +405,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             try
             {
                 await Router.CallAsync(terminal.Target.DeviceId!.Value, new CompanionCall(CompanionProtocol.Methods.ProcessCancel,
-                    new CompanionJobParams(terminal.JobId), RunId: claim.Id), deadline.Token);
+                    new CompanionJobParams(terminal.JobId), RunId: claim.Id, Origin: _origin), deadline.Token);
             }
             catch (OperationCanceledException) { break; }
         }
@@ -415,7 +415,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             try
             {
                 await Router.CallAsync(device, new CompanionCall(CompanionProtocol.Methods.DesktopRelease,
-                    new CompanionSessionParams(desktop.SessionId), RunId: claim.Id), deadline.Token);
+                    new CompanionSessionParams(desktop.SessionId), RunId: claim.Id, Origin: _origin), deadline.Token);
             }
             catch (OperationCanceledException) { break; }
         }
