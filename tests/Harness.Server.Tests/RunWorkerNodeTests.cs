@@ -606,13 +606,23 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [Fact]
-    public void ARecordingCapFollowsTheVideoLimitWithinTheProtocolMaximum()
+    public void ARecordingCapIsWhatTheModelsRequestCanCarry()
     {
-        // min(256 MiB, effective video limit), and no effective limit passes what one request can carry.
         var ten = MediaLimits.Resolve("{\"mediaLimitBytes\":10485760}", null);
-        Assert.Equal(10_485_760, Math.Min(CompanionProtocol.RecordingBytesMax, ten.VideoBytes));
+        Assert.Equal(10_485_760, NodeRunSession.RecordingByteCap(ten, supportsVideos: true));
+        // No effective limit passes what one request can carry.
         var huge = MediaLimits.Resolve("{\"mediaLimitBytes\":1073741824}", null);
-        Assert.Equal(MediaLimits.ModelCeilingBytes, Math.Min(CompanionProtocol.RecordingBytesMax, huge.VideoBytes));
+        Assert.Equal(huge.SendableBytes("video/mp4"), NodeRunSession.RecordingByteCap(huge, supportsVideos: true));
+        Assert.True(NodeRunSession.RecordingByteCap(huge, supportsVideos: true) <= MediaLimits.ModelCeilingBytes);
+        // The real run's defect: at the 25 MiB default a recording stopped at 25 MiB, the request carries about 22, and a
+        // noisy screen cannot compress enough, so a recording made to fit was refused as unusable.
+        var byDefault = MediaLimits.Resolve("{}", null);
+        var cap = NodeRunSession.RecordingByteCap(byDefault, supportsVideos: true);
+        Assert.Equal(byDefault.SendableBytes("video/mp4"), cap);
+        Assert.True(cap < MediaLimits.DefaultBytes);
+        Assert.True((cap + 2) / 3 * 4 + MediaLimits.DataUrlOverheadCharacters <= byDefault.EncodedBudget);
+        // Not sent to a model, so only the default limit applies.
+        Assert.Equal(MediaLimits.DefaultBytes, NodeRunSession.RecordingByteCap(byDefault, supportsVideos: false));
     }
 
     [PostgreSqlFact]

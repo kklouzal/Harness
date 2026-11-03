@@ -256,6 +256,13 @@ internal sealed partial class NodeRunSession
         return TimeSpan.FromMilliseconds(Math.Min(milliseconds, CompanionProtocol.RpcTimeoutMaxMs));
     }
 
+    /// <summary>
+    /// A recording stops at what the model's request can carry, since it has already been made to fit by stopping
+    /// and compression would only cost it. With no video path it is saved, up to the default limit.
+    /// </summary>
+    internal static long RecordingByteCap(EffectiveMediaLimits limits, bool supportsVideos) =>
+        supportsVideos ? Math.Min(CompanionProtocol.RecordingBytesMax, limits.SendableBytes("video/mp4")) : MediaLimits.DefaultBytes;
+
     private async Task<NodeToolOutcome> DesktopRecordAsync(NodeTarget target, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
         NodeToolOutcome Refuse(string message) => NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams, message, Available(book)));
@@ -272,8 +279,7 @@ internal sealed partial class NodeRunSession
                         return Refuse($"desktop_record fps must be 1 to {CompanionProtocol.RecordingFpsMax}. Nothing was started.");
                     var (desktop, failure) = await DesktopAsync(target, request.ExecutionId, cancellationToken);
                     if (failure is not null) return NodeToolOutcome.Failed(ToReceipt(target, failure, book, NodeTools.DesktopRecordName));
-                    // With no video path the recording is still allowed, up to the default limit.
-                    var cap = request.SupportsVideos ? Math.Min(CompanionProtocol.RecordingBytesMax, request.Limits.VideoBytes) : MediaLimits.DefaultBytes;
+                    var cap = RecordingByteCap(request.Limits, request.SupportsVideos);
                     var started = await CallAsync(target, CompanionProtocol.Methods.RecordingStart,
                         new CompanionRecordingStartParams(desktop!.SessionId, arguments.Display, arguments.Crop?.X, arguments.Crop?.Y, arguments.Crop?.Width, arguments.Crop?.Height,
                             seconds, fps, (int)CompanionProtocol.RecordingWidthMax, (int)CompanionProtocol.RecordingHeightMax, cap),
