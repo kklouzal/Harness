@@ -89,7 +89,17 @@ fn run_launcher(args: &[String]) -> Result<(), Failure> {
     if handoff {
         app::wait_for_handoff(&paths);
     } else if ipc::instance_running(&paths) {
-        return show_running_settings(&paths);
+        match show_running_settings(&paths) {
+            Ok(()) => return Ok(()),
+            // An instance on its way out holds the lock a moment longer and answers nothing. Once it
+            // is gone this launch is the one that starts it.
+            Err(failure) => {
+                app::wait_for_handoff(&paths);
+                if ipc::instance_running(&paths) {
+                    return Err(failure);
+                }
+            }
+        }
     }
     match update::run_launcher(&paths, update::default_health_deadline())? {
         LauncherOutcome::NothingInstalled => Err(Failure::new(codes::SETUP_INVALID, "No version is installed. Run a setup file.")),
