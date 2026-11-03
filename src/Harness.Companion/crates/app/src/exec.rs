@@ -69,6 +69,9 @@ fn allowed_while_draining(method: &str) -> bool {
         )
 }
 
+/// How long a batch's own closing frame waits for what the input caused to reach the screen.
+const CAPTURE_AFTER_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
 fn known_method(method: &str) -> bool {
     matches!(
         method,
@@ -394,6 +397,9 @@ impl Dispatcher {
                     let mut result = desktop.perform(&p, binding, available, &token)?;
                     // Input already happened; a failed capture is reported beside it, not instead of it.
                     if let Some(capture) = &p.capture_after {
+                        // A frame taken at once shows the screen before the application has drawn its answer,
+                        // and on Wayland before the compositor has delivered it (a real virtual-KWin run).
+                        std::thread::sleep(CAPTURE_AFTER_SETTLE);
                         match desktop.capture(capture, binding) {
                             Ok(frame) => result.capture = Some(frame),
                             Err(error) => result.notes.push(format!("The requested capture failed: {} ({})", error.message, error.code)),
