@@ -204,7 +204,7 @@ export const ChatComposer = memo(function ChatComposer({
         >
           <Icon name="link" /><span className="attach-label">Attach MCP resource</span>
         </button>}
-        <span>{attachmentLimitsText} Paste files into the message box to attach them.</span>
+        <span title={attachmentLimitsText}>{attachmentLimitsText} Paste files into the message box to attach them.</span>
       </div>
       {stagedAttachments.length > 0 && (
         <ul className="staged-attachments" aria-label="Files ready to send">

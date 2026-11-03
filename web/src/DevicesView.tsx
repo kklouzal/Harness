@@ -417,7 +417,9 @@ function CreatedSetupPanel({ created, pending, now, support }: {
     {pending?.setupDownloadedAt && usable && <p className="muted">Each download carries a fresh secret and replaces the previous one, so only the newest file works, and its digest is the one below.</p>}
     {installer && <>
       <h4>Run it</h4>
-      <pre className="devices-commands"><code>{setupRunInstructions(created.platform, fileName).join('\n')}</code></pre>
+      {created.platform === 'windows'
+        ? <p>{setupRunInstructions(created.platform, fileName).join(' ')}</p>
+        : <pre className="devices-commands"><code>{setupRunInstructions(created.platform, fileName).join('\n')}</code></pre>}
       <p>It installs for that user, asks the operating system once for permission to add the Harness root, and then connects. The computer appears under All devices.</p>
       {created.platform === 'windows' && <p>This file is unsigned. Windows SmartScreen warns about it, and the elevation prompt shows an unknown publisher, on this first install only. Those warnings are accurate: nothing has verified who built this file, and clicking through them does not verify it. Where Smart App Control is on, Windows blocks the file outright. Antivirus software may also flag a program that captures the screen and sends input.</p>}
     </>}
