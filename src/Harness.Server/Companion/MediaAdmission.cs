@@ -41,7 +41,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
             throw new MediaRefusalException(NodeErrors.MediaOverCeiling,
                 $"{request.Path} is {MediaLimits.Describe(request.Bytes.LongLength)}, over the {MediaLimits.Describe(MediaLimits.CeilingBytes)} deployment ceiling. It was not processed or sent.",
                 request.Path, MediaLimits.CeilingBytes);
-        var limit = request.Limits.For(mediaType);
+        var limit = request.Limits.SendableBytes(mediaType);
         if (request.Bytes.LongLength <= limit)
         {
             try

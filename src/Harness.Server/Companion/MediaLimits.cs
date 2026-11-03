@@ -12,6 +12,13 @@ internal sealed record EffectiveMediaLimits(long ImageBytes, long VideoBytes, lo
         : mediaType.StartsWith("audio/", StringComparison.Ordinal) ? AudioBytes
         : ImageBytes;
 
+    /// <summary>
+    /// The most a file of this type may be and still fit the request's encoded allowance. The 25 MiB default
+    /// keeps its older 28 MiB allowance, which base64 fills at about 22 MiB, so a file between those must be
+    /// compressed like one over the limit: raw, the request would refuse it with nothing else to try.
+    /// </summary>
+    internal long SendableBytes(string mediaType) => Math.Min(For(mediaType), (EncodedBudget - MediaLimits.DataUrlOverheadCharacters) / 4 * 3);
+
     /// <summary>The encoded allowance of one request group, large enough for the largest limit here.</summary>
     internal int EncodedBudget => MediaLimits.EncodedBudget(Math.Max(ImageBytes, Math.Max(VideoBytes, AudioBytes)));
 }
@@ -79,10 +86,13 @@ internal static class MediaLimits
     /// Base64 needs <c>4 x ceil(raw / 3)</c> characters plus a data URL prefix. The default keeps today's
     /// exact allowance; a larger limit gets what one file at that limit needs.
     /// </summary>
+    // A data URL's prefix, as EncodedBudget allows for it at any larger limit.
+    internal const int DataUrlOverheadCharacters = 1024;
+
     internal static int EncodedBudget(long limitBytes)
     {
         if (limitBytes <= DefaultBytes) return HarnessProviderLimits.MaxMediaInputBytes;
-        return checked((int)(4 * ((limitBytes + 2) / 3) + 1024));
+        return checked((int)(4 * ((limitBytes + 2) / 3) + DataUrlOverheadCharacters));
     }
 
     internal static string Describe(long bytes) => bytes >= 1024 * 1024

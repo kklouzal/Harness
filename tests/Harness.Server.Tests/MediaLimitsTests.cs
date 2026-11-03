@@ -63,6 +63,21 @@ public sealed class MediaLimitsTests
     }
 
     [Fact]
+    public void WhatCanBeSentFitsTheEncodedAllowanceAtEveryLimit()
+    {
+        foreach (var limit in new[] { 5 * MiB, 21 * MiB, 25 * MiB, 26 * MiB, 100 * MiB, 119 * MiB })
+        {
+            var limits = new EffectiveMediaLimits(limit, limit, limit, "override");
+            var sendable = limits.SendableBytes("video/mp4");
+            Assert.True(sendable <= limit);
+            Assert.True(4 * ((sendable + 2) / 3) + 100 <= limits.EncodedBudget, $"{limit}: {sendable} bytes do not fit {limits.EncodedBudget} characters");
+        }
+        // Below the default's allowance the limit itself is what counts; at the default, the allowance is.
+        Assert.Equal(5 * MiB, new EffectiveMediaLimits(5 * MiB, 5 * MiB, 5 * MiB, "override").SendableBytes("image/png"));
+        Assert.True(new EffectiveMediaLimits(25 * MiB, 25 * MiB, 25 * MiB, "default").SendableBytes("image/png") < 25 * MiB);
+    }
+
+    [Fact]
     public void TheEncodedBudgetKeepsTodaysDefaultAndFitsAFileAtAnyLargerLimit()
     {
         Assert.Equal(HarnessProviderLimits.MaxMediaInputBytes, MediaLimits.EncodedBudget(MediaLimits.DefaultBytes));
