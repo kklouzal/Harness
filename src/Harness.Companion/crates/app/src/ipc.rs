@@ -229,7 +229,12 @@ mod tests {
         let paths = Paths::under(&root);
         std::fs::create_dir_all(&paths.runtime).unwrap();
         let listener = std::os::unix::net::UnixListener::bind(platform::socket_path(&paths)).unwrap();
-        let dying = std::thread::spawn(move || drop(listener.accept()));
+        let dying = std::thread::spawn(move || {
+            // It reads the request and then is gone, with no reply.
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 64];
+            let _ = stream.read(&mut request);
+        });
         assert_eq!(send(&paths, Verb::ShowSettings).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
         dying.join().unwrap();
         let _ = std::fs::remove_dir_all(&root);
