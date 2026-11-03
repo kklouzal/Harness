@@ -120,7 +120,7 @@ pub struct App {
     planned_reconnect: Arc<Notify>,
     exit_done: AtomicBool,
     show_settings: AtomicBool,
-    update_record: Mutex<UpdateRecord>,
+    update_record_writes: Mutex<()>,
     update_state: Mutex<UpdateState>,
     update_check_at: Mutex<i64>,
     update_interval: Mutex<i64>,
@@ -195,7 +195,7 @@ impl App {
             planned_reconnect: Arc::new(Notify::new()),
             exit_done: AtomicBool::new(false),
             show_settings: AtomicBool::new(false),
-            update_record: Mutex::new(record),
+            update_record_writes: Mutex::new(()),
             update_state: Mutex::new(update_state),
             update_check_at: Mutex::new(0),
             update_interval: Mutex::new(wire::UPDATE_CHECK_SECONDS),
@@ -747,6 +747,24 @@ impl App {
         self.check_updates_once().await;
     }
 
+    /// The record as it stands on disk. The launcher promotes a version while that version runs, so a
+    /// copy read at startup goes stale, and saving it would bring the old `current` and `pending` back.
+    fn update_record(&self) -> UpdateRecord {
+        UpdateRecord::load(&self.options.paths).unwrap_or_else(|failure| {
+            self.diag("update", format!("{}: {}", failure.code, failure.message));
+            UpdateRecord::default()
+        })
+    }
+
+    /// Read, change and save as one step, so this process's writers cannot lose each other's change.
+    /// A record that cannot be read is an error here, since saving over it would lose what it says.
+    fn change_update_record(&self, change: impl FnOnce(&mut UpdateRecord)) -> Result<(), Failure> {
+        let _writing = self.update_record_writes.lock().expect("update lock");
+        let mut record = UpdateRecord::load(&self.options.paths)?;
+        change(&mut record);
+        record.save(&self.options.paths)
+    }
+
     async fn check_updates_once(self: &Arc<Self>) {
         let config = self.config.get();
         if config.state != RegistrationState::Active {
@@ -770,7 +788,11 @@ impl App {
                 return;
             }
         };
-        let record = self.update_record.lock().expect("update lock").clone();
+        let record = self.update_record();
+        if record.pending.as_deref() == Some(self.options.version.as_str()) {
+            // This process is the version under test: the launcher owns the record until it decides.
+            return;
+        }
         if !wants_offer(&record, &self.options.version, &manifest.version) {
             *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
             return;
@@ -793,13 +815,15 @@ impl App {
             return;
         }
         let replace_launcher = manifest.launcher_contract != 0 && manifest.launcher_contract != update::LAUNCHER_CONTRACT;
-        let mut record = self.update_record.lock().expect("update lock").clone();
-        record.ready = Some(ReadyVersion { version: manifest.version.clone(), ready_at: now(), replace_launcher });
-        if let Err(failure) = record.save(&self.options.paths) {
+        let readied = self.change_update_record(|record| {
+            record.ready = Some(ReadyVersion { version: manifest.version.clone(), ready_at: now(), replace_launcher });
+            // A newer version supersedes what happened to an earlier one, which the next process would report.
+            record.failure = None;
+        });
+        if let Err(failure) = readied {
             self.record_error("update", &failure);
             return;
         }
-        *self.update_record.lock().expect("update lock") = record;
         *self.update_interval.lock().expect("update lock") = wire::UPDATE_CHECK_SECONDS;
         self.set_update_state(UpdateState { state: "ready".into(), version: Some(manifest.version), error: None });
     }
@@ -817,16 +841,19 @@ impl App {
         let code = if failure.code == codes::UPDATE_BLOCKED { codes::UPDATE_BLOCKED } else { codes::UPDATE_FAILED };
         self.set_update_state(UpdateState { state: code.to_string(), version: Some(version.to_string()), error: Some(failure.message.clone()) });
         if failure.code == codes::UPDATE_BLOCKED {
-            let mut record = self.update_record.lock().expect("update lock");
-            record.bad.push(update::BadVersion { version: version.to_string(), reason: failure.message.clone() });
-            record.failure = Some(UpdateFailure { code: code.to_string(), version: version.to_string(), reason: failure.message.clone() });
-            let _ = record.save(&self.options.paths);
+            let refused = self.change_update_record(|record| {
+                record.bad.push(update::BadVersion { version: version.to_string(), reason: failure.message.clone() });
+                record.failure = Some(UpdateFailure { code: code.to_string(), version: version.to_string(), reason: failure.message.clone() });
+            });
+            if let Err(failure) = refused {
+                self.record_error("update", &failure);
+            }
         }
     }
 
     /// Step 4 and 5 of the update sequence: wait for idle, drain if needed, hand off to the launcher.
     fn plan_update(self: &Arc<Self>) {
-        let ready = self.update_record.lock().expect("update lock").ready.clone();
+        let ready = self.update_record().ready;
         let Some(ready) = ready else { return };
         let busy = self.is_busy();
         let idle_for = self.activity.last_work().unwrap_or(self.started).elapsed();
@@ -848,18 +875,18 @@ impl App {
             self.set_update_state(UpdateState { state: codes::UPDATE_FAILED.into(), version: Some(ready.version.clone()), error: Some("The launcher is missing. Run a setup file to repair this install.".into()) });
             return;
         }
-        let mut record = self.update_record.lock().expect("update lock").clone();
-        if record.current.is_none() {
-            record.current = Some(self.options.version.clone());
-        }
-        record.pending = Some(ready.version.clone());
-        record.replace_launcher = ready.replace_launcher;
-        record.ready = None;
-        if let Err(failure) = record.save(&self.options.paths) {
+        let handed_off = self.change_update_record(|record| {
+            if record.current.is_none() {
+                record.current = Some(self.options.version.clone());
+            }
+            record.pending = Some(ready.version.clone());
+            record.replace_launcher = ready.replace_launcher;
+            record.ready = None;
+        });
+        if let Err(failure) = handed_off {
             self.record_error("update", &failure);
             return;
         }
-        *self.update_record.lock().expect("update lock") = record;
         self.set_update_state(UpdateState { state: "applying".into(), version: Some(ready.version.clone()), error: None });
         let mut command = std::process::Command::new(&launcher);
         command.args(["launcher", "--handoff"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -876,7 +903,7 @@ impl App {
 
     /// Tells the launcher how a version under test is doing, once (spec 18.1).
     fn report_health(&self, state: &str, reason: Option<&str>) {
-        let pending = self.update_record.lock().expect("update lock").pending.clone();
+        let pending = self.update_record().pending;
         if pending.as_deref() == Some(self.options.version.as_str()) && !self.health_reported.swap(true, Ordering::SeqCst) {
             let _ = update::write_health(&self.options.paths, &self.options.version, state, reason);
         }
@@ -1145,7 +1172,7 @@ impl App {
         line(&mut out, "desktop_backend", readiness.backend.unwrap_or_default());
         line(&mut out, "desktop_reason", readiness.reason.unwrap_or_default());
         line(&mut out, "agent_stopped", self.gate.stopped.load(Ordering::SeqCst).to_string());
-        let record = self.update_record.lock().expect("update lock").clone();
+        let record = self.update_record();
         line(&mut out, "update_current", record.current.unwrap_or_default());
         line(&mut out, "update_previous", record.previous.unwrap_or_default());
         line(&mut out, "update_pending", record.pending.unwrap_or_default());

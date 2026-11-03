@@ -981,6 +981,50 @@ async fn a42_an_offered_update_downloads_resumably_verifies_and_is_ready() {
     app.begin_exit();
 }
 
+/// The real run's defect: an app started under test kept the record as it read it, then wrote it back
+/// after the launcher had promoted it. `pending` returned, and the next launch discarded the rollback
+/// slot and the ready version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_promoted_while_running_keeps_the_launchers_record() {
+    use harness_companion::update::{BadVersion, UpdateFailure, UpdateRecord};
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, _session) = connected(&harness).await;
+    settle_first_update_check(&harness).await;
+    let version = "2.0.0+abc";
+    let payload = format!("#!/bin/sh\necho {version}\n").into_bytes();
+    let digest = harness_companion_trust::sha256_hex(&payload);
+    harness.script(|s| {
+        s.payload = payload.clone();
+        s.manifest = Some(serde_json::json!({ "version": version, "sha256": digest, "size": payload.len(), "format": "executable", "protocol_min": 1, "protocol_max": 1 }));
+    });
+
+    // Under test, the launcher owns the record: the app writes nothing and downloads nothing.
+    let under_test = UpdateRecord {
+        current: Some("0.9.0".into()),
+        pending: Some("1.0.0".into()),
+        failure: Some(UpdateFailure { code: "update_blocked".into(), version: "1.5.0".into(), reason: "blocked".into() }),
+        bad: vec![BadVersion { version: "1.5.0".into(), reason: "blocked".into() }],
+        ..Default::default()
+    };
+    under_test.save(&bed.paths).unwrap();
+    app.check_updates().await;
+    assert!(!bed.paths.slot(version).exists());
+    assert_eq!(UpdateRecord::load(&bed.paths).unwrap().pending.as_deref(), Some("1.0.0"));
+
+    // The launcher promotes it; the same process then readies the next version.
+    let promoted = UpdateRecord { current: Some("1.0.0".into()), previous: Some("0.9.0".into()), pending: None, failure: under_test.failure.clone(), bad: under_test.bad.clone(), ..Default::default() };
+    promoted.save(&bed.paths).unwrap();
+    app.check_updates().await;
+    let record = UpdateRecord::load(&bed.paths).unwrap();
+    assert_eq!(record.current.as_deref(), Some("1.0.0"));
+    assert_eq!(record.previous.as_deref(), Some("0.9.0"));
+    assert_eq!(record.pending, None);
+    assert_eq!(record.ready.as_ref().unwrap().version, version);
+    assert_eq!(record.failure, None, "a newer version supersedes what happened to an earlier one");
+    assert_eq!(record.bad.len(), 1, "the bad list still prevents a retry");
+    app.begin_exit();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_digest_mismatch_or_blocked_payload_keeps_the_current_version() {
     let harness = FakeHarness::start().await;
