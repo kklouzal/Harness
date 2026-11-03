@@ -405,6 +405,11 @@ spec:
             app.kubernetes.io/part-of: harness
         spec:
           restartPolicy: Never
+          # On this cluster a Pod reaches the API address of its own node only (found by a real run; the
+          # Service address has the same limit), so this runs where the address below is local. The server
+          # is on this node for the same address, through its volumes' node affinity.
+          nodeSelector:
+            kubernetes.io/hostname: k8s-cp-01
           serviceAccountName: harness-root-rotator
           # The token exists only in this short-lived Pod. Agent commands never see it.
           automountServiceAccountToken: true

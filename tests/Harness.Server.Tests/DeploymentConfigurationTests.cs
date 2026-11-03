@@ -638,6 +638,9 @@ public sealed class DeploymentConfigurationTests
         var cronJob = Kind(rotator, "CronJob", "harness-root-rotator");
         Assert.Contains("concurrencyPolicy: Forbid", cronJob, StringComparison.Ordinal);
         Assert.Contains("serviceAccountName: harness-root-rotator", cronJob, StringComparison.Ordinal);
+        // Its API address is reachable only from that node, as the server's is.
+        Assert.Contains("kubernetes.io/hostname: k8s-cp-01", cronJob, StringComparison.Ordinal);
+        Assert.Contains("value: https://172.16.0.10:6443/", cronJob, StringComparison.Ordinal);
         Assert.Contains("- --harness-root-rotator", cronJob, StringComparison.Ordinal);
         Assert.Contains("readOnlyRootFilesystem: true", cronJob, StringComparison.Ordinal);
         Assert.DoesNotContain("secretKeyRef", cronJob, StringComparison.Ordinal);

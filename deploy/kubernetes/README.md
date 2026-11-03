@@ -257,7 +257,7 @@ Apply the additions in this order: the Secret, then the kustomization's `tls-aut
 
 The proxy starts cleanly before any of this: its TLS port rejects handshakes and its probes stay green. A wrong bundle or certificate appears only in its log, as `harness-tls-watcher` failures, while the old configuration keeps serving. Settings warns when online devices report an older certificate than the Certificate's status.
 
-**Root rotation** needs no action and no root is due for decades. To rotate after a suspected problem, an administrator runs a Job from the CronJob with the flag set, since Settings has no such button by design:
+**Root rotation** needs no action and no root is due for decades. The CronJob is pinned to `k8s-cp-01`, because on this cluster a Pod reaches only its own node's API address, and `HARNESS_ROTATOR_API_BASE_URL` names that node's. To rotate after a suspected problem, an administrator runs a Job from the CronJob with the flag set, since Settings has no such button by design:
 
 ```bash
 kubectl -n harness create job --from=cronjob/harness-root-rotator harness-rotate-now --dry-run=client -o json \
