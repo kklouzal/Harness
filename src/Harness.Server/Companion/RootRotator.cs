@@ -7,7 +7,8 @@ using System.Text.Json;
 // The root rotator (specification section 10.3): the one automated process that can obtain a new
 // root's key. It runs as its own CronJob and ServiceAccount, reads no server configuration, takes
 // no input from the server beyond the public bundle, and every step is idempotent, so a failed run
-// resumes on the next. It never reads a current root's key: the current root signs through cert-manager.
+// resumes on the next. It reads only a new root's key, for the cross-certificate request, and the
+// current root signs through cert-manager. Its static Role cannot tell those apart after a cutover.
 internal static class RootRotatorHost
 {
     internal const string InvocationArgument = "--harness-root-rotator";
@@ -346,20 +347,25 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
                 $"Refusing to delete generation {generation}: generation {document.ActiveGeneration} is active and {document.TransitionGeneration?.ToString() ?? "none"} is staged.");
         var rootName = CompanionTrustView.RootIssuerName(generation);
         var deviceCaName = generation == 1 ? HttpsAutomationSettings.DeviceCaName : DeviceCaName(generation);
-        await api.DeleteAsync($"{IssuerCollection}/{CompanionTrustView.DeviceIssuerName(generation)}", cancellationToken);
-        await api.DeleteAsync($"{CertificateCollection}/{deviceCaName}", cancellationToken);
-        await api.DeleteAsync($"{IssuerCollection}/{rootName}", cancellationToken);
-        await api.DeleteAsync($"{CertificateCollection}/{rootName}", cancellationToken);
-        foreach (var secret in new[] { deviceCaName, rootName })
+        string[] paths =
+        [
+            $"{IssuerCollection}/{CompanionTrustView.DeviceIssuerName(generation)}",
+            $"{CertificateCollection}/{deviceCaName}",
+            $"{IssuerCollection}/{rootName}",
+            $"{CertificateCollection}/{rootName}",
+            $"api/v1/{Namespaced}/secrets/{deviceCaName}",
+            $"api/v1/{Namespaced}/secrets/{rootName}"
+        ];
+        foreach (var path in paths)
         {
             try
             {
-                await api.DeleteAsync($"api/v1/{Namespaced}/secrets/{secret}", cancellationToken);
+                await api.DeleteAsync(path, cancellationToken);
             }
             catch (HttpRequestException exception)
             {
                 throw new InvalidOperationException(
-                    $"Cleanup is blocked: the retired key Secret {secret} could not be deleted, and the next daily run tries again. {exception.Message}", exception);
+                    $"Cleanup is blocked: {path[(path.LastIndexOf('/', path.LastIndexOf('/') - 1) + 1)..]} of retired generation {generation} could not be deleted, and the next daily run tries again. {exception.Message}", exception);
             }
         }
     }

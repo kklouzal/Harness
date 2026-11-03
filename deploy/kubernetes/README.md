@@ -272,15 +272,23 @@ kubectl -n harness delete secret harness-local-ca --dry-run=server \
   --as=system:serviceaccount:harness:harness-root-rotator
 ```
 
+Why that policy's parameter is a Certificate and not `harness-trust-bundle`: on Kubernetes 1.36.6, a ValidatingAdmissionPolicy with a ConfigMap parameter can go on reading a frozen copy of ConfigMaps once the last such policy in the cluster has been removed, until that API server restarts. Built-in kinds share one informer, and the first such policy's own context is what starts it, so its removal stops the informer and a later policy cannot start it again (`policy_source.go`, `informerFactory.Start(instanceContext.Done())`). With `parameterNotFoundAction: Allow` that silently lets everything through, which is what happened here. A custom resource gets its own informer each time, so Harness uses no built-in kind as a policy parameter, and `DeploymentConfigurationTests` holds it to that. No restart is needed for Harness's sake; anything else on the cluster using a ConfigMap parameter is exposed to this.
+
 With no companion hostname, so no `harness-companion-tls` to read, this policy also refuses an administrator on those exact CA Secret names, and it never applies to any other Secret. To delete the namespace, delete the binding `harness-root-rotator-secrets` first. If Settings shows `Cleanup is blocked`, the retirement has been published and only the old keys remain; the next daily run tries again once the Certificate is Ready on the new root.
 
 A leaked root key is not protected by this: whoever holds it can sign cross-certificates too, and every computer then needs a freshly downloaded installer. After a transition's cleanup the rotator deletes the retired generation's Secrets as well, which its policy admits only below the active generation ([Root rotator](../../docs/companion.md#root-rotator)). See [Restoring a database](../../docs/setup.md#restoring-a-database) for the restore runbook.
 
-**Rolling back to a release that predates the companion** is the server and web images alone: the schema, proxy, policies and CAs stay, companions back off and return when it does. One thing needs a decision first. That release's attachment check stops at 25 MiB and it refuses to start while a larger file exists, so look for them, and remove or save them:
+**Rolling back to a release that predates the companion** means the server and web images alone: the schema, proxy, policies and CAs stay, companions back off and return when it does. What this has been run for: production's `65bcd87dc6dc` on a migrated database and forward again (`review/companion-20261102/e2e/logs/updates.log`, A56). What holds:
 
-```sql
-SELECT id, conversation_id, original_file_name, byte_length FROM message_attachments WHERE byte_length > 26214400;
-```
+- With no attachment over 25 MiB, rolling back needs no database change. The new tables and columns are ignored. `message_attachments` limits its size by a trigger that release ignores. It adds its own 25 MiB CHECK, which the next forward start replaces.
+- With an attachment over 25 MiB, that release's start fails adding its CHECK and keeps failing. The check runs before it serves anything, so nothing is damaged. It starts only after those rows are gone, which is a production write that needs the owner's authorization and loses those files from their conversations. Save what matters first:
+
+  ```sql
+  SELECT id, conversation_id, original_file_name, byte_length FROM message_attachments WHERE byte_length > 26214400;
+  ```
+
+- Forward again needs nothing done by hand.
+- Not supported: rolling back past a completed root transition, because that release's HTTPS code applies generation 1's objects again. Not run: a rollback with a device job running, or to a release older than `65bcd87dc6dc`.
 
 ## Moving browser HTTPS off the Ingress
 

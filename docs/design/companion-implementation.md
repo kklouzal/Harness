@@ -1507,7 +1507,7 @@ A Harness outage must not cause a false rollback. The new version reports health
 
 **Harness rollback.** Schema, cert-manager objects, the proxy Deployment, the LoadBalancer and the policy are additive, and rolling server and web images back leaves them in place. With a release predating this feature, companions see their routes unavailable and retry with backoff, no state is lost, and they resume once it returns.
 
-**One exception:** older code rejects an attachment over 25 MiB, and its schema initialization stops startup when it finds a CHECK expression it does not recognize. Rolling back past the media-ceiling change therefore first requires removing larger attachments and rewriting that constraint by hand before the old image starts, which are production writes needing the owner's authorization. Each release record states this.
+**One exception:** older code's schema initialization adds a 25 MiB CHECK on attachments and stops startup when a row exceeds it. Rolling back past the media-ceiling change therefore first requires removing larger attachments before the old image starts, which is a production write needing the owner's authorization. The implementation limits the size by a trigger rather than a wider CHECK, so no constraint has to be rewritten by hand. `deploy/kubernetes/README.md` states exactly what holds.
 
 ### 18.2 Remove registration
 

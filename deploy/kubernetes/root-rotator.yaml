@@ -24,7 +24,8 @@ metadata:
     app.kubernetes.io/component: root-rotator
     app.kubernetes.io/part-of: harness
 rules:
-  # Only future roots' keys, never a current root's: the current root signs through cert-manager.
+  # Roots after the first. This Role is static, so after a cutover the name of the active root is in
+  # this list too: only generation 1's key is out of reach for good. See docs/companion.md#root-rotator.
   - apiGroups:
       - ""
     resources:
@@ -302,10 +303,13 @@ spec:
       matchLabels:
         kubernetes.io/metadata.name: harness
 ---
-# Separation of duties for deleting a CA key: the rotator holds the right to delete, and only the
-# server can move the companion's server certificate to a newer root. A compromised rotator alone can
-# delete only keys older than the root that certificate was actually issued from, and a compromised
-# server cannot delete anything. Limits the rotator's own refusal (RootRotator) does not replace.
+# Separation of duties for deleting a CA key or its generation's objects: the rotator holds the right
+# to delete, and only the server can move the companion's server certificate to a newer root. A
+# compromised rotator alone can delete only what is older than the root that certificate was actually
+# issued from, and a compromised server cannot delete anything. Limits the rotator's own refusal
+# (RootRotator) does not replace. Not a defense against everything a stolen rotator token can do: it can
+# read a staged or, after a cutover, active root's key (below) and rewrite the bundle's schedule, which the
+# server's reconciler obeys, so it can bring a cutover forward and then delete the old generation.
 #
 # Fails closed, and only on these exact names. The name list is on the policy because the API server
 # looks up the parameter before it evaluates matchConditions, so a missing parameter refuses everyone,
@@ -367,6 +371,45 @@ spec:
           - harness-device-ca-g6
           - harness-device-ca-g7
           - harness-device-ca-g8
+      # The same line for its generation objects: the server cannot recreate a later generation's, so a
+      # stolen token deleting the active ones would stop all issuance until an administrator acts.
+      - apiGroups:
+          - cert-manager.io
+        apiVersions:
+          - v1
+        operations:
+          - DELETE
+        resources:
+          - certificates
+          - issuers
+        resourceNames:
+          - harness-local-ca
+          - harness-local-ca-g2
+          - harness-local-ca-g3
+          - harness-local-ca-g4
+          - harness-local-ca-g5
+          - harness-local-ca-g6
+          - harness-local-ca-g7
+          - harness-local-ca-g8
+          - harness-local-ca-g9
+          - harness-device-ca
+          - harness-device-ca-g2
+          - harness-device-ca-g3
+          - harness-device-ca-g4
+          - harness-device-ca-g5
+          - harness-device-ca-g6
+          - harness-device-ca-g7
+          - harness-device-ca-g8
+          - harness-device-ca-g9
+          - harness-device-issuer
+          - harness-device-issuer-g2
+          - harness-device-issuer-g3
+          - harness-device-issuer-g4
+          - harness-device-issuer-g5
+          - harness-device-issuer-g6
+          - harness-device-issuer-g7
+          - harness-device-issuer-g8
+          - harness-device-issuer-g9
   matchConditions:
     - name: harness-root-rotator-only
       expression: request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'
@@ -375,8 +418,8 @@ spec:
       expression: oldObject.metadata.name
     - name: generation
       expression: >-
-        variables.name in ['harness-local-ca', 'harness-device-ca'] ? 1
-        : variables.name.matches('^harness-(local|device)-ca-g[2-8]$') ? int(variables.name.substring(variables.name.size() - 1)) : 0
+        variables.name in ['harness-local-ca', 'harness-device-ca', 'harness-device-issuer'] ? 1
+        : variables.name.matches('^harness-(local-ca|device-ca|device-issuer)-g[2-9]$') ? int(variables.name.substring(variables.name.size() - 1)) : 0
     - name: leafGeneration
       expression: >-
         params.spec.issuerRef.name == 'harness-local-ca' ? 1
@@ -388,7 +431,7 @@ spec:
         && has(c.observedGeneration) && c.observedGeneration == params.metadata.generation)
   validations:
     - expression: variables.generation > 0 && variables.leafIssued && variables.generation < variables.leafGeneration
-      message: This account may delete only the key of a generation older than the root the companion's server certificate was issued from.
+      message: This account may delete only what belongs to a generation older than the root the companion's server certificate was issued from.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

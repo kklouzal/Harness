@@ -79,6 +79,15 @@ spec:
         && object.spec.rules[0].http.paths[0].backend.service.name == 'harness-web'
         && object.spec.rules[0].http.paths[0].backend.service.port.number == 80
       message: This account may manage only the harness Ingress, with its fixed backend and TLS Secret.
+    # An annotation is configuration of a controller this cluster shares with other applications.
+    - expression: >-
+        has(object.metadata.annotations) && object.metadata.annotations.size() == 5
+        && object.metadata.annotations['nginx.ingress.kubernetes.io/proxy-body-size'].matches('^[0-9]+$')
+        && object.metadata.annotations['nginx.ingress.kubernetes.io/proxy-buffering'] == 'off'
+        && object.metadata.annotations['nginx.ingress.kubernetes.io/proxy-request-buffering'] == 'off'
+        && object.metadata.annotations['nginx.ingress.kubernetes.io/proxy-read-timeout'] == '75'
+        && object.metadata.annotations['nginx.ingress.kubernetes.io/ssl-redirect'] == 'true'
+      message: This account may set only the Ingress's fixed annotations.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

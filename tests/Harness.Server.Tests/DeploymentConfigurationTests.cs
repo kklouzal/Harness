@@ -629,7 +629,7 @@ public sealed class DeploymentConfigurationTests
         // Not a built-in kind: Kubernetes 1.36.6 can leave those frozen in a shared informer (root-rotator.yaml).
         Assert.Matches(@"(?s)paramKind:\s+apiVersion: cert-manager\.io/v1\s+kind: Certificate", secretsPolicy);
         // Fails closed, and the name list keeps that from reaching any other Secret. Every deletable name is listed.
-        var guarded = Regex.Match(secretsPolicy, @"(?s)resourceNames:\s+(?<names>(?:- \S+\s+)+)matchConditions:").Groups["names"].Value;
+        var guarded = Regex.Match(secretsPolicy, @"(?s)- secrets\s+resourceNames:\s+(?<names>(?:- \S+\s+)+)").Groups["names"].Value;
         Assert.Equal(expectedDeletable.Order(StringComparer.Ordinal).ToArray(),
             Regex.Matches(guarded, @"- (\S+)").Select(match => match.Groups[1].Value).Order(StringComparer.Ordinal).ToArray());
         var secretsBinding = Kind(rotator, "ValidatingAdmissionPolicyBinding", "harness-root-rotator-secrets");
