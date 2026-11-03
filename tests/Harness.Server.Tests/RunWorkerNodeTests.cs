@@ -608,11 +608,11 @@ public sealed partial class RunWorkerPostgreSqlTests
     [Fact]
     public void ARecordingCapFollowsTheVideoLimitWithinTheProtocolMaximum()
     {
-        // min(256 MiB, effective video limit).
+        // min(256 MiB, effective video limit), and no effective limit passes what one request can carry.
         var ten = MediaLimits.Resolve("{\"mediaLimitBytes\":10485760}", null);
         Assert.Equal(10_485_760, Math.Min(CompanionProtocol.RecordingBytesMax, ten.VideoBytes));
         var huge = MediaLimits.Resolve("{\"mediaLimitBytes\":1073741824}", null);
-        Assert.Equal(CompanionProtocol.RecordingBytesMax, Math.Min(CompanionProtocol.RecordingBytesMax, huge.VideoBytes));
+        Assert.Equal(MediaLimits.ModelCeilingBytes, Math.Min(CompanionProtocol.RecordingBytesMax, huge.VideoBytes));
     }
 
     [PostgreSqlFact]
@@ -929,7 +929,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var followedTool = Guid.NewGuid();
         var call = Guid.NewGuid();
         await rig.SqlAsync("""
-            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,tool_name,status,started_at,completed_at,duration_ms)
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
             SELECT tool.id,@owner,@agent,@conversation,@run,tool.seq,tool.seq,'bg'||tool.seq,gen_random_uuid(),'exec','{}','exec','succeeded',clock_timestamp(),clock_timestamp(),0
             FROM (VALUES (@orphan::uuid,1),(@followed::uuid,2)) AS tool(id,seq);
             INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,status,started_at,process_settled_at,device_id,device_job_id)
