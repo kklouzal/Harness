@@ -15,11 +15,40 @@ internal static class CronJobEndpoints
         Guid agentId,
         CronJobStore store,
         CurrentIdentity currentIdentity,
+        NodeDirectory nodes,
         CancellationToken cancellationToken)
     {
         var jobs = await store.ListAsync(
             currentIdentity.User.Id, agentId, cancellationToken);
-        return jobs is null ? Results.NotFound() : Results.Ok(jobs);
+        if (jobs is null) return Results.NotFound();
+        var summaries = await nodes.ReadAsync(cancellationToken);
+        return Results.Ok(jobs.Select(job => new CronJobView(job, NodeDirectory.Summary(job.NodeId, summaries))).ToArray());
+    }
+
+    // The job's fields, plus its node's current summary, on the web routes only. The record stays free
+    // of live state, because cron_list reads it for the model.
+    private sealed class CronJobView(CronJobRecord job, NodeSummary node)
+    {
+        public Guid Id => job.Id;
+        public Guid OwnerUserId => job.OwnerUserId;
+        public Guid AgentId => job.AgentId;
+        public string Prompt => job.Prompt;
+        public int IntervalSeconds => job.IntervalSeconds;
+        public int MaxRunDurationSeconds => job.MaxRunDurationSeconds;
+        public bool Isolated => job.Isolated;
+        public bool OneShot => job.OneShot;
+        public DateTime NextRunAt => job.NextRunAt;
+        public bool Pending => job.Pending;
+        public long Revision => job.Revision;
+        public DateTime CreatedAt => job.CreatedAt;
+        public DateTime UpdatedAt => job.UpdatedAt;
+        public Guid ProviderId => job.ProviderId;
+        public string ProviderName => job.ProviderName;
+        public string SelectedModel => job.SelectedModel;
+        public string? ReasoningEffort => job.ReasoningEffort;
+        public CronRunRecord? LastRun => job.LastRun;
+        public Guid? NodeId => job.NodeId;
+        public NodeSummary Node => node;
     }
 
     private static async Task<IResult> CreateAsync(
@@ -32,12 +61,15 @@ internal static class CronJobEndpoints
         CurrentIdentity currentIdentity,
         CronJobWakeSignal wakeSignal,
         TimeProvider timeProvider,
+        NodeDirectory nodes,
         CancellationToken cancellationToken)
     {
         var validation = await ValidateAsync(
             request, providerRegistry, providerAdapters, providerPlugins,
             currentIdentity.User.Id, cancellationToken);
         if (validation.Error is not null) return validation.Error;
+        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(request.NodeId.Id, null, cancellationToken) is { } nodeRefused)
+            return Results.BadRequest(new { error = nodeRefused.Message, code = nodeRefused.Code });
 
         var result = await store.CreateAsync(
             currentIdentity.User.Id, agentId, validation.Input!,
@@ -49,7 +81,8 @@ internal static class CronJobEndpoints
                 error = "Provider configuration changed while the scheduled job was being saved. Retry."
             });
         wakeSignal.Signal();
-        return Results.Created($"/api/cron-jobs/{result.Job!.Id}", result.Job);
+        return Results.Created($"/api/cron-jobs/{result.Job!.Id}",
+            new CronJobView(result.Job, NodeDirectory.Summary(result.Job.NodeId, await nodes.ReadAsync(cancellationToken))));
     }
 
     private static async Task<IResult> UpdateAsync(
@@ -62,6 +95,7 @@ internal static class CronJobEndpoints
         CurrentIdentity currentIdentity,
         CronJobWakeSignal wakeSignal,
         TimeProvider timeProvider,
+        NodeDirectory nodes,
         CancellationToken cancellationToken)
     {
         if (request.ExpectedRevision is null or < 0)
@@ -70,6 +104,12 @@ internal static class CronJobEndpoints
             request, providerRegistry, providerAdapters, providerPlugins,
             currentIdentity.User.Id, cancellationToken);
         if (validation.Error is not null) return validation.Error;
+        if (request.NodeId.Set)
+        {
+            var existing = await store.GetAsync(currentIdentity.User.Id, jobId, cancellationToken);
+            if (await nodes.ValidateSelectionAsync(request.NodeId.Id, existing?.NodeId, cancellationToken) is { } nodeRefused)
+                return Results.BadRequest(new { error = nodeRefused.Message, code = nodeRefused.Code });
+        }
 
         var result = await store.UpdateAsync(
             currentIdentity.User.Id, jobId, request.ExpectedRevision.Value,
@@ -87,7 +127,7 @@ internal static class CronJobEndpoints
                 error = "The scheduled job or provider changed since it was loaded. Refresh and try again."
             });
         wakeSignal.Signal();
-        return Results.Ok(result.Job);
+        return Results.Ok(new CronJobView(result.Job!, NodeDirectory.Summary(result.Job!.NodeId, await nodes.ReadAsync(cancellationToken))));
     }
 
     private static async Task<IResult> DeleteAsync(
@@ -216,7 +256,7 @@ internal static class CronJobEndpoints
         return new(new CronJobInput(
             request.Prompt, request.IntervalSeconds, request.MaxRunDurationSeconds,
             request.Isolated, request.OneShot,
-            provider, request.Model!, reasoningEffort), null);
+            provider, request.Model!, reasoningEffort, request.NodeId), null);
     }
 
     private static CronValidationResult Invalid(string error, bool conflict = false) =>
@@ -233,7 +273,8 @@ internal static class CronJobEndpoints
         Guid ProviderId,
         string? Model,
         string? ReasoningEffort,
-        long? ExpectedRevision);
+        long? ExpectedRevision,
+        NodeSelectionField NodeId = default);
 
     private sealed record CronValidationResult(CronJobInput? Input, IResult? Error);
 }

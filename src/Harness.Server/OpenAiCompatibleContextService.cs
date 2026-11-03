@@ -416,7 +416,8 @@ internal sealed class OpenAiCompatibleContextService
         return await CountVllmPromptTokensAsync(
             provider,
             () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
-                provider.Model, messages, toolChoice, tools, control, profile),
+                provider.Model, messages, toolChoice, tools, control, profile,
+                MediaLimits.Resolve(provider.ConfigurationJson, null).EncodedBudget),
             cancellationToken, MaxContextMeasurementResponseBytes,
             images: messages.Any(message => message.HasMediaInput));
     }
@@ -883,7 +884,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             // Backstop only: each request kind is first bounded where it is built
             // (main-conversation or private/auxiliary request bound).
-            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxMediaRequestBytes : HarnessProviderLimits.MaxConversationRequestBytes;
+            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxConversationRequestBytes + MediaLimits.EncodedBudget(MediaLimits.CeilingBytes) : HarnessProviderLimits.MaxConversationRequestBytes;
             if (promptMeasurement && requestBytes.Length > maximumRequestBytes)
                 throw new ProviderPromptMeasurementTooLargeException(
                     $"{providerLabel} prompt-measurement request exceeded the provider request limit.");

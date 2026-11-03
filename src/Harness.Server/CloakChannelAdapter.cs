@@ -1062,7 +1062,7 @@ internal sealed class CloakBridgeLauncher(
                 keystorePath,
                 mediaRoot,
                 // Harness's own per-file limit; Cloak's download path has no tier limit.
-                inboundAttachmentMaxBytes = AttachmentLimits.MaxFileBytes,
+                inboundAttachmentMaxBytes = AttachmentLimits.MediaCeilingBytes,
                 outboundAttachmentLimits = new
                 {
                     maxFiles = CloakOutboundAttachmentLimits.MaxFiles,
@@ -1304,7 +1304,7 @@ internal sealed partial class CloakBridgeProcess(
             {
                 // Core's own turn contract; Cloak's narrower limits only partition below.
                 aggregateBytes = checked(aggregateBytes + attachment.ByteLength);
-                if (attachment.ByteLength is < 0 or > AttachmentLimits.MaxFileBytes
+                if (attachment.ByteLength is < 0 or > AttachmentLimits.MediaCeilingBytes
                     || aggregateBytes > AttachmentLimits.MaxTurnBytes)
                     throw new ChannelProtocolException(
                         "Cloak outbound attachments exceed the delivery limit.");
@@ -1966,7 +1966,7 @@ internal sealed partial class CloakBridgeProcess(
                     result.Retryable);
             var info = new FileInfo(path);
             if (!info.Exists || info.Length != result.ByteLength
-                || info.Length > AttachmentLimits.MaxFileBytes)
+                || info.Length > AttachmentLimits.MediaCeilingBytes)
                 throw new ChannelAttachmentUnavailableException(
                     "Cloak returned an invalid attachment spool.", retryable: false);
             await using var source = new FileStream(
@@ -2580,7 +2580,7 @@ internal sealed partial class CloakBridgeProcess(
             && length.ValueKind != JsonValueKind.Null)
         {
             if (!length.TryGetInt64(out var parsed) || parsed < 0
-                || parsed > AttachmentLimits.MaxFileBytes) return false;
+                || parsed > AttachmentLimits.MediaCeilingBytes) return false;
             byteLength = parsed;
         }
         var didSucceed = succeeded.GetBoolean();
@@ -2597,7 +2597,7 @@ internal sealed partial class CloakBridgeProcess(
             if (didSucceed || retryable.GetBoolean() || byteLength.HasValue
                 || !value.TryGetProperty("observedByteLength", out var observedValue)
                 || !observedValue.TryGetInt64(out var observedLength)
-                || observedLength <= AttachmentLimits.MaxFileBytes) return false;
+                || observedLength <= AttachmentLimits.MediaCeilingBytes) return false;
             observed = observedLength;
         }
         else if (didSucceed != byteLength.HasValue) return false;

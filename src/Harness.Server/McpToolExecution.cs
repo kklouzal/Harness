@@ -25,7 +25,8 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
 
     /// <param name="Progress">Receives bounded, rate-limited progress of the call (the live tail).</param>
     internal sealed record Request(Guid OwnerUserId, Guid ConversationId, Guid RunId, Guid ExecutionId, string Workspace,
-        McpToolBinding Binding, string ArgumentsJson, bool SupportsImages, bool SupportsAudio, Action<McpProgress>? Progress = null);
+        McpToolBinding Binding, string ArgumentsJson, bool SupportsImages, bool SupportsAudio, Action<McpProgress>? Progress = null,
+        EffectiveMediaLimits? Limits = null, MediaAdmission? Media = null);
 
     internal Task<McpStore.CallTarget?> TargetAsync(Guid owner, McpToolBinding binding, CancellationToken token) =>
         store.GetCallTargetAsync(owner, binding.ServerId, binding.ToolName, token);
@@ -359,11 +360,24 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
                             saved += data.Length;
                             files++;
                             entry["path"] = path;
-                            if (media is null && item.Type != "resource" && await LiveMediaAsync(request, path, data, item.Type, token) is { } live)
+                            HarnessToolResult? live = null;
+                            string? mediaRefusal = null;
+                            if (media is null && item.Type != "resource")
+                            {
+                                // The file is saved either way, so a refusal only means it was not shown: say so loudly.
+                                try { live = await LiveMediaAsync(request, path, data, item.Type, token); }
+                                catch (MediaRefusalException refusal)
+                                {
+                                    mediaRefusal = refusal.Message;
+                                    entry["media_refused"] = refusal.Code;
+                                }
+                            }
+                            if (live is not null)
                             {
                                 media = live;
                                 entry["delivered_to_model"] = true;
                             }
+                            else if (mediaRefusal is not null) entry["note"] = mediaRefusal;
                             else entry["note"] = item.Type == "resource"
                                 ? "Saved embedded resource; read it with file tools."
                                 : $"Saved, not shown live: {(media is not null ? "only one media item is supplied per result" : "the current model/provider does not accept this media here")}. Use media_view on the path if it is a supported format.";
@@ -476,12 +490,13 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
     {
         var images = type == "image" && request.SupportsImages;
         var audio = type == "audio" && request.SupportsAudio;
-        if (!images && !audio || data.Length > MediaViewTool.MaxBytes) return null;
-        string detected;
-        try { detected = MediaViewTool.DetectMediaType(data); }
-        catch (IOException) { return null; }
-        if (images ? !detected.StartsWith("image/", StringComparison.Ordinal) : detected != "audio/wav") return null;
-        return await MediaViewTool.ReadSnapshotAsync(path, data, images, false, token, audio);
+        if (!images && !audio || data.LongLength > MediaLimits.CeilingBytes) return null;
+        var detected = MediaViewTool.TryDetectMediaType(data);
+        if (detected is null || (images ? !detected.StartsWith("image/", StringComparison.Ordinal) : detected != "audio/wav")) return null;
+        // Without admission (a direct caller), the default limit applies and nothing is compressed.
+        if (request.Media is null || request.Limits is null)
+            return data.Length > MediaViewTool.MaxBytes ? null : await MediaViewTool.ReadSnapshotAsync(path, data, images, false, token, audio);
+        return await request.Media.AdmitAsync(new(path, data, request.Limits, images, false, audio, null, request.ExecutionId), token);
     }
 
     private static async Task SaveAsync(string workspace, string relativePath, byte[] content, CancellationToken token)

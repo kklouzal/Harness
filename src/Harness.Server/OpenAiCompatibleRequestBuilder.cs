@@ -98,7 +98,8 @@ internal static class OpenAiCompatibleRequestBuilder
         int? thinkingTokenBudget = null,
         string thinkingTokenBudgetFieldName = "thinking_token_budget",
         ProviderThinkingProfile? thinkingProfile = null,
-        string? providerType = null)
+        string? providerType = null,
+        int mediaBudget = HarnessProviderLimits.MaxMediaInputBytes)
     {
         ValidateModelCapabilities(thinkingProfile ?? ProviderThinkingProfile.Unknown, messages,
             tools is null || tools.Count > 0, false, EffectiveBudgetControl(thinkingProfile,
@@ -125,7 +126,7 @@ internal static class OpenAiCompatibleRequestBuilder
         if (requestOptions.BackgroundPriority)
             payload["priority"] = "background";
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
-            messages.Any(message => message.HasMediaInput));
+            messages.Any(message => message.HasMediaInput), mediaBudget);
     }
 
     internal static byte[] SerializeApplyTemplateRequest(
@@ -152,7 +153,8 @@ internal static class OpenAiCompatibleRequestBuilder
         string toolChoice,
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         ThinkingControl? thinkingControl = null,
-        ProviderThinkingProfile? thinkingProfile = null)
+        ProviderThinkingProfile? thinkingProfile = null,
+        int mediaBudget = HarnessProviderLimits.MaxMediaInputBytes)
     {
         ValidateModelCapabilities(thinkingProfile ?? ProviderThinkingProfile.Unknown, messages,
             tools is null || tools.Count > 0, false, thinkingControl ?? ThinkingControl.Unknown);
@@ -170,7 +172,7 @@ internal static class OpenAiCompatibleRequestBuilder
         payload.Remove("tool_choice");
         ThinkingControl.ApplyForPrompt(ProviderTypes.Vllm, payload, thinkingControl, true);
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
-            messages.Any(message => message.HasMediaInput));
+            messages.Any(message => message.HasMediaInput), mediaBudget);
     }
 
     internal static byte[] SerializeVllmDetokenizeRequest(
@@ -344,10 +346,11 @@ internal static class OpenAiCompatibleRequestBuilder
     // Main-conversation requests carry the full transcript and use the conversation
     // request bound (plus the media allowance); private/auxiliary requests keep
     // the ordinary provider request bound.
-    private static byte[] SerializeAndBound(object payload, int textMaximum, bool images = false)
+    private static byte[] SerializeAndBound(object payload, int textMaximum, bool images = false,
+        int mediaBudget = HarnessProviderLimits.MaxMediaInputBytes)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, images ? MediaJsonOptions : null);
-        var maximum = images ? HarnessProviderLimits.MaxMediaRequestBytes : textMaximum;
+        var maximum = images ? HarnessProviderLimits.MaxConversationRequestBytes + mediaBudget : textMaximum;
         if (bytes.Length > maximum)
         {
             throw new InvalidOperationException($"Harness provider request exceeded the {maximum}-byte transport safety limit.");

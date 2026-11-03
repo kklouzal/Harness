@@ -16,7 +16,8 @@ internal sealed record RuntimeSettings(
     bool GoalLedgerPromptCaching = true,
     bool CompactionPromptCaching = true,
     bool MemoryPromptCaching = true,
-    bool SkillLearningPromptCaching = true);
+    bool SkillLearningPromptCaching = true,
+    int DeviceCaptureRetentionDays = RuntimeSettingsDefaults.DefaultDeviceCaptureRetentionDays);
 
 internal enum HarnessBackgroundPromptWorkload
 {
@@ -49,6 +50,10 @@ internal sealed record RuntimeSettingsDefaults(
     int ArchiveSummaryTargetCharacters = 4_096,
     int RecentSummaryTargetCharacters = 8_192)
 {
+    // How long Harness keeps device captures and their previews (companion specification 16.4).
+    internal const int DefaultDeviceCaptureRetentionDays = 7;
+    internal const int MinimumDeviceCaptureRetentionDays = 1;
+    internal const int MaximumDeviceCaptureRetentionDays = 365;
     internal const int DefaultGoalLedgerMaxTokens = 16_384;
     internal const int MinimumGoalLedgerMaxTokens = 1;
     internal const int MaximumGoalLedgerMaxTokens = 131_072;
@@ -113,6 +118,9 @@ internal sealed record RuntimeSettingsDefaults(
     internal static bool IsValidBackgroundExecTimeoutSeconds(int value) =>
         value is >= MinimumExecTimeoutSeconds and <= MaximumBackgroundExecTimeoutSeconds;
 
+    internal static bool IsValidDeviceCaptureRetentionDays(int value) =>
+        value is >= MinimumDeviceCaptureRetentionDays and <= MaximumDeviceCaptureRetentionDays;
+
     internal static bool IsValidInteractiveSessionLimit(int value) =>
         value is >= MinimumInteractiveSessionLimit and <= MaximumInteractiveSessionLimit;
 
@@ -159,7 +167,8 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         bool? goalLedgerPromptCaching = null,
         bool? compactionPromptCaching = null,
         bool? memoryPromptCaching = null,
-        bool? skillLearningPromptCaching = null);
+        bool? skillLearningPromptCaching = null,
+        int? deviceCaptureRetentionDays = null);
 }
 
 internal sealed class RuntimeSettingsStore(IConfiguration configuration, RuntimeSettingsDefaults defaults) : IRuntimeSettingsStore
@@ -188,7 +197,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
                    recent_summary_target_characters, revision, goal_ledger_max_tokens,
                    goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking,
                    goal_ledger_prompt_caching, compaction_prompt_caching,
-                   memory_prompt_caching, skill_learning_prompt_caching
+                   memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days
             FROM runtime_settings
             WHERE singleton = TRUE;
             """;
@@ -226,8 +235,11 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         bool? goalLedgerPromptCaching = null,
         bool? compactionPromptCaching = null,
         bool? memoryPromptCaching = null,
-        bool? skillLearningPromptCaching = null)
+        bool? skillLearningPromptCaching = null,
+        int? deviceCaptureRetentionDays = null)
     {
+        if (deviceCaptureRetentionDays is { } retention && !RuntimeSettingsDefaults.IsValidDeviceCaptureRetentionDays(retention))
+            throw new ArgumentOutOfRangeException(nameof(deviceCaptureRetentionDays));
         if (goalLedgerMode is not null && !GoalLedgerSettings.IsValidWireMode(goalLedgerMode))
             throw new ArgumentOutOfRangeException(nameof(goalLedgerMode));
         ValidateGoalLedgerMaxTokens(goalLedgerMaxTokens);
@@ -255,6 +267,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
                 compaction_prompt_caching = COALESCE(@compaction_prompt_caching, compaction_prompt_caching),
                 memory_prompt_caching = COALESCE(@memory_prompt_caching, memory_prompt_caching),
                 skill_learning_prompt_caching = COALESCE(@skill_learning_prompt_caching, skill_learning_prompt_caching),
+                device_capture_retention_days = COALESCE(@device_capture_retention_days, device_capture_retention_days),
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE singleton = TRUE AND revision = @expected_revision
@@ -264,7 +277,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
                       recent_summary_target_characters, revision, goal_ledger_max_tokens,
                    goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking,
                    goal_ledger_prompt_caching, compaction_prompt_caching,
-                   memory_prompt_caching, skill_learning_prompt_caching;
+                   memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days;
             """;
 
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -285,6 +298,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         command.Parameters.Add("compaction_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)compactionPromptCaching ?? DBNull.Value;
         command.Parameters.Add("memory_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)memoryPromptCaching ?? DBNull.Value;
         command.Parameters.Add("skill_learning_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)skillLearningPromptCaching ?? DBNull.Value;
+        command.Parameters.Add("device_capture_retention_days", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)deviceCaptureRetentionDays ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? Read(reader)
@@ -333,5 +347,5 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
         reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt64(6), reader.GetInt32(7),
         reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetBoolean(9), reader.GetBoolean(10),
-        reader.GetBoolean(11), reader.GetBoolean(12), reader.GetBoolean(13), reader.GetBoolean(14));
+        reader.GetBoolean(11), reader.GetBoolean(12), reader.GetBoolean(13), reader.GetBoolean(14), reader.GetInt32(15));
 }

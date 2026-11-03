@@ -482,7 +482,8 @@ public sealed class RuntimeSettingsEndpointTests
             bool? goalLedgerPromptCaching = null,
             bool? compactionPromptCaching = null,
             bool? memoryPromptCaching = null,
-            bool? skillLearningPromptCaching = null)
+            bool? skillLearningPromptCaching = null,
+            int? deviceCaptureRetentionDays = null)
         {
             if (_value.Revision != expectedRevision) return Task.FromResult<RuntimeSettings?>(null);
             _value = new RuntimeSettings(

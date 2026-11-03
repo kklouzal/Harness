@@ -614,7 +614,8 @@ internal sealed record ProviderModel(
     IReadOnlyList<string>? SupportedReasoningEfforts = null,
     string? DefaultReasoningEffort = null,
     bool? IsDefault = null,
-    IReadOnlyDictionary<string, string>? ReasoningEffortAliases = null)
+    IReadOnlyDictionary<string, string>? ReasoningEffortAliases = null,
+    ProviderMediaLimits? MediaLimits = null)
 {
     internal string? CanonicalReasoningEffort(string? effort) =>
         effort is not null && ReasoningEffortAliases?.TryGetValue(effort, out var canonical) == true

@@ -16,7 +16,7 @@ internal static class ToolMediaPreviews
         FROM tool_media_previews preview
         INNER JOIN tool_executions tool ON tool.id=preview.tool_execution_id
         WHERE tool.id=@id AND tool.owner_user_id=@owner
-          AND tool.provider_tool_name IN ('media_view','cloak_capture') AND tool.status='succeeded'
+          AND tool.provider_tool_name IN ('media_view','cloak_capture','desktop_view','desktop_act','desktop_record') AND tool.status='succeeded'
         """;
 
     internal static async Task<IResult> MetadataAsync(

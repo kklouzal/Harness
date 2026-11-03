@@ -32,7 +32,7 @@ internal sealed class DatabaseInitializer(
         ChannelSenderLabel.MaximumLabelLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     private static readonly string AttachmentFileBytesSql =
-        AttachmentLimits.MaxFileBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        AttachmentLimits.MediaCeilingBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
     // Shares the provider validators' timeout bound with stored providers and provider snapshots.
     internal static readonly string MaxRequestTimeoutSecondsSql =
@@ -76,6 +76,8 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_prompt_caching boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS compaction_prompt_caching boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS memory_prompt_caching boolean NOT NULL DEFAULT TRUE;
+        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS device_capture_retention_days integer NOT NULL DEFAULT 7
+            CONSTRAINT runtime_settings_device_capture_retention_check CHECK (device_capture_retention_days BETWEEN 1 AND 365);
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS skill_learning_prompt_caching boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE runtime_settings ALTER COLUMN goal_ledger_prompt_caching SET DEFAULT TRUE;
         ALTER TABLE runtime_settings ALTER COLUMN compaction_prompt_caching SET DEFAULT TRUE;
@@ -5475,6 +5477,8 @@ internal sealed class DatabaseInitializer(
             content bytea,
             CONSTRAINT expected_attachment_legacy_bytes_check
                 CHECK (byte_length BETWEEN 0 AND 10485760),
+            CONSTRAINT expected_attachment_previous_bytes_check
+                CHECK (byte_length BETWEEN 0 AND 26214400),
             CONSTRAINT expected_attachment_current_bytes_check
                 CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}}),
             CONSTRAINT expected_attachment_content_check
@@ -5484,6 +5488,7 @@ internal sealed class DatabaseInitializer(
         DECLARE
             actual record;
             legacy_expression text;
+            previous_expression text;
             current_expression text;
             content_expression text;
             independent_constraint text;
@@ -5492,6 +5497,9 @@ internal sealed class DatabaseInitializer(
             SELECT pg_get_expr(conbin,conrelid) INTO STRICT legacy_expression
             FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
                 AND conname='expected_attachment_legacy_bytes_check';
+            SELECT pg_get_expr(conbin,conrelid) INTO STRICT previous_expression
+            FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
+                AND conname='expected_attachment_previous_bytes_check';
             SELECT pg_get_expr(conbin,conrelid) INTO STRICT current_expression
             FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
                 AND conname='expected_attachment_current_bytes_check';
@@ -5518,7 +5526,7 @@ internal sealed class DatabaseInitializer(
             IF actual.oid IS NULL THEN
                 ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
                     CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}});
-            ELSIF actual.contype='c' AND NOT actual.connoinherit AND actual.expression=legacy_expression THEN
+            ELSIF actual.contype='c' AND NOT actual.connoinherit AND actual.expression IN (legacy_expression, previous_expression) THEN
                 ALTER TABLE message_attachments DROP CONSTRAINT message_attachments_byte_length_check;
                 ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
                     CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}});
@@ -6107,7 +6115,7 @@ internal sealed class DatabaseInitializer(
             await visibility.ExecuteNonQueryAsync(cancellationToken);
         await PersistentGoalStore.MigrateAsync(connection, transaction, cancellationToken);
         await DenyRuleStore.MigrateAsync(connection, transaction, cancellationToken);
-        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CommandTemplateStore.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql })
+        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, NodeFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CommandTemplateStore.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql })
         {
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);

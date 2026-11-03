@@ -1,0 +1,196 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Npgsql;
+
+/// <summary>One node as the web UI shows it (docs/api.md#nodes). <c>Id</c> null is Harness.</summary>
+internal sealed record NodeSummary(
+    Guid? Id, string Kind, string Label, string State, bool Online, bool AgentStopped, bool Updating, bool Removed,
+    DateTimeOffset? LastSeenAt, string? Platform, IReadOnlyList<string> Capabilities, CompanionDesktopReadiness? Desktop);
+
+/// <summary>
+/// A <c>nodeId</c> field that tells omitted (keep it) from null (Harness). Absent, the default value has
+/// <see cref="Set"/> false; present, the converter runs, including for JSON null.
+/// </summary>
+[JsonConverter(typeof(NodeSelectionFieldConverter))]
+internal readonly record struct NodeSelectionField(bool Set, Guid? Id);
+
+internal sealed class NodeSelectionFieldConverter : JsonConverter<NodeSelectionField>
+{
+    public override bool HandleNull => true;
+
+    public override NodeSelectionField Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null) return new(true, null);
+        if (reader.TokenType == JsonTokenType.String && reader.TryGetGuid(out var id) && id != Guid.Empty) return new(true, id);
+        throw new JsonException("nodeId must be a device ID, or null for Harness.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, NodeSelectionField value, JsonSerializerOptions options)
+    {
+        if (value.Id is { } id) writer.WriteStringValue(id);
+        else writer.WriteNullValue();
+    }
+}
+
+/// <summary>Node summaries and selection checks for the owner routes.</summary>
+internal sealed class NodeDirectory(INodeBookSource books, CompanionDeviceStore devices, ICompanionDeviceRouter router)
+{
+    internal static readonly NodeSummary Harness = new(null, "harness", "Harness", "active", true, false, false, false, null, null, [], null);
+
+    internal async Task<IReadOnlyDictionary<Guid, NodeSummary>> ReadAsync(CancellationToken cancellationToken)
+    {
+        var book = await books.ReadAsync(cancellationToken);
+        var rows = (await devices.ListDevicesAsync(includeRevoked: true, cancellationToken)).ToDictionary(device => device.Id);
+        var summaries = new Dictionary<Guid, NodeSummary>();
+        foreach (var entry in book.Devices)
+        {
+            var presence = router.GetPresence(entry.Id);
+            rows.TryGetValue(entry.Id, out var row);
+            summaries[entry.Id] = new(entry.Id, "device", entry.Label, entry.State, presence is not null,
+                presence?.AgentStopped ?? row?.AgentStopped ?? false, entry.Updating, entry.Removed, entry.LastSeenAt, row?.Platform,
+                presence?.Capabilities ?? [], presence?.Desktop);
+        }
+        return summaries;
+    }
+
+    /// <summary>A selection's summary: Harness for null, and removed for a device no longer in the book.</summary>
+    internal static NodeSummary Summary(Guid? nodeId, IReadOnlyDictionary<Guid, NodeSummary> summaries) => nodeId is not { } id ? Harness
+        : summaries.GetValueOrDefault(id) ?? new(id, "device", id.ToString("D")[..8], "revoked", false, false, false, true, null, null, [], null);
+
+    /// <summary>A new selection must be an active device. Repeating the current one, even if revoked, changes nothing.</summary>
+    internal async Task<(string Code, string Message)?> ValidateSelectionAsync(Guid? requested, Guid? current, CancellationToken cancellationToken)
+    {
+        if (requested is not { } id || id == current) return null;
+        var book = await books.ReadAsync(cancellationToken);
+        var entry = book.Find(id);
+        return entry is null ? (NodeErrors.NodeUnknown, "That device does not exist.")
+            : entry.Removed ? ("node_removed", "That device was removed from Harness and cannot be selected.")
+            : null;
+    }
+}
+
+internal static class NodeEndpoints
+{
+    private sealed record NodeSelectionRequest([property: JsonRequired] NodeSelectionField NodeId);
+
+    internal static void MapNodes(this WebApplication app)
+    {
+        app.MapGet("/api/nodes", ListAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/node-selection", ReadSelectionAsync);
+        app.MapPut("/api/conversations/{conversationId:guid}/node-selection", SaveSelectionAsync);
+    }
+
+    private static async Task<IResult> ListAsync(HttpRequest request, NodeDirectory nodes, CancellationToken cancellationToken)
+    {
+        var included = request.Query["include"];
+        if (included.Count > 16) return Results.BadRequest(new { error = "include may name at most 16 devices." });
+        var ids = new HashSet<Guid>();
+        foreach (var value in included)
+        {
+            if (!Guid.TryParse(value, out var id)) return Results.BadRequest(new { error = "include must be device IDs." });
+            ids.Add(id);
+        }
+        var summaries = await nodes.ReadAsync(cancellationToken);
+        var active = summaries.Values.Where(node => !node.Removed).OrderBy(node => node.Label, StringComparer.OrdinalIgnoreCase).ToArray();
+        var extra = summaries.Values.Where(node => node.Removed && ids.Contains(node.Id!.Value)).OrderBy(node => node.Label, StringComparer.OrdinalIgnoreCase);
+        return Results.Ok(new { nodes = new[] { NodeDirectory.Harness }.Concat(active).Concat(extra).ToArray(), hasActiveDevice = active.Length > 0 });
+    }
+
+    private sealed record SelectionFacts(string Source, Guid? NodeId, bool MultiUser);
+
+    // The first matching row of the resolution table (specification 17.2).
+    private static async Task<SelectionFacts?> ReadFactsAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT CASE
+                     WHEN EXISTS (SELECT 1 FROM subagent_tasks t WHERE t.child_conversation_id=c.id) THEN 'subagent'
+                     WHEN EXISTS (SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id=c.id) THEN 'coding'
+                     WHEN EXISTS (SELECT 1 FROM channel_bindings b WHERE b.conversation_id=c.id AND b.owner_user_id=c.owner_user_id)
+                       OR EXISTS (SELECT 1 FROM channel_binding_subconversations sc WHERE sc.conversation_id=c.id AND sc.owner_user_id=c.owner_user_id) THEN 'binding'
+                     WHEN EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id AND j.owner_user_id=c.owner_user_id) THEN 'cron'
+                     ELSE 'web' END,
+                   (SELECT node_id FROM harness_node_selection(c.owner_user_id, c.id)),
+                   harness_multi_user_conversation(c.owner_user_id, c.id)
+            FROM conversations c WHERE c.id=@conversation AND c.owner_user_id=@owner{(transaction is null ? "" : " FOR UPDATE OF c")};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversation);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), !reader.IsDBNull(2) && reader.GetBoolean(2))
+            : null;
+    }
+
+    private static async Task<object> ViewAsync(Guid conversationId, SelectionFacts facts, NodeDirectory nodes, CancellationToken cancellationToken)
+    {
+        var summaries = await nodes.ReadAsync(cancellationToken);
+        var active = summaries.Values.Where(node => !node.Removed).OrderBy(node => node.Label, StringComparer.OrdinalIgnoreCase).ToList();
+        var selected = NodeDirectory.Summary(facts.NodeId, summaries);
+        var options = new List<NodeSummary> { NodeDirectory.Harness };
+        options.AddRange(active);
+        if (selected.Removed) options.Add(selected);
+        return new
+        {
+            conversationId,
+            source = facts.Source,
+            editable = facts.Source == "web",
+            reason = facts.Source switch
+            {
+                "binding" => "This conversation follows its channel binding. Change it in that binding's settings.",
+                "cron" => "This conversation belongs to a scheduled job. Change it in that job's settings.",
+                "coding" => "Coding conversations stay on Harness in this release, because their worktree and git tools live there.",
+                "subagent" => "A subagent follows its parent conversation.",
+                _ => null
+            },
+            hidden = active.Count == 0 && facts.NodeId is null,
+            scope = facts.Source is "binding" or "cron" ? NodeScopes.Fixed : NodeScopes.AnyDevice,
+            nodeId = facts.NodeId,
+            node = selected,
+            options
+        };
+    }
+
+    private static async Task<IResult> ReadSelectionAsync(Guid conversationId, IConfiguration configuration, CurrentIdentity identity, NodeDirectory nodes, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        var facts = await ReadFactsAsync(connection, null, identity.User.Id, conversationId, cancellationToken);
+        return facts is null ? Results.NotFound() : Results.Ok(await ViewAsync(conversationId, facts, nodes, cancellationToken));
+    }
+
+    private static IResult Error(int status, string code, string error) => Results.Json(new { error, code }, statusCode: status);
+
+    private static async Task<IResult> SaveSelectionAsync(Guid conversationId, NodeSelectionRequest request, IConfiguration configuration, CurrentIdentity identity,
+        NodeDirectory nodes, AssistantDeltaBroadcaster broadcaster, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var facts = await ReadFactsAsync(connection, transaction, identity.User.Id, conversationId, cancellationToken);
+        if (facts is null) return Results.NotFound();
+        if (facts.Source != "web")
+            return Error(StatusCodes.Status409Conflict, "node_selection_fixed", "This conversation's node cannot be changed here.");
+        var requested = request.NodeId.Id;
+        if (requested != facts.NodeId)
+        {
+            if (await nodes.ValidateSelectionAsync(requested, facts.NodeId, cancellationToken) is { } invalid)
+                return Error(invalid.Code == NodeErrors.NodeUnknown ? StatusCodes.Status404NotFound : StatusCodes.Status409Conflict, invalid.Code, invalid.Message);
+            await using (var active = new NpgsqlCommand(
+                "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running'));", connection, transaction))
+            {
+                active.Parameters.AddWithValue("conversation", conversationId);
+                active.Parameters.AddWithValue("owner", identity.User.Id);
+                if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
+                    return Error(StatusCodes.Status409Conflict, "conversation_busy", "Conversation has queued or running work.");
+            }
+            await using var update = new NpgsqlCommand("UPDATE conversations SET default_node_id=@node WHERE id=@conversation AND owner_user_id=@owner;", connection, transaction);
+            update.Parameters.Add("node", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)requested ?? DBNull.Value;
+            update.Parameters.AddWithValue("conversation", conversationId);
+            update.Parameters.AddWithValue("owner", identity.User.Id);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        broadcaster.NotifyDurableStateChanged(identity.User.Id, conversationId);
+        return Results.Ok(await ViewAsync(conversationId, facts with { NodeId = requested }, nodes, cancellationToken));
+    }
+}

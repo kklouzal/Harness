@@ -582,11 +582,30 @@ internal static partial class ChannelManagementEndpoints
     private static async Task<IResult> ListBindingsAsync(
         IConfiguration configuration,
         CurrentIdentity identity,
+        NodeDirectory nodes,
         CancellationToken cancellationToken)
     {
         var bindings = await ReadBindingsAsync(
             configuration, identity.User.Id, null, cancellationToken);
-        return Results.Ok(bindings);
+        return Results.Ok(await WithNodesAsync(bindings, nodes, cancellationToken));
+    }
+
+    private static async Task<IReadOnlyList<ChannelBindingResponse>> WithNodesAsync(IReadOnlyList<ChannelBindingResponse> bindings, NodeDirectory nodes, CancellationToken cancellationToken)
+    {
+        var summaries = await nodes.ReadAsync(cancellationToken);
+        return bindings.Select(binding => binding with { Node = NodeDirectory.Summary(binding.NodeId, summaries) }).ToArray();
+    }
+
+    private static IResult NodeRefused((string Code, string Message) refused) =>
+        Results.BadRequest(new { error = refused.Message, code = refused.Code });
+
+    private static async Task<Guid?> CurrentBindingNodeAsync(IConfiguration configuration, Guid owner, Guid bindingId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT node_id FROM channel_bindings WHERE id=@id AND owner_user_id=@owner;", connection);
+        command.Parameters.AddWithValue("id", bindingId);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken) as Guid?;
     }
 
     private static async Task<IResult> CreateBindingAsync(
@@ -597,10 +616,13 @@ internal static partial class ChannelManagementEndpoints
         IProviderRegistryReader providerRegistry,
         ProviderAdapterCatalog providerAdapters,
         ProviderPluginDescriptorCatalog providerPlugins,
+        NodeDirectory nodes,
         CancellationToken cancellationToken)
     {
         if (!TryNormalizeBinding(request, out var input, out var error))
             return Invalid(error!);
+        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(request.NodeId.Id, null, cancellationToken) is { } nodeRefused)
+            return NodeRefused(nodeRefused);
         var providerValidation = await ValidateProviderSelectionAsync(
             request, providerRegistry, providerAdapters, providerPlugins,
             identity.User.Id, cancellationToken);
@@ -681,7 +703,7 @@ internal static partial class ChannelManagementEndpoints
 
         var created = await ReadBindingsAsync(
             configuration, identity.User.Id, bindingId, cancellationToken);
-        return Results.Json(created.Single(), statusCode: StatusCodes.Status201Created);
+        return Results.Json((await WithNodesAsync(created, nodes, cancellationToken)).Single(), statusCode: StatusCodes.Status201Created);
     }
 
     private static async Task<IResult> UpdateBindingAsync(
@@ -693,12 +715,16 @@ internal static partial class ChannelManagementEndpoints
         IProviderRegistryReader providerRegistry,
         ProviderAdapterCatalog providerAdapters,
         ProviderPluginDescriptorCatalog providerPlugins,
+        NodeDirectory nodes,
         CancellationToken cancellationToken)
     {
         if (request.ExpectedRevision is null or < 0)
             return Invalid("Expected revision must be non-negative.");
         if (!TryNormalizeBinding(request, out var input, out var error))
             return Invalid(error!);
+        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(request.NodeId.Id,
+                await CurrentBindingNodeAsync(configuration, identity.User.Id, bindingId, cancellationToken), cancellationToken) is { } nodeRefused)
+            return NodeRefused(nodeRefused);
         var providerValidation = await ValidateProviderSelectionAsync(
             request, providerRegistry, providerAdapters, providerPlugins,
             identity.User.Id, cancellationToken);
@@ -946,6 +972,7 @@ internal static partial class ChannelManagementEndpoints
                 multi_user = CASE WHEN @conversation_kind = 'group'
                     THEN COALESCE(@multi_user, multi_user)
                     ELSE FALSE END,
+                node_id = CASE WHEN @node_set THEN @node_id ELSE node_id END,
                 -- Omitted: kept on a voice binding, on for a binding that becomes voice.
                 voice_coalescing = CASE WHEN @channel_mode = 'voice'
                     THEN COALESCE(@voice_coalescing,
@@ -1011,7 +1038,7 @@ internal static partial class ChannelManagementEndpoints
 
         var updated = await ReadBindingsAsync(
             configuration, identity.User.Id, bindingId, cancellationToken);
-        return Results.Ok(updated.Single());
+        return Results.Ok((await WithNodesAsync(updated, nodes, cancellationToken)).Single());
     }
 
     private static async Task<IResult> StartFreshConversationAsync(
@@ -1320,7 +1347,7 @@ internal static partial class ChannelManagementEndpoints
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
                 request.ShowThinking, request.ShowTokenUsage,
                 request.RequireAgentName, users, request.ProjectId, request.AttachDiff, request.MultiUser,
-                request.VoiceCoalescing);
+                request.VoiceCoalescing, request.NodeId);
             error = null;
             return true;
         }
@@ -1861,7 +1888,7 @@ internal static partial class ChannelManagementEndpoints
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, native_thread_id, routing_mode,
                 channel_mode, require_agent_name, show_thinking, show_token_usage,
-                project_id, attach_diff, multi_user, voice_coalescing, enabled)
+                project_id, attach_diff, multi_user, voice_coalescing, enabled, node_id)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
@@ -1870,7 +1897,8 @@ internal static partial class ChannelManagementEndpoints
                 COALESCE(@show_thinking, TRUE),
                 COALESCE(@show_token_usage, TRUE), @project_id,
                 COALESCE(@attach_diff, FALSE), COALESCE(@multi_user, FALSE),
-                COALESCE(@voice_coalescing, @channel_mode = 'voice'), @enabled);
+                COALESCE(@voice_coalescing, @channel_mode = 'voice'), @enabled,
+                CASE WHEN @node_set THEN @node_id END);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -1915,6 +1943,8 @@ internal static partial class ChannelManagementEndpoints
         command.Parameters.Add("voice_coalescing", NpgsqlDbType.Boolean).Value =
             (object?)input.VoiceCoalescing ?? DBNull.Value;
         command.Parameters.AddWithValue("enabled", input.Enabled);
+        command.Parameters.AddWithValue("node_set", input.Node.Set);
+        command.Parameters.Add("node_id", NpgsqlDbType.Uuid).Value = (object?)input.Node.Id ?? DBNull.Value;
     }
 
     private static async Task ReplaceAllowedUsersAsync(
@@ -1971,7 +2001,7 @@ internal static partial class ChannelManagementEndpoints
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    b.native_available, b.native_availability_reason,
                    b.native_observed_at, b.require_agent_name,
-                   b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing
+                   b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -2021,7 +2051,8 @@ internal static partial class ChannelManagementEndpoints
                 reader.GetBoolean(27),
                 reader.IsDBNull(28) ? null : reader.GetGuid(28),
                 reader.IsDBNull(29) ? null : reader.GetString(29),
-                reader.GetBoolean(30), reader.GetBoolean(31), reader.GetBoolean(32)));
+                reader.GetBoolean(30), reader.GetBoolean(31), reader.GetBoolean(32),
+                reader.IsDBNull(33) ? null : reader.GetGuid(33)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -2047,7 +2078,7 @@ internal static partial class ChannelManagementEndpoints
             row.ProjectId, row.ProjectName, row.AttachDiff, row.MultiUser, row.VoiceCoalescing,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
-                : Array.Empty<ChannelAllowedUserResponse>())).ToArray();
+                : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId)).ToArray();
     }
 
     private static ChannelAccountResponse ReadAccount(NpgsqlDataReader reader)
@@ -2278,7 +2309,8 @@ internal static partial class ChannelManagementEndpoints
         Guid? ProjectId = null,
         bool? AttachDiff = null,
         bool? MultiUser = null,
-        bool? VoiceCoalescing = null);
+        bool? VoiceCoalescing = null,
+        NodeSelectionField NodeId = default);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -2299,7 +2331,8 @@ internal static partial class ChannelManagementEndpoints
         Guid? ProjectId,
         bool? AttachDiff,
         bool? MultiUser,
-        bool? VoiceCoalescing);
+        bool? VoiceCoalescing,
+        NodeSelectionField Node);
 
     private sealed record NormalizedAllowedUser(
         string NativeUserId,
@@ -2368,7 +2401,9 @@ internal static partial class ChannelManagementEndpoints
         bool AttachDiff,
         bool MultiUser,
         bool VoiceCoalescing,
-        IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers);
+        IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers,
+        Guid? NodeId = null,
+        NodeSummary? Node = null);
 
     private static object RotationResponse(
         ChannelConversationRotation rotation,
@@ -2424,7 +2459,8 @@ internal static partial class ChannelManagementEndpoints
         string? ProjectName,
         bool AttachDiff,
         bool MultiUser,
-        bool VoiceCoalescing);
+        bool VoiceCoalescing,
+        Guid? NodeId);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,

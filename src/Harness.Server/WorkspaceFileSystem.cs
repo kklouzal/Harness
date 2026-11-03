@@ -82,6 +82,15 @@ internal static class WorkspaceFileSystem
         catch { current.Dispose(); throw; }
     }
 
+    /// <summary>Removes a tree beneath a workspace, confined like every other workspace operation. A missing one is nothing to do.</summary>
+    internal static void DeleteTreeIfExists(string workspace, string relativePath)
+    {
+        DirectoryHandle parent;
+        try { parent = OpenParent(workspace, relativePath, createParents: false); }
+        catch (IOException exception) when (IsMissingPath(exception)) { return; }
+        using (parent) parent.DeleteTree(parent.FileName);
+    }
+
     /// <summary>
     /// Removes the entry at <paramref name="path"/> and everything beneath it (<see cref="DirectoryHandle.DeleteTree"/>):
     /// no link at or below the entry is followed (a link is unlinked, never its target), and read-only
@@ -642,6 +651,14 @@ internal static class WorkspaceFileSystem
         // has been renamed. Resolution still rejects symlinks/nonregular files.
         internal FileStream OpenFileForRead(string name) =>
             OpenFile(name, flags: ONonBlock | OCloexec, FileAccess.Read);
+
+        // The confined log append of device jobs: opens or creates, positioned at the end to resume.
+        internal FileStream OpenOrAppendFile(string name, int bufferSize = 8192)
+        {
+            var stream = OpenFile(name, OWriteOnly | OCreate | OCloexec, FileAccess.Write, mode: Convert.ToUInt32("666", 8), bufferSize);
+            stream.Seek(0, SeekOrigin.End);
+            return stream;
+        }
 
         internal FileStream CreateNewFile(
             string name,

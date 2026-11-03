@@ -61,7 +61,7 @@ internal static class ManagedAttachmentRetirements
                 AND strpos(original_file_name,'/')=0 AND strpos(original_file_name,E'\\')=0
                 AND original_file_name NOT IN ('.','..') AND original_file_name !~ '[[:cntrl:]]'),
             managed_area text NOT NULL CHECK (managed_area IN ('inbox','outbox')),
-            byte_length bigint NOT NULL CHECK (byte_length BETWEEN 0 AND 26214400),
+            byte_length bigint NOT NULL CONSTRAINT managed_attachment_retirements_byte_length_check CHECK (byte_length BETWEEN 0 AND 268435456),
             sha256 bytea NOT NULL CHECK (octet_length(sha256)=32),
             source_tool_execution_id uuid,
             source_channel_event_id uuid,
@@ -277,7 +277,7 @@ internal static class ManagedAttachmentRetirements
 
     internal static bool IsManaged(ManagedAttachmentRetirement copy) =>
         copy.Id != Guid.Empty && copy.OwnerUserId != Guid.Empty && copy.AgentId != Guid.Empty
-        && copy.ConversationId != Guid.Empty && copy.ByteLength is >= 0 and <= AttachmentLimits.MaxFileBytes
+        && copy.ConversationId != Guid.Empty && copy.ByteLength is >= 0 and <= AttachmentLimits.MediaCeilingBytes
         && copy.Sha256.Length == 32 && AttachmentEndpoints.TryFileName(copy.FileName, out var name)
         && (copy.ChannelSourceMutationRevision is null || copy.ChannelSourceMutationRevision >= 0 && copy.ChannelEventId is not null)
         && name == copy.FileName && new[] { "inbox", "outbox", ".harness/inbox", ".harness/outbox" }
@@ -596,7 +596,7 @@ internal static class ManagedAttachmentRetirements
     internal static async Task<bool> MatchesSavedBytesAsync(Stream stream, long expectedLength,
         byte[] expectedHash, CancellationToken token)
     {
-        if (expectedLength is < 0 or > AttachmentLimits.MaxFileBytes || expectedHash.Length != 32)
+        if (expectedLength is < 0 or > AttachmentLimits.MediaCeilingBytes || expectedHash.Length != 32)
             throw new ArgumentException("Attachment retirement byte proof is invalid.");
         token.ThrowIfCancellationRequested();
         if (stream.CanSeek && stream.Length != expectedLength) return false;

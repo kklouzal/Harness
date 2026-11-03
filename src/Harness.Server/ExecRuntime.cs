@@ -22,6 +22,9 @@ internal interface IExecRuntime
         throw new NotSupportedException("Runtime does not implement fenced background execution; no command was sent.");
     Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token) =>
         throw new NotSupportedException("Runtime does not implement sandboxed git execution; no command was sent.");
+    // One compression attempt in the sidecar, under its own launcher root (companion specification 16.3).
+    Task<MediaCompressionOutcome> CompressMediaAsync(MediaCompressionAttempt attempt, CancellationToken token) =>
+        throw new NotSupportedException("Runtime does not implement media compression; nothing was run.");
     // Optional metadata; older/test runtimes must not substitute host resources.
     Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
         Task.FromResult(ExecutionResourceBudget.Unknown);
@@ -441,6 +444,10 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         GitRunResult.Validate(result, fence, request.ExecutionId);
         return result;
     }
+
+    public Task<MediaCompressionOutcome> CompressMediaAsync(MediaCompressionAttempt attempt, CancellationToken token) =>
+        PostWithinDeadlineAsync<MediaCompressionOutcome>("v1/media/compress", attempt,
+            TimeSpan.FromSeconds(attempt.TimeoutSeconds) + RuntimeResponseGrace, token);
 
     public Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
         PostWithinDeadlineAsync<T>(path, request, budget, cancellationToken, waitForAvailability: false);
@@ -881,6 +888,14 @@ internal static class ExecRuntimeHost
             }
             catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
             catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+        });
+        app.MapPost("/v1/media/compress", async (MediaCompressionAttempt attempt, HttpContext context) =>
+        {
+            try
+            {
+                return Results.Ok(await MediaCompressionRunner.RunAsync(workspaces.RootPath, attempt, context.RequestAborted));
+            }
+            catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
         });
         app.MapGet("/v1/file-executions/state", () => Results.Ok(fileExecutions.State()));
         app.MapPost("/v1/file-executions/reset", async (ExecFileControlRequest request, HttpContext context) =>

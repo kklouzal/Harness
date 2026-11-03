@@ -508,11 +508,11 @@ internal static class FeatureEndpoints
         try
         {
             var models = (await providerAdapters.ListModelsAsync(discoveryProvider, cancellationToken))
-                .Select(ProviderModelResponse.FromProviderModel)
+                .Select(model => ProviderModelResponse.FromProviderModel(model, provider.ConfigurationJson))
                 .ToArray();
 
             return Results.Ok(new ProviderModelsResponse(
-                provider.Id, provider.Type, "available", null, models));
+                provider.Id, provider.Type, "available", null, models, ComposerMediaLimits.Current));
         }
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
@@ -2486,7 +2486,8 @@ internal static class FeatureEndpoints
         const string sql = """
             SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at,
+                   device_id AS node_id, (SELECT d.hostname FROM companion_devices d WHERE d.id=exec_jobs.device_id) AS node_label
             FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
             ORDER BY created_at DESC, id DESC LIMIT 100;
             """;
@@ -2511,7 +2512,8 @@ internal static class FeatureEndpoints
     {
         const string sql = """
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id, timeout_seconds, process_settled_at
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id, timeout_seconds, process_settled_at,
+                   device_id AS node_id, (SELECT d.hostname FROM companion_devices d WHERE d.id=exec_jobs.device_id) AS node_label
             FROM exec_jobs WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner;
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -2594,7 +2596,9 @@ internal static class FeatureEndpoints
         ExecJobStore.VisibleOutputPath(conversationId, jobId, reader.IsDBNull(11) ? null : reader.GetString(11), "stderr.log"), "", "",
         reader.GetInt64(8) > ExecJobStore.TailBytes, reader.GetInt64(9) > ExecJobStore.TailBytes,
         ExecJobSchedulingPolicy.Describe(reader.GetString(2), !reader.IsDBNull(4), reader.GetInt32(reader.GetOrdinal("timeout_seconds")), capacity,
-            !reader.IsDBNull(reader.GetOrdinal("process_settled_at"))));
+            !reader.IsDBNull(reader.GetOrdinal("process_settled_at"))),
+        NodeId: reader.IsDBNull(reader.GetOrdinal("node_id")) ? null : reader.GetGuid(reader.GetOrdinal("node_id")),
+        NodeLabel: reader.IsDBNull(reader.GetOrdinal("node_label")) ? null : reader.GetString(reader.GetOrdinal("node_label")));
     }
 
     private static async Task<IReadOnlyList<AttachmentMetadata>> ReadMessageAttachmentsAsync(
@@ -2680,7 +2684,8 @@ internal static class FeatureEndpoints
         string ProviderType,
         string Availability,
         string? Error,
-        IReadOnlyList<ProviderModelResponse> Models);
+        IReadOnlyList<ProviderModelResponse> Models,
+        ComposerMediaLimits? Media = null);
     private sealed record ProviderCapabilityResponse(
         Guid ProviderId,
         string ProviderType,
@@ -2709,9 +2714,12 @@ internal static class FeatureEndpoints
         string? DefaultReasoningEffort,
         IReadOnlyList<string>? InputModalities,
         bool? IsDefault,
-        IReadOnlyDictionary<string, string>? ReasoningEffortAliases)
+        IReadOnlyDictionary<string, string>? ReasoningEffortAliases,
+        ModelMediaLimits? MediaLimits = null)
     {
-        internal static ProviderModelResponse FromProviderModel(ProviderModel model) =>
+        internal static ProviderModelResponse FromProviderModel(ProviderModel model) => FromProviderModel(model, "{}");
+
+        internal static ProviderModelResponse FromProviderModel(ProviderModel model, string configurationJson) =>
             new(
                 model.Id,
                 model.Name,
@@ -2722,7 +2730,18 @@ internal static class FeatureEndpoints
                 model.DefaultReasoningEffort,
                 model.InputModalities,
                 model.IsDefault,
-                model.ReasoningEffortAliases);
+                model.ReasoningEffortAliases,
+                ModelMediaLimits.From(global::MediaLimits.Resolve(configurationJson, model.MediaLimits)));
+    }
+    private sealed record ModelMediaLimits(long ImageBytes, long VideoBytes, long AudioBytes, string Source)
+    {
+        internal static ModelMediaLimits From(EffectiveMediaLimits limits) => new(limits.ImageBytes, limits.VideoBytes, limits.AudioBytes, limits.Source);
+    }
+    // What the composer checks before an upload (docs/api.md#nodes); the server decides by content.
+    private sealed record ComposerMediaLimits(long CeilingBytes, long FileBytes, long DefaultBytes, int MaxFiles, long TurnBytes, long PreviewBytes, IReadOnlyList<string> MediaTypes)
+    {
+        internal static readonly ComposerMediaLimits Current = new(AttachmentLimits.MediaCeilingBytes, AttachmentLimits.MaxFileBytes, global::MediaLimits.DefaultBytes,
+            AttachmentLimits.MaxFilesPerTurn, AttachmentLimits.MaxTurnBytes, global::MediaLimits.PreviewBytes, global::MediaLimits.ModelMediaTypes);
     }
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit);
 
@@ -2760,5 +2779,6 @@ internal static class FeatureEndpoints
         bool StdoutTruncated = false, bool StderrTruncated = false,
         ExecJobSchedulingPolicy.Scheduling? Scheduling = null,
         bool? StdoutTailAvailable = null, bool? StderrTailAvailable = null,
-        string? StdoutTailError = null, string? StderrTailError = null);
+        string? StdoutTailError = null, string? StderrTailError = null,
+        Guid? NodeId = null, string? NodeLabel = null);
 }

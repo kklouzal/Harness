@@ -80,6 +80,7 @@ internal sealed class TensorFoldContextService(
         var control = reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort);
         var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
             provider.Model, messages, stream: false, maxCompletionTokens: 1,
+            mediaBudget: MediaLimits.Resolve(provider.ConfigurationJson, null).EncodedBudget,
             toolChoice: toolChoice switch
             {
                 HarnessToolChoice.Auto => "auto",
@@ -124,7 +125,8 @@ internal sealed class TensorFoldContextService(
             HarnessMessage.GoalGuidance(afterTools, systemRole: true)
         };
         var serialized = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
-            provider.Model, messages, false, 1, tools: tools, providerType: provider.Type);
+            provider.Model, messages, false, 1, tools: tools, providerType: provider.Type,
+            mediaBudget: MediaLimits.Resolve(provider.ConfigurationJson, null).EncodedBudget);
         var payload = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(serialized)!;
         payload["return_prompt"] = JsonSerializer.SerializeToElement(true);
         JsonDocument document;

@@ -299,6 +299,14 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
     internal static ToolPolicyDecision Evaluate(ToolPolicySubject subject, ToolPolicyOperation operation)
     {
         if (subject.Mode != CodingMode.Plan) return ToolPolicyDecision.Allowed;
+        // A device has no Landlock, so Plan mode refuses every device target and every device tool, in
+        // either direction. exec_status, exec_cancel and exec_history are neither and keep working.
+        if (operation.Device is not null || NodeTools.DeviceOnly.Contains(operation.ToolName))
+        {
+            var refused = $"{operation.ToolName} was not run: this conversation is in Plan mode, which uses no device, because a device has no " +
+                "read-only sandbox. Continue planning on Harness, or ask the user to switch to Build mode (ask_user with intent request_build_mode).";
+            return new(new(PolicyName, refused, ModelInputJson.Serialize(new { status = "refused", error = refused, policy = PolicyName, mode = "plan" })));
+        }
         var plan = CodingOverlay.PlanPath(PlanConversation(subject.WorkspaceRoot));
         // A remote tool's effects are unknown unless its owner marked it read-only in Settings.
         if (operation.Mcp is { ReadOnly: false } mcp)

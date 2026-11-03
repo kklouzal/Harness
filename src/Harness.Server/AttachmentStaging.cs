@@ -23,14 +23,14 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
     /// <summary>
     /// Stages one file. <paramref name="fileName"/> must already be a valid attachment file name
     /// (<see cref="AttachmentEndpoints.TryFileName"/>) and <paramref name="bytes"/> at most
-    /// <see cref="AttachmentLimits.MaxFileBytes"/>; the per-turn count and size limits apply to
+    /// <see cref="AttachmentLimits.FitsFileLimit"/>; the per-turn count and size limits apply to
     /// everything staged in the conversation. A publication whose outcome cannot be confirmed throws
     /// <see cref="AttachmentPublicationUnconfirmedException"/> with the retained copy's identity.
     /// </summary>
     internal async Task<StageResult> StageAsync(Guid owner, Guid conversationId, string fileName, string? declaredMediaType,
         byte[] bytes, CancellationToken cancellationToken)
     {
-        if (bytes.LongLength > AttachmentLimits.MaxFileBytes)
+        if (!AttachmentLimits.FitsFileLimit(bytes))
             throw new ArgumentOutOfRangeException(nameof(bytes), "A staged attachment exceeds the per-file limit.");
         var (kind, mediaType) = AttachmentMedia.Classify(declaredMediaType, fileName);
         const string agentSql = """

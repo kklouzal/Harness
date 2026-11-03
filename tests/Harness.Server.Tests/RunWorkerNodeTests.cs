@@ -1,0 +1,936 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Node routing through the real run loop and PostgreSQL, with a fake device behind the router seam: the
+// run snapshot, every failure as a normal receipt, device jobs in exec_jobs, policies and desktop tools.
+public sealed partial class RunWorkerPostgreSqlTests
+{
+    private sealed class NodeRig : IAsyncDisposable
+    {
+        internal required Fixture Fixture { get; init; }
+        internal required Guid Device { get; init; }
+        internal required FakeDeviceRouter Router { get; init; }
+        internal required NodeToolService Service { get; init; }
+        internal required WorkspaceSettings Workspaces { get; init; }
+        internal string WorkspaceOf => Workspaces.EnsureAgentWorkspace(Fixture.AgentId);
+        internal CancellationToken Token => TestContext.Current.CancellationToken;
+
+        public async ValueTask DisposeAsync() => await PostgresTestSupport.DeleteUsers(Fixture.ConnectionString, Fixture.UserId);
+
+        internal async Task SqlAsync(string sql, params (string Name, object? Value)[] parameters)
+        {
+            await using var connection = new NpgsqlConnection(Fixture.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("owner", Fixture.UserId);
+            command.Parameters.AddWithValue("agent", Fixture.AgentId);
+            command.Parameters.AddWithValue("conversation", Fixture.ConversationId);
+            command.Parameters.AddWithValue("device", Device);
+            foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+            await command.ExecuteNonQueryAsync(Token);
+        }
+
+        internal async Task<T> ScalarAsync<T>(string sql, params (string Name, object Value)[] parameters)
+        {
+            await using var connection = new NpgsqlConnection(Fixture.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("owner", Fixture.UserId);
+            command.Parameters.AddWithValue("conversation", Fixture.ConversationId);
+            foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+            return (T)(await command.ExecuteScalarAsync(Token))!;
+        }
+    }
+
+    private sealed class SqlBook(string connectionString, Guid owner) : INodeBookSource
+    {
+        public async Task<NodeBook> ReadAsync(CancellationToken cancellationToken)
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand(
+                "SELECT id, COALESCE(hostname,'pc'), state, last_seen_at, update_state FROM companion_devices WHERE owner_user_id=@owner AND state<>'pending'", connection);
+            command.Parameters.AddWithValue("owner", owner);
+            var rows = new List<NodeBookEntry>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                rows.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
+            return new(rows);
+        }
+    }
+
+    private static async Task<Guid> InsertDeviceAsync(Fixture fixture, string hostname, string state = "active")
+    {
+        var id = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var insert = new NpgsqlCommand("""
+            INSERT INTO companion_devices (id, owner_user_id, state, hostname, public_key_spki, spki_sha256, registered_at, last_seen_at, revoked_at)
+            VALUES (@id, @owner, @state, @hostname, '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(), clock_timestamp(),
+                    CASE WHEN @state='revoked' THEN clock_timestamp() END);
+            """, connection);
+        insert.Parameters.AddWithValue("id", id);
+        insert.Parameters.AddWithValue("owner", fixture.UserId);
+        insert.Parameters.AddWithValue("state", state);
+        insert.Parameters.AddWithValue("hostname", hostname);
+        await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        return id;
+    }
+
+    private static CompanionDevicePresence Present(Guid device, string hostname = "dev-01", bool stopped = false, string[]? capabilities = null) => new(
+        device, Guid.NewGuid(), 1, 1, hostname, "linux", "x86_64", "1", capabilities ?? ["process", "pty", "file", "artifact", "desktop", "recording"],
+        new(true, "x11", null), [new("bash", "/bin/bash")], "/home/me", stopped, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(30));
+
+    private static async Task<NodeRig> NodeRigAsync(string hostname = "dev-01", bool online = true)
+    {
+        var fixture = await CreateFixture();
+        await ConfigureCodexProvider(fixture);
+        var device = await InsertDeviceAsync(fixture, hostname);
+        var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
+        var router = new FakeDeviceRouter();
+        if (online) router.Presences[device] = Present(device, hostname);
+        var workspaces = Workspace(fixture);
+        var identity = new CurrentIdentity(new CurrentUser(fixture.UserId, "Node test"));
+        var service = new NodeToolService(router, new PostgresDeviceCallJournal(configuration, identity), new SqlBook(fixture.ConnectionString, fixture.UserId),
+            configuration, workspaces, TimeProvider.System, new MediaAdmission(workspaces, null, configuration, TimeProvider.System),
+            options: new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) });
+        return new NodeRig { Fixture = fixture, Device = device, Router = router, Service = service, Workspaces = workspaces };
+    }
+
+    // Runs one native turn that makes these tool calls in order, returning each result.
+    private static async Task<IReadOnlyList<HarnessToolResult>> NodeTurnAsync(NodeRig rig, RunWorker.RunClaim claim, IEnumerable<(string Tool, object Arguments)> calls,
+        ToolCallPolicyChain? policy = null, Action<HarnessTurnRequest>? observe = null, IExecRuntime? runtime = null, ExecJobStore? jobs = null, bool images = true, bool videos = true)
+    {
+        var results = new List<HarnessToolResult>();
+        var executor = new DelegateTurnExecutor(async (_, request, token) =>
+        {
+            observe?.Invoke(request);
+            var index = 0;
+            foreach (var (tool, arguments) in calls)
+                results.Add(await request.OrderedToolCallback!(new(new($"node-call-{index++}", tool, JsonSerializer.Serialize(arguments)), []), token));
+            return new("node-thread", "node-turn", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+        }, supportsImageToolResults: images, supportsVideoToolResults: videos);
+        await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim,
+            providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+            nodeTools: rig.Service, toolPolicy: policy, execRuntime: runtime ?? new RecordingExecRuntime(rig.Workspaces), execJobStore: jobs,
+            runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+        return results;
+    }
+
+    private static async Task<string> RunStatusAsync(NodeRig rig) =>
+        await rig.ScalarAsync<string>("SELECT status FROM runs WHERE id=@id", ("id", rig.Fixture.RunId));
+
+    [PostgreSqlFact]
+    public async Task TheRunSnapshotsItsDefaultAtClaimAndAChangedSelectionWaitsForTheNextRun()
+    {
+        await using var rig = await NodeRigAsync();
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal(rig.Device, claim.DefaultNodeId);
+        Assert.Equal(NodeScopes.AnyDevice, claim.NodeScope);
+        // The selection changes while the run is active: its snapshot and its tools do not.
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=NULL WHERE id=@conversation");
+        rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.FileStat
+            ? FakeDeviceRouter.Ok(call, new CompanionStatResult("/home/me/a", "file", 2, null, null))
+            : call.Method == CompanionProtocol.Methods.FileRead
+                ? FakeDeviceRouter.Ok(call, new CompanionReadResult("/home/me/a", Convert.ToBase64String("hi"u8), 0, 2, new string('0', 64)))
+                : FakeDeviceRouter.Ok(call, new { });
+        var results = await NodeTurnAsync(rig, claim, [(FileTools.ReadName, new { path = "a" })]);
+        var receipt = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal("dev-01", (string)receipt["node"]!);
+        Assert.Equal("/home/me/a", (string)receipt["path"]!);
+        Assert.Contains("hi", (string)receipt["content"]!);
+        Assert.Equal("succeeded", await RunStatusAsync(rig));
+
+        // The next run takes the new selection.
+        var next = await InsertQueuedRunAsync(rig.Fixture, "Next");
+        var nextClaim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal(next, nextClaim.Id);
+        Assert.Null(nextClaim.DefaultNodeId);
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, next, "Fixture run is not executed.");
+    }
+
+    [PostgreSqlFact]
+    public async Task AResumedRunKeepsItsSnapshotEvenWhenItsSelectionIsNowHarness()
+    {
+        await using var rig = await NodeRigAsync();
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=NULL WHERE id=@conversation");
+        await rig.SqlAsync("UPDATE runs SET status='queued' WHERE id=@id", ("id", claim.Id));
+        var resumed = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal(claim.Id, resumed.Id);
+        Assert.Equal(rig.Device, resumed.DefaultNodeId);
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+    }
+
+    [PostgreSqlFact]
+    public async Task ABindingAndACronJobFixTheirConversationToTheirNode()
+    {
+        await using var rig = await NodeRigAsync();
+        var account = Guid.NewGuid();
+        var binding = Guid.NewGuid();
+        await rig.SqlAsync("""
+            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,node_id)
+            VALUES(@binding,@owner,@account,@agent,@conversation,'Room','group','server','room',@device);
+            """, ("account", account), ("binding", binding));
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal((rig.Device, NodeScopes.Fixed), (claim.DefaultNodeId, claim.NodeScope));
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+
+        await rig.SqlAsync("DELETE FROM channel_bindings WHERE id=@binding", ("binding", binding));
+        var conversationRun = await InsertQueuedRunAsync(rig.Fixture, "Cron");
+        await rig.SqlAsync("""
+            INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,isolated,one_shot,schedule_offset_seconds,next_run_at,node_id)
+            VALUES(gen_random_uuid(),@owner,@agent,@conversation,'p',3600,60,FALSE,FALSE,0,clock_timestamp()+interval '1 day',@device);
+            """);
+        var cron = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal(conversationRun, cron.Id);
+        Assert.Equal((rig.Device, NodeScopes.Fixed), (cron.DefaultNodeId, cron.NodeScope));
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, cron.Id, "Fixture run is not executed.");
+    }
+
+    [PostgreSqlFact]
+    public async Task TheCatalogHasNodeToolsWhenADeviceCanBeReachedAndNotForAHarnessFixedConversation()
+    {
+        await using var rig = await NodeRigAsync();
+        IReadOnlyList<HarnessToolDefinition>? tools = null;
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        await NodeTurnAsync(rig, claim, [], observe: request => tools = request.Tools);
+        Assert.Contains(tools!, tool => tool.Name == NodeTools.DesktopViewName);
+        Assert.True(tools!.Single(tool => tool.Name == ExecTool.Name).InputSchema.GetProperty("properties").TryGetProperty("node", out _));
+
+        // A device going offline changes nothing here, by construction: no online state is read.
+        rig.Router.Presences.Clear();
+        var offlineRun = await InsertQueuedRunAsync(rig.Fixture, "Offline");
+        IReadOnlyList<HarnessToolDefinition>? offline = null;
+        await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [], observe: request => offline = request.Tools);
+        Assert.True(HarnessToolCatalog.StructurallyEqual(tools!, offline!));
+
+        // Bound and left at Harness: nothing is advertised, and a raw call naming a device is refused.
+        var account = Guid.NewGuid();
+        await rig.SqlAsync("""
+            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id)
+            VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Room','group','server','room');
+            """, ("account", account));
+        await InsertQueuedRunAsync(rig.Fixture, "Bound");
+        var bound = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal((null, NodeScopes.Fixed), (bound.DefaultNodeId, bound.NodeScope));
+        IReadOnlyList<HarnessToolDefinition>? fixedTools = null;
+        var results = await NodeTurnAsync(rig, bound, [(ExecTool.Name, new { command = "ls", node = "dev-01" })], observe: request => fixedTools = request.Tools);
+        Assert.DoesNotContain(fixedTools!, tool => NodeTools.DeviceOnly.Contains(tool.Name));
+        Assert.False(fixedTools!.Single(tool => tool.Name == ExecTool.Name).InputSchema.GetProperty("properties").TryGetProperty("node", out _));
+        var refused = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal(NodeErrors.NodeNotPermitted, (string)refused["code"]!);
+        Assert.False((bool)refused["executed"]!);
+        Assert.Empty(rig.Router.Calls);
+    }
+
+    public static TheoryData<string, string, bool, bool> OutageCases => new()
+    {
+        { "offline", "device_offline", false, true },
+        { "stopped", "device_stopped_by_user", false, false },
+        { "updating", "device_updating", false, true },
+        { "capability", "capability_missing", false, false },
+        { "revoked", "registration_removed", false, false }
+    };
+
+    [PostgreSqlTheory]
+    [MemberData(nameof(OutageCases))]
+    public async Task ANodeFailureIsANormalReceiptAndTheRunContinues(string state, string code, bool executed, bool retryable)
+    {
+        await using var rig = await NodeRigAsync();
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
+        switch (state)
+        {
+            case "offline": rig.Router.Presences.Clear(); break;
+            case "stopped": rig.Router.Presences[rig.Device] = Present(rig.Device, stopped: true); break;
+            case "updating": await rig.SqlAsync("UPDATE companion_devices SET update_state='applying' WHERE id=@device"); break;
+            case "capability": rig.Router.Presences[rig.Device] = Present(rig.Device, capabilities: ["file"]); break;
+            case "revoked": await rig.SqlAsync("UPDATE companion_devices SET state='revoked', revoked_at=clock_timestamp() WHERE id=@device"); break;
+        }
+        var harness = new RecordingExecRuntime(rig.Workspaces);
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [(ExecTool.Name, new { command = "touch /tmp/x" })], runtime: harness);
+        var receipt = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal(code, (string)receipt["code"]!);
+        Assert.Equal(executed, (bool)receipt["executed"]!);
+        Assert.Equal(retryable, (bool)receipt["retryable"]!);
+        Assert.Equal("harness", (string)receipt["available_nodes"]![0]!);
+        Assert.False(results[0].Success);
+        // No fallback: Harness ran nothing and the device got no process. The run still finished.
+        Assert.Equal(0, harness.CallCount);
+        Assert.DoesNotContain(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessStart);
+        Assert.Equal("succeeded", await RunStatusAsync(rig));
+    }
+
+    [PostgreSqlFact]
+    public async Task AnUnknownOutcomeReachesTheModelNothingIsRepeatedAndTheRunContinues()
+    {
+        await using var rig = await NodeRigAsync();
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => new(call.CallId!.Value, "unknown", null, new(CompanionProtocol.Errors.OutcomeUnknown, "connection ended", true, false), true),
+            CompanionProtocol.Methods.CallInspect => FakeDeviceRouter.Ok(call, new { state = "unknown" }),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [(ExecTool.Name, new { command = "make", node = "dev-01", timeout_seconds = 5 })]);
+        var receipt = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal(CompanionProtocol.Errors.OutcomeUnknown, (string)receipt["code"]!);
+        Assert.Equal("unknown", (string)receipt["executed"]!);
+        Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessStart);
+        Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.CallInspect);
+        Assert.Equal("succeeded", await RunStatusAsync(rig));
+        // The journal says the same: no terminal outcome, and the call has its record.
+        Assert.Equal("unknown", await rig.ScalarAsync<string>("SELECT state FROM companion_device_calls WHERE owner_user_id=@owner"));
+    }
+
+    [PostgreSqlFact]
+    public async Task AForegroundCommandRunsOnTheDeviceWithTheExecReceiptAndItsWorkingDirectoryPersists()
+    {
+        await using var rig = await NodeRigAsync();
+        var inspects = 0;
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+            CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, ++inspects == 1
+                ? new CompanionInspectResult("running", null, null, null, Stream("out"), Stream(""), "2026-11-02T18:00:00Z", null)
+                : new CompanionInspectResult("exited", 0, null, null, Stream("", 3), Stream(""), "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [
+            (ExecTool.Name, new { command = "pwd", node = "dev-01", shell = "bash", cwd = "/srv/app" }),
+            (ExecTool.Name, new { command = "pwd", node = "dev-01" })]);
+        var receipt = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal("succeeded", (string)receipt["status"]!);
+        Assert.Equal("out", (string)receipt["stdout"]!);
+        Assert.Equal("dev-01", (string)receipt["node"]!);
+        var starts = rig.Router.Calls.Where(call => call.Method == CompanionProtocol.Methods.ProcessStart)
+            .Select(call => JsonSerializer.SerializeToElement(call.Params)).ToArray();
+        Assert.Equal("/bin/bash", starts[0].GetProperty("executable").GetString());
+        Assert.Equal(["-c", "pwd"], starts[0].GetProperty("args").EnumerateArray().Select(item => item.GetString()!));
+        Assert.Equal("/srv/app", starts[0].GetProperty("cwd").GetString());
+        Assert.Equal("/srv/app", starts[1].GetProperty("cwd").GetString());
+        Assert.Equal("/srv/app", await rig.ScalarAsync<string>("SELECT working_directory FROM conversation_node_state WHERE conversation_id=@conversation"));
+    }
+
+    private static CompanionStreamChunk Stream(string text, long offset = 0) =>
+        new(Convert.ToBase64String(Encoding.UTF8.GetBytes(text)), offset, offset + text.Length, 0, false);
+
+    [PostgreSqlFact]
+    public async Task ShellAndCwdAreRefusedOnHarnessAndDesktopToolsNeedADevice()
+    {
+        await using var rig = await NodeRigAsync();
+        var harness = new RecordingExecRuntime(rig.Workspaces);
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [
+            (ExecTool.Name, new { command = "pwd", cwd = "/x" }),
+            (ExecTool.Name, new { command = "pwd", node = "harness", shell = "pwsh" }),
+            (NodeTools.DesktopViewName, new { }),
+            (NodeTools.DesktopActName, new { node = "harness", actions = new object[] { new { op = "wait", duration_ms = 1 } } }),
+            (NodeTools.DesktopViewName, new { node = "nothing-here" })], runtime: harness);
+        Assert.Contains("apply only on a device", (string)JsonNode.Parse(results[0].Content)!["error"]!);
+        Assert.Contains("apply only on a device", (string)JsonNode.Parse(results[1].Content)!["error"]!);
+        Assert.Equal(NodeErrors.NodeRequired, (string)JsonNode.Parse(results[2].Content)!["code"]!);
+        Assert.Equal(NodeErrors.NodeRequired, (string)JsonNode.Parse(results[3].Content)!["code"]!);
+        Assert.Equal(NodeErrors.NodeUnknown, (string)JsonNode.Parse(results[4].Content)!["code"]!);
+        Assert.Equal(0, harness.CallCount);
+        Assert.Empty(rig.Router.Calls);
+    }
+
+    [PostgreSqlFact]
+    public async Task DenyRulesCoverToolsEverywhereAndShellAndPathsOnlyOnHarness()
+    {
+        await using var rig = await NodeRigAsync();
+        var store = new DenyRuleStore(PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused"));
+        var policy = DenyRulePolicy(rig.Fixture);
+        await rig.SqlAsync("""
+            INSERT INTO deny_rules(id,owner_user_id,scope,agent_id,kind,effect,pattern,access,note,position)
+            VALUES (gen_random_uuid(),@owner,'global',NULL,'shell','deny','rm *',NULL,'',100),
+                   (gen_random_uuid(),@owner,'global',NULL,'path','deny','secrets/**','read','',101),
+                   (gen_random_uuid(),@owner,'global',NULL,'tool','deny','file_search',NULL,'',102);
+            """);
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job", null)),
+            CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, new CompanionInspectResult("exited", 0, null, null, Stream(""), Stream(""), "2026-11-02T18:00:00Z", null)),
+            CompanionProtocol.Methods.FileStat => FakeDeviceRouter.Ok(call, new CompanionStatResult("/home/me/secrets/a", "file", 1, null, null)),
+            CompanionProtocol.Methods.FileRead => FakeDeviceRouter.Ok(call, new CompanionReadResult("/home/me/secrets/a", Convert.ToBase64String("x"u8), 0, 1, new string('0', 64))),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        var harness = new RecordingExecRuntime(rig.Workspaces);
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [
+            (ExecTool.Name, new { command = "rm -rf build", node = "dev-01" }),
+            (ExecTool.Name, new { command = "rm -rf build" }),
+            (FileTools.ReadName, new { path = "secrets/a", node = "dev-01" }),
+            (FileTools.ReadName, new { path = "secrets/a" }),
+            (FileTools.SearchName, new { query = "x", node = "dev-01" })], policy: policy, runtime: harness);
+        Assert.True(results[0].Success);
+        Assert.Equal("dev-01", (string)JsonNode.Parse(results[0].Content)!["node"]!);
+        Assert.Equal("refused", (string)JsonNode.Parse(results[1].Content)!["status"]!);
+        Assert.True(results[2].Success);
+        Assert.Equal("refused", (string)JsonNode.Parse(results[3].Content)!["status"]!);
+        // A tool rule covers every node, and the receipt names the node.
+        var tool = JsonNode.Parse(results[4].Content)!;
+        Assert.Equal("refused", (string)tool["status"]!);
+        Assert.Equal("dev-01", (string)tool["node"]!);
+        Assert.Equal(0, harness.CallCount);
+    }
+
+    [PostgreSqlFact]
+    public async Task FileEditIsAHashCheckedReadAndWriteAndAConflictingWriterIsNotOverwritten()
+    {
+        await using var rig = await NodeRigAsync();
+        var digest = new string('a', 64);
+        object? written = null;
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.FileStat => FakeDeviceRouter.Ok(call, new CompanionStatResult("/home/me/a.txt", "file", 6, null, digest)),
+            CompanionProtocol.Methods.FileRead => FakeDeviceRouter.Ok(call, new CompanionReadResult("/home/me/a.txt", Convert.ToBase64String("hello\n"u8), 0, 6, digest)),
+            CompanionProtocol.Methods.FileWrite => Write(call),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        CompanionCallOutcome Write(CompanionCall call)
+        {
+            written = call.Params;
+            return FakeDeviceRouter.Ok(call, new CompanionWriteResult("/home/me/a.txt", 5, new string('b', 64)));
+        }
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [
+            (FileTools.EditName, new { path = "a.txt", old_text = "hello", new_text = "bye", node = "dev-01" }),
+            (FileTools.CreateName, new { path = "new.txt", content = "n", node = "dev-01" })]);
+        Assert.True(results[0].Success, results[0].Content);
+        var edit = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal("/home/me/a.txt", (string)edit["path"]!);
+        Assert.Equal("dev-01", (string)edit["node"]!);
+        var writes = rig.Router.Calls.Where(call => call.Method == CompanionProtocol.Methods.FileWrite).Select(call => (CompanionWriteParams)JsonSerializer.Deserialize<CompanionWriteParams>(
+            JsonSerializer.SerializeToElement(call.Params).GetRawText())!).ToArray();
+        Assert.Equal(digest, writes[0].ExpectedSha256);
+        Assert.Equal("bye\n", Encoding.UTF8.GetString(Convert.FromBase64String(writes[0].DataB64)));
+        Assert.True(writes[1].CreateOnly);
+        Assert.Equal("/home/me/new.txt", writes[1].Path);
+
+        await InsertQueuedRunAsync(rig.Fixture, "Conflict");
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.FileStat => FakeDeviceRouter.Ok(call, new CompanionStatResult("/home/me/a.txt", "file", 6, null, digest)),
+            CompanionProtocol.Methods.FileRead => FakeDeviceRouter.Ok(call, new CompanionReadResult("/home/me/a.txt", Convert.ToBase64String("hello\n"u8), 0, 6, digest)),
+            CompanionProtocol.Methods.FileWrite => new(call.CallId!.Value, "error", null, new(CompanionProtocol.Errors.FileChanged, "It changed.", false, false), true),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        var conflict = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!,
+            [(FileTools.EditName, new { path = "a.txt", old_text = "hello", new_text = "bye", node = "dev-01" })]);
+        Assert.False(conflict[0].Success);
+        Assert.Equal(CompanionProtocol.Errors.FileChanged, (string)JsonNode.Parse(conflict[0].Content)!["code"]!);
+    }
+
+    private static byte[] TinyPng() =>
+        Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+
+    private static void ScriptDesktop(NodeRig rig, byte[] frame, string? busyConversation = null)
+    {
+        var digest = Convert.ToHexString(SHA256.HashData(frame)).ToLowerInvariant();
+        rig.Router.OnDownload = async (artifact, destination) =>
+        {
+            await destination.WriteAsync(frame);
+            return new(new(Guid.NewGuid(), "ok", null, null, true), null, frame.Length);
+        };
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.DesktopAcquire => busyConversation is null
+                ? FakeDeviceRouter.Ok(call, new CompanionAcquireResult("desktop-1", 120))
+                : new(call.CallId ?? Guid.NewGuid(), "error", null, new(CompanionProtocol.Errors.DesktopBusy, $"Held by {busyConversation}.", false, true), true),
+            CompanionProtocol.Methods.DesktopCapture => FakeDeviceRouter.Ok(call,
+                new CompanionCaptureResult("frame-1", "d0", 3, "2026-11-02T18:00:00Z", 1, 1, "image/png", "artifact-1", frame.Length, digest)),
+            CompanionProtocol.Methods.DesktopPerform => FakeDeviceRouter.Ok(call, new CompanionPerformResult(1, null, null, [], null)),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+    }
+
+    [PostgreSqlFact]
+    public async Task DesktopViewStoresTheFrameSuppliesItLiveAndReleasesTheDesktopWithTheRun()
+    {
+        await using var rig = await NodeRigAsync();
+        var png = TinyPng();
+        ScriptDesktop(rig, png);
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [
+            (NodeTools.DesktopViewName, new { node = "dev-01" }),
+            (NodeTools.DesktopActName, new { node = "dev-01", frame_id = "frame-1", actions = new object[] { new { op = "click", x = 1, y = 1 } } })]);
+        Assert.True(results[0].Success, results[0].Content);
+        var view = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal("visual_input", (string)view["status"]!);
+        Assert.Equal("frame-1", (string)view["frame_id"]!);
+        Assert.True((bool)view["model_can_see"]!);
+        Assert.Contains("untrusted", (string)view["note"]!);
+        Assert.NotNull(results[0].Image);
+        var path = (string)view["workspace_path"]!;
+        Assert.StartsWith(".harness/device-output/", path);
+        Assert.Equal(png, await File.ReadAllBytesAsync(Path.Combine(rig.WorkspaceOf, path), rig.Token));
+        Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM tool_media_previews p JOIN tool_executions t ON t.id=p.tool_execution_id WHERE t.conversation_id=@conversation"));
+        Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM companion_device_outputs WHERE conversation_id=@conversation"));
+        // Bounds fit the model; one owner across the loop; the action references the frame.
+        var capture = JsonSerializer.SerializeToElement(rig.Router.Calls.First(call => call.Method == CompanionProtocol.Methods.DesktopCapture).Params);
+        Assert.Equal(MediaLimits.DefaultBytes, capture.GetProperty("max_bytes").GetInt64());
+        Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.DesktopAcquire);
+        Assert.Equal("frame-1", JsonSerializer.SerializeToElement(rig.Router.Calls.First(call => call.Method == CompanionProtocol.Methods.DesktopPerform).Params).GetProperty("frame_id").GetString());
+        Assert.Contains("does not prove", (string)JsonNode.Parse(results[1].Content)!["reminder"]!);
+        Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.DesktopRelease);
+        // Origin is display data supplied by Harness.
+        var acquire = rig.Router.Calls.First(call => call.Method == CompanionProtocol.Methods.DesktopAcquire);
+        Assert.Equal("Worker", acquire.Origin!.Agent);
+    }
+
+    [PostgreSqlFact]
+    public async Task AModelThatCannotSeeGetsNoPixelsAndIsToldSo()
+    {
+        await using var rig = await NodeRigAsync();
+        ScriptDesktop(rig, TinyPng());
+        var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!,
+            [(NodeTools.DesktopViewName, new { node = "dev-01" })], images: false, videos: false);
+        var view = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal("saved_not_visible", (string)view["status"]!);
+        Assert.False((bool)view["model_can_see"]!);
+        Assert.Equal(NodeErrors.ModelLacksModality, (string)view["code"]!);
+        Assert.Null(results[0].Image);
+        Assert.True(File.Exists(Path.Combine(rig.WorkspaceOf, (string)view["workspace_path"]!)));
+    }
+
+    [PostgreSqlFact]
+    public async Task ABusyDesktopIsRetryableAndNamesItsHolderWithoutQueueing()
+    {
+        await using var rig = await NodeRigAsync();
+        ScriptDesktop(rig, TinyPng(), busyConversation: "Fix the build");
+        var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [(NodeTools.DesktopViewName, new { node = "dev-01" })]);
+        var receipt = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal(CompanionProtocol.Errors.DesktopBusy, (string)receipt["code"]!);
+        Assert.True((bool)receipt["retryable"]!);
+        Assert.Contains("Fix the build", (string)receipt["error"]!);
+        Assert.False((bool)receipt["executed"]!);
+        Assert.DoesNotContain(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.DesktopCapture);
+    }
+
+    [PostgreSqlFact]
+    public async Task OverLimitTextAndPartialBatchesAreStatedExactly()
+    {
+        await using var rig = await NodeRigAsync();
+        ScriptDesktop(rig, TinyPng());
+        var original = rig.Router.OnCall;
+        rig.Router.OnCall = (call, token) => call.Method == CompanionProtocol.Methods.DesktopPerform
+            ? FakeDeviceRouter.Ok(call, new CompanionPerformResult(2, 2, new(CompanionProtocol.Errors.DisplayChanged, "The layout changed.", false, false), ["n"], null))
+            : original(call, token);
+        var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+            (NodeTools.DesktopActName, new { node = "dev-01", actions = new object[] { new { op = "text", text = new string('x', 61_441) } } }),
+            (NodeTools.DesktopActName, new { node = "dev-01", actions = new object[] { new { op = "wait", duration_ms = 1 } } })]);
+        var over = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal(CompanionProtocol.Errors.RequestTooLarge, (string)over["code"]!);
+        Assert.Contains("61440", (string)over["error"]!);
+        var partial = JsonNode.Parse(results[1].Content)!;
+        Assert.Equal(CompanionProtocol.Errors.DisplayChanged, (string)partial["code"]!);
+        Assert.Equal(2, (int)partial["partial"]!["completed"]!);
+        Assert.Equal(2, (int)partial["partial"]!["failed_index"]!);
+        Assert.Equal("unknown", (string)partial["executed"]!); // The first actions did run.
+        Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.DesktopPerform);
+    }
+
+    [PostgreSqlFact]
+    public async Task ARecordingIsCappedByTheModelAndAModelWithNoVideoPathGetsAClearReceipt()
+    {
+        await using var rig = await NodeRigAsync();
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.DesktopAcquire => FakeDeviceRouter.Ok(call, new CompanionAcquireResult("desktop-1", 120)),
+            CompanionProtocol.Methods.RecordingStart => FakeDeviceRouter.Ok(call, new CompanionRecordingStartResult("rec-1")),
+            CompanionProtocol.Methods.RecordingStop => FakeDeviceRouter.Ok(call, new CompanionRecordingResult("rec-1", "capped", "artifact-1", 4, 3, 64, 64, "video/mp4", null, null)),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        rig.Router.OnDownload = async (_, destination) =>
+        {
+            await destination.WriteAsync(new byte[] { 0, 0, 0, 0 });
+            return new(new(Guid.NewGuid(), "ok", null, null, true), null, 4);
+        };
+        // No video path: the default cap, a saved file, no frames, and a clear receipt (A66).
+        var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+            (NodeTools.DesktopRecordName, new { node = "dev-01", action = "start", seconds = 10 }),
+            (NodeTools.DesktopRecordName, new { node = "dev-01", action = "stop", recording_id = "rec-1" })], videos: false);
+        Assert.Contains("cannot see video", (string)JsonNode.Parse(results[0].Content)!["note"]!);
+        var start = JsonSerializer.SerializeToElement(rig.Router.Calls.First(call => call.Method == CompanionProtocol.Methods.RecordingStart).Params);
+        Assert.Equal(MediaLimits.DefaultBytes, start.GetProperty("byte_cap").GetInt64());
+        var stop = JsonNode.Parse(results[1].Content)!;
+        Assert.Equal("capped", (string)stop["status"]!);
+        Assert.False((bool)stop["model_can_see"]!);
+        Assert.Contains("attach_file", (string)stop["warning"]!);
+        Assert.Contains("byte cap", (string)stop["note"]!);
+        Assert.Null(results[1].Video);
+        Assert.True(File.Exists(Path.Combine(rig.WorkspaceOf, (string)stop["workspace_path"]!)));
+    }
+
+    [Fact]
+    public void ARecordingCapFollowsTheVideoLimitWithinTheProtocolMaximum()
+    {
+        // min(256 MiB, effective video limit).
+        var ten = MediaLimits.Resolve("{\"mediaLimitBytes\":10485760}", null);
+        Assert.Equal(10_485_760, Math.Min(CompanionProtocol.RecordingBytesMax, ten.VideoBytes));
+        var huge = MediaLimits.Resolve("{\"mediaLimitBytes\":1073741824}", null);
+        Assert.Equal(CompanionProtocol.RecordingBytesMax, Math.Min(CompanionProtocol.RecordingBytesMax, huge.VideoBytes));
+    }
+
+    [PostgreSqlFact]
+    public async Task NodeCopyMovesAFileBothWaysAndAFixedConversationOnlyToItsNode()
+    {
+        await using var rig = await NodeRigAsync();
+        var payload = Encoding.UTF8.GetBytes("copied");
+        var digest = Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
+        rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.ArtifactFromPath
+            ? FakeDeviceRouter.Ok(call, new CompanionArtifactInfo("artifact-1", payload.Length, digest, "text/plain", "2026-11-03T00:00:00Z"))
+            : FakeDeviceRouter.Ok(call, new { });
+        rig.Router.OnDownload = async (_, destination) =>
+        {
+            await destination.WriteAsync(payload);
+            return new(new(Guid.NewGuid(), "ok", null, null, true), null, payload.Length);
+        };
+        (string Path, byte[] Content, string Digest, string? Expected)? uploaded = null;
+        rig.Router.OnUpload = async (path, content, size, sha, expected) =>
+        {
+            using var copy = new MemoryStream();
+            await content.CopyToAsync(copy);
+            uploaded = (path, copy.ToArray(), sha, expected);
+            return new(Guid.NewGuid(), "ok", null, null, true);
+        };
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        await File.WriteAllTextAsync(Path.Combine(rig.WorkspaceOf, "local.txt"), "to device", rig.Token);
+        var results = await NodeTurnAsync(rig, claim, [
+            (NodeTools.CopyName, new { from_node = "dev-01", from_path = "/home/me/a.txt", to_path = "fetched/a.txt" }),
+            (NodeTools.CopyName, new { from_node = "dev-01", from_path = "/home/me/a.txt", to_path = "fetched/a.txt" }),
+            (NodeTools.CopyName, new { from_path = "local.txt", from_node = "harness", to_node = "dev-01", to_path = "copy.txt" }),
+            (NodeTools.CopyName, new { from_path = "a", to_path = "b" })]);
+        Assert.True(results[0].Success, results[0].Content);
+        Assert.Equal("copied", await File.ReadAllTextAsync(Path.Combine(rig.WorkspaceOf, "fetched/a.txt"), rig.Token));
+        Assert.Equal(digest, (string)JsonNode.Parse(results[0].Content)!["sha256"]!);
+        // An existing destination is replaced only against its digest.
+        Assert.False(results[1].Success);
+        Assert.Contains("already exists", (string)JsonNode.Parse(results[1].Content)!["error"]!);
+        Assert.True(results[2].Success, results[2].Content);
+        Assert.Equal("/home/me/copy.txt", uploaded!.Value.Path);
+        Assert.Equal("to device", Encoding.UTF8.GetString(uploaded.Value.Content));
+        // Both sides resolved to Harness: this conversation's default is Harness, and to_node defaults too.
+        Assert.Contains("two different nodes", (string)JsonNode.Parse(results[3].Content)!["error"]!);
+        // Artifacts do not linger on the device.
+        Assert.Equal(2, rig.Router.Calls.Count(call => call.Method == CompanionProtocol.Methods.ArtifactDelete));
+
+        // Fixed to the device: Harness is allowed as the other side, and only that.
+        var other = await InsertDeviceAsync(rig.Fixture, "win-01");
+        var account = Guid.NewGuid();
+        await rig.SqlAsync("""
+            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,node_id)
+            VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Room','group','server','room',@device);
+            """, ("account", account));
+        await InsertQueuedRunAsync(rig.Fixture, "Fixed");
+        var fixedResults = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+            (NodeTools.CopyName, new { from_path = "/home/me/a.txt", to_path = "fixed.txt" }),
+            (NodeTools.CopyName, new { from_path = "/home/me/a.txt", to_node = "win-01", to_path = "x" })]);
+        Assert.True(fixedResults[0].Success, fixedResults[0].Content);
+        Assert.Equal(NodeErrors.NodeNotPermitted, (string)JsonNode.Parse(fixedResults[1].Content)!["code"]!);
+        Assert.DoesNotContain("win-01", JsonNode.Parse(fixedResults[1].Content)!["available_nodes"]!.ToJsonString());
+    }
+
+    [PostgreSqlFact]
+    public async Task TheNodeNoticeIsAFrameAtTheRunsInputAndChangesOnlyWithTheList()
+    {
+        await using var rig = await NodeRigAsync();
+        HarnessTurnRequest? first = null;
+        await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [], observe: request => first = request);
+        var input = first!.Messages.Last(message => message.Kind == HarnessMessageKind.User).Content!;
+        Assert.Contains(NodeFrames.BlockOpen, input);
+        Assert.Contains("- dev-01: online, linux, shells bash, desktop ready", input);
+        Assert.Contains("Tools run on harness by default.", input);
+        Assert.DoesNotContain("dev-01", first.Messages.First(message => message.Kind == HarnessMessageKind.Instruction).Content);
+        Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM node_frames f JOIN runs r ON r.id=f.run_id WHERE r.conversation_id=@conversation"));
+
+        // The same list is not sent again in this window, but a change is (A62).
+        await InsertQueuedRunAsync(rig.Fixture, "Same list");
+        await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, []);
+        Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM node_frames f JOIN runs r ON r.id=f.run_id WHERE r.conversation_id=@conversation"));
+        rig.Router.Presences.Clear();
+        await InsertQueuedRunAsync(rig.Fixture, "Offline now");
+        HarnessTurnRequest? offline = null;
+        await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [], observe: request => offline = request);
+        Assert.Contains("- dev-01: offline", offline!.Messages.Last(message => message.Kind == HarnessMessageKind.User).Content);
+        Assert.Equal(2L, await rig.ScalarAsync<long>("SELECT count(*) FROM node_frames f JOIN runs r ON r.id=f.run_id WHERE r.conversation_id=@conversation"));
+    }
+
+    private static (DeviceJobSupervisor Supervisor, ExecJobStore Store, ExecJobCancellationCoordinator Cancellations) JobRig(NodeRig rig)
+    {
+        var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
+        var signal = new ExecJobWakeSignal();
+        var broadcaster = new AssistantDeltaBroadcaster();
+        var cancellations = new ExecJobCancellationCoordinator();
+        var roots = new ExecutionRootResolver(rig.Workspaces, NoCodingRootSource.Instance);
+        var wakes = new ConversationWakeStore(configuration, new ConversationWakeSignal());
+        var readiness = new DatabaseInitializationReadiness();
+        readiness.MarkReady();
+        var supervisor = new DeviceJobSupervisor(configuration, roots, signal, cancellations, readiness, broadcaster, rig.Router, TimeProvider.System,
+            NullLogger<DeviceJobSupervisor>.Instance, wakes, null,
+            new NodeToolOptions { BackgroundReconnectGrace = TimeSpan.FromMilliseconds(100), PollInterval = TimeSpan.FromMilliseconds(10) });
+        return (supervisor, new ExecJobStore(configuration, roots, signal, broadcaster, cancellations, wakes), cancellations);
+    }
+
+    private static NodeToolService WithJobs(NodeRig rig, DeviceJobSupervisor supervisor)
+    {
+        var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
+        return new(rig.Router, new PostgresDeviceCallJournal(configuration, new CurrentIdentity(new CurrentUser(rig.Fixture.UserId, "Node test"))),
+            new SqlBook(rig.Fixture.ConnectionString, rig.Fixture.UserId), configuration, rig.Workspaces, TimeProvider.System,
+            new MediaAdmission(rig.Workspaces, null, configuration, TimeProvider.System), supervisor,
+            new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) });
+    }
+
+    private static async Task<T> EventuallyAsync<T>(Func<Task<T>> read, Func<T, bool> done, string what)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        T value;
+        do
+        {
+            value = await read();
+            if (done(value)) return value;
+            await Task.Delay(25);
+        } while (DateTime.UtcNow < deadline);
+        throw new Xunit.Sdk.XunitException($"{what}: still {value}.");
+    }
+
+    [PostgreSqlFact]
+    public async Task ABackgroundDeviceJobIsAnExecJobWithItsOutputStatusAndWake()
+    {
+        await using var rig = await NodeRigAsync();
+        var (supervisor, store, _) = JobRig(rig);
+        var service = WithJobs(rig, supervisor);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var read = 0L;
+        rig.Router.OnCall = (call, _) =>
+        {
+            switch (call.Method)
+            {
+                case CompanionProtocol.Methods.ProcessStart:
+                    return FakeDeviceRouter.Ok(call, new CompanionStartResult("job-9", 1));
+                case CompanionProtocol.Methods.ProcessInspect:
+                    if (read == 0)
+                    {
+                        read = 5;
+                        return FakeDeviceRouter.Ok(call, new CompanionInspectResult("running", null, null, null, Stream("hello"), Stream(""), "2026-11-02T18:00:00Z", null));
+                    }
+                    return FakeDeviceRouter.Ok(call, release.Task.IsCompleted
+                        ? new CompanionInspectResult("exited", 4, null, "boom", Stream("", 5), Stream(""), "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")
+                        : new CompanionInspectResult("running", null, null, null, Stream("", 5), Stream(""), "2026-11-02T18:00:00Z", null));
+                default:
+                    return FakeDeviceRouter.Ok(call, new { });
+            }
+        };
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = new List<HarnessToolResult>();
+            var executor = new DelegateTurnExecutor(async (_, request, token) =>
+            {
+                results.Add(await request.OrderedToolCallback!(new(new("bg", ExecTool.Name, JsonSerializer.Serialize(new { command = "make", node = "dev-01", background = true, steer_on_complete = true })), []), token));
+                return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+            });
+            await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution, nodeTools: service,
+                execRuntime: new RecordingExecRuntime(rig.Workspaces), execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            var receipt = JsonNode.Parse(results[0].Content)!;
+            Assert.Equal("running", (string)receipt["status"]!);
+            Assert.Equal("dev-01", (string)receipt["node"]!);
+            var jobId = (Guid)receipt["job_id"]!;
+            Assert.Equal("job-9", await rig.ScalarAsync<string>("SELECT device_job_id FROM exec_jobs WHERE id=@id", ("id", jobId)));
+            // No sidecar slot: it occupies none of the sidecar's capacity.
+            var capacity = await store.ReadCapacityAsync(rig.Fixture.UserId, rig.Token);
+            Assert.Equal((0L, 0L), (capacity.FiniteRunning, capacity.FiniteOccupied));
+
+            // exec_status reads the row and logs as usual.
+            await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, jobId, rig.Token),
+                read => JsonSerializer.SerializeToNode(read.Payload)!["stdout_tail"]!.GetValue<string>() == "hello", "stdout tail");
+            release.SetResult();
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, jobId, rig.Token),
+                read => read.ObservedTerminal, "terminal job");
+            Assert.Equal("failed", finished.Status);
+            var payload = JsonSerializer.SerializeToNode(finished.Payload)!;
+            Assert.Equal(4, (int)payload["exit_code"]!);
+            Assert.True((bool)payload["steer_on_complete"]!);
+            Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversation_wakes WHERE kind='exec_job' AND source_id=@id", ("id", jobId)));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ABackgroundJobWhoseDeviceDisconnectsReportsPartialOutputAndNothingIsRepeated()
+    {
+        await using var rig = await NodeRigAsync();
+        var (supervisor, store, _) = JobRig(rig);
+        var service = WithJobs(rig, supervisor);
+        var lost = false;
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 1)),
+            CompanionProtocol.Methods.ProcessInspect when !lost => Part(call),
+            CompanionProtocol.Methods.ProcessInspect => new(Guid.NewGuid(), "error", null, new(NodeErrors.DeviceOffline, "gone", false, true), false),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        CompanionCallOutcome Part(CompanionCall call)
+        {
+            lost = true;
+            return FakeDeviceRouter.Ok(call, new CompanionInspectResult("running", null, null, null, Stream("partial"), Stream(""), "2026-11-02T18:00:00Z", null));
+        }
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = new List<HarnessToolResult>();
+            var executor = new DelegateTurnExecutor(async (_, request, token) =>
+            {
+                results.Add(await request.OrderedToolCallback!(new(new("bg", ExecTool.Name, JsonSerializer.Serialize(new { command = "make", node = "dev-01", background = true })), []), token));
+                return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+            });
+            await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution, nodeTools: service,
+                execRuntime: new RecordingExecRuntime(rig.Workspaces), execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            var jobId = (Guid)JsonNode.Parse(results[0].Content)!["job_id"]!;
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, jobId, rig.Token),
+                read => read.ObservedTerminal, "interrupted job");
+            Assert.Equal("interrupted", finished.Status);
+            var payload = JsonSerializer.SerializeToNode(finished.Payload)!;
+            Assert.Equal("partial", (string)payload["stdout_tail"]!);
+            Assert.Contains("outcome is unknown", (string)payload["error"]!);
+            Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversation_wakes WHERE kind='exec_job' AND source_id=@id", ("id", jobId)));
+            Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.ProcessStart);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CancellingADeviceJobAsksTheDeviceAndStaysCancelled()
+    {
+        await using var rig = await NodeRigAsync();
+        var (supervisor, store, _) = JobRig(rig);
+        var service = WithJobs(rig, supervisor);
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 1)),
+            CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, new CompanionInspectResult(
+                rig.Router.Calls.Any(item => item.Method == CompanionProtocol.Methods.ProcessCancel) ? "cancelled" : "running", null, null, null, Stream(""), Stream(""), "2026-11-02T18:00:00Z", null)),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = new List<HarnessToolResult>();
+            var executor = new DelegateTurnExecutor(async (_, request, token) =>
+            {
+                results.Add(await request.OrderedToolCallback!(new(new("bg", ExecTool.Name, JsonSerializer.Serialize(new { command = "sleep 1000", node = "dev-01", background = true })), []), token));
+                return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+            });
+            await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution, nodeTools: service,
+                execRuntime: new RecordingExecRuntime(rig.Workspaces), execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            var jobId = (Guid)JsonNode.Parse(results[0].Content)!["job_id"]!;
+            await EventuallyAsync(() => Task.FromResult(rig.Router.Calls.Count(call => call.Method == CompanionProtocol.Methods.ProcessInspect)), count => count > 0, "following");
+            var cancel = await store.CancelAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, jobId, rig.Token);
+            Assert.True(cancel.Cancelled);
+            await EventuallyAsync(() => Task.FromResult(rig.Router.Calls.Any(call => call.Method == CompanionProtocol.Methods.ProcessCancel)), sent => sent, "process.cancel");
+            await EventuallyAsync(() => rig.ScalarAsync<bool>("SELECT output_drained IS TRUE FROM exec_jobs WHERE id=@id", ("id", jobId)), drained => drained, "completion");
+            Assert.Equal("cancelled", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE id=@id", ("id", jobId)));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ADeviceJobSurvivesAServerRestartWhileSidecarJobsAreInterrupted()
+    {
+        await using var rig = await NodeRigAsync();
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var tool = Guid.NewGuid();
+        await rig.SqlAsync("""
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
+            SELECT @tool,@owner,@agent,@conversation,@run,1,1,'bg',gen_random_uuid(),'exec','{}','exec','succeeded',now,now,0 FROM (SELECT clock_timestamp() AS now) t;
+            INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,status,started_at,process_settled_at,device_id,device_job_id)
+            VALUES(@job,@owner,@agent,@conversation,@run,@tool,'make','running',clock_timestamp(),clock_timestamp(),@device,'job-1');
+            """, ("tool", tool), ("run", claim.Id), ("job", tool));
+        var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
+        var worker = new ExecJobWorker(configuration, new ExecutionRootResolver(rig.Workspaces, NoCodingRootSource.Instance), new ExecJobWakeSignal(), new ExecJobCancellationCoordinator(),
+            new DatabaseInitializationReadiness(), new AssistantDeltaBroadcaster(), new RecordingExecRuntime(rig.Workspaces), NullLogger<ExecJobWorker>.Instance);
+        await worker.InterruptRunningAsync(rig.Token);
+        Assert.Equal("running", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE id=@id", ("id", tool)));
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+    }
+
+    [PostgreSqlFact]
+    public async Task DeviceCapturesAndTheirPreviewsExpireOnScheduleAndOtherMediaStays()
+    {
+        await using var rig = await NodeRigAsync();
+        ScriptDesktop(rig, TinyPng());
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [(NodeTools.DesktopViewName, new { node = "dev-01" })]);
+        var path = (string)JsonNode.Parse(results[0].Content)!["workspace_path"]!;
+        var full = Path.Combine(rig.WorkspaceOf, path);
+        Assert.True(File.Exists(full));
+        var other = Path.Combine(rig.WorkspaceOf, "keep.png");
+        await File.WriteAllBytesAsync(other, TinyPng(), rig.Token);
+        var execution = await rig.ScalarAsync<Guid>("SELECT tool_execution_id FROM companion_device_outputs WHERE conversation_id=@conversation");
+        var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
+        var readiness = new DatabaseInitializationReadiness();
+        readiness.MarkReady();
+        var service = new MediaRetentionService(configuration, rig.Workspaces, new ExecutionRootResolver(rig.Workspaces, NoCodingRootSource.Instance), readiness,
+            TimeProvider.System, NullLogger<MediaRetentionService>.Instance);
+
+        // Not yet due.
+        await service.SweepAsync(rig.Token);
+        Assert.True(File.Exists(full));
+        Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM tool_media_previews WHERE tool_execution_id=@id", ("id", execution)));
+
+        await rig.SqlAsync("UPDATE companion_device_outputs SET created_at=clock_timestamp()-interval '8 days' WHERE tool_execution_id=@id", ("id", execution));
+        await service.SweepAsync(rig.Token);
+        Assert.False(File.Exists(full));
+        Assert.True(File.Exists(other));
+        Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM tool_media_previews WHERE tool_execution_id=@id", ("id", execution)));
+        Assert.True(await rig.ScalarAsync<bool>("SELECT expired_at IS NOT NULL FROM companion_device_outputs WHERE tool_execution_id=@id", ("id", execution)));
+        // A second sweep has nothing left to do, and its receipt is still the record.
+        await service.SweepAsync(rig.Token);
+    }
+}

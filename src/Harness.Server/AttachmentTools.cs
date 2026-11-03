@@ -224,8 +224,8 @@ internal sealed class AssistantAttachmentService(
         ProviderGeneratedImage? image = null,
         string? note = null)
     {
-        if (bytes.LongLength > AttachmentLimits.MaxFileBytes)
-            throw new IOException("Attachments may not exceed 25 MiB.");
+        if (!AttachmentLimits.FitsFileLimit(bytes))
+            throw new IOException($"Attachments may not exceed {MediaLimits.Describe(AttachmentLimits.MediaCeilingBytes)} for an image, video or WAV file, or {MediaLimits.Describe(AttachmentLimits.MaxFileBytes)} for any other file.");
         var attachmentId = Guid.NewGuid();
         var relativePath = Path.Combine(
                 ExecutionRootLayout.ManagedAreaDirectory(workspace, "outbox"), attachmentId.ToString("D"), fileName)
@@ -356,7 +356,7 @@ internal sealed class AssistantAttachmentService(
 
     internal static async Task<byte[]> ReadWorkspaceFileAsync(
         string workspace, string relativePath, CancellationToken cancellationToken,
-        long maximumBytes = AttachmentLimits.MaxFileBytes)
+        long maximumBytes = AttachmentLimits.MediaCeilingBytes)
     {
         await using var input = WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
         return await ReadFileBytesAsync(input, cancellationToken, maximumBytes);

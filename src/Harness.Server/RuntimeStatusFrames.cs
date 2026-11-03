@@ -14,7 +14,7 @@ using Npgsql;
 // their own tables. They always prefix the user
 // carrier, each later frame outside the earlier ones, and render inside the status,
 // so reloading reproduces the order in which they were first sent.
-internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics }
+internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics, Nodes }
 
 internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content,
     RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null);
@@ -61,6 +61,9 @@ internal static class RuntimeStatusFrames
         UNION ALL
         SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,3,f.summary_key,f.created_at
         FROM project_diagnostic_frames f {RenderableJoin}
+        UNION ALL
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,4,f.state_key,f.created_at
+        FROM node_frames f {RenderableJoin}
         """;
 
     internal static RuntimeStatusFrame Read(NpgsqlDataReader reader, int offset) =>
@@ -71,6 +74,7 @@ internal static class RuntimeStatusFrames
                 1 => RuntimeFrameKind.ProjectInstructions,
                 2 => RuntimeFrameKind.Coding,
                 3 => RuntimeFrameKind.ProjectDiagnostics,
+                4 => RuntimeFrameKind.Nodes,
                 _ => throw new InvalidOperationException("Runtime frame kind is unknown.")
             },
             reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4));
@@ -132,7 +136,7 @@ internal static class RuntimeStatusFrames
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(frames);
         var byAnchor = frames.Where(frame => frame.Kind is RuntimeFrameKind.ProjectInstructions or RuntimeFrameKind.Coding
-                or RuntimeFrameKind.ProjectDiagnostics)
+                or RuntimeFrameKind.ProjectDiagnostics or RuntimeFrameKind.Nodes)
             .GroupBy(frame => frame.AnchorMessageId)
             .ToDictionary(group => group.Key, group => group.ToArray());
         if (byAnchor.Count == 0) return messages.ToList();

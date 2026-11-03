@@ -257,6 +257,15 @@ builder.Services.AddSingleton(sp => new CompanionDeviceRouter(
     sp.GetRequiredService<ILogger<CompanionDeviceRouter>>()));
 builder.Services.AddSingleton<ICompanionDeviceRouter>(sp => sp.GetRequiredService<CompanionDeviceRouter>());
 builder.Services.AddSingleton<CompanionDeviceManagement>();
+// Node routing, device tools and model-sized media (docs/companion.md#nodes).
+builder.Services.AddSingleton<INodeBookSource, CompanionNodeBookSource>();
+builder.Services.AddSingleton<NodeDirectory>();
+builder.Services.AddSingleton<IDeviceCallJournal, PostgresDeviceCallJournal>();
+builder.Services.AddSingleton<MediaAdmission>();
+builder.Services.AddSingleton<DeviceJobSupervisor>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceJobSupervisor>());
+builder.Services.AddSingleton<NodeToolService>();
+builder.Services.AddHostedService<MediaRetentionService>();
 builder.Services.AddSingleton(sp => new CompanionTrustBundleClient(
     sp.GetRequiredService<HttpsAutomationSettings>().Namespace, sp.GetRequiredService<KubernetesApiClient>()));
 builder.Services.AddHostedService<CompanionLifecycleWorker>();
@@ -542,6 +551,10 @@ app.MapPut("/api/settings", async (
     {
         return Results.BadRequest(new { error = "Background exec timeout seconds must be from 1 to 604800." });
     }
+    if (request.DeviceCaptureRetentionDays is { } captureRetention && !RuntimeSettingsDefaults.IsValidDeviceCaptureRetentionDays(captureRetention))
+    {
+        return Results.BadRequest(new { error = "Device capture retention days must be from 1 to 365." });
+    }
     if (!RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(request.InteractiveSessionLimit))
     {
         return Results.BadRequest(new { error = "Interactive session limit must be from 1 to 8." });
@@ -616,7 +629,7 @@ app.MapPut("/api/settings", async (
         cancellationToken,
         request.GoalLedgerMode, request.GoalLedgerEnableThinking, request.CompactionEnableThinking,
         request.GoalLedgerPromptCaching, request.CompactionPromptCaching,
-        request.MemoryPromptCaching, request.SkillLearningPromptCaching);
+        request.MemoryPromptCaching, request.SkillLearningPromptCaching, request.DeviceCaptureRetentionDays);
     return updated is null
         ? Results.Conflict(new { error = "Settings changed since they were loaded. Refresh and try again." })
         : Results.Ok(updated with { GoalLedgerMode = goalLedgerSettings.Resolve(updated).WireMode });
@@ -645,6 +658,7 @@ app.MapUserNotifications();
 app.MapHttpsAutomation();
 app.MapCompanion();
 app.MapCompanionOwner();
+app.MapNodes();
 app.MapLanguagePacks();
 app.MapMcp();
 
@@ -665,4 +679,5 @@ internal sealed record UpdateRuntimeSettingsRequest(
     bool? GoalLedgerPromptCaching = null,
     bool? CompactionPromptCaching = null,
     bool? MemoryPromptCaching = null,
-    bool? SkillLearningPromptCaching = null);
+    bool? SkillLearningPromptCaching = null,
+    int? DeviceCaptureRetentionDays = null);

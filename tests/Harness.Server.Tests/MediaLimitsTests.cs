@@ -1,0 +1,462 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Configuration;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Model-sized media (specification 16.3): the limit calculation per adapter, the attempts and their
+// floors, and admission through real ffmpeg. The sandbox is not here: tests/Harness.ExecLauncher.Tests
+// covers the launcher root, and review/companion-20261102 records the real sidecar run.
+public sealed class MediaLimitsTests
+{
+    private const long MiB = 1024 * 1024;
+
+    [Fact]
+    public void TheEffectiveLimitIsTheMinimumOfWhatIsKnownWithinTheCeiling()
+    {
+        Assert.Equal((25 * MiB, "default"), MediaLimits.Effective(null, null));
+        Assert.Equal((10 * MiB, "adapter"), MediaLimits.Effective(10 * MiB, null));
+        Assert.Equal((5 * MiB, "override"), MediaLimits.Effective(10 * MiB, 5 * MiB));
+        Assert.Equal((10 * MiB, "adapter"), MediaLimits.Effective(10 * MiB, 50 * MiB));
+        Assert.Equal((100 * MiB, "override"), MediaLimits.Effective(null, 100 * MiB));
+        // An override can raise a local server above the default, never above the ceiling.
+        Assert.Equal((256 * MiB, "override"), MediaLimits.Effective(null, 1024 * MiB));
+        Assert.Equal((256 * MiB, "adapter"), MediaLimits.Effective(4096 * MiB, null));
+    }
+
+    [Fact]
+    public void LimitsResolvePerModalityFromTheAdapterAndTheProviderConfiguration()
+    {
+        var unset = MediaLimits.Resolve("{}", null);
+        Assert.Equal((25 * MiB, 25 * MiB, 25 * MiB, "default"), (unset.ImageBytes, unset.VideoBytes, unset.AudioBytes, unset.Source));
+        var adapter = MediaLimits.Resolve("{}", new(ImageBytes: 5 * MiB, VideoBytes: 100 * MiB));
+        Assert.Equal((5 * MiB, 100 * MiB, 25 * MiB, "adapter"), (adapter.ImageBytes, adapter.VideoBytes, adapter.AudioBytes, adapter.Source));
+        Assert.Equal(5 * MiB, adapter.For("image/png"));
+        Assert.Equal(100 * MiB, adapter.For("video/mp4"));
+        Assert.Equal(25 * MiB, adapter.For("audio/wav"));
+        var configured = MediaLimits.Resolve($$"""{"{{MediaLimits.OverrideField}}":{{64 * MiB}}}""", new(ImageBytes: 5 * MiB));
+        Assert.Equal((5 * MiB, 64 * MiB, 64 * MiB, "override"), (configured.ImageBytes, configured.VideoBytes, configured.AudioBytes, configured.Source));
+    }
+
+    [Fact]
+    public void OnlyServersOperatorsConfigureOfferTheOverrideField()
+    {
+        // The field is part of ConfigurationJson, so a change starts a new continuation.
+        var field = OpenAiCompatibleProviderAdapter.ConfigurationFields.Single(item => item.Key == MediaLimits.OverrideField);
+        Assert.Equal(ProviderConfigurationFieldType.Integer, field.Type);
+        Assert.False(field.Required);
+        Assert.Equal((int)MediaLimits.CeilingBytes, field.Maximum);
+    }
+
+    [Fact]
+    public void TheEncodedBudgetKeepsTodaysDefaultAndFitsAFileAtAnyLargerLimit()
+    {
+        Assert.Equal(HarnessProviderLimits.MaxMediaInputBytes, MediaLimits.EncodedBudget(MediaLimits.DefaultBytes));
+        Assert.Equal(HarnessProviderLimits.MaxMediaInputBytes, MediaLimits.EncodedBudget(5 * MiB));
+        foreach (var limit in new[] { 26 * MiB, 100 * MiB, MediaLimits.CeilingBytes })
+        {
+            var budget = MediaLimits.EncodedBudget(limit);
+            Assert.True(budget >= 4 * ((limit + 2) / 3) + "data:image/png;base64,".Length, $"{limit} does not fit {budget}.");
+            var image = new HarnessImageInput("data:image/png;base64," + new string('A', (int)(4 * ((limit + 2) / 3))));
+            new MediaViewBudget(budget).Reserve(new HarnessToolResult("r", true, Image: image));
+        }
+        Assert.Throws<MediaViewBudgetExceededException>(() => new MediaViewBudget(1024).Reserve(
+            new HarnessToolResult("r", true, Image: new HarnessImageInput(new string('A', 2048)))));
+    }
+
+    [Fact]
+    public void TheRequestBoundFollowsTheBudgetAndStillStopsWhatDoesNotFit()
+    {
+        List<HarnessMessage> Messages(int encoded) =>
+        [
+            HarnessMessage.User("Inspect."),
+            HarnessMessage.Assistant(null, [new("first", "media_view", "{\"path\":\"a.png\"}")]),
+            HarnessMessage.ToolResult("first", "receipt", new HarnessImageInput("data:image/png;base64," + new string('A', encoded)))
+        ];
+        var forty = Messages(40 * (int)MiB);
+        // Over today's wire allowance, under one a larger limit gives: the limit decides, not a constant.
+        Assert.Throws<InvalidOperationException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest("m", Messages(62 * (int)MiB), true, 64));
+        Assert.NotEmpty(OpenAiCompatibleRequestBuilder.SerializeChatRequest("m", forty, true, 64));
+        Assert.NotEmpty(OpenAiCompatibleRequestBuilder.SerializeChatRequest("m", Messages(62 * (int)MiB), true, 64, mediaBudget: MediaLimits.EncodedBudget(100 * MiB)));
+    }
+
+    [Fact]
+    public void ModelMediaIsDecidedByContentAndEverythingElseKeepsTheFileLimit()
+    {
+        byte[] Sized(byte[] head, long size)
+        {
+            var bytes = new byte[size];
+            head.CopyTo(bytes, 0);
+            return bytes;
+        }
+        byte[] png = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0];
+        byte[] pdf = "%PDF-1.7\n\0\0\0"u8.ToArray();
+        Assert.True(AttachmentLimits.FitsFileLimit(Sized(png, 100 * MiB)));
+        Assert.False(AttachmentLimits.FitsFileLimit(Sized(pdf, 100 * MiB)));
+        Assert.True(AttachmentLimits.FitsFileLimit(Sized(pdf, 25 * MiB)));
+        Assert.False(AttachmentLimits.FitsFileLimit(Sized(pdf, 25 * MiB + 1)));
+        // Above the ceiling, nothing fits.
+        Assert.False(AttachmentLimits.FitsFileLimit(Sized(png, AttachmentLimits.MediaCeilingBytes + 1)));
+        Assert.Equal(25 * MiB, AttachmentLimits.MaxFileBytes);
+        Assert.Equal(256 * MiB, AttachmentLimits.MediaCeilingBytes);
+    }
+
+    private static MediaFacts Image(int width, int height, long bytes = 50 * MiB) => new(MediaKind.Image, width, height, 0, null, false, 0, 0, bytes);
+    private static MediaFacts Video(int width, int height, double seconds = 60, double? fps = 30, long bytes = 50 * MiB) => new(MediaKind.Video, width, height, seconds, fps, false, 0, 0, bytes);
+    private static MediaFacts Wav(int channels, int rate, double seconds = 60, long bytes = 50 * MiB) => new(MediaKind.Wav, 0, 0, seconds, null, false, channels, rate, bytes);
+
+    [Fact]
+    public void ImageAttemptsReencodeThenDownscaleToTheFloorAndNeverUpscale()
+    {
+        var job = Guid.NewGuid();
+        var source = Image(4000, 3000);
+        var first = MediaCompressionPlan.Next(job, source, "png_pipe", 25 * MiB, 0, null, 120)!;
+        Assert.Equal((4000, 3000), (first.Width, first.Height));
+        var second = MediaCompressionPlan.Next(job, source, "png_pipe", 25 * MiB, 1, 100 * MiB, 120)!;
+        Assert.True(second.Width < 4000 && second.Width >= 1024);
+        var third = MediaCompressionPlan.Next(job, source, "png_pipe", 25 * MiB, 2, 40 * MiB, 120)!;
+        Assert.Equal(1024, third.Width);
+        Assert.Equal(768, third.Height);
+        Assert.Null(MediaCompressionPlan.Next(job, source, "png_pipe", 25 * MiB, 3, 40 * MiB, 120));
+        // A small source keeps its size at every step: the floor is the source's if smaller.
+        var small = Image(800, 600);
+        foreach (var attempt in new[] { 0, 1, 2 })
+        {
+            var plan = MediaCompressionPlan.Next(job, small, "png_pipe", MiB, attempt, 10 * MiB, 120)!;
+            Assert.Equal((800, 600), (plan.Width, plan.Height));
+        }
+        // Dimensions over the model limits are fixed from the first attempt.
+        var huge = MediaCompressionPlan.Next(job, Image(10000, 10000), "png_pipe", 25 * MiB, 0, null, 120)!;
+        Assert.True(huge.Width <= 8192 && (long)huge.Width * huge.Height!.Value <= 16_777_216);
+    }
+
+    [Fact]
+    public void VideoAttemptsLowerBitrateThenSizeAndRateToTheFloor()
+    {
+        var job = Guid.NewGuid();
+        var source = Video(1920, 1080);
+        var first = MediaCompressionPlan.Next(job, source, "mov", 25 * MiB, 0, null, 120)!;
+        Assert.Equal((1920, 1080, 30), (first.Width, first.Height, first.FramesPerSecond));
+        // The target leaves room for the container: it is under limit/duration.
+        Assert.True(first.VideoBitsPerSecond < 8 * 25 * MiB / 60);
+        var second = MediaCompressionPlan.Next(job, source, "mov", 25 * MiB, 1, null, 120)!;
+        Assert.True(second.VideoBitsPerSecond < first.VideoBitsPerSecond && second.Width < 1920 && second.FramesPerSecond == 15);
+        var third = MediaCompressionPlan.Next(job, source, "mov", 25 * MiB, 2, null, 120)!;
+        Assert.Equal(480, Math.Min(third.Width!.Value, third.Height!.Value));
+        Assert.Equal(5, third.FramesPerSecond);
+        Assert.Equal(0, third.Width % 2);
+        Assert.Equal(0, third.Height % 2);
+        // A source below the floor is not enlarged, and its frame rate is not raised.
+        var low = MediaCompressionPlan.Next(job, Video(320, 240, fps: 2), "mov", 25 * MiB, 2, null, 120)!;
+        Assert.Equal((320, 240), (low.Width, low.Height));
+        Assert.Equal(2, low.FramesPerSecond);
+    }
+
+    [Fact]
+    public void WavAttemptsDownmixAndResampleToTheFloorThenStop()
+    {
+        var job = Guid.NewGuid();
+        var stereo = Wav(2, 48_000);
+        var first = MediaCompressionPlan.Next(job, stereo, "wav", 25 * MiB, 0, null, 120)!;
+        Assert.True(first.Mono);
+        Assert.Equal(48_000, first.SampleRate);
+        var second = MediaCompressionPlan.Next(job, stereo, "wav", 25 * MiB, 1, null, 120)!;
+        Assert.Equal(16_000, second.SampleRate);
+        Assert.Null(MediaCompressionPlan.Next(job, stereo, "wav", 25 * MiB, 2, null, 120));
+        // Already at the floor: there is nothing it may do.
+        Assert.Null(MediaCompressionPlan.Next(job, Wav(1, 16_000), "wav", 25 * MiB, 0, null, 120));
+    }
+
+    [Fact]
+    public void AnOutputIsUsedOnlyIfItFitsAndMeetsItsFloors()
+    {
+        var limit = 25 * MiB;
+        Assert.Null(MediaCompressionPlan.Unusable(Image(4000, 3000), Image(2000, 1500, 20 * MiB), limit));
+        Assert.Contains("still", MediaCompressionPlan.Unusable(Image(4000, 3000), Image(4000, 3000, 26 * MiB), limit));
+        Assert.Contains("longest side", MediaCompressionPlan.Unusable(Image(4000, 3000), Image(800, 600, MiB), limit));
+        Assert.Null(MediaCompressionPlan.Unusable(Image(800, 600), Image(800, 600, MiB), limit));
+        Assert.Contains("upscaled", MediaCompressionPlan.Unusable(Image(800, 600), Image(1600, 1200, MiB), limit));
+        Assert.Contains("shape", MediaCompressionPlan.Unusable(Image(4000, 3000), Image(2000, 2000, MiB), limit));
+
+        Assert.Null(MediaCompressionPlan.Unusable(Video(1920, 1080), Video(854, 480, fps: 5, bytes: 20 * MiB), limit));
+        Assert.Contains("shortest", MediaCompressionPlan.Unusable(Video(1920, 1080), Video(640, 360, fps: 15, bytes: MiB), limit));
+        Assert.Contains("fps", MediaCompressionPlan.Unusable(Video(1920, 1080), Video(854, 480, fps: 2, bytes: MiB), limit));
+        Assert.Contains("lost", MediaCompressionPlan.Unusable(Video(1920, 1080, seconds: 60), Video(854, 480, seconds: 30, fps: 5, bytes: MiB), limit));
+
+        Assert.Null(MediaCompressionPlan.Unusable(Wav(2, 48_000), Wav(1, 16_000, bytes: MiB), limit));
+        Assert.Contains("mono", MediaCompressionPlan.Unusable(Wav(2, 48_000), Wav(2, 16_000, bytes: MiB), limit));
+        Assert.Contains("Hz", MediaCompressionPlan.Unusable(Wav(1, 48_000), Wav(1, 8_000, bytes: MiB), limit));
+        Assert.Contains("lost", MediaCompressionPlan.Unusable(Wav(1, 48_000, seconds: 60), Wav(1, 16_000, seconds: 10, bytes: MiB), limit));
+    }
+
+    [Fact]
+    public void TheSidecarBuildsArgvOnlyFromNumbersAndFixedNames()
+    {
+        var job = Guid.NewGuid();
+        var video = MediaCompressionRunner.Arguments(new(job, "video", "mov", "output.mp4", 30, 854, 480, null, 1_000_000, 15, HasAudio: true));
+        Assert.Equal(new[] { "-enable_drefs", "0" }, video.SkipWhile(item => item != "-enable_drefs").Take(2));
+        Assert.Equal("file", video[video.ToList().IndexOf("-protocol_whitelist") + 1]);
+        Assert.Equal(MediaStorage.InputFile, video[video.ToList().IndexOf("-i") + 1]);
+        Assert.Equal("output.mp4", video[^1]);
+        Assert.Contains("0:a:0", video);
+        Assert.DoesNotContain("0:a:0", MediaCompressionRunner.Arguments(new(job, "video", "mov", "output.mp4", 30, 854, 480, null, 1_000_000, 15)));
+        // Anything else is refused, not passed through, so no value can name a path or a protocol.
+        Assert.Throws<ArgumentException>(() => MediaCompressionRunner.Arguments(new(job, "video", "http", "output.mp4", 30, 854, 480, null, 1_000_000, 15)));
+        Assert.Throws<ArgumentException>(() => MediaCompressionRunner.Arguments(new(job, "video", "mov", "../x.mp4", 30, 854, 480, null, 1_000_000, 15)));
+        Assert.Throws<ArgumentException>(() => MediaCompressionRunner.Arguments(new(job, "video", "mov", "output.mp4", 3000, 854, 480, null, 1_000_000, 15)));
+        Assert.Throws<ArgumentException>(() => MediaCompressionRunner.Arguments(new(job, "video", "mov", "output.mp4", 30, -1, 480, null, 1_000_000, 15)));
+        Assert.Throws<ArgumentException>(() => MediaCompressionRunner.Arguments(new(job, "script", "mov", "output.mp4", 30)));
+        Assert.Throws<ArgumentException>(() => MediaCompressionRunner.Arguments(new(Guid.Empty, "wav", "wav", "output.wav", 30, SampleRate: 16_000)));
+    }
+
+    // The real codec without the sandbox: this is what the sidecar would run, in a directory like its own.
+    private sealed class LocalFfmpegRuntime(string workspaceRoot) : IExecRuntime
+    {
+        internal int Attempts;
+        internal Func<MediaCompressionAttempt, MediaCompressionOutcome?>? Intercept;
+
+        public async Task<MediaCompressionOutcome> CompressMediaAsync(MediaCompressionAttempt attempt, CancellationToken token)
+        {
+            Attempts++;
+            if (Intercept?.Invoke(attempt) is { } scripted) return scripted;
+            var start = new ProcessStartInfo("ffmpeg")
+            {
+                WorkingDirectory = Path.Combine(workspaceRoot, MediaStorage.RootDirectory, MediaStorage.JobsDirectory, attempt.JobId.ToString("D")),
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            foreach (var argument in MediaCompressionRunner.Arguments(attempt)) start.ArgumentList.Add(argument);
+            using var process = Process.Start(start)!;
+            var stderr = await process.StandardError.ReadToEndAsync(token);
+            await process.WaitForExitAsync(token);
+            return process.ExitCode == 0 ? new(true, null) : new(false, stderr);
+        }
+
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    private sealed class Rig : IDisposable
+    {
+        internal readonly string Root = Directory.CreateTempSubdirectory("harness-media-test-").FullName;
+        internal readonly LocalFfmpegRuntime Runtime;
+        internal readonly MediaAdmission Admission;
+
+        internal Rig()
+        {
+            Runtime = new(Root);
+            Admission = new(new WorkspaceSettings(Root), Runtime, new ConfigurationBuilder().Build(), TimeProvider.System);
+        }
+
+        internal string JobsDirectory => Path.Combine(Root, MediaStorage.RootDirectory, MediaStorage.JobsDirectory);
+
+        public void Dispose() => Directory.Delete(Root, recursive: true);
+    }
+
+    private static EffectiveMediaLimits Limits(long bytes) => new(bytes, bytes, bytes, "override");
+
+    private static async Task<byte[]> FfmpegAsync(string extension, params string[] arguments)
+    {
+        var directory = Directory.CreateTempSubdirectory("harness-media-source-");
+        try
+        {
+            var output = Path.Combine(directory.FullName, "out" + extension);
+            var start = new ProcessStartInfo("ffmpeg") { RedirectStandardError = true, UseShellExecute = false };
+            foreach (var argument in new[] { "-v", "error", "-y" }.Concat(arguments).Append(output)) start.ArgumentList.Add(argument);
+            using var process = Process.Start(start)!;
+            var stderr = await process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync();
+            Assert.True(process.ExitCode == 0, stderr);
+            return await File.ReadAllBytesAsync(output);
+        }
+        finally { directory.Delete(true); }
+    }
+
+    private static Task<byte[]> NoisePngAsync(int width, int height) =>
+        FfmpegAsync(".png", "-f", "lavfi", "-i", $"nullsrc=s={width}x{height},geq=random(1)*255:128:128", "-frames:v", "1", "-pix_fmt", "rgb24");
+
+    [Fact]
+    public async Task AFileWithinTheLimitIsNotTouched()
+    {
+        using var rig = new Rig();
+        var png = await NoisePngAsync(64, 64);
+        var result = await rig.Admission.AdmitAsync(new("a.png", png, Limits(MiB), true, false, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
+        Assert.Equal(0, rig.Runtime.Attempts);
+        Assert.False(JsonNode.Parse(result.Content)!.AsObject().ContainsKey("compressed"));
+        Assert.Equal(png.Length, result.MediaPreview!.Content.Length);
+    }
+
+    [Fact]
+    public async Task AnImageOverTheLimitIsCompressedWithAnHonestReceiptAndItsCopyIsReused()
+    {
+        using var rig = new Rig();
+        var png = await NoisePngAsync(2000, 1500);
+        var original = (byte[])png.Clone();
+        var limit = png.Length / 2;
+        var token = TestContext.Current.CancellationToken;
+        var result = await rig.Admission.AdmitAsync(new("shots/big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
+        var receipt = JsonNode.Parse(result.Content)!.AsObject();
+        Assert.True((bool)receipt["compressed"]!);
+        var compression = receipt["compression"]!;
+        Assert.Equal(png.Length, (long)compression["original_bytes"]!);
+        Assert.True((long)compression["sent_bytes"]! <= limit);
+        Assert.Equal(2000, (int)compression["original_width"]!);
+        Assert.Contains("missing detail", (string)compression["note"]!);
+        Assert.NotNull(result.Image);
+        Assert.Equal(original, png); // The stored file does not change.
+        Assert.Empty(Directory.GetDirectories(rig.JobsDirectory)); // The job's scratch is gone.
+        var attempts = rig.Runtime.Attempts;
+        var again = await rig.Admission.AdmitAsync(new("shots/big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
+        Assert.Equal(attempts, rig.Runtime.Attempts); // The digest and limit are its key.
+        Assert.True((bool)JsonNode.Parse(again.Content)!["compressed"]!);
+        // A different limit is a different copy.
+        await rig.Admission.AdmitAsync(new("shots/big.png", png, Limits(limit - 1000), true, false, false, null, Guid.NewGuid()), token);
+        Assert.True(rig.Runtime.Attempts > attempts);
+    }
+
+    [Fact]
+    public async Task ACopyThatNoLongerVerifiesIsNotUsed()
+    {
+        using var rig = new Rig();
+        var png = await NoisePngAsync(1400, 1000);
+        var limit = png.Length / 2;
+        var token = TestContext.Current.CancellationToken;
+        await rig.Admission.AdmitAsync(new("big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
+        var derived = Directory.GetFiles(Path.Combine(rig.Root, MediaStorage.RootDirectory, MediaStorage.DerivedDirectory)).Single();
+        await File.WriteAllBytesAsync(derived, new byte[100], token);
+        var attempts = rig.Runtime.Attempts;
+        var result = await rig.Admission.AdmitAsync(new("big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
+        Assert.True(rig.Runtime.Attempts > attempts);
+        Assert.NotNull(result.Image);
+    }
+
+    [Fact]
+    public async Task AnImageThatCannotReachItsFloorIsRefusedLoudly()
+    {
+        using var rig = new Rig();
+        var png = await NoisePngAsync(1400, 1000);
+        var failure = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(
+            new("noise.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
+        Assert.Equal(NodeErrors.MediaUnusableAfterCompression, failure.Code);
+        Assert.Equal(MediaCompressionPlan.MaxAttempts, rig.Runtime.Attempts);
+        Assert.Contains("noise.png", failure.Message);
+        Assert.Contains("4096 bytes", failure.Message);
+        Assert.Contains("1024 pixels", failure.Message);
+        var receipt = JsonNode.Parse(failure.ToolResult())!;
+        Assert.Equal("media_unusable_after_compression", (string)receipt["status"]!);
+        Assert.Equal(4096, (long)receipt["limit_bytes"]!);
+        Assert.False((bool)receipt["executed"]!);
+    }
+
+    [Fact]
+    public async Task AJobThatFailsOrThrowsIsTheSameLoudRefusalNotAStoppedRun()
+    {
+        using var rig = new Rig();
+        var png = await NoisePngAsync(1400, 1000);
+        var token = TestContext.Current.CancellationToken;
+        rig.Runtime.Intercept = _ => new(false, "decoder exploded");
+        var failed = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(new("x.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), token));
+        Assert.Contains("decoder exploded", failed.Message);
+        rig.Runtime.Intercept = _ => throw new HttpRequestException("sidecar away");
+        var unsettled = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(new("x.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), token));
+        Assert.Equal(NodeErrors.MediaUnusableAfterCompression, unsettled.Code);
+        Assert.Contains("sidecar away", unsettled.Message);
+        Assert.Empty(Directory.GetDirectories(rig.JobsDirectory));
+    }
+
+    [Fact]
+    public async Task AVideoIsCompressedAndNeverTrimmed()
+    {
+        using var rig = new Rig();
+        var mp4 = await FfmpegAsync(".mp4", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=6", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p");
+        var limit = mp4.Length / 3;
+        var result = await rig.Admission.AdmitAsync(new("clip.mp4", mp4, Limits(limit), false, true, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
+        var receipt = JsonNode.Parse(result.Content)!.AsObject();
+        Assert.True((bool)receipt["compressed"]!);
+        Assert.True((long)receipt["compression"]!["sent_bytes"]! <= limit);
+        Assert.InRange((double)receipt["duration_seconds"]!, 5.5, 6.5);
+        Assert.NotNull(result.Video);
+    }
+
+    [Fact]
+    public async Task AVideoOverTheDurationLimitIsRefusedWithoutAJob()
+    {
+        using var rig = new Rig();
+        var mp4 = await FfmpegAsync(".mp4", "-f", "lavfi", "-i", "color=c=black:s=64x64:r=1:d=121", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p");
+        var failure = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(
+            new("long.mp4", mp4, Limits(mp4.Length - 1), false, true, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
+        Assert.Equal(NodeErrors.MediaUnusableAfterCompression, failure.Code);
+        Assert.Contains("never trims", failure.Message);
+        Assert.Equal(0, rig.Runtime.Attempts);
+    }
+
+    [Fact]
+    public async Task AWavIsDownmixedAndResampledWithinItsFloor()
+    {
+        using var rig = new Rig();
+        var wav = await FfmpegAsync(".wav", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", "-ac", "2", "-c:a", "pcm_s16le");
+        var facts = MediaAdmission.WavFacts(wav);
+        Assert.Equal((2, 48_000), (facts.Channels, facts.SampleRate));
+        var result = await rig.Admission.AdmitAsync(new("a.wav", wav, Limits(wav.Length / 4), false, false, true, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
+        Assert.True((bool)JsonNode.Parse(result.Content)!["compressed"]!);
+        Assert.NotNull(result.Audio);
+    }
+
+    [Fact]
+    public async Task AModelWithNoPathIsRefusedImmediatelyAndNothingRuns()
+    {
+        using var rig = new Rig();
+        var png = await NoisePngAsync(64, 64);
+        var failure = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(
+            new("a.png", png, Limits(1), false, true, true, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
+        Assert.Equal(NodeErrors.ModelLacksModality, failure.Code);
+        Assert.Equal(0, rig.Runtime.Attempts);
+    }
+
+    [Fact]
+    public void AViewedFileAboveThePreviewLimitSavesNoPreviewAndSaysSo()
+    {
+        var content = new byte[MediaLimits.PreviewBytes + 1];
+        var result = MediaAdmission.WithPreviewRule(new("""{"status":"visual_input"}""", true, MediaPreview: new(content, "image/png", new byte[32])));
+        Assert.Null(result.MediaPreview);
+        var receipt = JsonNode.Parse(result.Content)!;
+        Assert.False((bool)receipt["preview_saved"]!);
+        Assert.Contains("no preview was saved", (string)receipt["retention"]!);
+        var small = new HarnessToolResult("{}", true, MediaPreview: new(new byte[10], "image/png", new byte[32]));
+        Assert.Same(small, MediaAdmission.WithPreviewRule(small));
+    }
+
+    [Fact]
+    public void RetentionRemovesOldCopiesAndThenTheOldestOverQuota()
+    {
+        var directory = Directory.CreateTempSubdirectory("harness-derived-");
+        try
+        {
+            var now = new DateTimeOffset(2026, 11, 3, 0, 0, 0, TimeSpan.Zero);
+            string File(string name, long bytes, TimeSpan age)
+            {
+                var path = Path.Combine(directory.FullName, name);
+                using (var stream = System.IO.File.Create(path)) stream.SetLength(bytes);
+                System.IO.File.SetLastWriteTimeUtc(path, (now - age).UtcDateTime);
+                return path;
+            }
+            var expired = File("expired", 10, TimeSpan.FromDays(8));
+            var keptRecent = File("recent", MediaRetentionService.DerivedQuotaBytes / 2, TimeSpan.FromHours(1));
+            var oldest = File("oldest", MediaRetentionService.DerivedQuotaBytes, TimeSpan.FromDays(3));
+            var middle = File("middle", MediaRetentionService.DerivedQuotaBytes / 2, TimeSpan.FromDays(2));
+            MediaRetentionService.SweepDerived(directory.FullName, now);
+            Assert.False(System.IO.File.Exists(expired));
+            Assert.False(System.IO.File.Exists(oldest));
+            Assert.True(System.IO.File.Exists(middle));
+            Assert.True(System.IO.File.Exists(keptRecent));
+        }
+        finally { directory.Delete(true); }
+    }
+}

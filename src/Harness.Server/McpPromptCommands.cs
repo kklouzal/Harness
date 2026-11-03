@@ -163,9 +163,9 @@ internal static class McpPromptRenderer
         var what = item.Type == "resource" ? $"resource {TextBounds.BoundDiagnostic(item.Uri ?? "(no URI)", 2_048)}" : item.Type;
         var mime = item.MimeType is null ? "" : TextBounds.BoundDiagnostic(item.MimeType, 200);
         string? refusal = data.Length == 0 ? "it is empty"
-            : data.LongLength > AttachmentLimits.MaxFileBytes ? "it exceeds the 25 MiB per-file limit"
+            : !AttachmentLimits.FitsFileLimit(data) ? "it exceeds the per-file limit (256 MiB for an image, video or WAV file, 25 MiB for any other file)"
             : media.Count >= AttachmentLimits.MaxFilesPerTurn ? $"a turn carries at most {AttachmentLimits.MaxFilesPerTurn} files"
-            : mediaBytes + data.LongLength > AttachmentLimits.MaxTurnBytes ? "a turn carries at most 150 MiB"
+            : mediaBytes + data.LongLength > AttachmentLimits.MaxTurnBytes ? "a turn carries at most 512 MiB"
             : null;
         if (refusal is not null)
             return Neutralize(string.Create(CultureInfo.InvariantCulture,

@@ -1,0 +1,252 @@
+using System.Globalization;
+using System.Text.Json;
+
+/// <summary>Byte limits an adapter or model reports per modality; unset means the provider publishes none.</summary>
+internal sealed record ProviderMediaLimits(long? ImageBytes = null, long? VideoBytes = null, long? AudioBytes = null);
+
+/// <summary>What one provider and model may be sent, per modality (specification 16.3).</summary>
+internal sealed record EffectiveMediaLimits(long ImageBytes, long VideoBytes, long AudioBytes, string Source)
+{
+    internal long For(string mediaType) =>
+        mediaType.StartsWith("video/", StringComparison.Ordinal) ? VideoBytes
+        : mediaType.StartsWith("audio/", StringComparison.Ordinal) ? AudioBytes
+        : ImageBytes;
+
+    /// <summary>The encoded allowance of one request group, large enough for the largest limit here.</summary>
+    internal int EncodedBudget => MediaLimits.EncodedBudget(Math.Max(ImageBytes, Math.Max(VideoBytes, AudioBytes)));
+}
+
+/// <summary>
+/// <c>effective_limit = min(adapter/model limit, operator override, deployment ceiling)</c>, and 25 MiB when
+/// neither is known. No adapter declares a limit yet, so an unconfigured provider keeps today's value.
+/// </summary>
+internal static class MediaLimits
+{
+    internal const long DefaultBytes = 25L * 1024 * 1024;
+    // Measured against the server's 4 GiB memory limit: review/companion-20261102/media-ceiling.md.
+    internal const long CeilingBytes = 256L * 1024 * 1024;
+    // tool_media_previews keeps its 25 MiB CHECK: a larger file is viewed, not retained in PostgreSQL.
+    internal const long PreviewBytes = 25L * 1024 * 1024;
+    internal const string OverrideField = "mediaLimitBytes";
+    internal const string SourceDefault = "default";
+    internal const string SourceAdapter = "adapter";
+    internal const string SourceOverride = "override";
+
+    /// <summary>What <c>media_view</c> can send to a model. Everything else keeps the ordinary file limit.</summary>
+    internal static readonly IReadOnlyList<string> ModelMediaTypes =
+        ["image/png", "image/jpeg", "image/webp", "video/mp4", "video/webm", "video/x-matroska", "audio/wav"];
+
+    /// <summary>The one modality's limit; the source names what decided it.</summary>
+    internal static (long Bytes, string Source) Effective(long? adapter, long? operatorOverride)
+    {
+        var known = new[] { adapter, operatorOverride }.Where(value => value is > 0).Select(value => value!.Value).ToArray();
+        if (known.Length == 0) return (Math.Min(DefaultBytes, CeilingBytes), SourceDefault);
+        var minimum = known.Min();
+        return (Math.Min(minimum, CeilingBytes), operatorOverride == minimum ? SourceOverride : SourceAdapter);
+    }
+
+    internal static EffectiveMediaLimits Resolve(string configurationJson, ProviderMediaLimits? adapter)
+    {
+        var configured = Override(configurationJson);
+        var image = Effective(adapter?.ImageBytes, configured);
+        var video = Effective(adapter?.VideoBytes, configured);
+        var audio = Effective(adapter?.AudioBytes, configured);
+        var source = new[] { image.Source, video.Source, audio.Source }.Contains(SourceOverride) ? SourceOverride
+            : new[] { image.Source, video.Source, audio.Source }.Contains(SourceAdapter) ? SourceAdapter : SourceDefault;
+        return new(image.Bytes, video.Bytes, audio.Bytes, source);
+    }
+
+    internal static EffectiveMediaLimits Resolve(ProviderConfig provider, HarnessProviderModelSupport? support) =>
+        Resolve(provider.ConfigurationJson, support?.MediaLimits);
+
+    internal static long? Override(string configurationJson)
+    {
+        if (string.IsNullOrEmpty(configurationJson)) return null;
+        using var document = JsonDocument.Parse(configurationJson);
+        return document.RootElement.ValueKind == JsonValueKind.Object
+            && document.RootElement.TryGetProperty(OverrideField, out var value)
+            && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var bytes) && bytes > 0 ? bytes : null;
+    }
+
+    /// <summary>
+    /// Base64 needs <c>4 x ceil(raw / 3)</c> characters plus a data URL prefix. The default keeps today's
+    /// exact allowance; a larger limit gets what one file at that limit needs.
+    /// </summary>
+    internal static int EncodedBudget(long limitBytes)
+    {
+        if (limitBytes <= DefaultBytes) return HarnessProviderLimits.MaxMediaInputBytes;
+        return checked((int)(4 * ((limitBytes + 2) / 3) + 1024));
+    }
+
+    internal static string Describe(long bytes) => bytes >= 1024 * 1024
+        ? (bytes / (1024d * 1024)).ToString("0.#", CultureInfo.InvariantCulture) + " MiB"
+        : bytes.ToString(CultureInfo.InvariantCulture) + " bytes";
+}
+
+/// <summary>Server-owned media locations, beside the workspaces and outside every agent root.</summary>
+internal static class MediaStorage
+{
+    internal const string RootDirectory = ".harness-media";
+    internal const string DerivedDirectory = "derived";
+    internal const string JobsDirectory = "jobs";
+    internal const string TransfersDirectory = "transfers";
+    internal const string InputFile = "input";
+
+    internal static string DeviceOutputPath(Guid executionId, string fileName) => $"{DeviceOutputDirectory(executionId)}/{fileName}";
+    internal static string DeviceOutputDirectory(Guid executionId) => $".harness/device-output/{executionId:N}";
+}
+
+/// <summary>A loud refusal the model or UI receives as a normal failed result (specification 16.3).</summary>
+internal sealed class MediaRefusalException(string code, string message, string? file = null, long? limit = null, string? floor = null) : IOException(message)
+{
+    internal string Code { get; } = code;
+    internal string ToolResult() => ModelInputJson.Serialize(new
+    {
+        status = Code,
+        code = Code,
+        executed = false,
+        retryable = false,
+        file,
+        limit_bytes = limit,
+        floor_reached = floor,
+        error = TextBounds.BoundDiagnostic(Message, 1000)
+    });
+}
+
+internal enum MediaKind { Image, Video, Wav }
+
+/// <summary>What a file is, as far as compression needs to know, and what an attempt produced.</summary>
+internal sealed record MediaFacts(MediaKind Kind, int Width, int Height, double DurationSeconds, double? FrameRate, bool HasAudio, int Channels, int SampleRate, long Bytes);
+
+/// <summary>One bounded instruction for the sidecar: numbers and names, never paths or argv.</summary>
+internal sealed record MediaCompressionAttempt(
+    Guid JobId, string Kind, string SourceFormat, string OutputName, int TimeoutSeconds,
+    int? Width = null, int? Height = null, int? Quality = null, long? VideoBitsPerSecond = null, int? FramesPerSecond = null,
+    int? SampleRate = null, bool Mono = false, bool HasAudio = false);
+
+internal sealed record MediaCompressionOutcome(bool Succeeded, string? Error);
+
+/// <summary>
+/// The owner's rule: compress if still usable, otherwise refuse loudly. Pure planning, so the floors and
+/// their steps can be tested without running a codec. The floors are product defaults (16.3).
+/// </summary>
+internal static class MediaCompressionPlan
+{
+    internal const int MaxAttempts = 3;
+    internal const int ImageFloorSide = 1024;
+    internal const int VideoFloorShortSide = 480;
+    internal const int VideoFloorFps = 5;
+    internal const int WavFloorRate = 16_000;
+    private const int ImageMaxSide = 8192;
+    private const long ImageMaxPixels = 16_777_216;
+    private const int VideoMaxSide = 4096;
+    private const long VideoMaxPixels = 8_000_000;
+
+    internal static string FloorDescription(MediaKind kind) => kind switch
+    {
+        MediaKind.Image => $"longest side {ImageFloorSide} pixels, or the source's if smaller",
+        MediaKind.Video => $"shortest side {VideoFloorShortSide} pixels at {VideoFloorFps} fps, or the source's if lower",
+        _ => $"mono {WavFloorRate / 1000} kHz PCM"
+    };
+
+    /// <summary>The next attempt, or null when no further step exists. Attempts step toward the floors, and never below.</summary>
+    internal static MediaCompressionAttempt? Next(Guid jobId, MediaFacts source, string sourceFormat, long limitBytes, int attempt, long? lastBytes, int timeoutSeconds)
+    {
+        if (attempt >= MaxAttempts) return null;
+        return source.Kind switch
+        {
+            MediaKind.Image => NextImage(jobId, source, sourceFormat, limitBytes, attempt, lastBytes, timeoutSeconds),
+            MediaKind.Video => NextVideo(jobId, source, sourceFormat, limitBytes, attempt, timeoutSeconds),
+            _ => NextWav(jobId, source, attempt, timeoutSeconds)
+        };
+    }
+
+    private static MediaCompressionAttempt NextImage(Guid jobId, MediaFacts source, string format, long limit, int attempt, long? lastBytes, int timeout)
+    {
+        var longest = Math.Max(source.Width, source.Height);
+        var fit = Math.Min(1d, Math.Min((double)ImageMaxSide / longest, Math.Sqrt((double)ImageMaxPixels / ((long)source.Width * source.Height))));
+        var floor = Math.Min(1d, (double)Math.Min(ImageFloorSide, longest) / longest);
+        // Re-encode first; then downscale by what the last result says is needed; then the floor.
+        var scale = attempt switch
+        {
+            0 => fit,
+            1 when lastBytes is > 0 => Math.Max(floor, Math.Min(fit, fit * Math.Sqrt(0.9 * limit / lastBytes.Value))),
+            1 => Math.Max(floor, fit * 0.7),
+            _ => Math.Min(fit, floor)
+        };
+        var (width, height) = Scaled(source.Width, source.Height, scale, even: false);
+        var jpeg = format == "jpeg_pipe";
+        return new(jobId, "image", format, jpeg ? "output.jpg" : "output.webp", timeout, width, height, attempt switch { 0 => 85, 1 => 75, _ => 60 });
+    }
+
+    private static MediaCompressionAttempt NextVideo(Guid jobId, MediaFacts source, string format, long limit, int attempt, int timeout)
+    {
+        var shortest = Math.Min(source.Width, source.Height);
+        var fit = Math.Min(1d, Math.Min((double)VideoMaxSide / Math.Max(source.Width, source.Height), Math.Sqrt((double)VideoMaxPixels / ((long)source.Width * source.Height))));
+        var floorShort = Math.Min(VideoFloorShortSide, shortest);
+        var floor = (double)floorShort / shortest;
+        var scale = attempt switch { 0 => fit, 1 => Math.Max(floor, Math.Min(fit, 0.7)), _ => Math.Min(fit, floor) };
+        var sourceRate = source.FrameRate ?? 30;
+        var floorRate = Math.Min(VideoFloorFps, sourceRate);
+        var rate = attempt switch { 0 => sourceRate, 1 => Math.Max(floorRate, Math.Min(sourceRate, 15)), _ => floorRate };
+        var (width, height) = Scaled(source.Width, source.Height, scale, even: true);
+        // Leaves room for the container and a small mono audio track.
+        var audioBits = source.HasAudio ? 64_000L : 0L;
+        var total = 8 * limit * 92 / 100 / Math.Max(1L, (long)Math.Ceiling(source.DurationSeconds));
+        var bitrate = Math.Max(32_000L, (total - audioBits) * (attempt switch { 0 => 100, 1 => 85, _ => 70 }) / 100);
+        return new(jobId, "video", format, "output.mp4", timeout, width, height, null, bitrate,
+            (int)Math.Max(1, Math.Ceiling(rate)), HasAudio: source.HasAudio);
+    }
+
+    private static MediaCompressionAttempt? NextWav(Guid jobId, MediaFacts source, int attempt, int timeout) => attempt switch
+    {
+        0 when source.Channels > 1 => new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: source.SampleRate, Mono: true),
+        0 or 1 when source.SampleRate > WavFloorRate || source.Channels > 1 => new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: Math.Min(source.SampleRate, WavFloorRate), Mono: true),
+        _ => null
+    };
+
+    internal static (int Width, int Height) Scaled(int width, int height, double scale, bool even)
+    {
+        int Round(int value)
+        {
+            var scaled = (int)Math.Round(value * scale);
+            return Math.Max(even ? 2 : 1, even ? scaled & ~1 : scaled);
+        }
+        return (Round(width), Round(height));
+    }
+
+    /// <summary>The output is used only if it fits, passed inspection (the caller's), and is still the same media at no less than the floors.</summary>
+    internal static string? Unusable(MediaFacts source, MediaFacts output, long limitBytes)
+    {
+        if (output.Bytes > limitBytes) return $"it is still {MediaLimits.Describe(output.Bytes)}";
+        switch (source.Kind)
+        {
+            case MediaKind.Image:
+            {
+                var longest = Math.Max(output.Width, output.Height);
+                if (longest < Math.Min(ImageFloorSide, Math.Max(source.Width, source.Height))) return $"its longest side is {longest} pixels";
+                if (output.Width > source.Width || output.Height > source.Height) return "it was upscaled";
+                if (Math.Abs((double)output.Width / output.Height - (double)source.Width / source.Height) > 0.02 * source.Width / source.Height + 2d / output.Height)
+                    return "its shape changed";
+                return null;
+            }
+            case MediaKind.Video:
+            {
+                var shortest = Math.Min(output.Width, output.Height);
+                // Even dimensions for the encoder can round a side down by one pixel.
+                if (shortest + 1 < Math.Min(VideoFloorShortSide, Math.Min(source.Width, source.Height))) return $"its shortest side is {shortest} pixels";
+                if (output.FrameRate is { } rate && rate + 0.5 < Math.Min(VideoFloorFps, source.FrameRate ?? VideoFloorFps)) return $"it has {rate:0.#} fps";
+                return TrimmedFrom(source, output);
+            }
+            default:
+                if (output.Channels != 1 && source.Channels != 1) return "it is not mono";
+                if (output.SampleRate < Math.Min(WavFloorRate, source.SampleRate)) return $"it has {output.SampleRate} Hz";
+                return TrimmedFrom(source, output);
+        }
+    }
+
+    // Compression may never trim: a shorter result is a different piece of media.
+    private static string? TrimmedFrom(MediaFacts source, MediaFacts output) =>
+        output.DurationSeconds + Math.Max(0.5, source.DurationSeconds * 0.01) < source.DurationSeconds
+            ? $"it lost {source.DurationSeconds - output.DurationSeconds:0.#} seconds" : null;
+}

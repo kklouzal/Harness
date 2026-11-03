@@ -47,7 +47,8 @@ internal sealed class RunWorker(
     ToolCallPolicyChain? toolPolicy = null,
     CodingRunHooks? coding = null,
     LanguageToolService? languageTools = null,
-    McpToolExecutor? mcpTools = null) : BackgroundService
+    McpToolExecutor? mcpTools = null,
+    NodeToolService? nodeTools = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -194,7 +195,7 @@ internal sealed class RunWorker(
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
-                    languageTools: languageTools, mcpTools: mcpTools);
+                    languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -458,7 +459,13 @@ internal sealed class RunWorker(
                 mcp_tools = COALESCE(r.mcp_tools, harness_mcp_run_tools(r.owner_user_id, r.conversation_id)),
                 mcp_instructions = COALESCE(r.mcp_instructions, harness_mcp_run_instructions(r.owner_user_id, r.conversation_id)),
                 -- Its multi-user channel prompt block (MultiUserChannel), kept the same way.
-                multi_user_channel = COALESCE(r.multi_user_channel, harness_multi_user_conversation(r.owner_user_id, r.conversation_id))
+                multi_user_channel = COALESCE(r.multi_user_channel, harness_multi_user_conversation(r.owner_user_id, r.conversation_id)),
+                -- Its default node and scope (companion specification 17.2). A null scope means not yet
+                -- snapshotted; a null node means Harness, so the scope decides, as a resumed run keeps its own.
+                default_node_id = CASE WHEN r.node_scope IS NULL
+                    THEN (SELECT node_id FROM harness_node_selection(r.owner_user_id, r.conversation_id))
+                    ELSE r.default_node_id END,
+                node_scope = COALESCE(r.node_scope, (SELECT scope FROM harness_node_selection(r.owner_user_id, r.conversation_id)))
             FROM candidate
             WHERE r.id = candidate.id
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
@@ -467,7 +474,8 @@ internal sealed class RunWorker(
                       r.provider_configuration::text, candidate.agent_id,
                       candidate.isolated, (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id=r.conversation_id),
                       r.step_limit,
-                      {CompactedHistoryPayload.OmitSql("r.execution_scope_id")};
+                      {CompactedHistoryPayload.OmitSql("r.execution_scope_id")},
+                      r.default_node_id, r.node_scope;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -487,7 +495,8 @@ internal sealed class RunWorker(
                 reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
                 TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
                 reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13),
-                reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15))
+                reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15),
+                reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17))
             : null;
     }
 
@@ -572,8 +581,11 @@ internal sealed class RunWorker(
         ToolCallPolicyChain? toolPolicy = null,
         CodingRunHooks? coding = null,
         LanguageToolService? languageTools = null,
-        McpToolExecutor? mcpTools = null)
+        McpToolExecutor? mcpTools = null,
+        NodeToolService? nodeTools = null)
     {
+        // Desktop ownership, interactive device sessions and the origin shown on the device: this run's alone.
+        await using var nodeSession = nodeTools?.OpenRun(claim);
         // The run's MCP tools are fixed at claim (runs.mcp_tools); selection changes apply from the next run.
         McpRunCatalog mcpCatalog;
         await using (var mcpConnection = new NpgsqlConnection(connectionString))
@@ -583,14 +595,20 @@ internal sealed class RunWorker(
                 cancellationToken);
         }
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId,
-            languageTools is null ? null : token => LanguagePackStore.AnyInstalledAsync(connectionString, token), mcpCatalog);
+            languageTools is null ? null : token => LanguagePackStore.AnyInstalledAsync(connectionString, token), mcpCatalog,
+            nodeTools is null ? null : async token =>
+            {
+                await using var nodeConnection = new NpgsqlConnection(connectionString);
+                await nodeConnection.OpenAsync(token);
+                return await NodeSelectionStore.HasNodeToolsAsync(nodeConnection, null, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, token);
+            });
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {
             goalLedgerObserver = null; // Delegated instructions already define the bounded task.
         }
         var dynamicCatalog = claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null
-            || mcpCatalog.Tools.Count > 0;
+            || nodeTools is not null || mcpCatalog.Tools.Count > 0;
         if (providerPromptMetrics is not null && dynamicCatalog)
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
         if (providerRuntimeSystemMessage is not null && dynamicCatalog)
@@ -699,6 +717,7 @@ internal sealed class RunWorker(
             contextTools.Coding = codingSession;
         }
         context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken, codingSession);
+        context = await DeliverNodeFrameAsync(connectionString, claim, context, nodeSession, modelSupport, cancellationToken);
         contextTools.Context = context;
         SkillContextSession? skillSession = null;
         if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
@@ -744,7 +763,7 @@ internal sealed class RunWorker(
                 ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
-                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools);
+                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1298,9 +1317,9 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
+                contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
-                Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools);
+                Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1504,7 +1523,7 @@ internal sealed class RunWorker(
         SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch,
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
-        LanguageToolService? languageTools, McpToolExecutor? mcpTools)
+        LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -1612,7 +1631,7 @@ internal sealed class RunWorker(
             assistantAttachments,
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
-            ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools);
+            ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -2410,7 +2429,23 @@ internal sealed class RunWorker(
         return new(parsed.Call.Name, parsed.Call.ArgumentsJson, parsed.ArgumentError, parsed.Correction);
     }
 
+    // Node arguments are split off here, and a device tool is parsed where it runs, so every Harness
+    // tool's own strict parser sees exactly what it always did (companion specification 17.1).
     private static ParsedToolCall ParseKnownToolCall(
+        ToolCall call,
+        string providerLabel)
+    {
+        if (NodeTools.DeviceOnly.Contains(call.Name))
+            return new(call, null, null, null, null, null, null, Node: NodeArguments.None);
+        if (!NodeTools.NodeCapable.Contains(call.Name)) return ParseHarnessToolCall(call, providerLabel);
+        if (!NodeTools.TrySplit(call.ArgumentsJson, call.Name is ExecTool.Name or ExecInteractiveTool.Name,
+                out var remaining, out var node, out var nodeError))
+            return new(call, null, null, null, null, null, null, ArgumentError: nodeError);
+        var parsed = ParseHarnessToolCall(call with { ArgumentsJson = remaining }, providerLabel);
+        return parsed with { Call = call, Node = node };
+    }
+
+    private static ParsedToolCall ParseHarnessToolCall(
         ToolCall call,
         string providerLabel)
     {
@@ -2866,7 +2901,7 @@ internal sealed class RunWorker(
     private static async Task<HarnessToolResult> AdmitMediaResultAsync(ToolExecutionContext context,
         ParsedToolCall call, HarnessToolResult result, bool retainCapture, CancellationToken cancellationToken)
     {
-        var budget = context.MediaBudget ?? new MediaViewBudget();
+        var budget = context.MediaBudget ?? new MediaViewBudget(context.MediaLimits.EncodedBudget);
         var reserved = 0;
         try
         {
@@ -3025,21 +3060,57 @@ internal sealed class RunWorker(
                 mcpTarget = await (context.Mcp ?? throw new InvalidOperationException(
                     "MCP tools are unavailable for this run; nothing was sent.")).TargetAsync(context.Claim.OwnerUserId, mcpBinding, cancellationToken);
 
+            // Where a node-capable call runs, resolved once before policies, which depend on it. A node
+            // failure is a normal failed result the model can act on, and the run continues (17.4).
+            NodeRoute? nodeRoute = null;
+            if (call.Node is { } nodeArguments)
+            {
+                var routed = NodeRunSession.Route(context.Nodes, context.Claim, call.Call.Name, call.Call.ArgumentsJson, nodeArguments, call.Interactive?.SessionId);
+                nodeRoute = await routed;
+                if (nodeRoute.Failure is { } nodeFailure)
+                {
+                    var receipt = nodeFailure.Content();
+                    await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                        call.ExecutionId, receipt, "execution_failed", nodeFailure.Error, cancellationToken);
+                    NotifyChanged();
+                    return new(receipt, Success: false);
+                }
+            }
+
             // Dispatch policies (deny rules) decide before anything executes.
             Func<string, bool>? hiddenPath = null;
             if (context.ToolPolicy is { } policy)
             {
                 var decision = await policy.EvaluateAsync(new(context.Claim.OwnerUserId, context.AgentId,
                     context.Claim.ConversationId, context.Workspace, context.Root.ProjectId, context.Root.Mode),
-                    PolicyOperation(call, mcpTarget), cancellationToken);
+                    PolicyOperation(call, mcpTarget, nodeRoute), cancellationToken);
                 if (decision.Refusal is { } refusal)
                 {
+                    var refused = nodeRoute?.DeviceLabel is { } refusedNode ? NodeReceipts.WithNode(refusal.Content, refusedNode) : refusal.Content;
                     await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
-                        call.ExecutionId, refusal.Content, "execution_failed", refusal.Error, cancellationToken);
+                        call.ExecutionId, refused, "execution_failed", refusal.Error, cancellationToken);
                     NotifyChanged();
-                    return new(refusal.Content, Success: false);
+                    return new(refused, Success: false);
                 }
                 hiddenPath = decision.HiddenPath;
+            }
+
+            if (nodeRoute?.RunsOnDevice == true)
+            {
+                var noded = await context.Nodes!.ExecuteAsync(nodeRoute, new(call.Call.Name, call.Call.ArgumentsJson, call.ExecutionId,
+                    call.Command, call.Background, call.TimeoutSeconds, call.SteerOnComplete, call.Interactive,
+                    call.ReadFile, call.EditFile, call.CreateFile, call.FileList, call.FileSearch,
+                    context.AgentId, context.Workspace, context.Root.ProjectId is null ? null : context.Root.Descriptor,
+                    context.SupportsImageToolResults, context.SupportsVideoToolResults, context.SupportsAudioToolResults,
+                    context.MediaLimits, hiddenPath), cancellationToken);
+                if (noded.Result.Image is not null || noded.Result.Video is not null || noded.Result.Audio is not null)
+                    noded = noded with { Result = await AdmitMediaResultAsync(context, call, noded.Result, retainCapture: true, cancellationToken) };
+                EnsureProviderToolResultBound(noded.Result.Content);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, noded.Result.Content,
+                    noded.Result.Success ? "succeeded" : "execution_failed",
+                    noded.Result.Success ? null : noded.Error, cancellationToken, mediaPreview: noded.Result.MediaPreview);
+                NotifyChanged();
+                return new(noded.Result.Content, noded.Result.Success, Image: noded.Result.Image, Video: noded.Result.Video, Audio: noded.Result.Audio);
             }
 
             if (context.Claim.IsSubagent && call.Call.Name.StartsWith("subagent_", StringComparison.Ordinal))
@@ -3053,7 +3124,8 @@ internal sealed class RunWorker(
                     context.Claim.Id, call.ExecutionId, context.Workspace, binding, call.Call.ArgumentsJson,
                     context.SupportsImageToolResults, context.SupportsAudioToolResults,
                     broadcaster is null ? null : progress => broadcaster.PublishToolProgress(context.Claim.OwnerUserId,
-                        context.Claim.ConversationId, context.Claim.Id, call.ExecutionId, progress)),
+                        context.Claim.ConversationId, context.Claim.Id, call.ExecutionId, progress),
+                    context.MediaLimits, context.Media),
                     mcpTarget, cancellationToken);
                 if (called.Image is not null || called.Audio is not null)
                     called = await AdmitMediaResultAsync(context, call, called, retainCapture: true, cancellationToken);
@@ -3525,12 +3597,14 @@ internal sealed class RunWorker(
             else if (call.MediaViewPath is not null)
             {
                 var viewed = await MediaViewTool.ReadAsync(call.MediaViewPath, context.Workspace,
-                    context.SupportsImageToolResults, context.SupportsVideoToolResults, cancellationToken, context.SupportsAudioToolResults);
+                    context.SupportsImageToolResults, context.SupportsVideoToolResults, cancellationToken, context.SupportsAudioToolResults,
+                    context.Media, context.MediaLimits, context.Claim, call.ExecutionId);
                 viewed = await AdmitMediaResultAsync(context, call, viewed, retainCapture: false, cancellationToken);
                 EnsureProviderToolResultBound(viewed.Content);
+                // A file above the preview limit says so in its receipt; the UI offers the file itself.
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
                     call.ExecutionId, viewed.Content, "succeeded", null, cancellationToken,
-                    mediaPreview: viewed.MediaPreview ?? throw new InvalidOperationException("Media viewing produced no preview snapshot."));
+                    mediaPreview: viewed.MediaPreview ?? (context.Media is not null ? null : throw new InvalidOperationException("Media viewing produced no preview snapshot.")));
                 NotifyChanged();
                 return new(viewed.Content, true, Image: viewed.Image, Video: viewed.Video, Audio: viewed.Audio);
             }
@@ -3859,6 +3933,15 @@ internal sealed class RunWorker(
             NotifyChanged();
             return new(content, Success: false);
         }
+        catch (MediaRefusalException failure)
+        {
+            // A loud refusal, delivered to the model like any failed tool (companion specification 16.3).
+            var content = failure.ToolResult();
+            await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                call.ExecutionId, content, "execution_failed", TextBounds.BoundDiagnostic(failure.Message, ExecTool.MaxErrorLength), cancellationToken);
+            NotifyChanged();
+            return new(content, Success: false);
+        }
         catch (WebSearchException failure) when (call.Call.Name == WebSearchTool.Name)
         {
             var content = failure.ToolResult();
@@ -3940,8 +4023,12 @@ internal sealed class RunWorker(
     }
 
     /// <summary>What a parsed call would run or touch, for dispatch policies.</summary>
-    private static ToolPolicyOperation PolicyOperation(ParsedToolCall call, McpStore.CallTarget? mcpTarget = null)
+    private static ToolPolicyOperation PolicyOperation(ParsedToolCall call, McpStore.CallTarget? mcpTarget = null, NodeRoute? nodeRoute = null)
     {
+        // Device paths have no rules, and a command there is not Bash; only a node_copy's Harness side
+        // has ordinary workspace paths (companion specification 17.3).
+        if (nodeRoute?.RunsOnDevice == true)
+            return new(call.Call.Name, null, nodeRoute.HarnessPaths ?? [], null, nodeRoute.DeviceLabel);
         var paths = new List<ToolPathAccess>();
         if (call.ReadFile is not null) paths.Add(new(call.ReadFile.Path, PathAccess.Read));
         if (call.EditFile is not null) paths.Add(new(call.EditFile.Path, PathAccess.ReadWrite));
@@ -5193,6 +5280,29 @@ internal sealed class RunWorker(
         return await DeliverProjectDiagnosticsAsync(connectionString, claim, context, coding, cancellationToken);
     }
 
+    // The node list (NodeFrames): same anchor and window as the instruction frame, and only when the
+    // list changed since this window's last, so a device going offline changes neither prompt nor catalog.
+    private static async Task<RunContext> DeliverNodeFrameAsync(string connectionString, RunClaim claim, RunContext context,
+        NodeRunSession? nodes, HarnessProviderModelSupport modelSupport, CancellationToken cancellationToken)
+    {
+        if (nodes is null || context.Frames.Any(frame => frame.Kind == RuntimeFrameKind.Nodes
+                && frame.AnchorMessageId == context.StatusAnchor)) return context;
+        if (await nodes.FrameContentAsync(modelSupport.Images, modelSupport.Videos, cancellationToken) is not { } content) return context;
+        var key = NodeFrames.StateKey(content);
+        if (context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.Nodes)?.SourceSha256 == key) return context;
+        if (!context.Messages.Any(message => message.Kind == HarnessMessageKind.User
+                && message.SourceMessageId == context.StatusAnchor))
+            throw new InvalidOperationException("The node frame requires the run's durable input in its context.");
+        if (!await NodeFrames.RecordAsync(connectionString, claim, context.ScopeId, context.StatusWindow,
+                context.StatusAnchor, key, content, cancellationToken)) return context;
+        RuntimeStatusFrame frame = new(context.StatusAnchor, false, content, RuntimeFrameKind.Nodes, key);
+        return context with
+        {
+            Messages = RuntimeStatusFrames.ProjectInstructionsOnly(context.Messages, [frame]),
+            Frames = [.. context.Frames, frame]
+        };
+    }
+
     // The project-diagnostics summary (ProjectDiagnosticsFrames): same anchor and window as the
     // coding notice, recorded after it, and only when the summary changed since this window's last.
     private static async Task<RunContext> DeliverProjectDiagnosticsAsync(string connectionString, RunClaim claim,
@@ -5474,7 +5584,7 @@ internal sealed class RunWorker(
     {
         // Preview insertion is part of the same statement as completion. Ordinary
         // tool results avoid touching the preview table altogether.
-        var previewGuard = mediaPreview is null ? "" : "AND provider_tool_name IN ('media_view', 'cloak_capture') AND @status='succeeded'";
+        var previewGuard = mediaPreview is null ? "" : "AND provider_tool_name IN ('media_view', 'cloak_capture', 'desktop_view', 'desktop_act', 'desktop_record') AND @status='succeeded'";
         var previewSql = mediaPreview is null ? "" : """
             , preview_saved AS (
                 INSERT INTO tool_media_previews (tool_execution_id, media_type, content, sha256)
@@ -6329,7 +6439,9 @@ internal sealed class RunWorker(
         bool Isolated = false, Guid? ParentConversationId = null, int? StepLimit = null,
         // CompactedHistoryPayload.OmitSql for the run's scope at claim: the run's first context load
         // omits compacted-prefix payloads. A form choice only; never a correctness input.
-        bool OmitCompactedPayloads = false)
+        bool OmitCompactedPayloads = false,
+        // The run's node snapshot (companion specification 17.2): null means Harness.
+        Guid? DefaultNodeId = null, string NodeScope = NodeScopes.AnyDevice)
     {
         // A subagent child's run: its parent conversation lists it (SubagentStore.ReadListAsync).
         internal bool IsSubagent => ParentConversationId is not null;
@@ -6471,7 +6583,8 @@ internal sealed class RunWorker(
         GitTools.Arguments? Git = null,
         LanguageTools.DiagnosticsArguments? Diagnostics = null,
         LanguageTools.NavigateArguments? Navigate = null,
-        McpToolBinding? Mcp = null);
+        McpToolBinding? Mcp = null,
+        NodeArguments? Node = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -6520,9 +6633,14 @@ internal sealed class RunWorker(
         ToolCallPolicyChain? ToolPolicy = null,
         CodingRunSession? Coding = null,
         LanguageToolService? LanguageTools = null,
-        McpToolExecutor? Mcp = null)
+        McpToolExecutor? Mcp = null,
+        NodeRunSession? Nodes = null,
+        MediaAdmission? Media = null,
+        ProviderMediaLimits? ModelMediaLimits = null)
     {
         internal string Workspace => Root.ServerPath;
+        // What this run's provider and model may be sent (companion specification 16.3).
+        internal EffectiveMediaLimits MediaLimits => global::MediaLimits.Resolve(Provider.ConfigurationJson, ModelMediaLimits);
     }
 
     private sealed class ContextToolSession(

@@ -30,7 +30,10 @@ internal sealed record CronJobRecord(
     string ProviderName,
     string SelectedModel,
     string? ReasoningEffort,
-    CronRunRecord? LastRun);
+    CronRunRecord? LastRun,
+    // The job's fixed node (companion specification 17.2). Null is Harness. Only the web routes set
+    // it: cron_edit has no node field, and its payload never carries one.
+    Guid? NodeId = null);
 
 internal sealed record CronJobInput(
     string Prompt,
@@ -40,7 +43,8 @@ internal sealed record CronJobInput(
     bool OneShot,
     ProviderConfig Provider,
     string Model,
-    string? ReasoningEffort);
+    string? ReasoningEffort,
+    NodeSelectionField Node = default);
 
 internal enum CronMutationStatus
 {
@@ -88,7 +92,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    latest.run_id, latest.status, latest.created_at, latest.started_at,
                    latest.completed_at, latest.error, latest.scheduled_for,
-                   latest.cancellation_requested_at, latest.timed_out_at
+                   latest.cancellation_requested_at, latest.timed_out_at, j.node_id
             FROM cron_jobs j
             INNER JOIN conversations c
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
@@ -160,11 +164,11 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             INSERT INTO cron_jobs (
                 id, owner_user_id, agent_id, conversation_id, prompt,
                 interval_seconds, max_run_duration_seconds, isolated, one_shot,
-                schedule_offset_seconds, next_run_at)
+                schedule_offset_seconds, next_run_at, node_id)
             VALUES (
                 @id, @owner_user_id, @agent_id, @conversation_id, @prompt,
                 @interval_seconds, @max_run_duration_seconds, @isolated, @one_shot,
-                0, @next_run_at);
+                0, @next_run_at, CASE WHEN @node_set THEN @node_id END);
             """, connection, transaction))
         {
             AddDefinitionParameters(command, ownerUserId, agentId, conversationId, input);
@@ -250,6 +254,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 isolated=@isolated,
                 one_shot=@one_shot,
                 one_shot_run_id=CASE WHEN @one_shot THEN one_shot_run_id ELSE NULL END,
+                node_id=CASE WHEN @node_set THEN @node_id ELSE node_id END,
                 next_run_at=@next_run_at,
                 pending_due_at=NULL,
                 revision=revision + 1,
@@ -434,7 +439,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    latest.run_id, latest.status, latest.created_at, latest.started_at,
                    latest.completed_at, latest.error, latest.scheduled_for,
-                   latest.cancellation_requested_at, latest.timed_out_at
+                   latest.cancellation_requested_at, latest.timed_out_at, j.node_id
             FROM cron_jobs j
             INNER JOIN conversations c
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
@@ -921,7 +926,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         CancellationToken cancellationToken) =>
         LockScheduleAsync(connection, transaction, cancellationToken);
 
-    private async Task<CronJobRecord?> GetAsync(
+    internal async Task<CronJobRecord?> GetAsync(
         Guid ownerUserId,
         Guid jobId,
         CancellationToken cancellationToken)
@@ -934,7 +939,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    latest.run_id, latest.status, latest.created_at, latest.started_at,
                    latest.completed_at, latest.error, latest.scheduled_for,
-                   latest.cancellation_requested_at, latest.timed_out_at
+                   latest.cancellation_requested_at, latest.timed_out_at, j.node_id
             FROM cron_jobs j
             INNER JOIN conversations c
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
@@ -975,7 +980,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             reader.IsDBNull(21) ? null : reader.GetDateTime(21),
             reader.IsDBNull(22) ? null : reader.GetString(22), reader.GetDateTime(23),
             reader.IsDBNull(24) ? null : reader.GetDateTime(24),
-            reader.IsDBNull(25) ? null : reader.GetDateTime(25)));
+            reader.IsDBNull(25) ? null : reader.GetDateTime(25)),
+        reader.IsDBNull(26) ? null : reader.GetGuid(26));
 
     private static async Task LockScheduleAsync(
         NpgsqlConnection connection,
@@ -1044,6 +1050,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             "max_run_duration_seconds", input.MaxRunDurationSeconds);
         command.Parameters.AddWithValue("isolated", input.Isolated);
         command.Parameters.AddWithValue("one_shot", input.OneShot);
+        command.Parameters.AddWithValue("node_set", input.Node.Set);
+        command.Parameters.Add("node_id", NpgsqlDbType.Uuid).Value = (object?)input.Node.Id ?? DBNull.Value;
     }
 
     private static async Task CancelTimedOutRunAsync(

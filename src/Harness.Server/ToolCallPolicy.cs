@@ -18,8 +18,9 @@ internal sealed record ToolPathAccess(string Path, PathAccess Access);
 
 /// <summary>What an accepted tool call would do, described for policies before it executes.</summary>
 /// <param name="ShellCommand">Shell text the call runs: <c>exec</c> commands and <c>exec_interactive</c> start commands.</param>
+/// <param name="Device">The device label when the call targets a device; null on Harness (companion specification 17.3).</param>
 internal sealed record ToolPolicyOperation(string ToolName, string? ShellCommand, IReadOnlyList<ToolPathAccess> Paths,
-    McpToolPolicyFacts? Mcp = null);
+    McpToolPolicyFacts? Mcp = null, string? Device = null);
 
 /// <summary>An MCP call's identity and its owner-set read-only flag (docs/mcp.md#policies).</summary>
 internal sealed record McpToolPolicyFacts(string ServerName, string ToolName, bool ReadOnly);
@@ -121,8 +122,12 @@ internal sealed class DenyRuleToolPolicy(DenyRuleStore store, BashParserLibrary 
     {
         var rules = await LoadRuleSetAsync(store, subject.OwnerUserId, subject.AgentId, subject.ProjectId,
             subject.ProjectId is null ? null : subject.WorkspaceRoot, cancellationToken);
+        // Shell and path rules are Harness-only: they parse Bash and are workspace-relative, and have no
+        // meaning on a device, where only tool rules apply (docs/execution.md#nodes). The operation
+        // of a device target carries no shell text, and paths only for a node_copy's Harness side.
         var evaluation = Evaluate(rules, subject.WorkspaceRoot, operation);
         if (evaluation.Denials.Count > 0) return new(Refusal(Name, evaluation.Denials));
+        if (operation.Device is not null) return ToolPolicyDecision.Allowed;
         if (operation.ToolName is FileTools.ListName or FileTools.SearchName or FileTools.ReadName or FileTools.EditName
                 or FileTools.CreateName && HasReadPathDenies(rules))
             return new(null, path => DenyRuleEvaluator.Evaluate(rules, new(null, null, [(path, PathAccess.Read)]),

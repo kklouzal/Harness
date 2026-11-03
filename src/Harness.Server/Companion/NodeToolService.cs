@@ -1,0 +1,461 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Npgsql;
+
+/// <summary>Where one call goes, decided before policies run. Failure is a section 17.4 receipt.</summary>
+internal sealed record NodeRoute(NodeTarget? Target, NodeReceipt? Failure, NodeArguments Arguments,
+    IReadOnlyList<ToolPathAccess>? HarnessPaths = null, NodeCopyPlan? Copy = null)
+{
+    internal bool RunsOnDevice => Target?.IsDevice == true || Copy is not null;
+    /// <summary>The label a policy and a receipt name when a device is involved.</summary>
+    internal string? DeviceLabel => Copy?.DeviceLabel ?? (Target?.IsDevice == true ? Target.Label : null);
+    internal static NodeRoute Refused(NodeReceipt failure, NodeArguments arguments) => new(null, failure, arguments);
+}
+
+/// <summary>A parsed <c>node_copy</c>: two resolved nodes and their paths.</summary>
+internal sealed record NodeCopyPlan(NodeTarget From, string FromPath, NodeTarget To, string ToPath, string? ExpectedSha256)
+{
+    internal string? DeviceLabel => From.IsDevice ? From.Label : To.IsDevice ? To.Label : null;
+}
+
+/// <summary>What a device-targeted tool needs from the parsed call and its run.</summary>
+internal sealed record NodeToolRequest(
+    string ToolName,
+    string ArgumentsJson,
+    Guid ExecutionId,
+    string? Command,
+    bool Background,
+    int? TimeoutSeconds,
+    bool SteerOnComplete,
+    ExecInteractiveTool.Arguments? Interactive,
+    FileTools.ReadFileArguments? ReadFile,
+    FileTools.EditFileArguments? EditFile,
+    FileTools.CreateFileArguments? CreateFile,
+    FileTools.ListFileArguments? FileList,
+    FileTools.SearchFileArguments? FileSearch,
+    Guid AgentId,
+    string Workspace,
+    ExecRootDescriptor? ProjectRoot,
+    bool SupportsImages,
+    bool SupportsVideos,
+    bool SupportsAudio,
+    EffectiveMediaLimits Limits,
+    Func<string, bool>? HiddenPath);
+
+internal sealed record NodeToolOutcome(HarnessToolResult Result, string? Error)
+{
+    internal static NodeToolOutcome Failed(NodeReceipt receipt) => new(new(receipt.Content(), false), receipt.Error);
+    internal static NodeToolOutcome Succeeded(string content) => new(new(content, true), null);
+}
+
+internal sealed class NodeToolOptions
+{
+    /// <summary>How long a foreground call waits for a lost device before reporting an unknown outcome.</summary>
+    internal TimeSpan ReconnectGrace { get; init; } = TimeSpan.FromSeconds(10);
+    /// <summary>How long a background job waits for its device to return before it is reported interrupted.</summary>
+    internal TimeSpan BackgroundReconnectGrace { get; init; } = TimeSpan.FromSeconds(60);
+    internal TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(500);
+    internal TimeSpan DesktopKeepalive { get; init; } = TimeSpan.FromSeconds(CompanionProtocol.DesktopKeepaliveSeconds);
+}
+
+/// <summary>
+/// Device tools (specification sections 14 to 17): shared services. Everything for one run lives in
+/// its <see cref="NodeRunSession"/>, so desktop ownership and terminals end with the run.
+/// </summary>
+internal sealed class NodeToolService(
+    ICompanionDeviceRouter router,
+    IDeviceCallJournal journal,
+    INodeBookSource books,
+    IConfiguration configuration,
+    WorkspaceSettings workspaces,
+    TimeProvider time,
+    MediaAdmission media,
+    DeviceJobSupervisor? jobs = null,
+    NodeToolOptions? options = null)
+{
+    internal ICompanionDeviceRouter Router { get; } = router;
+    internal DeviceCallRunner Calls { get; } = new(router, journal, time);
+    internal INodeBookSource Books { get; } = books;
+    internal TimeProvider Time { get; } = time;
+    internal NodeToolOptions Options { get; } = options ?? new();
+    internal DeviceJobSupervisor? Jobs { get; } = jobs;
+    internal MediaAdmission Media { get; } = media;
+    internal string ConnectionString { get; } = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
+
+    /// <summary>A private scratch directory for one call, outside every agent root; the caller deletes it.</summary>
+    internal string NewScratchDirectory()
+    {
+        var directory = Path.Combine(workspaces.RootPath, MediaStorage.RootDirectory, "transfers", Guid.NewGuid().ToString("D"));
+        Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        return directory;
+    }
+
+    internal NodeRunSession OpenRun(RunWorker.RunClaim claim) => new(this, claim);
+}
+
+/// <summary>Routing and execution of device tools for one claimed run.</summary>
+internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.RunClaim claim) : IAsyncDisposable
+{
+    private readonly ConcurrentDictionary<Guid, DeviceDesktop> _desktops = new();
+    private readonly ConcurrentDictionary<Guid, InteractiveDeviceSession> _terminals = new();
+    private readonly ConcurrentDictionary<string, ActiveRecording> _recordings = new(StringComparer.Ordinal);
+    private CompanionOrigin? _origin;
+    private readonly ConcurrentDictionary<Guid, int> _steps = new();
+
+    private NodeToolService Service => service;
+    private RunWorker.RunClaim Claim => claim;
+    private ICompanionDeviceRouter Router => service.Router;
+
+    /// <summary>
+    /// Resolves a call's target. A conversation on Harness with no node argument reads nothing here,
+    /// so an ordinary tool call costs what it always did.
+    /// </summary>
+    internal static async Task<NodeRoute> Route(NodeRunSession? session, RunWorker.RunClaim claim, string toolName, string argumentsJson,
+        NodeArguments arguments, Guid? interactiveSessionId)
+    {
+        if (session is not null && interactiveSessionId is { } terminal && session._terminals.TryGetValue(terminal, out var open))
+            return new(open.Target, null, arguments);
+        var deviceOnly = NodeTools.DeviceOnly.Contains(toolName);
+        if (!deviceOnly && arguments.Node is null && claim.DefaultNodeId is null)
+            return HarnessRoute(arguments);
+        if (session is null)
+        {
+            NodeReceipt refusal = deviceOnly ? NodeReceipts.Required(toolName, [NodeTarget.HarnessName])
+                : arguments.Node is { } named && !string.Equals(named, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase)
+                    ? NodeReceipts.Unknown(named, [NodeTarget.HarnessName])
+                : claim.DefaultNodeId is not null ? NodeReceipts.RegistrationRemoved(claim.DefaultNodeId.Value.ToString("D"), [NodeTarget.HarnessName])
+                : NodeReceipts.Required(toolName, [NodeTarget.HarnessName]);
+            return arguments.Node is not null && refusal.Code == NodeErrors.NodeRequired ? HarnessRoute(arguments) : NodeRoute.Refused(refusal, arguments);
+        }
+        var book = await session.Service.Books.ReadAsync(CancellationToken.None);
+        if (toolName == NodeTools.CopyName) return session.RouteCopy(argumentsJson, book);
+        var requested = arguments.Node;
+        if (deviceOnly)
+        {
+            if (!TryReadDeviceNode(argumentsJson, out requested, out var parseError))
+                return NodeRoute.Refused(NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.InvalidParams, parseError!,
+                    NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book)), arguments);
+        }
+        var resolved = NodeResolver.Resolve(requested, claim.DefaultNodeId, claim.NodeScope, book);
+        if (resolved.Failure is { } failure) return NodeRoute.Refused(failure, arguments);
+        if (resolved.Target is { IsDevice: false })
+            return deviceOnly
+                ? NodeRoute.Refused(NodeReceipts.Required(toolName, NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book)), arguments)
+                : HarnessRoute(arguments);
+        return new(resolved.Target, null, arguments);
+    }
+
+    // Harness's Bash at the workspace root is unchanged, so shell and cwd have no meaning there.
+    private static NodeRoute HarnessRoute(NodeArguments arguments) =>
+        arguments.Shell is not null || arguments.Cwd is not null
+            ? NodeRoute.Refused(NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.InvalidParams,
+                "shell and cwd apply only on a device; nothing was run. On Harness, commands run in Bash at the workspace root.", [NodeTarget.HarnessName]), arguments)
+            : new(NodeTarget.Harness, null, arguments);
+
+    private static bool TryReadDeviceNode(string argumentsJson, out string? node, out string? error)
+    {
+        node = null;
+        error = null;
+        try
+        {
+            using var document = JsonDocument.Parse(argumentsJson);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                error = "Tool arguments must be a JSON object; nothing was run.";
+                return false;
+            }
+            if (!document.RootElement.TryGetProperty(NodeTools.NodeProperty, out var value) || value.ValueKind == JsonValueKind.Null) return true;
+            if (value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 } text)
+            {
+                error = "Argument 'node' must be a nonempty string; nothing was run.";
+                return false;
+            }
+            node = text;
+            return true;
+        }
+        catch (JsonException)
+        {
+            error = "Tool arguments are not valid JSON; nothing was run.";
+            return false;
+        }
+    }
+
+    private NodeRoute RouteCopy(string argumentsJson, NodeBook book)
+    {
+        var available = NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book);
+        NodeRoute Refuse(string message) => NodeRoute.Refused(
+            NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.InvalidParams, message, available), NodeArguments.None);
+        NodeCopyArguments? copy;
+        try { copy = JsonSerializer.Deserialize<NodeCopyArguments>(argumentsJson, NodeToolJson.Strict); }
+        catch (JsonException exception) { return Refuse($"node_copy arguments are invalid: {TextBounds.BoundDiagnostic(exception.Message, 300)}. Nothing was copied."); }
+        if (copy?.FromPath is not { Length: > 0 } || copy.ToPath is not { Length: > 0 })
+            return Refuse("node_copy needs from_path and to_path. Nothing was copied.");
+        if (copy.ExpectedSha256 is { } digest && (digest.Length != 64 || !digest.All(Uri.IsHexDigit)))
+            return Refuse("node_copy expected_sha256 must be 64 lowercase hex characters. Nothing was copied.");
+        // A fixed conversation moves files only between its node and Harness, whose storage holds the conversation.
+        NodeResolution ResolveSide(string? name, bool defaultSource)
+        {
+            if (name is null)
+                return defaultSource ? NodeResolver.Resolve(null, claim.DefaultNodeId, claim.NodeScope, book) : new(NodeTarget.Harness, null);
+            if (claim.NodeScope == NodeScopes.Fixed && string.Equals(name, NodeTarget.HarnessName, StringComparison.OrdinalIgnoreCase))
+                return new(NodeTarget.Harness, null);
+            return NodeResolver.Resolve(name, claim.DefaultNodeId, claim.NodeScope, book);
+        }
+        var from = ResolveSide(copy.FromNode, true);
+        if (from.Failure is { } fromFailure) return NodeRoute.Refused(fromFailure, NodeArguments.None);
+        var to = ResolveSide(copy.ToNode, false);
+        if (to.Failure is { } toFailure) return NodeRoute.Refused(toFailure, NodeArguments.None);
+        if (from.Target!.DeviceId == to.Target!.DeviceId)
+            return Refuse("node_copy moves a file between two different nodes; on one node, use exec or the file tools. Nothing was copied.");
+        var paths = new List<ToolPathAccess>();
+        if (!from.Target.IsDevice) paths.Add(new(copy.FromPath, PathAccess.Read));
+        if (!to.Target.IsDevice) paths.Add(new(copy.ToPath, copy.ExpectedSha256 is null ? PathAccess.Write : PathAccess.ReadWrite));
+        return new(null, null, NodeArguments.None, paths, new(from.Target, copy.FromPath, to.Target, copy.ToPath, copy.ExpectedSha256));
+    }
+
+    /// <summary>Dispatches one device-targeted call. Device failures come back as receipts; only cancellation throws.</summary>
+    internal async Task<NodeToolOutcome> ExecuteAsync(NodeRoute route, NodeToolRequest request, CancellationToken cancellationToken)
+    {
+        if (route.Copy is { } copy) return await CopyAsync(copy, request, cancellationToken);
+        var target = route.Target ?? throw new InvalidOperationException("A device tool has no resolved device.");
+        var book = await Service.Books.ReadAsync(cancellationToken);
+        if (Preflight(target, book, CapabilityFor(request.ToolName)) is { } refused) return NodeToolOutcome.Failed(refused);
+        return request.ToolName switch
+        {
+            ExecTool.Name when request.Background => await ExecBackgroundAsync(target, route.Arguments, request, book, cancellationToken),
+            ExecTool.Name => await ExecForegroundAsync(target, route.Arguments, request, book, cancellationToken),
+            ExecInteractiveTool.Name => await InteractiveAsync(target, route.Arguments, request, book, cancellationToken),
+            FileTools.ReadName => await FileReadAsync(target, request, book, cancellationToken),
+            FileTools.ListName => await FileListAsync(target, request, book, cancellationToken),
+            FileTools.SearchName => await FileSearchAsync(target, request, book, cancellationToken),
+            FileTools.EditName => await FileEditAsync(target, request, book, cancellationToken),
+            FileTools.CreateName => await FileCreateAsync(target, request, book, cancellationToken),
+            NodeTools.DesktopViewName => await DesktopViewAsync(target, request, book, cancellationToken),
+            NodeTools.DesktopActName => await DesktopActAsync(target, request, book, cancellationToken),
+            NodeTools.DesktopRecordName => await DesktopRecordAsync(target, request, book, cancellationToken),
+            _ => throw new InvalidOperationException($"{request.ToolName} has no device implementation.")
+        };
+    }
+
+    private static string CapabilityFor(string tool) => tool switch
+    {
+        ExecTool.Name => "process",
+        ExecInteractiveTool.Name => "pty",
+        NodeTools.DesktopViewName or NodeTools.DesktopActName => "desktop",
+        NodeTools.DesktopRecordName => "recording",
+        _ => "file"
+    };
+
+    // Status from the live session and the device row. The device still answers for itself, and its
+    // answer is the authority: this only saves a round trip that cannot succeed.
+    private NodeReceipt? Preflight(NodeTarget target, NodeBook book, string? capability)
+    {
+        var device = target.DeviceId!.Value;
+        var entry = book.Find(device);
+        var available = Available(book);
+        if (entry is null || entry.Removed) return NodeReceipts.RegistrationRemoved(target.Label, available);
+        var presence = Router.GetPresence(device);
+        if (presence is null) return NodeReceipts.Offline(target.Label, entry.LastSeenAt, Service.Time.GetUtcNow(), available);
+        if (presence.AgentStopped) return NodeReceipts.Stopped(target.Label, available);
+        if (entry.Updating) return NodeReceipts.Updating(target.Label, entry.LastSeenAt, available);
+        if (capability is not null && !Router.HasCapability(device, capability))
+            return NodeReceipts.CapabilityMissing(target.Label, capability, available);
+        return null;
+    }
+
+    private IReadOnlyList<string> Available(NodeBook book) => NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book);
+
+    private async Task<CompanionOrigin> OriginAsync(CancellationToken cancellationToken)
+    {
+        if (_origin is { } known) return known;
+        await using var connection = new NpgsqlConnection(Service.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT a.name, c.title FROM conversations c JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
+            WHERE c.id=@conversation AND c.owner_user_id=@owner;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return _origin = await reader.ReadAsync(cancellationToken)
+            ? new(reader.GetString(0), reader.GetString(1))
+            : new CompanionOrigin(null, null);
+    }
+
+    private async Task<CompanionCallOutcome> CallAsync(NodeTarget target, string method, object? parameters, Guid executionId, TimeSpan? timeout,
+        CancellationToken cancellationToken)
+    {
+        var origin = await OriginAsync(cancellationToken);
+        return await Service.Calls.CallAsync(target.DeviceId!.Value,
+            new CompanionCall(method, parameters, timeout, claim.Id, origin), executionId,
+            _steps.AddOrUpdate(executionId, 0, static (_, step) => step + 1), cancellationToken);
+    }
+
+    // Harness never treats a transport hiccup as "did not run" for an effect: the router and the
+    // device's own may_have_executed say which it was.
+    private NodeReceipt ToReceipt(NodeTarget target, CompanionCallOutcome outcome, NodeBook book, string what)
+    {
+        var entry = book.Find(target.DeviceId!.Value);
+        var available = Available(book);
+        var code = outcome.Error?.Code;
+        if (code == NodeErrors.DeviceOffline) return NodeReceipts.Offline(target.Label, entry?.LastSeenAt, Service.Time.GetUtcNow(), available);
+        if (outcome.Status == "cancelled")
+            return new(NodeReceipts.DeviceError, CompanionProtocol.Errors.Cancelled, target.Label,
+                JsonValue.Create(outcome.Error?.MayHaveExecuted == true ? "unknown" : (object)false)!, false, null, available,
+                $"{what} on {target.Label} was cancelled. Earlier effects are not undone.");
+        if (outcome.Status == "unknown" || code == CompanionProtocol.Errors.OutcomeUnknown)
+            return outcome.Error?.MayHaveExecuted == false
+                ? NodeReceipts.Offline(target.Label, entry?.LastSeenAt, Service.Time.GetUtcNow(), available)
+                : NodeReceipts.Unknown(target.Label, what, available, entry?.LastSeenAt);
+        return NodeReceipts.FromDevice(target.Label, outcome.Error
+            ?? new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown, "The device returned no result.", true, false), available, entry?.LastSeenAt);
+    }
+
+    // An absolute path passes through; a relative one is under this conversation's node directory.
+    private async Task<string> DevicePathAsync(NodeTarget target, string path, CancellationToken cancellationToken)
+    {
+        if (DevicePaths.IsAbsolute(path)) return path;
+        var presence = Router.GetPresence(target.DeviceId!.Value);
+        var directory = await WorkingDirectoryAsync(target, cancellationToken) ?? presence?.Home;
+        if (string.IsNullOrEmpty(directory)) return path;
+        return DevicePaths.Combine(presence?.Os, directory, path);
+    }
+
+    private async Task<string?> WorkingDirectoryAsync(NodeTarget target, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(Service.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT working_directory FROM conversation_node_state
+            WHERE conversation_id=@conversation AND device_id=@device AND owner_user_id=@owner;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("device", target.DeviceId!.Value);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    private async Task SaveWorkingDirectoryAsync(NodeTarget target, string directory, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(Service.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO conversation_node_state (conversation_id, device_id, owner_user_id, working_directory)
+            VALUES (@conversation, @device, @owner, @directory)
+            ON CONFLICT (conversation_id, device_id) DO UPDATE
+                SET working_directory=EXCLUDED.working_directory, updated_at=clock_timestamp();
+            """, connection);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("device", target.DeviceId!.Value);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("directory", directory);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>The status notice for this run; null when it has no node tools.</summary>
+    internal async Task<string?> FrameContentAsync(bool modelSeesImages, bool modelSeesVideo, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(Service.ConnectionString);
+        await connection.OpenAsync(cancellationToken);
+        var hasTools = await NodeSelectionStore.HasNodeToolsAsync(connection, null, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, cancellationToken);
+        if (!hasTools) return null;
+        var book = await Service.Books.ReadAsync(cancellationToken);
+        var defaultEntry = claim.DefaultNodeId is { } selected ? book.Find(selected) : null;
+        var lines = new List<NodeFrames.NodeLine>();
+        if (claim.NodeScope != NodeScopes.Fixed)
+            lines.Add(new(NodeTarget.HarnessName, true, false, false, null, [], false, null));
+        foreach (var device in claim.NodeScope == NodeScopes.Fixed ? (defaultEntry is { Removed: false } ? [defaultEntry] : []) : book.Active)
+        {
+            var presence = Router.GetPresence(device.Id);
+            lines.Add(new(device.Label, presence is not null, presence?.AgentStopped ?? false, device.Updating, presence?.Os,
+                presence?.Shells.Select(shell => shell.Name).ToArray() ?? [], presence?.Desktop.Ready ?? false, device.LastSeenAt));
+        }
+        return NodeFrames.Content(true, claim.DefaultNodeId is null ? null : defaultEntry?.Label ?? claim.DefaultNodeId.Value.ToString("D"),
+            defaultEntry is { Removed: true } || claim.DefaultNodeId is not null && defaultEntry is null, claim.NodeScope, lines, modelSeesImages, modelSeesVideo);
+    }
+
+    /// <summary>Ends desktop ownership, recordings and terminals with the run. Failures are the device's to clean up on disconnect.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(CompanionProtocol.ShutdownDeadlineSeconds));
+        foreach (var recording in _recordings.Values)
+        {
+            try
+            {
+                await Router.CallAsync(recording.DeviceId, new CompanionCall(CompanionProtocol.Methods.RecordingStop,
+                    new CompanionRecordingParams(recording.Id), RunId: claim.Id), deadline.Token);
+            }
+            catch (OperationCanceledException) { break; }
+        }
+        foreach (var terminal in _terminals.Values)
+        {
+            try
+            {
+                await Router.CallAsync(terminal.Target.DeviceId!.Value, new CompanionCall(CompanionProtocol.Methods.ProcessCancel,
+                    new CompanionJobParams(terminal.JobId), RunId: claim.Id), deadline.Token);
+            }
+            catch (OperationCanceledException) { break; }
+        }
+        foreach (var (device, desktop) in _desktops)
+        {
+            await desktop.StopKeepaliveAsync();
+            try
+            {
+                await Router.CallAsync(device, new CompanionCall(CompanionProtocol.Methods.DesktopRelease,
+                    new CompanionSessionParams(desktop.SessionId), RunId: claim.Id), deadline.Token);
+            }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    private static JsonObject WithNode(object payload, string node)
+    {
+        var json = JsonSerializer.SerializeToNode(payload, ModelInputJson.Options)!.AsObject();
+        json["node"] = node;
+        return json;
+    }
+}
+
+internal sealed record NodeCopyArguments(
+    [property: System.Text.Json.Serialization.JsonPropertyName("from_node")] string? FromNode,
+    [property: System.Text.Json.Serialization.JsonPropertyName("from_path")] string? FromPath,
+    [property: System.Text.Json.Serialization.JsonPropertyName("to_node")] string? ToNode,
+    [property: System.Text.Json.Serialization.JsonPropertyName("to_path")] string? ToPath,
+    [property: System.Text.Json.Serialization.JsonPropertyName("expected_sha256")] string? ExpectedSha256);
+
+internal static class NodeToolJson
+{
+    internal static readonly JsonSerializerOptions Strict = new()
+    {
+        UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict,
+        RespectNullableAnnotations = false
+    };
+}
+
+/// <summary>Paths on a device: its OS decides absoluteness and separators, not the server's.</summary>
+internal static class DevicePaths
+{
+    internal static bool IsAbsolute(string path) =>
+        path.StartsWith('/') || path.StartsWith('\\')
+        || path.Length >= 3 && char.IsAsciiLetter(path[0]) && path[1] == ':' && path[2] is '/' or '\\';
+
+    internal static string Combine(string? os, string directory, string relative)
+    {
+        var separator = string.Equals(os, "windows", StringComparison.OrdinalIgnoreCase) ? '\\' : '/';
+        return directory.TrimEnd('/', '\\') + separator + relative;
+    }
+
+    /// <summary>The last component, for naming a local copy. Never used to reach anything on Harness.</summary>
+    internal static string BaseName(string path)
+    {
+        var trimmed = path.TrimEnd('/', '\\');
+        var name = trimmed[(trimmed.LastIndexOfAny(['/', '\\']) + 1)..];
+        return name.Length is 0 or > 200 || name is "." or ".." || name.Any(char.IsControl) ? "file" : name;
+    }
+}

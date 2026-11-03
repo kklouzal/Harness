@@ -1,5 +1,6 @@
 using System.Data.Common;
 using System.Net.Http.Headers;
+using Microsoft.AspNetCore.Http.Features;
 using Npgsql;
 
 internal sealed record AttachmentMetadata(
@@ -41,10 +42,17 @@ internal sealed record AttachmentMetadata(
 internal static class AttachmentLimits
 {
     internal const int MaxFilesPerTurn = 6;
+    // A file never sent to a model as media (companion specification 16.3).
     internal const long MaxFileBytes = 25 * 1024 * 1024;
-    internal const long MaxTurnBytes = 150 * 1024 * 1024;
-    internal const string TurnLimitDescription = "6 files, 25 MiB per file, and 150 MiB total";
-    internal const long MaxMultipartBytes = MaxFileBytes + 64 * 1024;
+    // Model media may be stored up to the deployment ceiling; the selected model's limit applies when it is viewed.
+    internal const long MediaCeilingBytes = MediaLimits.CeilingBytes;
+    internal const long MaxTurnBytes = 2 * MediaCeilingBytes;
+    internal const string TurnLimitDescription = "6 files, 256 MiB per image, video or WAV file, 25 MiB per other file, and 512 MiB total";
+    internal const long MaxMultipartBytes = MediaCeilingBytes + 64 * 1024;
+
+    /// <summary>Decided by content, never by a declared type or name.</summary>
+    internal static bool FitsFileLimit(ReadOnlySpan<byte> content) =>
+        content.Length <= (MediaViewTool.TryDetectMediaType(content) is null ? MaxFileBytes : MediaCeilingBytes);
 }
 
 internal static class AttachmentMedia
@@ -166,16 +174,29 @@ internal static class AttachmentEndpoints
     {
         if (!request.HasFormContentType)
             return Invalid("Upload must use multipart/form-data.");
+        // Kestrel's default 30,000,000-byte limit would refuse model media long before the ceiling.
+        if (request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } bodySize)
+            bodySize.MaxRequestBodySize = AttachmentLimits.MaxMultipartBytes;
         if (request.ContentLength is > AttachmentLimits.MaxMultipartBytes)
             return TooLarge();
 
         IFormCollection form;
         try { form = await request.ReadFormAsync(cancellationToken); }
         catch (InvalidDataException) { return TooLarge(); }
+        catch (Microsoft.AspNetCore.Http.BadHttpRequestException exception) when (exception.StatusCode == StatusCodes.Status413PayloadTooLarge) { return TooLarge(); }
         if (form.Files.Count != 1)
             return Invalid("Upload exactly one file per request.");
         var file = form.Files[0];
-        if (file.Length > AttachmentLimits.MaxFileBytes) return TooLarge();
+        if (file.Length > AttachmentLimits.MediaCeilingBytes) return TooLarge();
+        if (file.Length > AttachmentLimits.MaxFileBytes)
+        {
+            // By content: a declared type cannot carry a large non-media file past this.
+            var head = new byte[12];
+            int headLength;
+            await using (var input = file.OpenReadStream())
+                headLength = await input.ReadAtLeastAsync(head, head.Length, throwOnEndOfStream: false, cancellationToken);
+            if (MediaViewTool.TryDetectMediaType(head.AsSpan(0, headLength)) is null) return FileTooLarge();
+        }
         if (file.Length < 0) return Invalid("File length is invalid.");
         if (!TryFileName(file.FileName, out var fileName))
             return Invalid("File name is invalid or too long for the workspace filesystem.");
@@ -358,6 +379,19 @@ internal static class AttachmentEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
     private static IResult TooLarge() => Results.Json(
-        new { error = "Each file must be no larger than 25 MiB." },
+        new
+        {
+            error = $"An image, video or WAV file must be no larger than {MediaLimits.Describe(AttachmentLimits.MediaCeilingBytes)}.",
+            code = NodeErrors.MediaOverCeiling
+        },
+        statusCode: StatusCodes.Status413PayloadTooLarge);
+
+    // Harness never sends these to a model as media, so the raised ceiling does not apply to them.
+    private static IResult FileTooLarge() => Results.Json(
+        new
+        {
+            error = $"A file that is not an image, video or WAV must be no larger than {MediaLimits.Describe(AttachmentLimits.MaxFileBytes)}.",
+            code = CompanionProtocol.Errors.FileTooLarge
+        },
         statusCode: StatusCodes.Status413PayloadTooLarge);
 }

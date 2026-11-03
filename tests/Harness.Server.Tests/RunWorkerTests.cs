@@ -6747,7 +6747,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         ToolCallPolicyChain? toolPolicy = null,
         ExecutionRootResolver? executionRoots = null,
         CodingRunHooks? coding = null,
-        McpToolExecutor? mcpTools = null)
+        McpToolExecutor? mcpTools = null,
+        NodeToolService? nodeTools = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -6791,7 +6792,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             conversationWakeStore: conversationWakeStore,
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
             voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy, executionRoots: executionRoots,
-            coding: coding, mcpTools: mcpTools);
+            coding: coding, mcpTools: mcpTools, nodeTools: nodeTools);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime

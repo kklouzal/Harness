@@ -659,6 +659,7 @@ internal sealed class KubernetesHttpsAutomation(
                 ["nginx.ingress.kubernetes.io/proxy-body-size"] =
                     AttachmentLimits.MaxMultipartBytes.ToString(CultureInfo.InvariantCulture),
                 ["nginx.ingress.kubernetes.io/proxy-buffering"] = "off",
+                ["nginx.ingress.kubernetes.io/proxy-request-buffering"] = "off",
                 ["nginx.ingress.kubernetes.io/proxy-read-timeout"] = "75",
                 ["nginx.ingress.kubernetes.io/ssl-redirect"] = "true"
             }

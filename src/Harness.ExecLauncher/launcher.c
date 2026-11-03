@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -54,6 +55,7 @@
 #define POLICY_ARGUMENT "--policy"
 #define GIT_ARGUMENT "--git"
 #define EXEC_ARGUMENT "--exec"
+#define MEDIA_ARGUMENT "--media-scratch"
 #define GIT_EXECUTABLE "/usr/bin/git"
 #define MAX_POLICY_ENTRIES 32
 #define MAX_PATH_BYTES 4096
@@ -109,6 +111,15 @@ static int policy_requested = 0;
 // project checks. Older kernels cannot express it; the caller's offline
 // configuration remains the only control there. UDP is never covered.
 static int network_denied = 0;
+// --media-scratch: compressing hostile media (companion specification 16.3). The workspace is one
+// per-job directory, <root>/.harness-media/jobs/<uuid>, outside every agent root, and the only
+// writable place the command can reach; network is denied, and address space and file size are
+// bounded here because the sidecar's CPU and memory are shared with agent commands. Tools are
+// read-only, and there is no /tmp, /var, /proc or /sys.
+static int media_mode = 0;
+#define MEDIA_ROOT_DIRECTORY ".harness-media/jobs/"
+#define MEDIA_ADDRESS_SPACE_BYTES (2ULL * 1024 * 1024 * 1024)
+#define MEDIA_FILE_BYTES (512ULL * 1024 * 1024)
 static size_t policy_count = 0;
 static struct policy_entry policy_entries[MAX_POLICY_ENTRIES];
 static char policy_project[MAX_PATH_BYTES];
@@ -210,6 +221,11 @@ static int workspace_has_root_shape(const char *workspace, int with_policy, char
     if (strncmp(workspace, execution_root, root_length) != 0 || workspace[root_length] != '/')
         return 0;
     const char *rest = workspace + root_length + 1;
+    if (media_mode) {
+        size_t media_length = strlen(MEDIA_ROOT_DIRECTORY);
+        return strncmp(rest, MEDIA_ROOT_DIRECTORY, media_length) == 0
+            && is_canonical_uuid(rest + media_length, strlen(rest + media_length));
+    }
     if (!with_policy)
         return is_canonical_uuid(rest, strlen(rest));
     const char *projects = "projects/";
@@ -498,8 +514,41 @@ static void apply_policy_landlock(void)
     }
 }
 
+static const char *media_workspace = NULL;
+
+static void apply_media_confinement(const char *workspace)
+{
+    uint64_t handled;
+    network_denied = 1;
+    int ruleset = create_confinement_ruleset(&handled);
+    add_path_rule(ruleset, workspace, temporary_access(handled));
+    const char *tools[] = { "/usr", "/bin", "/lib", "/lib64" };
+    for (size_t index = 0; index < sizeof(tools) / sizeof(tools[0]); index++) {
+        if (faccessat(AT_FDCWD, tools[index], F_OK, AT_EACCESS) == 0)
+            add_path_rule(ruleset, tools[index], read_execute_access(handled));
+    }
+    if (faccessat(AT_FDCWD, "/etc/ld.so.cache", F_OK, AT_EACCESS) == 0)
+        add_path_rule(ruleset, "/etc/ld.so.cache", LANDLOCK_ACCESS_FS_READ_FILE & handled);
+    uint64_t device_access = (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE) & handled;
+    add_path_rule(ruleset, "/dev/null", device_access);
+    add_path_rule(ruleset, "/dev/urandom", LANDLOCK_ACCESS_FS_READ_FILE & handled);
+    enter_ruleset(ruleset);
+    struct rlimit address_space = { MEDIA_ADDRESS_SPACE_BYTES, MEDIA_ADDRESS_SPACE_BYTES };
+    struct rlimit file_size = { MEDIA_FILE_BYTES, MEDIA_FILE_BYTES };
+    struct rlimit core = { 0, 0 };
+    if (setrlimit(RLIMIT_AS, &address_space) != 0 || setrlimit(RLIMIT_FSIZE, &file_size) != 0
+        || setrlimit(RLIMIT_CORE, &core) != 0)
+        fail("could not set media job limits");
+}
+
 static void apply_confinement(const char *workspace)
 {
+    // The job alone enters the media domain (exec_program_child). Its supervisor reads /proc to
+    // confirm cleanup and touches no media, and the job has no /proc at all.
+    if (media_mode) {
+        media_workspace = workspace;
+        return;
+    }
     if (policy_requested)
         apply_policy_landlock();
     else
@@ -548,6 +597,8 @@ static void exec_program(char **arguments)
 
 static void exec_program_child(void *context)
 {
+    if (media_mode)
+        apply_media_confinement(media_workspace);
     exec_program((char **)context);
 }
 
@@ -1322,22 +1373,28 @@ int main(int argc, char **argv)
         network_denied = 1;
         index++;
     }
-    if (index < argc && strcmp(argv[index], POLICY_ARGUMENT) == 0)
+    if (index < argc && strcmp(argv[index], MEDIA_ARGUMENT) == 0) {
+        media_mode = 1;
+        index++;
+    }
+    if (!media_mode && index < argc && strcmp(argv[index], POLICY_ARGUMENT) == 0)
         index = parse_policy(argc, argv, index);
     int remaining = argc - index;
     int interactive = remaining >= 1 && strcmp(argv[index], INTERACTIVE_ARGUMENT) == 0;
     int git = remaining >= 1 && strcmp(argv[index], GIT_ARGUMENT) == 0;
     int program = remaining >= 1 && strcmp(argv[index], EXEC_ARGUMENT) == 0;
     if (interactive) {
-        if (proof_mode || remaining != 5)
+        if (proof_mode || media_mode || remaining != 5)
             invalid_invocation();
         interactive_owner = getpid();
     } else if (git) {
-        if (!policy_requested || remaining < 3)
+        if (!policy_requested || media_mode || remaining < 3)
             invalid_invocation();
     } else if (program) {
         if (remaining < 3 || argv[index + 2][0] != '/')
             invalid_invocation();
+    } else if (media_mode) {
+        invalid_invocation();
     } else if (remaining != 2 || strncmp(argv[index], "--", 2) == 0) {
         invalid_invocation();
     }

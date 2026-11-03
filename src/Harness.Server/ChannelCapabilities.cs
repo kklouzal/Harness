@@ -670,7 +670,7 @@ internal static class ChannelInboundContract
                 || value.MediaType is { Length: > 200 }
                 || value.MediaType is not null && !TextBounds.IsPersistable(value.MediaType)
                 || value.MediaType?.Any(char.IsControl) == true
-                || value.ByteLength is < 0 or > AttachmentLimits.MaxFileBytes
+                || value.ByteLength is < 0 or > AttachmentLimits.MediaCeilingBytes
                 || ChannelManagementValidation.ValidateNativeAddress(value.Address) != address)
                 throw new ChannelProtocolException(
                     "Channel adapter returned invalid attachment metadata.");

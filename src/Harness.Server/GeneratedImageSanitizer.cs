@@ -29,13 +29,16 @@ internal static class GeneratedImageSanitizer
         if (width != 1024 || height != 1024) throw Invalid();
     }
 
-    internal static (int Width, int Height) Inspect(byte[] content, string mediaType)
+    // enforceLimits false reads an image over the model limits, which compression can fix; the
+    // structural checks still apply.
+    internal static (int Width, int Height) Inspect(byte[] content, string mediaType, bool enforceLimits = true)
     {
         var width = 0;
         var height = 0;
         void Check(uint w, uint h)
         {
-            if (w is 0 or > 8192 || h is 0 or > 8192 || (ulong)w * h > 16_777_216
+            if (w == 0 || h == 0 || w > int.MaxValue || h > int.MaxValue
+                || enforceLimits && (w > 8192 || h > 8192 || (ulong)w * h > 16_777_216)
                 || width != 0 && (width != w || height != h))
                 throw new IOException("Image dimensions must be at most 8192 per side and 16 megapixels, with consistent headers.");
             width = (int)w;

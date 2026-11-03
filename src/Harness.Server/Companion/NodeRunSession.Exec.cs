@@ -1,0 +1,347 @@
+using System.Globalization;
+using System.IO.Pipelines;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+// exec and exec_interactive on a device (specification 15.2): the same receipts and limits as Harness,
+// over process.start and process.inspect.
+internal sealed partial class NodeRunSession
+{
+    internal const long MaxDeviceJobSeconds = CompanionProtocol.JobRuntimeMaxMs / 1000;
+
+    private sealed record InteractiveDeviceSession(Guid Id, NodeTarget Target, string JobId)
+    {
+        internal long Offset;
+        internal int Rows = ExecInteractiveTool.DefaultRows;
+        internal int Columns = ExecInteractiveTool.DefaultColumns;
+        internal DateTime StartedAt;
+    }
+
+    /// <summary>Builds the spawn for a model's shell command, represented correctly for that interpreter.</summary>
+    internal static (CompanionShell? Shell, string[] Args) ShellCommand(IReadOnlyList<CompanionShell> shells, string? requested, string command)
+    {
+        var shell = requested is null ? shells.FirstOrDefault()
+            : shells.FirstOrDefault(candidate => string.Equals(candidate.Name, requested, StringComparison.OrdinalIgnoreCase));
+        if (shell is null) return (null, []);
+        var name = shell.Name.ToLowerInvariant();
+        string[] args = name switch
+        {
+            "powershell" or "pwsh" => ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+            "cmd" => ["/d", "/s", "/c", command],
+            _ => ["-c", command]
+        };
+        return (shell, args);
+    }
+
+    private async Task<(CompanionStartParams? Start, NodeReceipt? Failure, string? Cwd)> BuildStartAsync(NodeTarget target, NodeArguments arguments, string command,
+        long runtimeMs, int? rows, int? columns, NodeBook book, CancellationToken cancellationToken)
+    {
+        var presence = Router.GetPresence(target.DeviceId!.Value);
+        if (presence is null) return (null, NodeReceipts.Offline(target.Label, book.Find(target.DeviceId!.Value)?.LastSeenAt, Service.Time.GetUtcNow(), Available(book)), null);
+        var (shell, args) = ShellCommand(presence.Shells, arguments.Shell, command);
+        if (shell is null)
+            return (null, NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.ExecutableMissing,
+                presence.Shells.Count == 0
+                    ? $"Node {target.Label} advertises no shell, so nothing was run. Tell the user."
+                    : $"Node {target.Label} has no shell {arguments.Shell}; nothing was run. It has: {string.Join(", ", presence.Shells.Select(item => item.Name))}.",
+                Available(book)), null);
+        string? cwd = null;
+        if (arguments.Cwd is { } requested) cwd = await DevicePathAsync(target, requested, cancellationToken);
+        var start = new CompanionStartParams(shell.Path, args, cwd ?? await WorkingDirectoryAsync(target, cancellationToken) ?? presence.Home, null,
+            runtimeMs, CompanionProtocol.OutputRetainedDefaultBytes, rows, columns);
+        return (start, null, cwd);
+    }
+
+    private async Task<NodeToolOutcome> ExecForegroundAsync(NodeTarget target, NodeArguments arguments, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
+    {
+        var seconds = request.TimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds;
+        if (seconds > MaxDeviceJobSeconds)
+            return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,
+                $"A command on a device runs for at most {MaxDeviceJobSeconds} seconds; nothing was run. Use a shorter timeout_seconds.", Available(book)));
+        var (start, failure, cwd) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
+        if (failure is not null) return NodeToolOutcome.Failed(failure);
+        var started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
+        if (!started.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, started, book, "exec"));
+        var job = started.ResultAs<CompanionStartResult>() ?? throw new ProviderProtocolException("The device returned no job handle.");
+        if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
+
+        var outputDirectory = $".harness/exec-output/{request.ExecutionId:N}";
+        using var stdout = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes, request.Workspace, outputDirectory, "stdout.log");
+        using var stderr = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes, request.Workspace, outputDirectory, "stderr.log");
+        var stdoutPipe = new Pipe();
+        var stderrPipe = new Pipe();
+        var stdoutCopy = Task.Run(() => stdout.CopyFromAsync(stdoutPipe.Reader.AsStream()), CancellationToken.None);
+        var stderrCopy = Task.Run(() => stderr.CopyFromAsync(stderrPipe.Reader.AsStream()), CancellationToken.None);
+        var poll = new DeviceJobPoll(Router, target.DeviceId!.Value, job.JobId, Service.Options.PollInterval, Service.Time);
+        DeviceJobTerminal terminal;
+        try
+        {
+            terminal = await poll.RunAsync(async (chunk, isError, token) =>
+            {
+                var pipe = isError ? stderrPipe : stdoutPipe;
+                await pipe.Writer.WriteAsync(chunk, token);
+            }, TimeSpan.FromSeconds(seconds + 10), Service.Options.ReconnectGrace, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await CancelJobAsync(target, job.JobId);
+            throw;
+        }
+        finally
+        {
+            await stdoutPipe.Writer.CompleteAsync();
+            await stderrPipe.Writer.CompleteAsync();
+        }
+        await Task.WhenAll(stdoutCopy, stderrCopy);
+        var outResult = stdout.GetResult();
+        var errResult = stderr.GetResult();
+        if (terminal.Outcome == DeviceJobEnd.Lost)
+        {
+            // The job's fate is unknown: reported with what arrived, never repeated, and the run continues.
+            var entry = book.Find(target.DeviceId!.Value);
+            var unknown = NodeReceipts.Unknown(target.Label, "exec", Available(book), entry?.LastSeenAt) with
+            {
+                Partial = new JsonObject { ["stdout"] = outResult.Preview, ["stderr"] = errResult.Preview, ["job_id"] = job.JobId }
+            };
+            return NodeToolOutcome.Failed(unknown);
+        }
+        if (terminal.Outcome == DeviceJobEnd.TimedOut) await CancelJobAsync(target, job.JobId);
+        var (status, exitCode, error) = terminal.Describe();
+        var result = new ExecTool.ExecResult(status, outResult.Preview, errResult.Preview, exitCode, error,
+            outResult.ByteCount, outResult.Truncated, outResult.Spilled, outResult.SpillPath, outResult.SpillError,
+            errResult.ByteCount, errResult.Truncated, errResult.Spilled, errResult.SpillPath, errResult.SpillError,
+            ProcessSettlementConfirmed: true);
+        var content = WithNode(ExecTool.ToProviderPayload(result), target.Label).ToJsonString(ModelInputJson.Options);
+        return new(new(content, status == "succeeded"), status == "succeeded" ? null : error ?? $"The command ended as {status}.");
+    }
+
+    private async Task CancelJobAsync(NodeTarget target, string jobId)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(CompanionProtocol.ShutdownDeadlineSeconds));
+        try
+        {
+            await Router.CallAsync(target.DeviceId!.Value, new CompanionCall(CompanionProtocol.Methods.ProcessCancel,
+                new CompanionJobParams(jobId), RunId: Claim.Id, Origin: _origin), deadline.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            // Lost connection cancels owned jobs on the device (12.3); there is nothing further to send.
+        }
+    }
+
+    private async Task<NodeToolOutcome> ExecBackgroundAsync(NodeTarget target, NodeArguments arguments, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
+    {
+        var supervisor = Service.Jobs ?? throw new InvalidOperationException("Background device jobs are unavailable.");
+        var seconds = request.TimeoutSeconds ?? (int)MaxDeviceJobSeconds;
+        if (seconds == -1 || seconds > MaxDeviceJobSeconds)
+            return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,
+                $"A background job on a device runs for at most {MaxDeviceJobSeconds} seconds, and unlimited is not available there; nothing was run.", Available(book)));
+        var (start, failure, cwd) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
+        if (failure is not null) return NodeToolOutcome.Failed(failure);
+        var jobId = await supervisor.ReserveAsync(Claim, request.AgentId, request.ExecutionId, request.Command!, target.DeviceId!.Value,
+            request.TimeoutSeconds is null ? "default" : "override", seconds, request.SteerOnComplete, cancellationToken);
+        var started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
+        if (!started.IsOk)
+        {
+            var receipt = ToReceipt(target, started, book, "exec");
+            await supervisor.AbandonAsync(Claim, jobId, started, receipt.Error, CancellationToken.None);
+            return NodeToolOutcome.Failed(receipt);
+        }
+        var job = started.ResultAs<CompanionStartResult>() ?? throw new ProviderProtocolException("The device returned no job handle.");
+        await supervisor.AttachAsync(Claim.OwnerUserId, jobId, job.JobId, CancellationToken.None);
+        if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
+        return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
+        {
+            status = "running",
+            background = true,
+            job_id = jobId,
+            node = target.Label,
+            steer_on_complete = request.SteerOnComplete
+        }));
+    }
+
+    private async Task<NodeToolOutcome> InteractiveAsync(NodeTarget target, NodeArguments arguments, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
+    {
+        var interactive = request.Interactive ?? throw new InvalidOperationException("Interactive arguments are missing.");
+        if (interactive.Action == "start")
+        {
+            var rows = interactive.Rows ?? ExecInteractiveTool.DefaultRows;
+            var columns = interactive.Columns ?? ExecInteractiveTool.DefaultColumns;
+            var (start, failure, cwd) = await BuildStartAsync(target, arguments, interactive.Command!, CompanionProtocol.JobRuntimeMaxMs, rows, columns, book, cancellationToken);
+            if (failure is not null) return NodeToolOutcome.Failed(failure);
+            var started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
+            if (!started.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, started, book, "exec_interactive"));
+            var job = started.ResultAs<CompanionStartResult>() ?? throw new ProviderProtocolException("The device returned no job handle.");
+            if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
+            var session = new InteractiveDeviceSession(Guid.NewGuid(), target, job.JobId) { Rows = rows, Columns = columns, StartedAt = Service.Time.GetUtcNow().UtcDateTime };
+            _terminals[session.Id] = session;
+            return await ReadTerminalAsync(session, interactive.WaitSeconds, book, cancellationToken);
+        }
+        var open = interactive.SessionId is { } id
+            ? _terminals.GetValueOrDefault(id)
+            : _terminals.Values.Where(item => item.Target.DeviceId == target.DeviceId).ToArray() is [var only] ? only : null;
+        if (open is null)
+            return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, "session_not_found",
+                interactive.SessionId is null
+                    ? $"Name the session_id: this run has {_terminals.Count} interactive sessions on {target.Label}."
+                    : "No such interactive session in this run on this node.", Available(book)));
+        if (interactive.Action == "close")
+        {
+            await CallAsync(target, CompanionProtocol.Methods.ProcessCancel, new CompanionJobParams(open.JobId), request.ExecutionId, null, cancellationToken);
+            var closed = await ReadTerminalAsync(open, 0, book, cancellationToken);
+            _terminals.TryRemove(open.Id, out _);
+            return closed;
+        }
+        if (interactive.Rows is { } newRows || interactive.Columns is not null)
+        {
+            open.Rows = interactive.Rows ?? open.Rows;
+            open.Columns = interactive.Columns ?? open.Columns;
+            var resized = await CallAsync(target, CompanionProtocol.Methods.ProcessResize, new CompanionResizeParams(open.JobId, open.Rows, open.Columns),
+                request.ExecutionId, null, cancellationToken);
+            if (!resized.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, resized, book, "exec_interactive"));
+        }
+        if (TerminalInput(interactive) is { Length: > 0 } input)
+        {
+            var written = await CallAsync(target, CompanionProtocol.Methods.ProcessStdin,
+                new CompanionStdinParams(open.JobId, Convert.ToBase64String(input), null), request.ExecutionId, null, cancellationToken);
+            if (!written.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, written, book, "exec_interactive"));
+        }
+        return await ReadTerminalAsync(open, interactive.WaitSeconds, book, cancellationToken);
+    }
+
+    internal static byte[] TerminalInput(ExecInteractiveTool.Arguments interactive)
+    {
+        if (interactive.InputHex is { } hex) return Convert.FromHexString(hex);
+        if (string.IsNullOrEmpty(interactive.Input)) return [];
+        var text = interactive.Raw || interactive.Input.EndsWith('\n') || interactive.Input.EndsWith('\r') ? interactive.Input : interactive.Input + "\n";
+        return Encoding.UTF8.GetBytes(text);
+    }
+
+    private async Task<NodeToolOutcome> ReadTerminalAsync(InteractiveDeviceSession session, int waitSeconds, NodeBook book, CancellationToken cancellationToken)
+    {
+        var device = session.Target.DeviceId!.Value;
+        var deadline = Service.Time.GetUtcNow() + TimeSpan.FromSeconds(waitSeconds);
+        using var output = new MemoryStream();
+        var quiet = TimeSpan.Zero;
+        while (true)
+        {
+            var inspected = await Router.CallAsync(device, new CompanionCall(CompanionProtocol.Methods.ProcessInspect,
+                new CompanionInspectParams(session.JobId, session.Offset, null, (int)Math.Min(CompanionProtocol.ProcessChunkBytes, ExecInteractiveTool.MaxResultOutputBytes - output.Length)),
+                RunId: Claim.Id, Origin: _origin), cancellationToken);
+            if (!inspected.IsOk) return NodeToolOutcome.Failed(ToReceipt(session.Target, inspected, book, "exec_interactive"));
+            var state = inspected.ResultAs<CompanionInspectResult>() ?? throw new ProviderProtocolException("The device returned no job state.");
+            var chunk = Convert.FromBase64String(state.Stdout.DataB64);
+            if (chunk.Length > 0) { output.Write(chunk); quiet = TimeSpan.Zero; }
+            session.Offset = state.Stdout.NextOffset;
+            var ended = state.State != "running";
+            var full = output.Length >= ExecInteractiveTool.MaxResultOutputBytes;
+            if ((ended && chunk.Length == 0) || full || Service.Time.GetUtcNow() >= deadline
+                || (output.Length > 0 && quiet >= ExecInteractiveTool.InputObservationQuietPeriod))
+            {
+                if (ended) _terminals.TryRemove(session.Id, out _);
+                var exit = state.ExitCode ?? (state.Signal is { } signal ? 128 + signal : null);
+                var payload = ExecInteractiveTool.ToProviderPayload(new InteractiveResult(session.Id, ended ? "exited" : "running", exit,
+                    Encoding.UTF8.GetString(output.ToArray()), session.Offset - output.Length, session.Offset, session.Offset, full && !ended,
+                    session.Rows, session.Columns, session.StartedAt, ended ? Service.Time.GetUtcNow().UtcDateTime : null, state.Reason));
+                return NodeToolOutcome.Succeeded(WithNode(payload, session.Target.Label).ToJsonString(ModelInputJson.Options));
+            }
+            await Task.Delay(Service.Options.PollInterval, Service.Time, cancellationToken);
+            quiet += Service.Options.PollInterval;
+        }
+    }
+}
+
+internal enum DeviceJobEnd { Finished, Lost, TimedOut }
+
+/// <summary>How a device job ended, from its last <c>process.inspect</c>.</summary>
+internal sealed record DeviceJobTerminal(DeviceJobEnd Outcome, CompanionInspectResult? State, bool OutputTruncated)
+{
+    /// <summary>The existing exec status vocabulary, so receipts and exec_jobs read the same as on Harness.</summary>
+    internal (string Status, int? ExitCode, string? Error) Describe()
+    {
+        var truncation = OutputTruncated ? " Some output was discarded by the device's retention limit." : "";
+        if (Outcome == DeviceJobEnd.TimedOut) return ("timed_out", null, "The command did not end by its timeout and was cancelled." + truncation);
+        if (Outcome == DeviceJobEnd.Lost || State is null)
+            return ("interrupted", null, "The device disconnected while this command was executing; its outcome is unknown. Inspect the device before repeating it. No command was replayed." + truncation);
+        var reason = State.Reason is { Length: > 0 } text ? " " + TextBounds.BoundDiagnostic(text, 500) : "";
+        return State.State switch
+        {
+            "exited" when State.ExitCode == 0 => ("succeeded", 0, truncation.Length == 0 ? null : truncation.Trim()),
+            "exited" => ("failed", State.ExitCode ?? (State.Signal is { } signal ? 128 + signal : 1),
+                State.Signal is { } killed ? $"Terminated by signal {killed}.{reason}{truncation}" : truncation.Length == 0 && reason.Length == 0 ? null : (reason + truncation).Trim()),
+            "timed_out" => ("timed_out", null, "The command reached its timeout on the device." + reason + truncation),
+            "cancelled" => ("cancelled", null, "The command was cancelled on the device." + reason + truncation),
+            "unknown" => ("interrupted", null, "The companion restarted while this command was executing; its outcome is unknown. Inspect the device before repeating it. No command was replayed." + reason + truncation),
+            _ => ("execution_failed", null, "The device could not run or observe this command." + reason + truncation)
+        };
+    }
+}
+
+/// <summary>
+/// Follows one job with <c>process.inspect</c>, woken early by <c>job_state</c> events, which are only a
+/// hint: they can be dropped. A device that disconnects gets a bounded time to return.
+/// </summary>
+internal sealed class DeviceJobPoll(ICompanionDeviceRouter router, Guid deviceId, string jobId, TimeSpan interval, TimeProvider time,
+    long stdoutOffset = 0, long stderrOffset = 0)
+{
+    internal long StdoutOffset { get; private set; } = stdoutOffset;
+    internal long StderrOffset { get; private set; } = stderrOffset;
+
+    internal async Task<DeviceJobTerminal> RunAsync(Func<ReadOnlyMemory<byte>, bool, CancellationToken, ValueTask> onChunk, TimeSpan timeout, TimeSpan reconnectGrace, CancellationToken cancellationToken)
+    {
+        using var events = router.SubscribeEvents(64);
+        var deadline = time.GetUtcNow() + timeout;
+        DateTimeOffset? lostAt = null;
+        var truncated = false;
+        CompanionInspectResult? last = null;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var inspected = await router.CallAsync(deviceId, new CompanionCall(CompanionProtocol.Methods.ProcessInspect,
+                new CompanionInspectParams(jobId, StdoutOffset, StderrOffset, (int)CompanionProtocol.ProcessChunkBytes)), cancellationToken);
+            if (!inspected.IsOk)
+            {
+                if (inspected.Error?.Code == CompanionProtocol.Errors.JobUnknown)
+                    return new(DeviceJobEnd.Lost, last, truncated);
+                if (inspected.Error?.Code is not (NodeErrors.DeviceOffline or CompanionProtocol.Errors.OutcomeUnknown or CompanionProtocol.Errors.Overload)
+                    && inspected.Status != "unknown")
+                    return new(DeviceJobEnd.Lost, last, truncated);
+                lostAt ??= time.GetUtcNow();
+                if (time.GetUtcNow() - lostAt >= reconnectGrace) return new(DeviceJobEnd.Lost, last, truncated);
+                await WaitAsync(events, cancellationToken);
+                continue;
+            }
+            lostAt = null;
+            var state = inspected.ResultAs<CompanionInspectResult>() ?? throw new ProviderProtocolException("The device returned no job state.");
+            last = state;
+            var stdout = Convert.FromBase64String(state.Stdout.DataB64);
+            var stderr = Convert.FromBase64String(state.Stderr.DataB64);
+            // A gap means retained output was discarded before it was read: report it, do not hide it.
+            truncated |= state.Stdout.Truncated || state.Stderr.Truncated || state.Stdout.Offset > StdoutOffset || state.Stderr.Offset > StderrOffset;
+            if (stdout.Length > 0) await onChunk(stdout, false, cancellationToken);
+            if (stderr.Length > 0) await onChunk(stderr, true, cancellationToken);
+            StdoutOffset = state.Stdout.NextOffset;
+            StderrOffset = state.Stderr.NextOffset;
+            if (stdout.Length > 0 || stderr.Length > 0) continue;
+            if (state.State != "running") return new(DeviceJobEnd.Finished, state, truncated);
+            if (time.GetUtcNow() >= deadline) return new(DeviceJobEnd.TimedOut, state, truncated);
+            await WaitAsync(events, cancellationToken);
+        }
+    }
+
+    private async Task WaitAsync(CompanionEventSubscription events, CancellationToken cancellationToken)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        linked.CancelAfter(interval);
+        try
+        {
+            while (await events.Events.WaitToReadAsync(linked.Token))
+            {
+                while (events.Events.TryRead(out var item))
+                    if (item.DeviceId == deviceId && item is CompanionJobStateChanged { Job.JobId: var id } && id == jobId) return;
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { }
+    }
+}

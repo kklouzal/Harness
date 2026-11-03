@@ -26,7 +26,7 @@ internal sealed record ChannelStagedAttachments(IReadOnlyList<Guid> Ids, IReadOn
         var size = item.ByteLength is { } bytes
             ? $" ({(bytes / (1024.0 * 1024.0)).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} MiB)" : "";
         var because = item.Reason == ChannelSkippedAttachment.FileSize
-            ? $"it is larger than the {AttachmentLimits.MaxFileBytes / (1024 * 1024)} MiB per-file limit"
+            ? $"it is larger than the per-file limit ({AttachmentLimits.MediaCeilingBytes / (1024 * 1024)} MiB for an image, video or WAV file, {AttachmentLimits.MaxFileBytes / (1024 * 1024)} MiB for any other file)"
             : $"it would pass the {AttachmentLimits.MaxTurnBytes / (1024 * 1024)} MiB per-message limit";
         // The name is the sender's text: one line, and it cannot close the quotes.
         var name = new string(item.FileName.Select(c => char.IsControl(c) ? ' ' : c == '"' ? '\'' : c).ToArray());
@@ -90,7 +90,7 @@ internal sealed class ChannelAttachmentIngressService(
             {
                 await using var buffer = new MemoryStream();
                 await using (var bounded = new AttachmentWriteStream(
-                                 buffer, AttachmentLimits.MaxFileBytes,
+                                 buffer, AttachmentLimits.MediaCeilingBytes,
                                  static () => new ChannelAttachmentTooLargeException("A channel attachment exceeds the per-file size limit.")))
                     await capability.DownloadAsync(
                         account, reference, bounded, cancellationToken);
@@ -99,6 +99,11 @@ internal sealed class ChannelAttachmentIngressService(
             catch (ChannelAttachmentTooLargeException exception)
             {
                 skipped.Add(new(reference.FileName, exception.ByteLength, ChannelSkippedAttachment.FileSize));
+                continue;
+            }
+            if (!AttachmentLimits.FitsFileLimit(bytes))
+            {
+                skipped.Add(new(reference.FileName, bytes.LongLength, ChannelSkippedAttachment.FileSize));
                 continue;
             }
             if (totalBytes + bytes.LongLength > AttachmentLimits.MaxTurnBytes)
@@ -144,7 +149,7 @@ internal sealed class ChannelAttachmentIngressService(
         for (var index = 0; index < media.Count; index++)
         {
             var bytes = media[index].Data;
-            if (bytes.LongLength > AttachmentLimits.MaxFileBytes)
+            if (!AttachmentLimits.FitsFileLimit(bytes))
                 throw new ChannelAttachmentLimitException("A command file exceeds the per-file size limit.");
             totalBytes = checked(totalBytes + bytes.LongLength);
             if (totalBytes > AttachmentLimits.MaxTurnBytes)

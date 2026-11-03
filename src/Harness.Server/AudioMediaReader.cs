@@ -9,7 +9,7 @@ internal static class AudioMediaReader
 {
     internal static HarnessToolResult Read(string path, byte[] bytes)
     {
-        if (bytes.Length is 0 or > MediaViewTool.MaxBytes)
+        if (bytes.Length == 0 || bytes.Length > MediaLimits.CeilingBytes)
             throw new IOException("Raw audio input requires a nonempty WAV file of at most 25 MiB.");
         try
         {

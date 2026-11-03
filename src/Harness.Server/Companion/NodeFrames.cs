@@ -1,0 +1,110 @@
+using System.Security.Cryptography;
+using System.Text;
+using Npgsql;
+
+/// <summary>
+/// The admission-time list of nodes (specification 17.1): a runtime frame at the run's durable input,
+/// like the coding notice, so it reaches native providers too and the catalog and system prompt stay
+/// untouched. It is recorded only when the list changed since this context window last saw it. It is a
+/// hint from run admission: a call's result is the authority.
+/// </summary>
+internal static class NodeFrames
+{
+    internal const string BlockOpen = "[Harness nodes]";
+    internal const string BlockClose = "[/Harness nodes]";
+    private const int MaximumNodes = 32;
+
+    internal const string SchemaSql = """
+        CREATE TABLE IF NOT EXISTS node_frames (
+            scope_id uuid NOT NULL REFERENCES execution_scopes(id) ON DELETE CASCADE,
+            window_key text NOT NULL,
+            anchor_message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            state_key text NOT NULL CHECK(char_length(state_key)=64),
+            content text NOT NULL CHECK(char_length(content) BETWEEN 1 AND 8192),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY(scope_id,window_key,anchor_message_id)
+        );
+        CREATE INDEX IF NOT EXISTS node_frames_anchor_idx ON node_frames(anchor_message_id);
+        CREATE INDEX IF NOT EXISTS node_frames_run_idx ON node_frames(run_id);
+        """;
+
+    internal sealed record NodeLine(string Label, bool Online, bool AgentStopped, bool Updating, string? Platform,
+        IReadOnlyList<string> Shells, bool DesktopReady, DateTimeOffset? LastSeen);
+
+    /// <summary>The frame text, or null when this conversation has no node tools to describe.</summary>
+    internal static string? Content(bool hasNodeTools, string? defaultLabel, bool defaultRemoved, string scope,
+        IReadOnlyList<NodeLine> nodes, bool modelSeesImages, bool modelSeesVideo)
+    {
+        if (!hasNodeTools) return null;
+        var builder = new StringBuilder(BlockOpen).Append('\n');
+        builder.Append(defaultLabel is null ? "Tools run on harness by default." : $"Tools run on {defaultLabel} by default.");
+        builder.Append(defaultRemoved
+            ? " That device was removed, so its tools fail until the owner changes the selection in the web UI. Nothing runs anywhere else.\n"
+            : "\n");
+        builder.Append(scope == NodeScopes.Fixed
+            ? "This conversation is fixed to that node, set in the web UI: tools cannot be sent anywhere else, and node_copy moves files only between it and harness.\n"
+            : "Pass node to run a call somewhere else. Nothing falls back between nodes.\n");
+        if (nodes.Count > 0) builder.Append("Nodes when this run started:\n");
+        foreach (var node in nodes.Take(MaximumNodes))
+        {
+            builder.Append("- ").Append(node.Label);
+            builder.Append(node.AgentStopped ? ": stopped by its user; do not try another route to it"
+                : node.Updating ? ": installing an update"
+                : node.Online ? ": online" : ": offline");
+            if (node.Platform is not null) builder.Append(", ").Append(node.Platform);
+            if (node.Shells.Count > 0) builder.Append(", shells ").Append(string.Join("/", node.Shells));
+            if (node.Online) builder.Append(node.DesktopReady ? ", desktop ready" : ", no desktop");
+            builder.Append('\n');
+        }
+        builder.Append("A device runs commands with its user's full authority: no sandbox, and no shell or path deny rules. ");
+        if (!modelSeesImages)
+            builder.Append("This model cannot see images: desktop_view only saves captures, so do not act on a screen you cannot see. ");
+        else if (!modelSeesVideo)
+            builder.Append("This model cannot see video: desktop_record recordings are saved but not shown to you. ");
+        builder.Append("This list is from run start; a call's result is the authority.\n");
+        return builder.Append(BlockClose).ToString();
+    }
+
+    internal static string StateKey(string content) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
+
+    internal static async Task<bool> RecordAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId, string windowKey,
+        Guid anchorMessageId, string stateKey, string content, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            WITH authority AS MATERIALIZED (
+                SELECT run.id FROM runs run
+                WHERE run.id=@run AND run.owner_user_id=@owner AND run.conversation_id=@conversation
+                  AND run.execution_scope_id=@scope AND {RunWorker.ExecutionAuthoritySql}
+            ), anchor AS MATERIALIZED (
+                SELECT m.id FROM messages m JOIN authority ON authority.id=m.run_id
+                WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
+            ), retired AS (
+                DELETE FROM node_frames f USING anchor WHERE f.scope_id=@scope AND f.window_key<>@window
+            ), recorded AS (
+                INSERT INTO node_frames(scope_id,window_key,anchor_message_id,run_id,state_key,content)
+                SELECT @scope,@window,anchor.id,@run,@key,@content FROM anchor
+                ON CONFLICT (scope_id,window_key,anchor_message_id) DO UPDATE
+                    SET state_key=EXCLUDED.state_key,content=EXCLUDED.content
+                RETURNING 1
+            )
+            SELECT EXISTS(SELECT 1 FROM authority),EXISTS(SELECT 1 FROM recorded);
+            """, connection);
+        command.Parameters.AddWithValue("run", claim.Id);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("scope", scopeId);
+        command.Parameters.AddWithValue("window", windowKey);
+        command.Parameters.AddWithValue("anchor", anchorMessageId);
+        command.Parameters.AddWithValue("key", stateKey);
+        command.Parameters.AddWithValue("content", content);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            throw new InvalidOperationException("Node frame recording returned no result.");
+        if (reader.GetBoolean(0) && !reader.GetBoolean(1))
+            throw new InvalidOperationException("Node frame anchor was not the run's durable input.");
+        return reader.GetBoolean(1);
+    }
+}

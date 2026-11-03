@@ -1,0 +1,119 @@
+using System.Security.Cryptography;
+
+// node_copy (specification 17.1): one file between two nodes, through artifacts, within device artifact
+// and storage limits. Harness-side paths are ordinary workspace paths, confined the same way.
+internal sealed partial class NodeRunSession
+{
+    private async Task<NodeToolOutcome> CopyAsync(NodeCopyPlan plan, NodeToolRequest request, CancellationToken cancellationToken)
+    {
+        var book = await Service.Books.ReadAsync(cancellationToken);
+        foreach (var side in new[] { plan.From, plan.To })
+            if (side.IsDevice && Preflight(side, book, "artifact") is { } refused) return NodeToolOutcome.Failed(refused);
+        var scratch = Service.NewScratchDirectory();
+        try
+        {
+            var local = Path.Combine(scratch, "payload");
+            string digest;
+            long size;
+            if (plan.From.IsDevice)
+            {
+                var devicePath = await DevicePathAsync(plan.From, plan.FromPath, cancellationToken);
+                var created = await CallAsync(plan.From, CompanionProtocol.Methods.ArtifactFromPath, new CompanionArtifactFromPathParams(devicePath),
+                    Guid.Empty, TimeSpan.FromMilliseconds(CompanionProtocol.RpcTimeoutMaxMs), cancellationToken);
+                if (!created.IsOk) return NodeToolOutcome.Failed(ToReceipt(plan.From, created, book, "node_copy"));
+                var artifact = created.ResultAs<CompanionArtifactInfo>() ?? throw new ProviderProtocolException("The device returned no artifact.");
+                try
+                {
+                    await using var output = new FileStream(local, new FileStreamOptions
+                    {
+                        Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite, Options = FileOptions.Asynchronous
+                    });
+                    var download = await Router.DownloadArtifactAsync(plan.From.DeviceId!.Value, artifact.ArtifactId, output, cancellationToken);
+                    if (!download.Outcome.IsOk) return NodeToolOutcome.Failed(ToReceipt(plan.From, download.Outcome, book, "node_copy"));
+                }
+                finally { await DeleteArtifactAsync(plan.From, artifact.ArtifactId); }
+                digest = artifact.Sha256;
+                size = artifact.Size;
+            }
+            else
+            {
+                await using var input = WorkspaceFileSystem.OpenFileForRead(WorkspacePathNormalization.Normalize(plan.FromPath, request.Workspace, out _), request.Workspace);
+                await using var output = new FileStream(local, new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite, Options = FileOptions.Asynchronous
+                });
+                using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                var buffer = new byte[256 * 1024];
+                size = 0;
+                int read;
+                while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
+                {
+                    size += read;
+                    if (size > CompanionProtocol.ArtifactStorageBytes)
+                        return NodeToolOutcome.Failed(NodeReceipts.Refusal(plan.To.Label, CompanionProtocol.Errors.StorageLimit,
+                            $"{plan.FromPath} is over the {CompanionProtocol.ArtifactStorageBytes}-byte limit of node_copy. Nothing was copied.", Available(book)));
+                    hash.AppendData(buffer, 0, read);
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                }
+                digest = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+            }
+
+            string destination;
+            if (plan.To.IsDevice)
+            {
+                destination = await DevicePathAsync(plan.To, plan.ToPath, cancellationToken);
+                await using var input = File.OpenRead(local);
+                var uploaded = await Router.UploadArtifactAsync(plan.To.DeviceId!.Value, destination, input, size, digest, plan.ExpectedSha256, cancellationToken);
+                if (!uploaded.IsOk) return NodeToolOutcome.Failed(ToReceipt(plan.To, uploaded, book, "node_copy"));
+            }
+            else
+            {
+                destination = WorkspacePathNormalization.Normalize(plan.ToPath, request.Workspace, out _);
+                if (await PublishToWorkspaceAsync(local, destination, plan.ExpectedSha256, request.Workspace, cancellationToken) is { } conflict)
+                    return NodeToolOutcome.Failed(NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.FileChanged, conflict, Available(book)));
+            }
+            return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
+            {
+                status = "copied",
+                from_node = plan.From.Label,
+                from_path = plan.FromPath,
+                to_node = plan.To.Label,
+                to_path = destination,
+                node = plan.DeviceLabel,
+                byte_length = size,
+                sha256 = digest
+            }));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return NodeToolOutcome.Failed(NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.FileIoError,
+                $"node_copy could not read or write on Harness: {TextBounds.BoundDiagnostic(exception.Message, 400)}. Nothing is at the destination unless a later check says so.", Available(book)));
+        }
+        finally { DeleteScratch(scratch); }
+    }
+
+    // Atomic within the workspace, without following links. An existing file is replaced only against
+    // its expected digest, matching file.write on a device.
+    private static async Task<string?> PublishToWorkspaceAsync(string local, string relativePath, string? expectedSha256, string workspace, CancellationToken cancellationToken)
+    {
+        if (Path.IsPathFullyQualified(relativePath)) return WorkspacePathNormalization.OutsideWorkspaceMessage(workspace);
+        using var parent = WorkspaceFileSystem.OpenParent(workspace, relativePath, createParents: true);
+        string? current = null;
+        try
+        {
+            await using var existing = WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
+            current = Convert.ToHexString(await SHA256.HashDataAsync(existing, cancellationToken)).ToLowerInvariant();
+        }
+        catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception)) { }
+        if (current is not null && expectedSha256 is null)
+            return $"{relativePath} already exists on Harness; nothing was copied. Pass expected_sha256 {current} to replace it.";
+        if (expectedSha256 is not null && current != expectedSha256)
+            return $"{relativePath} on Harness has digest {current ?? "(absent)"}, not expected_sha256; nothing was copied.";
+        var temporary = $".node-copy-{Guid.NewGuid():N}";
+        await using (var output = parent.CreateNewFile(temporary, bufferSize: 256 * 1024))
+        await using (var input = File.OpenRead(local))
+            await input.CopyToAsync(output, cancellationToken);
+        parent.Publish(temporary, parent.FileName, overwrite: true);
+        return null;
+    }
+}

@@ -7,23 +7,23 @@ internal sealed record HarnessImageInput(string DataUrl);
 
 // One deferred tool group feeds one model continuation. Bound aggregate encoded
 // data as well as file size; no cross-run cache or persistent model media history.
-internal sealed class MediaViewBudget
+internal sealed class MediaViewBudget(int maximumCharacters = HarnessProviderLimits.MaxMediaInputBytes)
 {
     private int _characters;
     internal int Reserve(HarnessToolResult result)
     {
         var length = (long)(result.Image?.DataUrl.Length ?? 0) + (result.Video?.DataUrl.Length ?? 0)
             + (result.Audio?.Data.Length ?? 0);
-        if (length > HarnessProviderLimits.MaxMediaInputBytes - _characters)
-            throw new MediaViewBudgetExceededException();
+        if (length > maximumCharacters - _characters)
+            throw new MediaViewBudgetExceededException(maximumCharacters);
         _characters += (int)length;
         return (int)length;
     }
     internal void Release(int reservedCharacters) => _characters -= reservedCharacters;
 }
 
-internal sealed class MediaViewBudgetExceededException() : IOException(
-    "Harness media-request transport safety budget exceeded (28 MiB encoded image/video/audio data plus text allowance). Inspect media in separate steps.");
+internal sealed class MediaViewBudgetExceededException(int maximumCharacters = HarnessProviderLimits.MaxMediaInputBytes) : IOException(
+    $"Harness media-request transport safety budget exceeded ({maximumCharacters / (1024 * 1024)} MiB encoded image/video/audio data plus text allowance). Inspect media in separate steps.");
 
 internal static class MediaViewTool
 {
@@ -31,8 +31,9 @@ internal static class MediaViewTool
     internal const int MaxBytes = (int)AttachmentLimits.MaxFileBytes;
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,
         "Inspect a workspace image, video or uncompressed PCM/float WAV (workspace_path as path); sends " +
-        "actual media input. Use when asked what a file shows or sounds like. Files max 25 MiB; group max 28 " +
-        "MiB base64. Images: PNG/JPEG/WebP, 8192/side,16 MP. Video: MP4/Matroska/WebM,120s,one video " +
+        "actual media input. Use when asked what a file shows or sounds like. Size limits follow the current " +
+        "model; a file over them is compressed if still usable, with its receipt saying so, or refused with the " +
+        "actual limit. Images: PNG/JPEG/WebP, 8192/side,16 MP. Video: MP4/Matroska/WebM,120s,one video " +
         "track,4096/side,8 MP; provider sampling may omit frames. Audio needs one chosen stream. Video audio " +
         "is included when the model can admit raw audio; WAV is not replaced by a transcript. Uses the " +
         "current model's supported modalities and exact admission; native Codex/Claude accept images only. " +
@@ -108,9 +109,13 @@ internal static class MediaViewTool
 
     internal static async Task<HarnessToolResult> ReadAsync(
         string path, string workspace, bool supportsImages, bool supportsVideos, CancellationToken token,
-        bool supportsAudio = false)
+        bool supportsAudio = false, MediaAdmission? admission = null, EffectiveMediaLimits? limits = null,
+        RunWorker.RunClaim? claim = null, Guid executionId = default)
     {
         token.ThrowIfCancellationRequested();
+        if (admission is not null && !supportsImages && !supportsVideos && !supportsAudio)
+            throw new MediaRefusalException(NodeErrors.ModelLacksModality,
+                "media_view is unavailable for this provider's media-input/context-accounting path. No media was read or sent. Do not substitute base64 text or claim unseen/unheard evidence.", path);
         if (!supportsImages && !supportsVideos && !supportsAudio)
             throw new InvalidOperationException("media_view is unavailable for this provider's media-input/context-accounting path. No media was read or sent. Do not substitute base64 text or claim unseen/unheard evidence.");
         path = WorkspacePathNormalization.Normalize(path, workspace, out var pathNote);
@@ -136,25 +141,35 @@ internal static class MediaViewTool
             mediaType = DetectMediaType(header.AsSpan(0, read));
             video = mediaType.StartsWith("video/", StringComparison.Ordinal);
             if (video ? !supportsVideos && !supportsAudio : mediaType == "audio/wav" ? !supportsAudio : !supportsImages)
-                throw new InvalidOperationException($"media_view detected {mediaType}, but the current model/provider's {(video ? "native video/audio" : mediaType == "audio/wav" ? "raw audio" : "image")}-input/context-accounting path is unsupported. Media was not processed or sent.");
+            {
+                var message = $"media_view detected {mediaType}, but the current model/provider's {(video ? "native video/audio" : mediaType == "audio/wav" ? "raw audio" : "image")}-input/context-accounting path is unsupported. Media was not processed or sent.";
+                if (admission is not null) throw new MediaRefusalException(NodeErrors.ModelLacksModality, message, path);
+                throw new InvalidOperationException(message);
+            }
             input.Position = 0;
-            bytes = await AssistantAttachmentService.ReadFileBytesAsync(input, token, MaxBytes);
+            if (admission is not null && input.Length > MediaLimits.CeilingBytes)
+                throw new MediaRefusalException(NodeErrors.MediaOverCeiling,
+                    $"{path} is {MediaLimits.Describe(input.Length)}, over the {MediaLimits.Describe(MediaLimits.CeilingBytes)} deployment ceiling. It was not processed or sent.", path, MediaLimits.CeilingBytes);
+            bytes = await AssistantAttachmentService.ReadFileBytesAsync(input, token, admission is null ? MaxBytes : MediaLimits.CeilingBytes);
         }
         // A writer may modify an open file. Dispatch from the completed snapshot,
         // and reject a type change rather than applying the header's stale route.
         if (DetectMediaType(bytes) != mediaType)
             throw new IOException("Media type changed while reading the workspace file; retry with a stable file.");
-        var result = await ReadSnapshotAsync(path, bytes, supportsImages, supportsVideos, token, supportsAudio);
+        var result = admission is null
+            ? await ReadSnapshotAsync(path, bytes, supportsImages, supportsVideos, token, supportsAudio)
+            : await admission.AdmitAsync(new(path, bytes, limits ?? MediaLimits.Resolve("{}", null), supportsImages, supportsVideos, supportsAudio, claim, executionId), token);
         return pathNote is null ? result : result with { Content = ToolResultNote.Append(result.Content, pathNote) };
     }
 
     // The caller owns immutable bytes through completion. A receipt path is
     // metadata only: capture analysis must not reopen a mutable workspace copy.
     internal static async Task<HarnessToolResult> ReadSnapshotAsync(string path, byte[] bytes,
-        bool supportsImages, bool supportsVideos, CancellationToken token, bool supportsAudio = false)
+        bool supportsImages, bool supportsVideos, CancellationToken token, bool supportsAudio = false, long maximumBytes = MaxBytes)
     {
         token.ThrowIfCancellationRequested();
-        if (bytes.Length is 0 or > MaxBytes) throw new IOException("Media snapshots require 1 byte through 25 MiB.");
+        if (bytes.Length == 0 || bytes.Length > maximumBytes)
+            throw new IOException($"Media snapshots require 1 byte through {MediaLimits.Describe(maximumBytes)}.");
         var mediaType = DetectMediaType(bytes);
         var video = mediaType.StartsWith("video/", StringComparison.Ordinal);
         if (video ? !supportsVideos && !supportsAudio : mediaType == "audio/wav" ? !supportsAudio : !supportsImages)
@@ -162,6 +177,13 @@ internal static class MediaViewTool
         return video ? await VideoMediaReader.ReadAsync(path, bytes, mediaType, token, supportsVideos, supportsAudio)
             : mediaType == "audio/wav" ? AudioMediaReader.Read(path, bytes)
             : ReadImage(path, bytes, mediaType, token);
+    }
+
+    /// <summary>What this file is, by content, or null when no model can be sent it as media.</summary>
+    internal static string? TryDetectMediaType(ReadOnlySpan<byte> bytes)
+    {
+        try { return DetectMediaType(bytes); }
+        catch (IOException) { return null; }
     }
 
     internal static string DetectMediaType(ReadOnlySpan<byte> bytes) =>

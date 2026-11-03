@@ -134,7 +134,10 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         new("thinkingOffValue", "Thinking off value (JSON)", ProviderConfigurationFieldType.String,
             HelpText: "Required with an override. JSON scalar, e.g. false or \"none\". Used when hidden work requests thinking off.", MaximumLength: 128),
         new("thinkingTopLevel", "Send thinking override at request top level", ProviderConfigurationFieldType.Boolean,
-            HelpText: "Otherwise sent in chat_template_kwargs. Top-level overrides are limited to recognized reasoning fields.")
+            HelpText: "Otherwise sent in chat_template_kwargs. Top-level overrides are limited to recognized reasoning fields."),
+        new(MediaLimits.OverrideField, "Media size limit (bytes)", ProviderConfigurationFieldType.Integer,
+            HelpText: "Optional: the most this server accepts per image, video or audio file. Leave blank for the default of 25 MiB. At most 256 MiB. Changing it starts a new continuation.",
+            Minimum: 1, Maximum: (int)MediaLimits.CeilingBytes)
     ];
 
     public abstract ProviderPluginDescriptor Descriptor { get; }

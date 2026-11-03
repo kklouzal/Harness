@@ -1,0 +1,387 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Npgsql;
+
+internal sealed record MediaAdmissionRequest(string Path, byte[] Bytes, EffectiveMediaLimits Limits, bool SupportsImages, bool SupportsVideos, bool SupportsAudio,
+    RunWorker.RunClaim? Claim, Guid ExecutionId);
+
+/// <summary>
+/// Where a file meets a model's limit (specification 16.3). Selection can change after staging, so this
+/// runs when media is about to be sent, never at upload. A file over the limit, or over the per-side and
+/// megapixel limits that downscaling can fix, is compressed if the result is still usable; otherwise the
+/// tool fails loudly. The stored original never changes, and nothing is dropped or truncated silently.
+/// </summary>
+internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime? runtime, IConfiguration configuration,
+    TimeProvider time, AssistantDeltaBroadcaster? broadcaster = null)
+{
+    internal static readonly TimeSpan JobDeadline = TimeSpan.FromSeconds(120);
+    private readonly SemaphoreSlim _oneJob = new(1, 1);
+    private string Root => Path.Combine(workspaces.RootPath, MediaStorage.RootDirectory);
+
+    internal async Task<HarnessToolResult> AdmitAsync(MediaAdmissionRequest request, CancellationToken cancellationToken)
+    {
+        var mediaType = MediaViewTool.DetectMediaType(request.Bytes);
+        var video = mediaType.StartsWith("video/", StringComparison.Ordinal);
+        var wav = mediaType == "audio/wav";
+        // Compression cannot help a model with no path for the modality, so this comes first.
+        if (video ? !request.SupportsVideos && !request.SupportsAudio : wav ? !request.SupportsAudio : !request.SupportsImages)
+            throw new MediaRefusalException(NodeErrors.ModelLacksModality,
+                $"media_view detected {mediaType}, but the current model/provider's {(video ? "native video/audio" : wav ? "raw audio" : "image")}-input/context-accounting path is unsupported. Media was not processed or sent.",
+                request.Path);
+        if (request.Bytes.LongLength > MediaLimits.CeilingBytes)
+            throw new MediaRefusalException(NodeErrors.MediaOverCeiling,
+                $"{request.Path} is {MediaLimits.Describe(request.Bytes.LongLength)}, over the {MediaLimits.Describe(MediaLimits.CeilingBytes)} deployment ceiling. It was not processed or sent.",
+                request.Path, MediaLimits.CeilingBytes);
+        var limit = request.Limits.For(mediaType);
+        if (request.Bytes.LongLength <= limit)
+        {
+            try
+            {
+                return WithPreviewRule(await ReadAsync(request.Path, request.Bytes, request, cancellationToken));
+            }
+            catch (IOException) when (!cancellationToken.IsCancellationRequested)
+            {
+                // Over the per-side or megapixel limits, downscaling does not lose the file's meaning. A
+                // file that is broken or over the duration limit stays refused with its original error.
+                if (!await FixableByDownscalingAsync(request.Bytes, mediaType, cancellationToken)) throw;
+            }
+        }
+        return await CompressAsync(request, mediaType, limit, cancellationToken);
+    }
+
+    private static Task<HarnessToolResult> ReadAsync(string path, byte[] bytes, MediaAdmissionRequest request, CancellationToken cancellationToken) =>
+        MediaViewTool.ReadSnapshotAsync(path, bytes, request.SupportsImages, request.SupportsVideos, cancellationToken, request.SupportsAudio, MediaLimits.CeilingBytes);
+
+    // A viewed file above the preview limit is not retained in PostgreSQL: the UI offers the file itself.
+    internal static HarnessToolResult WithPreviewRule(HarnessToolResult result)
+    {
+        if (result.MediaPreview is not { } preview || preview.Content.LongLength <= MediaLimits.PreviewBytes) return result;
+        var receipt = JsonNode.Parse(result.Content)!.AsObject();
+        receipt["preview_saved"] = false;
+        receipt["retention"] = $"This file is above the {MediaLimits.Describe(MediaLimits.PreviewBytes)} preview limit, so no preview was saved. The media is supplied live and is not replayed to the model; the user can open the file itself. Record your observations now.";
+        return result with { Content = receipt.ToJsonString(ModelInputJson.Options), MediaPreview = null };
+    }
+
+    private async Task<bool> FixableByDownscalingAsync(byte[] bytes, string mediaType, CancellationToken cancellationToken)
+    {
+        MediaFacts facts;
+        try { facts = await ProbeAsync(bytes, mediaType, cancellationToken); }
+        catch (IOException) when (!cancellationToken.IsCancellationRequested) { return false; }
+        return facts.Kind switch
+        {
+            MediaKind.Image => facts.Width > 8192 || facts.Height > 8192 || (long)facts.Width * facts.Height > 16_777_216,
+            MediaKind.Video => facts.DurationSeconds <= VideoMediaReader.MaxDurationSeconds
+                && (facts.Width > 4096 || facts.Height > 4096 || (long)facts.Width * facts.Height > 8_000_000),
+            _ => false
+        };
+    }
+
+    private static string FormatOf(string mediaType, byte[] bytes) => mediaType switch
+    {
+        "image/png" => "png_pipe",
+        "image/jpeg" => "jpeg_pipe",
+        "image/webp" => "webp_pipe",
+        "video/mp4" => "mov",
+        "audio/wav" => "wav",
+        _ => "matroska"
+    };
+
+    /// <summary>Reads facts without the model limits: a file over them is exactly what this is for.</summary>
+    internal async Task<MediaFacts> ProbeAsync(byte[] bytes, string mediaType, CancellationToken cancellationToken)
+    {
+        if (mediaType.StartsWith("image/", StringComparison.Ordinal))
+        {
+            var (width, height) = GeneratedImageSanitizer.Inspect(bytes, mediaType, enforceLimits: false);
+            return new(MediaKind.Image, width, height, 0, null, false, 0, 0, bytes.LongLength);
+        }
+        if (mediaType == "audio/wav")
+        {
+            var (channels, rate, seconds) = WavFacts(bytes);
+            return new(MediaKind.Wav, 0, 0, seconds, null, false, channels, rate, bytes.LongLength);
+        }
+        var metadata = await VideoMediaReader.ProbeBytesAsync(bytes, mediaType, enforceLimits: false, cancellationToken);
+        return new(MediaKind.Video, metadata.Width, metadata.Height, metadata.Duration, metadata.FrameRate, metadata.AudioTracks > 0, 0, 0, bytes.LongLength);
+    }
+
+    internal static (int Channels, int SampleRate, double Seconds) WavFacts(ReadOnlySpan<byte> bytes)
+    {
+        var position = 12;
+        int channels = 0, rate = 0, blockAlign = 0;
+        long data = 0;
+        while (position + 8 <= bytes.Length)
+        {
+            var size = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(position + 4, 4));
+            if (bytes.Slice(position, 4).SequenceEqual("fmt "u8) && position + 24 <= bytes.Length)
+            {
+                channels = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(position + 10, 2));
+                rate = (int)BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(position + 12, 4));
+                blockAlign = BinaryPrimitives.ReadUInt16LittleEndian(bytes.Slice(position + 20, 2));
+            }
+            else if (bytes.Slice(position, 4).SequenceEqual("data"u8))
+            {
+                data = Math.Min(size, bytes.Length - position - 8L);
+                break;
+            }
+            position = checked(position + 8 + (int)Math.Min(size + (size & 1), int.MaxValue - position - 8));
+        }
+        if (channels == 0 || rate <= 0 || blockAlign == 0) throw new IOException("The WAV header is missing or malformed.");
+        return (channels, rate, (double)data / blockAlign / rate);
+    }
+
+    private async Task<HarnessToolResult> CompressAsync(MediaAdmissionRequest request, string mediaType, long limit, CancellationToken cancellationToken)
+    {
+        MediaRefusalException Refuse(string reason, MediaKind? kind) => new(NodeErrors.MediaUnusableAfterCompression,
+            $"{request.Path} could not be made to fit this model: {reason}. Limit {MediaLimits.Describe(limit)}{(kind is { } known ? "; floor " + MediaCompressionPlan.FloorDescription(known) : "")}. Nothing was sent. Tell the user; the stored file is unchanged.",
+            request.Path, limit, kind is { } floor ? MediaCompressionPlan.FloorDescription(floor) : null);
+        MediaFacts source;
+        try { source = await ProbeAsync(request.Bytes, mediaType, cancellationToken); }
+        catch (IOException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw Refuse($"it could not be inspected ({TextBounds.BoundDiagnostic(exception.Message, 200)})", null);
+        }
+        if (source.Kind == MediaKind.Video && source.DurationSeconds > VideoMediaReader.MaxDurationSeconds)
+            throw Refuse($"it runs {source.DurationSeconds:0} seconds, over the {VideoMediaReader.MaxDurationSeconds}-second limit, and compression never trims", MediaKind.Video);
+        if (runtime is null) throw Refuse("the compression sidecar is unavailable in this deployment", source.Kind);
+
+        var digest = Convert.ToHexString(SHA256.HashData(request.Bytes)).ToLowerInvariant();
+        var derivedDirectory = Path.Combine(Root, MediaStorage.DerivedDirectory);
+        var extension = source.Kind == MediaKind.Video ? ".mp4" : source.Kind == MediaKind.Wav ? ".wav" : mediaType == "image/jpeg" ? ".jpg" : ".webp";
+        var derivedPath = Path.Combine(derivedDirectory, $"{digest}-{limit}{extension}");
+        // The digest and limit are its key, and it is verified again on every use.
+        if (await UseDerivedAsync(request, source, mediaType, derivedPath, limit, cancellationToken) is { } cached) return cached;
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(JobDeadline);
+        try
+        {
+            // One job at a time across the server; the wait counts against the deadline.
+            await _oneJob.WaitAsync(deadline.Token);
+            try
+            {
+                if (await UseDerivedAsync(request, source, mediaType, derivedPath, limit, deadline.Token) is { } raced) return raced;
+                var jobId = Guid.NewGuid();
+                var jobDirectory = Path.Combine(Root, MediaStorage.JobsDirectory, jobId.ToString("D"));
+                Directory.CreateDirectory(jobDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute);
+                try
+                {
+                    await File.WriteAllBytesAsync(Path.Combine(jobDirectory, MediaStorage.InputFile), request.Bytes, deadline.Token);
+                    var format = FormatOf(mediaType, request.Bytes);
+                    long? lastBytes = null;
+                    string reason = "no attempt was possible";
+                    var started = time.GetTimestamp();
+                    for (var attempt = 0; ; attempt++)
+                    {
+                        var remaining = JobDeadline - time.GetElapsedTime(started);
+                        var plan = MediaCompressionPlan.Next(jobId, source, format, limit, attempt, lastBytes, Math.Max(1, (int)remaining.TotalSeconds));
+                        if (plan is null) break;
+                        Progress(request, attempt);
+                        var outcome = await runtime.CompressMediaAsync(plan, deadline.Token);
+                        if (!outcome.Succeeded)
+                        {
+                            reason = outcome.Error ?? "the compression job failed";
+                            continue;
+                        }
+                        var outputPath = Path.Combine(jobDirectory, plan.OutputName);
+                        var output = new FileInfo(outputPath);
+                        if (!output.Exists || output.LinkTarget is not null) { reason = "the compression job produced no file"; continue; }
+                        lastBytes = output.Length;
+                        var verdict = await VerifyAsync(request, source, outputPath, limit, deadline.Token);
+                        if (verdict.Reason is not null) { reason = verdict.Reason; continue; }
+                        Directory.CreateDirectory(derivedDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                        File.Move(outputPath, derivedPath, overwrite: true);
+                        return Receipt(verdict.Result!, request, source, verdict.Facts!, attempt + 1);
+                    }
+                    throw Refuse($"no attempt was usable ({reason})", source.Kind);
+                }
+                finally
+                {
+                    try { Directory.Delete(jobDirectory, recursive: true); }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { /* The retention service removes abandoned jobs. */ }
+                }
+            }
+            finally { _oneJob.Release(); }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw Refuse($"it did not finish within the {JobDeadline.TotalSeconds:0}-second deadline", source.Kind);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && exception is not MediaRefusalException
+            && exception is HttpRequestException or NotSupportedException or IOException or InvalidOperationException or JsonException or UnauthorizedAccessException)
+        {
+            // Never the foreground stop-the-run path an agent command's uncertain settlement takes.
+            throw Refuse($"the compression job failed ({TextBounds.BoundDiagnostic(exception.Message, 200)})", source.Kind);
+        }
+    }
+
+    private void Progress(MediaAdmissionRequest request, int attempt)
+    {
+        if (request.Claim is { } claim)
+            broadcaster?.PublishToolProgress(claim.OwnerUserId, claim.ConversationId, claim.Id, request.ExecutionId,
+                new(attempt + 1, MediaCompressionPlan.MaxAttempts, $"Compressing {Path.GetFileName(request.Path)} for this model"));
+    }
+
+    private async Task<HarnessToolResult?> UseDerivedAsync(MediaAdmissionRequest request, MediaFacts source, string mediaType, string derivedPath, long limit, CancellationToken cancellationToken)
+    {
+        var info = new FileInfo(derivedPath);
+        if (!info.Exists || info.LinkTarget is not null) return null;
+        var verdict = await VerifyAsync(request, source, derivedPath, limit, cancellationToken);
+        if (verdict.Reason is null) return Receipt(verdict.Result!, request, source, verdict.Facts!, 0);
+        // A copy that no longer verifies is not used, and the next job replaces it.
+        File.Delete(derivedPath);
+        return null;
+    }
+
+    private async Task<(string? Reason, HarnessToolResult? Result, MediaFacts? Facts)> VerifyAsync(MediaAdmissionRequest request, MediaFacts source, string path, long limit, CancellationToken cancellationToken)
+    {
+        var length = new FileInfo(path).Length;
+        if (length > limit) return ($"it is still {MediaLimits.Describe(length)}", null, null);
+        var bytes = await File.ReadAllBytesAsync(path, cancellationToken);
+        try
+        {
+            var type = MediaViewTool.DetectMediaType(bytes);
+            // The existing inspection, and only then the floors.
+            var result = await ReadAsync(request.Path, bytes, request, cancellationToken);
+            var facts = await ProbeAsync(bytes, type, cancellationToken);
+            return MediaCompressionPlan.Unusable(source, facts, limit) is { } unusable ? (unusable, null, null) : (null, result, facts);
+        }
+        catch (IOException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            return ($"its output failed inspection ({TextBounds.BoundDiagnostic(exception.Message, 200)})", null, null);
+        }
+    }
+
+    // An honest receipt: the model knows it may be missing detail.
+    private static HarnessToolResult Receipt(HarnessToolResult result, MediaAdmissionRequest request, MediaFacts source, MediaFacts sent, int attempts)
+    {
+        var receipt = JsonNode.Parse(result.Content)!.AsObject();
+        receipt["compressed"] = true;
+        receipt["compression"] = JsonSerializer.SerializeToNode(new
+        {
+            attempts,
+            original_bytes = source.Bytes,
+            sent_bytes = sent.Bytes,
+            original_width = source.Kind == MediaKind.Wav ? (int?)null : source.Width,
+            original_height = source.Kind == MediaKind.Wav ? (int?)null : source.Height,
+            sent_width = sent.Kind == MediaKind.Wav ? (int?)null : sent.Width,
+            sent_height = sent.Kind == MediaKind.Wav ? (int?)null : sent.Height,
+            note = "A compressed copy was sent because the original is over this model's limit. It may be missing detail. The stored file is unchanged."
+        }, ModelInputJson.Options);
+        return WithPreviewRule(result with { Content = receipt.ToJsonString(ModelInputJson.Options) });
+    }
+
+    /// <summary>Marks a device output directory for expiry (specification 16.4).</summary>
+    internal async Task RecordDeviceOutputAsync(RunWorker.RunClaim claim, Guid agentId, Guid executionId, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO companion_device_outputs (tool_execution_id, owner_user_id, agent_id, conversation_id)
+            VALUES (@tool, @owner, @agent, @conversation) ON CONFLICT (tool_execution_id) DO NOTHING;
+            """, connection);
+        command.Parameters.AddWithValue("tool", executionId);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+}
+
+/// <summary>
+/// Expires device captures and their previews, and sweeps compressed copies by age and quota, oldest
+/// first (specification 16.3, 16.4). Originals and other media are never touched.
+/// </summary>
+internal sealed class MediaRetentionService(IConfiguration configuration, WorkspaceSettings workspaces, ExecutionRootResolver roots,
+    DatabaseInitializationReadiness readiness, TimeProvider time, ILogger<MediaRetentionService> logger, IRuntimeSettingsAccessor? settings = null) : BackgroundService
+{
+    internal const long DerivedQuotaBytes = 2L * 1024 * 1024 * 1024;
+    internal static readonly TimeSpan DerivedRetention = TimeSpan.FromDays(7);
+    internal static readonly TimeSpan AbandonedRetention = TimeSpan.FromDays(1);
+    internal static readonly TimeSpan CallRecordRetention = TimeSpan.FromDays(7);
+    private static readonly TimeSpan SweepInterval = TimeSpan.FromHours(1);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await readiness.WaitAsync(stoppingToken);
+        using var timer = new PeriodicTimer(SweepInterval, time);
+        do
+        {
+            try { await SweepAsync(stoppingToken); }
+            catch (Exception exception) when (!stoppingToken.IsCancellationRequested
+                && exception is NpgsqlException or IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Media retention sweep failed; it will run again");
+            }
+        } while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    internal async Task SweepAsync(CancellationToken cancellationToken)
+    {
+        var now = time.GetUtcNow();
+        var root = Path.Combine(workspaces.RootPath, MediaStorage.RootDirectory);
+        SweepDerived(Path.Combine(root, MediaStorage.DerivedDirectory), now);
+        SweepAbandoned(Path.Combine(root, MediaStorage.JobsDirectory), now);
+        SweepAbandoned(Path.Combine(root, MediaStorage.TransfersDirectory), now);
+        await ExpireDeviceOutputsAsync(now, cancellationToken);
+    }
+
+    internal static void SweepDerived(string directory, DateTimeOffset now)
+    {
+        if (!Directory.Exists(directory)) return;
+        var files = new DirectoryInfo(directory).EnumerateFiles().OrderBy(file => file.LastWriteTimeUtc).ToList();
+        var total = files.Sum(file => file.Length);
+        foreach (var file in files)
+        {
+            if (now - file.LastWriteTimeUtc >= DerivedRetention || total > DerivedQuotaBytes)
+            {
+                total -= file.Length;
+                file.Delete();
+            }
+        }
+    }
+
+    private static void SweepAbandoned(string directory, DateTimeOffset now)
+    {
+        if (!Directory.Exists(directory)) return;
+        foreach (var entry in new DirectoryInfo(directory).EnumerateDirectories())
+            if (now - entry.LastWriteTimeUtc >= AbandonedRetention) entry.Delete(recursive: true);
+    }
+
+    private async Task ExpireDeviceOutputsAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        var days = settings is null ? RuntimeSettingsDefaults.DefaultDeviceCaptureRetentionDays
+            : (await settings.GetAsync(cancellationToken)).DeviceCaptureRetentionDays;
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        var due = new List<(Guid Execution, Guid Agent, Guid Conversation)>();
+        await using (var read = new NpgsqlCommand("""
+            SELECT tool_execution_id, agent_id, conversation_id FROM companion_device_outputs
+            WHERE expired_at IS NULL AND created_at < @cutoff ORDER BY created_at LIMIT 500;
+            """, connection))
+        {
+            read.Parameters.AddWithValue("cutoff", now.AddDays(-days).UtcDateTime);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) due.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
+        }
+        foreach (var (execution, agent, conversation) in due)
+        {
+            // A missing root or directory has nothing left to expire. Anything else retries next sweep.
+            try
+            {
+                var root = await roots.ResolveAsync(agent, conversation, cancellationToken);
+                WorkspaceFileSystem.DeleteTreeIfExists(root.ServerPath, MediaStorage.DeviceOutputDirectory(execution));
+            }
+            catch (ProjectStorageOfflineException) { continue; }
+            await using var mark = new NpgsqlCommand("""
+                DELETE FROM tool_media_previews WHERE tool_execution_id=@execution;
+                UPDATE companion_device_outputs SET expired_at=clock_timestamp() WHERE tool_execution_id=@execution;
+                """, connection);
+            mark.Parameters.AddWithValue("execution", execution);
+            await mark.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using var prune = new NpgsqlCommand("DELETE FROM companion_device_calls WHERE created_at < @cutoff AND admission_expires_at < clock_timestamp();", connection);
+        prune.Parameters.AddWithValue("cutoff", now.Subtract(CallRecordRetention).UtcDateTime);
+        await prune.ExecuteNonQueryAsync(cancellationToken);
+    }
+}

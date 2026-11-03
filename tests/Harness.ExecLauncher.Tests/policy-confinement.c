@@ -36,6 +36,7 @@ static const char *at(const char *relative)
     return path;
 }
 
+#define MEDIA_JOB ".harness-media/jobs/66666666-6666-4666-8666-666666666666"
 #define P1 "projects/" PROJECT_1
 #define WT1 P1 "/worktrees/" CONVERSATION_1
 #define REPO1 P1 "/repo.git"
@@ -95,7 +96,8 @@ static void build_layout(void)
         WT1 "/.home", WT1 "/.tmp", WT1 "/.tools/bin",
         P1 "/caches/npm", P1 "/caches/ccache",
         P1 "/classes/ro", P1 "/classes/rx", P1 "/classes/tmp",
-        "projects/" PROJECT_2 "/repo.git", "projects/" PROJECT_2 "/worktrees"
+        "projects/" PROJECT_2 "/repo.git", "projects/" PROJECT_2 "/worktrees",
+        MEDIA_JOB
     };
     for (size_t index = 0; index < sizeof(directories) / sizeof(directories[0]); index++)
         make_directories(directories[index]);
@@ -259,6 +261,57 @@ static void check_program_mode(void)
     }
     arguments[next] = NULL;
     expect_main("program with 240 KB of arguments", arguments, 0, NULL);
+}
+
+/* The media root (companion specification 16.3): one job directory is the only writable place, and
+   hostile media can reach nothing else. Its shape is exact, it takes only an exact program, network
+   is denied and resources are bounded with no argument asking for it. */
+static void check_media_mode(void)
+{
+    char *job = (char *)at(MEDIA_JOB);
+    char *agent = (char *)at(AGENT_A);
+    expect_main("media writes its job directory",
+        ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", "echo x > out && cat out >/dev/null && rm out"), 0, NULL);
+    expect_main("media refuses an agent root", ARGS("--media-scratch", "--exec", agent, "/bin/true"), 125, "outside the execution root");
+    expect_main("media refuses a non-canonical job",
+        ARGS("--media-scratch", "--exec", (char *)at(".harness-media/jobs"), "/bin/true"), 125, "outside the execution root");
+    expect_main("a job is not an agent root", ARGS("--exec", job, "/bin/true"), 125, "outside the execution root");
+    expect_main("media takes no bare command", ARGS("--media-scratch", job, "true"), 125, "invalid invocation");
+    expect_main("media takes no git", ARGS("--media-scratch", "--git", job, "status"), 125, "invalid invocation");
+
+    char command[MAX_PATH_BYTES * 2];
+    FORMAT_PATH(command, sizeof(command), "cat %s/%s/secret", root, AGENT_B);
+    expect_main("media cannot read an agent's files", ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", command), 1, "Permission denied");
+    FORMAT_PATH(command, sizeof(command), "echo x > %s/%s/stolen", root, AGENT_A);
+    expect_main("media cannot write an agent's files", ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", command), 2, "Permission denied");
+    expect_main("media has no /tmp", ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", "echo x > /tmp/harness-media-escape"), 2, "Permission denied");
+    expect_main("media has no /proc", ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", "cat /proc/self/status"), 1, "Permission denied");
+    expect_main("media has no /etc beyond the loader", ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", "cat /etc/passwd"), 1, "Permission denied");
+    expect_main("media cannot run what it wrote",
+        ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", "cp /bin/true ./t && ./t; code=$?; rm -f t; exit $code"), 126, NULL);
+    expect_main("media address space is bounded", ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", "test \"$(ulimit -v)\" = 2097152"), 0, NULL);
+    expect_main("media file size is bounded", ARGS("--media-scratch", "--exec", job, "/bin/sh", "-c", "test \"$(ulimit -f)\" -gt 0 && test \"$(ulimit -f)\" != unlimited"), 0, NULL);
+    if (create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) >= 4) {
+        int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = 0, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+        socklen_t length = sizeof(address);
+        if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(listener, 1) != 0
+            || getsockname(listener, (struct sockaddr *)&address, &length) != 0)
+            exit(2);
+        FORMAT_PATH(command, sizeof(command), "exec 3<>/dev/tcp/127.0.0.1/%d", ntohs(address.sin_port));
+        expect_main("media has no network without asking", ARGS("--media-scratch", "--exec", job, "/bin/bash", "-c", command), 1, "Permission denied");
+        close(listener);
+    }
+    if (access("/usr/bin/ffmpeg", X_OK) == 0) {
+        expect_main("ffmpeg runs in the media root", ARGS("--media-scratch", "--exec", job, "/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=red:s=64x64", "-frames:v", "1", "output.png"), 0, NULL);
+        expect_main("ffmpeg can compress in the media root", ARGS("--media-scratch", "--exec", job, "/usr/bin/ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-protocol_whitelist", "file", "-f", "png_pipe", "-i", "output.png", "-frames:v", "1", "-c:v", "libwebp", "-f", "webp", "output.webp"), 0, NULL);
+        FORMAT_PATH(command, sizeof(command), "%s/%s/secret", root, AGENT_B);
+        // ffmpeg's own failure status, after it reported that the path could not be opened.
+        expect_main("ffmpeg cannot be pointed outside", ARGS("--media-scratch", "--exec", job, "/usr/bin/ffmpeg", "-nostdin", "-v", "error",
+            "-f", "image2", "-i", command, "output2.png"), 234, "Could not open file");
+    } else fprintf(stderr, "SKIP ffmpeg in the media root: no /usr/bin/ffmpeg\n");
 }
 
 /* --no-network denies TCP connect (Landlock ABI 4); without it the same connect works. */
@@ -548,6 +601,7 @@ int main(int argc, char **argv)
     check_grammar();
     check_network();
     check_program_mode();
+    check_media_mode();
     check_semantics();
     check_git_mode();
     if (failures != 0) {

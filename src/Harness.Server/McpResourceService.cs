@@ -94,7 +94,7 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
         foreach (var item in contents)
         {
             var data = item.Data ?? Encoding.UTF8.GetBytes(item.Text ?? string.Empty);
-            if (data.LongLength > AttachmentLimits.MaxFileBytes)
+            if (!AttachmentLimits.FitsFileLimit(data))
                 throw new McpException("resource_unusable",
                     string.Create(System.Globalization.CultureInfo.InvariantCulture,
                         $"{Bound(item.Uri ?? resolved)} is {data.LongLength:N0} bytes; an attachment may be at most 25 MiB."));

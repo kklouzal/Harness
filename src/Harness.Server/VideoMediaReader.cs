@@ -87,9 +87,28 @@ internal static class VideoMediaReader
         }
     }
 
-    internal sealed record Metadata(int Width, int Height, double Duration, int AudioTracks = 0, string? AudioSampleFormat = null);
+    internal sealed record Metadata(int Width, int Height, double Duration, int AudioTracks = 0, string? AudioSampleFormat = null, double? FrameRate = null);
 
-    internal static Metadata ParseMetadata(ReadOnlyMemory<byte> json)
+    /// <summary>Probes a snapshot for compression: enforceLimits false reads what is over the model limits.</summary>
+    internal static async Task<Metadata> ProbeBytesAsync(byte[] bytes, string mediaType, bool enforceLimits, CancellationToken token)
+    {
+        var temporary = Directory.CreateTempSubdirectory("harness-video-probe-");
+        try
+        {
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(temporary.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var snapshot = Path.Combine(temporary.FullName, "video");
+            await File.WriteAllBytesAsync(snapshot, bytes, token);
+            return await ProbeAsync(snapshot, mediaType == "video/mp4" ? "mov" : "matroska", token, enforceLimits);
+        }
+        finally
+        {
+            try { temporary.Delete(true); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { /* A temporary directory; the OS owns it next. */ }
+        }
+    }
+
+    internal static Metadata ParseMetadata(ReadOnlyMemory<byte> json, bool enforceLimits = true)
     {
         try
         {
@@ -109,16 +128,17 @@ internal static class VideoMediaReader
             var stream = videoStreams[0];
             var width = stream.GetProperty("width").GetInt32();
             var height = stream.GetProperty("height").GetInt32();
-            if (width <= 0 || height <= 0 || width > 4096 || height > 4096 || (long)width * height > 8_000_000)
+            if (width <= 0 || height <= 0 || enforceLimits && (width > 4096 || height > 4096 || (long)width * height > 8_000_000))
                 throw new IOException("media_view requires dimensions at most 4096 per side and 8 megapixels.");
             if (stream.GetProperty("disposition").GetProperty("attached_pic").GetInt32() != 0)
                 throw new IOException("An attached cover image is not a video stream.");
             if (!double.TryParse(root.GetProperty("format").GetProperty("duration").GetString(),
                 NumberStyles.Float, CultureInfo.InvariantCulture, out var duration)
-                || !double.IsFinite(duration) || duration <= 0 || duration > MaxDurationSeconds)
+                || !double.IsFinite(duration) || duration <= 0 || enforceLimits && duration > MaxDurationSeconds)
                 throw new IOException($"media_view requires a known positive duration of at most {MaxDurationSeconds} seconds. Prepare a shorter clip explicitly.");
             return new(width, height, duration, audioStreams.Length,
-                audioStreams.Length == 1 && audioStreams[0].TryGetProperty("sample_fmt", out var sampleFormat) ? sampleFormat.GetString() : null);
+                audioStreams.Length == 1 && audioStreams[0].TryGetProperty("sample_fmt", out var sampleFormat) ? sampleFormat.GetString() : null,
+                stream.TryGetProperty("avg_frame_rate", out var frameRate) ? ParseFrameRate(frameRate.GetString()) : null);
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException or FormatException or OverflowException)
         {
@@ -126,12 +146,21 @@ internal static class VideoMediaReader
         }
     }
 
+    private static double? ParseFrameRate(string? text)
+    {
+        var parts = text?.Split('/');
+        return parts is [var top, var bottom]
+            && double.TryParse(top, NumberStyles.Float, CultureInfo.InvariantCulture, out var numerator)
+            && double.TryParse(bottom, NumberStyles.Float, CultureInfo.InvariantCulture, out var denominator)
+            && denominator > 0 && numerator > 0 ? numerator / denominator : null;
+    }
+
     private static bool IsAttachedPicture(JsonElement stream) =>
         stream.TryGetProperty("disposition", out var disposition)
         && disposition.TryGetProperty("attached_pic", out var attached)
         && attached.ValueKind == JsonValueKind.Number && attached.GetInt32() == 1;
 
-    private static async Task<Metadata> ProbeAsync(string snapshot, string format, CancellationToken token)
+    private static async Task<Metadata> ProbeAsync(string snapshot, string format, CancellationToken token, bool enforceLimits = true)
     {
         token.ThrowIfCancellationRequested();
         var start = new ProcessStartInfo("ffprobe")
@@ -149,8 +178,8 @@ internal static class VideoMediaReader
         if (format == "mov")
             foreach (var argument in new[] { "-enable_drefs", "0", "-use_absolute_path", "0" }) start.ArgumentList.Add(argument);
         foreach (var argument in new[] { "-show_entries",
-            "stream=codec_type,width,height,sample_fmt:stream_disposition=attached_pic:format=duration", "-of", "json", snapshot }) start.ArgumentList.Add(argument);
-        return ParseMetadata(await RunAsync(start, 16 * 1024, token));
+            "stream=codec_type,width,height,sample_fmt,avg_frame_rate:stream_disposition=attached_pic:format=duration", "-of", "json", snapshot }) start.ArgumentList.Add(argument);
+        return ParseMetadata(await RunAsync(start, 16 * 1024, token), enforceLimits);
     }
 
     private static Task<byte[]> ExtractAudioAsync(string snapshot, string format, string? sampleFormat, CancellationToken token)
@@ -180,7 +209,7 @@ internal static class VideoMediaReader
             foreach (var argument in new[] { "-enable_drefs", "0", "-use_absolute_path", "0" }) start.ArgumentList.Add(argument);
         foreach (var argument in new[] { "-i", snapshot, "-map", "0:a:0", "-vn", "-c:a", codec, "-threads", "1", "-f", "wav", "pipe:1" })
             start.ArgumentList.Add(argument);
-        return RunAsync(start, MediaViewTool.MaxBytes, token);
+        return RunAsync(start, (int)MediaLimits.CeilingBytes, token);
     }
 
     private static async Task<byte[]> RunAsync(ProcessStartInfo start, int maximumOutputBytes, CancellationToken token)

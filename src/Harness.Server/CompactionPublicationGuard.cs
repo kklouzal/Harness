@@ -77,7 +77,7 @@ internal static class CompactionPublicationGuard
 
     // Database-only configuration fence. Name/order/timestamps/transport timing
     // are excluded: they are not part of the counted prompt or summary policy.
-    internal static async Task<(string Fingerprint, bool CloakBound, bool LanguageTools, McpRunCatalog Mcp)> ConfigurationAsync(
+    internal static async Task<(string Fingerprint, bool CloakBound, bool LanguageTools, McpRunCatalog Mcp, bool NodeTools)> ConfigurationAsync(
         string connectionString, Guid owner, Guid conversation, Guid contextProvider, CancellationToken token,
         NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null, Guid? runId = null)
     {
@@ -126,8 +126,11 @@ internal static class CompactionPublicationGuard
         // The run snapshot's MCP tools and instructions; unchanged fingerprints without MCP.
         var mcp = await McpRunCatalog.LoadAsync(connection, current, owner, conversation, runId, token);
         if (mcp.Fingerprint is { } mcpFingerprint) parts.Add("mcp:" + mcpFingerprint);
+        var (defaultNode, nodeScope) = await NodeSelectionStore.ReadSnapshotAsync(connection, current, owner, conversation, runId, token);
+        var nodeTools = await NodeSelectionStore.HasNodeToolsAsync(connection, current, owner, defaultNode, nodeScope, token);
+        if (nodeTools) parts.Add("node-tools"); // Unchanged fingerprints without a reachable device.
         if (snapshot is not null) await snapshot.CommitAsync(token);
-        return (Hash(parts), bindings.Count > 0, languageTools, mcp);
+        return (Hash(parts), bindings.Count > 0, languageTools, mcp, nodeTools);
     }
 
     private static string Hash<T>(T value) => Convert.ToHexString(

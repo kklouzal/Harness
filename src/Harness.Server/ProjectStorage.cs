@@ -508,6 +508,8 @@ internal sealed class ProjectStorageToolPolicy(IProjectTreeGate projectTrees) : 
         CancellationToken cancellationToken)
     {
         if (subject.ProjectId is not { } project || operation.ToolName == AskUserTool.Name) return ToolPolicyDecision.Allowed;
+        // A device target touches no project tree (companion specification 17.3).
+        if (operation.Device is not null && operation.Paths.Count == 0) return ToolPolicyDecision.Allowed;
         try
         {
             await projectTrees.RequireTreeAvailableAsync(project, cancellationToken);

@@ -186,5 +186,99 @@ internal static class CompanionSchema
                 REFERENCES companion_devices (id, owner_user_id)
         );
         CREATE INDEX IF NOT EXISTS conversation_node_state_device_idx ON conversation_node_state (device_id);
+
+        -- Durable duplicate suppression on the Harness side of a device call (specification 13.3):
+        -- the row commits before the frame is sent, so a journal failure sends nothing, and a repeated
+        -- ID with a changed request is a conflict rather than a second effect.
+        CREATE TABLE IF NOT EXISTS companion_device_calls (
+            call_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            device_id uuid NOT NULL,
+            run_id uuid,
+            tool_execution_id uuid,
+            method text NOT NULL CHECK (char_length(method) <= 64),
+            request_sha256 bytea NOT NULL CHECK (octet_length(request_sha256) = 32),
+            state text NOT NULL CHECK (state IN ('accepted', 'started', 'completed', 'error', 'cancelled', 'unknown')),
+            admission_expires_at timestamptz NOT NULL,
+            result jsonb,
+            error_code text CHECK (char_length(error_code) <= 64),
+            device_job_id text CHECK (char_length(device_job_id) <= 128),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            completed_at timestamptz,
+            FOREIGN KEY (device_id, owner_user_id) REFERENCES companion_devices (id, owner_user_id)
+        );
+        CREATE INDEX IF NOT EXISTS companion_device_calls_open_idx
+            ON companion_device_calls (device_id, created_at) WHERE state IN ('accepted', 'started');
+        CREATE INDEX IF NOT EXISTS companion_device_calls_retention_idx ON companion_device_calls (created_at);
+
+        -- Device captures under a conversation's root, which expire with their previews (16.4).
+        CREATE TABLE IF NOT EXISTS companion_device_outputs (
+            tool_execution_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            agent_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            expired_at timestamptz
+        );
+        CREATE INDEX IF NOT EXISTS companion_device_outputs_due_idx
+            ON companion_device_outputs (created_at) WHERE expired_at IS NULL;
+
+        -- Copies of an uploaded file can reach the deployment ceiling now (16.3).
+        ALTER TABLE managed_attachment_retirements DROP CONSTRAINT IF EXISTS managed_attachment_retirements_byte_length_check;
+        ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_byte_length_check
+            CHECK (byte_length BETWEEN 0 AND 268435456);
+
+        -- A run's default node and what it may name (specification 17.2), resolved once at claim.
+        -- The first matching row of the table wins. plpgsql so the tables it reads may be created by
+        -- schemas applied after this one.
+        CREATE OR REPLACE FUNCTION harness_node_selection(p_owner uuid, p_conversation uuid)
+            RETURNS TABLE (node_id uuid, scope text) LANGUAGE plpgsql STABLE AS $body$
+        DECLARE
+            selected uuid;
+            selected_scope text;
+        BEGIN
+            SELECT parent.default_node_id, parent.node_scope INTO selected, selected_scope
+            FROM subagent_tasks task JOIN runs parent ON parent.id = task.parent_run_id
+            WHERE task.child_conversation_id = p_conversation AND task.owner_user_id = p_owner;
+            IF FOUND THEN
+                node_id := selected;
+                scope := COALESCE(selected_scope, 'any_device');
+                RETURN NEXT;
+                RETURN;
+            END IF;
+            IF EXISTS (SELECT 1 FROM coding_conversations coding WHERE coding.conversation_id = p_conversation) THEN
+                node_id := NULL;
+                scope := 'any_device';
+                RETURN NEXT;
+                RETURN;
+            END IF;
+            SELECT b.node_id INTO selected FROM channel_bindings b
+            WHERE b.conversation_id = p_conversation AND b.owner_user_id = p_owner;
+            IF NOT FOUND THEN
+                SELECT b.node_id INTO selected FROM channel_binding_subconversations sc
+                JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
+                WHERE sc.conversation_id = p_conversation AND sc.owner_user_id = p_owner;
+            END IF;
+            IF FOUND THEN
+                node_id := selected;
+                scope := 'fixed';
+                RETURN NEXT;
+                RETURN;
+            END IF;
+            SELECT j.node_id INTO selected FROM cron_jobs j
+            WHERE j.conversation_id = p_conversation AND j.owner_user_id = p_owner;
+            IF FOUND THEN
+                node_id := selected;
+                scope := 'fixed';
+                RETURN NEXT;
+                RETURN;
+            END IF;
+            SELECT c.default_node_id INTO selected FROM conversations c
+            WHERE c.id = p_conversation AND c.owner_user_id = p_owner;
+            node_id := selected;
+            scope := 'any_device';
+            RETURN NEXT;
+        END
+        $body$;
         """;
 }
