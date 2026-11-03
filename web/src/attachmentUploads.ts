@@ -45,10 +45,11 @@ export function confirmedAttachmentPublicationId(error: unknown): string | null 
     ? details.attachmentId.toLowerCase() : null
 }
 
-/** The refusal's text when the server or a proxy turned a file down for its size (413, with code
- * `file_too_large` or `media_over_ceiling` from the server), or null for any other failure. */
-export function uploadSizeRefusal(error: unknown): string | null {
-  return error instanceof ApiError && error.status === 413 ? error.message : null
+/** The refusal's text when nothing was stored: a file too large for the server or a proxy (413, with
+ * code `file_too_large` or `media_over_ceiling` from the server), or no room in memory for it now
+ * (`media_busy`). Null for any other failure. */
+export function uploadRefusal(error: unknown): string | null {
+  return error instanceof ApiError && (error.status === 413 || error.code === 'media_busy') ? error.message : null
 }
 
 /** A diagnostic label, never an upload identity or a modified File name. */

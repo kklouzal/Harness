@@ -726,6 +726,7 @@ internal sealed class RunWorker(
                 context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
                 cancellationToken);
         var messages = context.Messages;
+        using var mediaLeases = new MediaMemoryLeases();
         if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
         {
             string? continuationScope = null;
@@ -1127,6 +1128,7 @@ internal sealed class RunWorker(
             // Pixels served this continuation. Keep receipts/observations, not a
             // growing visual transcript that must be reprocessed on every call.
             MediaViewTool.ReleaseMedia(messages);
+            mediaLeases.ReleaseAll();
             if (turn.ToolCalls.Count == 0)
             {
                 if (string.IsNullOrWhiteSpace(turn.AssistantContent))
@@ -1319,7 +1321,7 @@ internal sealed class RunWorker(
                 assistantAttachments,
                 contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
-                Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits);
+                Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1559,6 +1561,7 @@ internal sealed class RunWorker(
             await GoalLedgerRunWarnings.RecordAsync(connectionString, claim, reason, deltaBroadcaster, cancellationToken);
         }
         var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
+        using var mediaLeases = new MediaMemoryLeases();
         var messages = supportsNativeContinuation
             ? SelectNativeTurnMessages(context.Messages,
                 RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames), continuationId)
@@ -1631,7 +1634,7 @@ internal sealed class RunWorker(
             assistantAttachments,
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
-            ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits);
+            ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -1893,6 +1896,8 @@ internal sealed class RunWorker(
                 await callbackGate.WaitAsync(callbackCancellationToken);
                 try
                 {
+                    // The previous callback's result has been handed over to the native provider.
+                    mediaLeases.ReleaseAll();
                     parsedCall = ParseProviderToolCall(
                         invocation.Call, providerDisplayName,
                         toolCatalog.Tools) with
@@ -3105,7 +3110,8 @@ internal sealed class RunWorker(
                     context.SupportsImageToolResults, context.SupportsVideoToolResults, context.SupportsAudioToolResults,
                     context.MediaLimits, hiddenPath,
                     settings?.ForegroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
-                    settings?.BackgroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds), cancellationToken);
+                    settings?.BackgroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
+                    context.MediaLeases), cancellationToken);
                 if (noded.Result.Image is not null || noded.Result.Video is not null || noded.Result.Audio is not null)
                     noded = noded with { Result = await AdmitMediaResultAsync(context, call, noded.Result, retainCapture: true, cancellationToken) };
                 EnsureProviderToolResultBound(noded.Result.Content);
@@ -3601,7 +3607,7 @@ internal sealed class RunWorker(
             {
                 var viewed = await MediaViewTool.ReadAsync(call.MediaViewPath, context.Workspace,
                     context.SupportsImageToolResults, context.SupportsVideoToolResults, cancellationToken, context.SupportsAudioToolResults,
-                    context.Media, context.MediaLimits, context.Claim, call.ExecutionId);
+                    context.Media, context.MediaLimits, context.Claim, call.ExecutionId, context.MediaLeases);
                 viewed = await AdmitMediaResultAsync(context, call, viewed, retainCapture: false, cancellationToken);
                 EnsureProviderToolResultBound(viewed.Content);
                 // A file above the preview limit says so in its receipt; the UI offers the file itself.
@@ -6639,7 +6645,8 @@ internal sealed class RunWorker(
         McpToolExecutor? Mcp = null,
         NodeRunSession? Nodes = null,
         MediaAdmission? Media = null,
-        ProviderMediaLimits? ModelMediaLimits = null)
+        ProviderMediaLimits? ModelMediaLimits = null,
+        MediaMemoryLeases? MediaLeases = null)
     {
         internal string Workspace => Root.ServerPath;
         // What this run's provider and model may be sent (companion specification 16.3).

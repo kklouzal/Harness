@@ -110,7 +110,7 @@ internal static class MediaViewTool
     internal static async Task<HarnessToolResult> ReadAsync(
         string path, string workspace, bool supportsImages, bool supportsVideos, CancellationToken token,
         bool supportsAudio = false, MediaAdmission? admission = null, EffectiveMediaLimits? limits = null,
-        RunWorker.RunClaim? claim = null, Guid executionId = default)
+        RunWorker.RunClaim? claim = null, Guid executionId = default, MediaMemoryLeases? leases = null)
     {
         token.ThrowIfCancellationRequested();
         if (admission is not null && !supportsImages && !supportsVideos && !supportsAudio)
@@ -124,6 +124,7 @@ internal static class MediaViewTool
         byte[] bytes;
         string mediaType;
         bool video;
+        MediaMemoryGate.Lease? lease = null;
         FileStream opened;
         try { opened = WorkspaceFileSystem.OpenFileForRead(path, workspace); }
         catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception))
@@ -150,16 +151,28 @@ internal static class MediaViewTool
             if (admission is not null && input.Length > MediaLimits.CeilingBytes)
                 throw new MediaRefusalException(NodeErrors.MediaOverCeiling,
                     $"{path} is {MediaLimits.Describe(input.Length)}, over the {MediaLimits.Describe(MediaLimits.CeilingBytes)} deployment ceiling. It was not processed or sent.", path, MediaLimits.CeilingBytes);
-            bytes = await AssistantAttachmentService.ReadFileBytesAsync(input, token, admission is null ? MaxBytes : MediaLimits.CeilingBytes);
+            if (admission is not null && leases is not null) lease = await admission.ReserveMemoryAsync(path, input.Length, token);
+            try { bytes = await AssistantAttachmentService.ReadFileBytesAsync(input, token, admission is null ? MaxBytes : MediaLimits.CeilingBytes); }
+            catch { lease?.Dispose(); throw; }
         }
-        // A writer may modify an open file. Dispatch from the completed snapshot,
-        // and reject a type change rather than applying the header's stale route.
-        if (DetectMediaType(bytes) != mediaType)
-            throw new IOException("Media type changed while reading the workspace file; retry with a stable file.");
-        var result = admission is null
-            ? await ReadSnapshotAsync(path, bytes, supportsImages, supportsVideos, token, supportsAudio)
-            : await admission.AdmitAsync(new(path, bytes, limits ?? MediaLimits.Resolve("{}", null), supportsImages, supportsVideos, supportsAudio, claim, executionId), token);
-        return pathNote is null ? result : result with { Content = ToolResultNote.Append(result.Content, pathNote) };
+        try
+        {
+            // A writer may modify an open file. Dispatch from the completed snapshot,
+            // and reject a type change rather than applying the header's stale route.
+            if (DetectMediaType(bytes) != mediaType)
+                throw new IOException("Media type changed while reading the workspace file; retry with a stable file.");
+            var result = admission is null
+                ? await ReadSnapshotAsync(path, bytes, supportsImages, supportsVideos, token, supportsAudio)
+                : await admission.AdmitAsync(new(path, bytes, limits ?? MediaLimits.Resolve("{}", null), supportsImages, supportsVideos, supportsAudio, claim, executionId), token);
+            // The result holds the file until the model's next request has been served.
+            if (lease is not null) leases!.Hold(lease);
+            return pathNote is null ? result : result with { Content = ToolResultNote.Append(result.Content, pathNote) };
+        }
+        catch
+        {
+            lease?.Dispose();
+            throw;
+        }
     }
 
     // The caller owns immutable bytes through completion. A receipt path is

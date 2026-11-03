@@ -47,7 +47,8 @@ internal sealed record NodeToolRequest(
     Func<string, bool>? HiddenPath,
     // The owner's runtime settings, for a call that names no timeout.
     int DefaultForegroundSeconds = RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
-    int DefaultBackgroundSeconds = RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds);
+    int DefaultBackgroundSeconds = RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds,
+    MediaMemoryLeases? MediaLeases = null);
 
 internal sealed record NodeToolOutcome(HarnessToolResult Result, string? Error)
 {

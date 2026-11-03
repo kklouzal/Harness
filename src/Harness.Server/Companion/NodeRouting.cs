@@ -22,6 +22,7 @@ internal static class NodeErrors
     internal const string ModelLacksModality = "model_lacks_modality";
     internal const string MediaUnusableAfterCompression = "media_unusable_after_compression";
     internal const string MediaOverCeiling = "media_over_ceiling";
+    internal const string MediaBusy = "media_busy";
 }
 
 /// <summary>A tool call's resolved target: Harness when <see cref="DeviceId"/> is null.</summary>

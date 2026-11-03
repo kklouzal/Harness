@@ -14,11 +14,18 @@ internal sealed record MediaAdmissionRequest(string Path, byte[] Bytes, Effectiv
 /// tool fails loudly. The stored original never changes, and nothing is dropped or truncated silently.
 /// </summary>
 internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime? runtime, IConfiguration configuration,
-    TimeProvider time, AssistantDeltaBroadcaster? broadcaster = null)
+    TimeProvider time, AssistantDeltaBroadcaster? broadcaster = null, MediaMemoryGate? memory = null)
 {
+    private readonly MediaMemoryGate _memory = memory ?? new();
+
     internal static readonly TimeSpan JobDeadline = TimeSpan.FromSeconds(120);
     private readonly SemaphoreSlim _oneJob = new(1, 1);
     private string Root => Path.Combine(workspaces.RootPath, MediaStorage.RootDirectory);
+
+    /// <summary>A turn to hold a file of this size in memory, before reading it, or a retryable refusal.</summary>
+    internal async Task<MediaMemoryGate.Lease> ReserveMemoryAsync(string path, long bytes, CancellationToken cancellationToken) =>
+        await _memory.AcquireAsync(bytes, MediaMemoryGate.ToolWait, cancellationToken)
+        ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(bytes), path, retryable: true);
 
     internal async Task<HarnessToolResult> AdmitAsync(MediaAdmissionRequest request, CancellationToken cancellationToken)
     {

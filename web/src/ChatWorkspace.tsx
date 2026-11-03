@@ -25,7 +25,7 @@ import { CompactionSnapshotProtocolError, compareCompactions, liveTailCompaction
 import { decodeExecJobsScheduling } from './execJobScheduling.ts'
 import { createExecJobActions } from './execJobActions.ts'
 import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
-import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploadInventory, MAX_UPLOAD_FILES, uploadSizeRefusal,
+import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploadInventory, MAX_UPLOAD_FILES, uploadRefusal,
   uploadedAttachmentId, uploadFileLabel } from './attachmentUploads.ts'
 import {
   appendQueuedTurn,
@@ -1969,7 +1969,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         } catch (cause) {
           // A definite refusal, unlike the unknown outcomes below: nothing was stored, so the
           // remaining files can still go. The server decides by content, so a mislabelled file gets here.
-          const refused = uploadSizeRefusal(cause)
+          const refused = uploadRefusal(cause)
           if (refused) {
             batch.notices[item.attempt] = `${item.label} was refused: ${refused}`
             operation.current = null

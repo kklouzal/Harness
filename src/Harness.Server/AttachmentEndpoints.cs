@@ -169,7 +169,7 @@ internal static class AttachmentEndpoints
 
     private static async Task<IResult> UploadAsync(
         Guid conversationId, HttpRequest request, CurrentIdentity identity, AttachmentStaging staging,
-        ILoggerFactory loggerFactory,
+        ILoggerFactory loggerFactory, MediaMemoryGate memory,
         CancellationToken cancellationToken)
     {
         if (!request.HasFormContentType)
@@ -179,6 +179,12 @@ internal static class AttachmentEndpoints
             bodySize.MaxRequestBodySize = AttachmentLimits.MaxMultipartBytes;
         if (request.ContentLength is > AttachmentLimits.MaxMultipartBytes)
             return TooLarge();
+
+        // Before any of it is read, so a refused upload costs neither spool nor memory. The form spools to
+        // the memory-backed /tmp and the file is then one array, so this covers the whole request.
+        var size = request.ContentLength ?? AttachmentLimits.MaxMultipartBytes;
+        using var lease = await memory.AcquireAsync(size, MediaMemoryGate.RequestWait, cancellationToken);
+        if (lease is null) return MediaBusy(request.HttpContext.Response, memory, size);
 
         IFormCollection form;
         try { form = await request.ReadFormAsync(cancellationToken); }
@@ -296,8 +302,29 @@ internal static class AttachmentEndpoints
         }
     }
 
+    // The content leaves as one array, kept until the response has been written.
+    private static async Task<IResult?> ReserveForResponseAsync(NpgsqlConnection connection, string sizeSql, Guid id, Guid owner,
+        HttpResponse response, MediaMemoryGate memory, CancellationToken cancellationToken)
+    {
+        await using var measure = new NpgsqlCommand(sizeSql, connection);
+        measure.Parameters.AddWithValue("id", id);
+        measure.Parameters.AddWithValue("owner", owner);
+        if (await measure.ExecuteScalarAsync(cancellationToken) is not int size) return Results.NotFound();
+        var lease = await memory.AcquireAsync(size, MediaMemoryGate.RequestWait, cancellationToken);
+        if (lease is null) return MediaBusy(response, memory, size);
+        response.RegisterForDispose(lease);
+        return null;
+    }
+
+    private static IResult MediaBusy(HttpResponse response, MediaMemoryGate memory, long bytes)
+    {
+        response.Headers.RetryAfter = MediaMemoryGate.RetryAfterSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return Results.Json(new { error = memory.BusyMessage(bytes), code = NodeErrors.MediaBusy, retryable = true },
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
     private static async Task<IResult> DownloadAsync(
-        Guid attachmentId, IConfiguration configuration, CurrentIdentity identity,
+        Guid attachmentId, HttpResponse response, IConfiguration configuration, CurrentIdentity identity, MediaMemoryGate memory,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -307,6 +334,10 @@ internal static class AttachmentEndpoints
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
+        if (await ReserveForResponseAsync(connection, """
+            SELECT octet_length(content) FROM message_attachments
+            WHERE id=@id AND owner_user_id=@owner AND message_id IS NOT NULL;
+            """, attachmentId, identity.User.Id, response, memory, cancellationToken) is { } refused) return refused;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", attachmentId);
         command.Parameters.AddWithValue("owner", identity.User.Id);
@@ -318,17 +349,17 @@ internal static class AttachmentEndpoints
 
     private static Task<IResult> PreviewAsync(
         Guid attachmentId, HttpResponse response, IConfiguration configuration,
-        CurrentIdentity identity, CancellationToken cancellationToken) =>
-        ServePreviewAsync(attachmentId, false, response, configuration, identity, cancellationToken);
+        CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
+        ServePreviewAsync(attachmentId, false, response, configuration, identity, memory, cancellationToken);
 
     internal static Task<IResult> PreviewGeneratedImageAsync(
         Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
-        CurrentIdentity identity, CancellationToken cancellationToken) =>
-        ServePreviewAsync(toolExecutionId, true, response, configuration, identity, cancellationToken);
+        CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
+        ServePreviewAsync(toolExecutionId, true, response, configuration, identity, memory, cancellationToken);
 
     private static async Task<IResult> ServePreviewAsync(
         Guid id, bool generatedImage, HttpResponse response, IConfiguration configuration,
-        CurrentIdentity identity, CancellationToken cancellationToken)
+        CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken)
     {
         var sql = generatedImage ? """
             SELECT a.content, a.kind, a.media_type, encode(a.sha256, 'hex')
@@ -344,6 +375,15 @@ internal static class AttachmentEndpoints
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
+        if (await ReserveForResponseAsync(connection, generatedImage ? """
+            SELECT octet_length(a.content)
+            FROM message_attachments a
+            INNER JOIN tool_executions t ON t.id=a.source_tool_execution_id
+              AND t.owner_user_id=a.owner_user_id AND t.conversation_id=a.conversation_id
+            WHERE t.id=@id AND a.owner_user_id=@owner
+              AND t.provider_tool_name='image_generate' AND t.status='succeeded' AND a.kind='image';
+            """ : "SELECT octet_length(content) FROM message_attachments WHERE id=@id AND owner_user_id=@owner;",
+            id, identity.User.Id, response, memory, cancellationToken) is { } refused) return refused;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", identity.User.Id);

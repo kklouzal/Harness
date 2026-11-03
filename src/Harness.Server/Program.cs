@@ -261,6 +261,7 @@ builder.Services.AddSingleton<CompanionDeviceManagement>();
 builder.Services.AddSingleton<INodeBookSource, CompanionNodeBookSource>();
 builder.Services.AddSingleton<NodeDirectory>();
 builder.Services.AddSingleton<IDeviceCallJournal, PostgresDeviceCallJournal>();
+builder.Services.AddSingleton<MediaMemoryGate>(_ => new MediaMemoryGate());
 builder.Services.AddSingleton<MediaAdmission>();
 builder.Services.AddSingleton<DeviceJobSupervisor>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceJobSupervisor>());

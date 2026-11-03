@@ -318,7 +318,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var previewContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
             var previewConfig = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
             var preview = await AttachmentEndpoints.PreviewGeneratedImageAsync(toolId, previewContext.Response,
-                previewConfig, new CurrentIdentity(new CurrentUser(fixture.UserId, "Owner")), CancellationToken.None);
+                previewConfig, new CurrentIdentity(new CurrentUser(fixture.UserId, "Owner")), new MediaMemoryGate(), CancellationToken.None);
             if (succeeds)
             {
                 var file = Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.FileContentHttpResult>(preview);
@@ -329,7 +329,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             else Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.NotFound>(preview);
             var hidden = await AttachmentEndpoints.PreviewGeneratedImageAsync(toolId,
                 new Microsoft.AspNetCore.Http.DefaultHttpContext().Response, previewConfig,
-                new CurrentIdentity(new CurrentUser(Guid.NewGuid(), "Other")), CancellationToken.None);
+                new CurrentIdentity(new CurrentUser(Guid.NewGuid(), "Other")), new MediaMemoryGate(), CancellationToken.None);
             Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.NotFound>(hidden);
         }
         finally

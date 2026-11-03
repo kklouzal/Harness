@@ -176,9 +176,12 @@ internal sealed partial class NodeRunSession
             await Service.Media.RecordDeviceOutputAsync(Claim, request.AgentId, request.ExecutionId, cancellationToken);
             // Read back so the bytes that go to the model are the ones stored, not whatever the device
             // said they were. Above the ceiling this fails, whatever the device reported.
+            if (request.MediaLeases is not { } leases) return (relative, await ReadBackAsync(relative, request.Workspace, cancellationToken), null);
+            var lease = await Service.Media.ReserveMemoryAsync(relative, new FileInfo(Path.Combine(request.Workspace, relative)).Length, cancellationToken);
+            leases.Hold(lease);
             return (relative, await ReadBackAsync(relative, request.Workspace, cancellationToken), null);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException && exception is not MediaRefusalException)
         {
             return (null, null, NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.FileIoError,
                 $"Harness could not store the capture: {TextBounds.BoundDiagnostic(exception.Message, 400)}", Available(book)));

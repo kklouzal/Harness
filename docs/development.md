@@ -209,6 +209,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:skills` | [`test-skills-panel.mjs`](../scripts/test-skills-panel.mjs) | Skill Library (below) |
 | `npm run test:wiki-search` | [`test-wiki-web-search.mjs`](../scripts/test-wiki-web-search.mjs) | Memory Wiki and Web Search settings in the App |
 | `npm run test:media` | [`test-media-previews.mjs`](../scripts/test-media-previews.mjs) | Tool media previews: image, video and audio, expand/collapse, broken and slow media (needs FFmpeg) |
+| `npm run test:companion` | [`web/tests/companion-ui.mjs`](../web/tests/companion-ui.mjs) | Devices page, node selection, media limits and root transition banner in a browser against an isolated fixture of the companion routes, at desktop and phone widths |
 
 The NGINX proxy checks run from the repository root: `node scripts/test-upload-proxy.mjs`, `node scripts/test-web-compression.mjs` and `node scripts/test-web-proxy-key.mjs` (see Verification).
 

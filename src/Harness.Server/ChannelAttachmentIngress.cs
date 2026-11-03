@@ -37,8 +37,11 @@ internal sealed record ChannelStagedAttachments(IReadOnlyList<Guid> Ids, IReadOn
 internal sealed class ChannelAttachmentIngressService(
     IConfiguration configuration,
     IServiceProvider services,
-    ChannelAdapterCatalog adapters)
+    ChannelAdapterCatalog adapters,
+    MediaMemoryGate? memory = null)
 {
+    private readonly MediaMemoryGate _memory = memory ?? new();
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -85,6 +88,9 @@ internal sealed class ChannelAttachmentIngressService(
                 continue;
             }
 
+            // The whole file is in memory from here until it is staged. An unstated size might be the ceiling.
+            using var lease = await _memory.AcquireAsync(reference.ByteLength ?? AttachmentLimits.MediaCeilingBytes, MediaMemoryGate.BackgroundWait, cancellationToken)
+                ?? throw new ChannelAttachmentUnavailableException("The server has too much media in memory to fetch this attachment now.", retryable: true);
             byte[] bytes;
             try
             {

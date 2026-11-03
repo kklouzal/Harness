@@ -104,7 +104,7 @@ internal static class MediaStorage
 }
 
 /// <summary>A loud refusal the model or UI receives as a normal failed result (specification 16.3).</summary>
-internal sealed class MediaRefusalException(string code, string message, string? file = null, long? limit = null, string? floor = null) : IOException(message)
+internal sealed class MediaRefusalException(string code, string message, string? file = null, long? limit = null, string? floor = null, bool retryable = false) : IOException(message)
 {
     internal string Code { get; } = code;
     internal string ToolResult() => ModelInputJson.Serialize(new
@@ -112,7 +112,7 @@ internal sealed class MediaRefusalException(string code, string message, string?
         status = Code,
         code = Code,
         executed = false,
-        retryable = false,
+        retryable,
         file,
         limit_bytes = limit,
         floor_reached = floor,
