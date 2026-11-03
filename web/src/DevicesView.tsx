@@ -1,0 +1,432 @@
+// Spec 3.1: registered companions, adding a computer, and removing one.
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api, failureText, jsonRequest } from './appApi.ts'
+import { latestRequestGuard } from './appState.ts'
+import {
+  ConfirmButton,
+  CountBadge,
+  WorkspaceBody,
+  WorkspaceContent,
+  WorkspaceEmptyState,
+  WorkspaceFrame,
+  WorkspaceHeader,
+  WorkspaceRail,
+  WorkspaceSurfaceHeader,
+} from './AppPrimitives.tsx'
+import {
+  decodeCreatedSetup,
+  decodeDeviceList,
+  decodeDeviceSupport,
+  deviceDisplayName,
+  deviceProblems,
+  deviceStatus,
+  lastSeenLabel,
+  platformLabel,
+  rootCertificatePath,
+  setupDownloadPath,
+  setupIsUsable,
+  setupRunInstructions,
+  setupStateLabel,
+  targetKey,
+  targetSizeLabel,
+  updateLabel,
+  type CompanionDevice,
+  type CreatedSetup,
+  type DeviceList,
+  type DeviceSupport,
+  type PendingSetup,
+} from './devices.ts'
+import { Icon } from './icons.tsx'
+import { workspaceClasses } from './viewArchitecture.ts'
+import { pollWhileVisible } from './visiblePolling.ts'
+
+type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string }
+
+// Status settles quickly while a setup is being downloaded and run.
+const ADD_POLL_MS = 3_000
+const LIST_POLL_MS = 15_000
+
+const when = (value: string | null, none = 'Not reported'): string => value ? new Date(value).toLocaleString() : none
+
+const removalMessage = (name: string) =>
+  `Remove ${name}? It can no longer connect or renew, and any work on it is cancelled. Conversations, bindings and cron jobs set to it keep pointing at it and fail until changed. This does not uninstall the companion or remove trust from that computer; adding it again makes a new device.`
+
+export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSettings: () => void; request?: typeof api }) {
+  const [list, setList] = useState<DeviceList | null>(null)
+  const [support, setSupport] = useState<DeviceSupport | null>(null)
+  const [listError, setListError] = useState<string | null>(null)
+  const [supportError, setSupportError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [pane, setPane] = useState<Pane>({ kind: 'list' })
+  const [removing, setRemoving] = useState<string | null>(null)
+  const paneRef = useRef(pane)
+  paneRef.current = pane
+  const listGeneration = useRef(0)
+  const supportGeneration = useRef(0)
+
+  const loadList = useCallback(async (signal?: AbortSignal) => {
+    const isCurrent = latestRequestGuard(listGeneration, signal)
+    try {
+      const loaded = decodeDeviceList(await request<unknown>('/api/devices', signal ? { signal } : {}))
+      if (!isCurrent()) return
+      setList(loaded)
+      setListError(null)
+    } catch (failure) {
+      if (isCurrent()) setListError(failureText(failure, 'The device list could not be read.'))
+    }
+  }, [request])
+
+  const loadSupport = useCallback(async (signal?: AbortSignal) => {
+    const isCurrent = latestRequestGuard(supportGeneration, signal)
+    try {
+      const loaded = decodeDeviceSupport(await request<unknown>('/api/devices/support', signal ? { signal } : {}))
+      if (!isCurrent()) return
+      setSupport(loaded)
+      setSupportError(null)
+    } catch (failure) {
+      if (isCurrent()) setSupportError(failureText(failure, 'Device support could not be read.'))
+    }
+  }, [request])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadSupport(controller.signal)
+    pollWhileVisible(() => loadList(controller.signal), () => paneRef.current.kind === 'add' ? ADD_POLL_MS : LIST_POLL_MS, controller.signal)
+    return () => controller.abort()
+  }, [loadList, loadSupport])
+
+  async function remove(id: string) {
+    setRemoving(id)
+    setActionError(null)
+    try {
+      await request<void>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' })
+      setPane((current) => current.kind === 'device' && current.id === id ? { kind: 'list' } : current)
+    } catch (failure) {
+      setActionError(failureText(failure, 'This could not be removed.'))
+    } finally {
+      setRemoving(null)
+      await loadList()
+    }
+  }
+
+  const devices = list?.devices ?? []
+  const shownDevice = pane.kind === 'device' ? devices.find((device) => device.id === pane.id) ?? null : null
+  const now = Date.now()
+  return <WorkspaceFrame
+    labelledBy="devices-title"
+    railLabel="Devices"
+    view="devices"
+    rail={<WorkspaceRail label="Devices">
+      <WorkspaceHeader actions={<CountBadge count={devices.length} label={`${devices.length} ${devices.length === 1 ? 'device' : 'devices'}`} />} eyebrow="Companions" title="Devices" titleId="devices-title" />
+      <button aria-current={pane.kind === 'add' ? 'true' : undefined} className="rail-action" onClick={() => { setPane({ kind: 'add' }); void loadSupport() }} type="button">
+        <span aria-hidden="true" className="rail-action-icon"><Icon name="plus" /></span>
+        <span><strong>Add device</strong><small>Installer or registration file</small></span>
+        <span aria-hidden="true" className="row-arrow">›</span>
+      </button>
+      <div className={workspaceClasses.list}>
+        <button aria-current={pane.kind === 'list' ? 'true' : undefined} className={workspaceClasses.row} onClick={() => setPane({ kind: 'list' })} type="button">
+          <span><strong>All devices</strong><small>Status and versions</small></span>
+        </button>
+        {devices.map((device) => <button aria-current={pane.kind === 'device' && pane.id === device.id ? 'true' : undefined} className={workspaceClasses.row} key={device.id} onClick={() => setPane({ kind: 'device', id: device.id })} type="button">
+          <span><strong>{deviceDisplayName(device)}</strong><small>{deviceStatus(device, support).label} · {platformLabel(device.platform)}</small></span>
+        </button>)}
+      </div>
+    </WorkspaceRail>}
+  >
+    <WorkspaceContent labelledBy="devices-content-title">
+      <WorkspaceHeader
+        eyebrow="Devices"
+        title={pane.kind === 'add' ? 'Add device' : shownDevice ? deviceDisplayName(shownDevice) : 'All devices'}
+        titleId="devices-content-title"
+        meta={pane.kind === 'list' ? 'Computers where this Harness can run tools.' : undefined}
+      />
+      <WorkspaceBody className="settings-body devices-body">
+        {listError && <div className="error" role="alert"><span>{listError}</span><button onClick={() => void loadList()} type="button">Retry</button></div>}
+        {supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={() => void loadSupport()} type="button">Retry</button></div>}
+        {actionError && <p className="error" role="alert">{actionError}</p>}
+        {pane.kind === 'list' && <>
+          <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />
+          <DeviceTable devices={devices} loaded={list !== null} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />
+        </>}
+        {pane.kind === 'device' && (shownDevice
+          ? <DeviceDetails device={shownDevice} now={now} remove={(id) => void remove(id)} removing={removing} support={support} />
+          : list && <WorkspaceEmptyState description="It was removed. Choose another from the list." title="Device not found" />)}
+        {pane.kind === 'add' && <AddDevice
+          now={now}
+          openHttpsSettings={openHttpsSettings}
+          pending={list?.pending ?? []}
+          refresh={() => { void loadList(); void loadSupport() }}
+          remove={(id) => void remove(id)}
+          removing={removing}
+          request={request}
+          support={support}
+        />}
+      </WorkspaceBody>
+    </WorkspaceContent>
+  </WorkspaceFrame>
+}
+
+function UnavailableNotice({ support, openHttpsSettings }: { support: DeviceSupport | null; openHttpsSettings: () => void }) {
+  if (!support || support.available) return null
+  const fixable = support.code === 'hostname_missing' || support.code === 'companion_hostname_missing'
+  return <section aria-labelledby="devices-unavailable-title" className={`${workspaceClasses.surface} devices-notice`}>
+    <WorkspaceSurfaceHeader description={support.reason ?? 'Devices are not available on this Harness.'} title="Devices are unavailable" titleId="devices-unavailable-title" />
+    {fixable && <>
+      <p className="muted">Registered devices cannot reach Harness until this is set.</p>
+      <div className="form-actions"><button onClick={openHttpsSettings} type="button">Open Settings → HTTPS</button></div>
+    </>}
+  </section>
+}
+
+function DeviceTable({ devices, loaded, now, support, openDevice, remove, removing }: {
+  devices: CompanionDevice[]
+  loaded: boolean
+  now: number
+  support: DeviceSupport | null
+  openDevice: (id: string) => void
+  remove: (id: string) => void
+  removing: string | null
+}) {
+  if (!loaded) return <p className="muted" role="status">Loading devices…</p>
+  if (devices.length === 0) return <WorkspaceEmptyState description="Choose Add device to install the companion on a computer." headingLevel="h3" title="No devices registered" />
+  return <table className="devices-table">
+    <caption className="visually-hidden">Registered devices</caption>
+    <thead><tr><th scope="col">Device</th><th scope="col">Platform</th><th scope="col">Status</th><th scope="col">Last seen</th><th scope="col">Registered</th><th scope="col">Companion</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
+    <tbody>
+      {devices.map((device) => {
+        const name = deviceDisplayName(device)
+        const status = deviceStatus(device, support)
+        const problems = deviceProblems(device, now)
+        return <tr key={device.id}>
+          <td data-label="Device">
+            <button className="devices-name" onClick={() => openDevice(device.id)} type="button">{name}</button>
+            {device.nodeLabel !== name && <small className="muted"> {device.nodeLabel}</small>}
+            {problems.map((problem) => <small className="devices-problem" key={problem}>{problem}</small>)}
+          </td>
+          <td data-label="Platform">{platformLabel(device.platform)}</td>
+          <td data-label="Status"><span className={`status-chip ${status.tone}`}>{status.label}</span></td>
+          <td data-label="Last seen">{lastSeenLabel(device)}</td>
+          <td data-label="Registered">{when(device.registeredAt)}</td>
+          <td data-label="Companion">{updateLabel(device)}</td>
+          <td data-label="Actions" className="devices-actions">
+            <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${name}`} disabled={removing !== null} label={`Remove ${name}`} message={removalMessage(name)} onConfirm={() => remove(device.id)}>Remove</ConfirmButton>
+          </td>
+        </tr>
+      })}
+    </tbody>
+  </table>
+}
+
+function DeviceDetails({ device, now, support, remove, removing }: {
+  device: CompanionDevice
+  now: number
+  support: DeviceSupport | null
+  remove: (id: string) => void
+  removing: string | null
+}) {
+  const name = deviceDisplayName(device)
+  const status = deviceStatus(device, support)
+  const problems = deviceProblems(device, now)
+  return <>
+    <section aria-labelledby="device-status-title" className={workspaceClasses.surface}>
+      <WorkspaceSurfaceHeader actions={<span className={`status-chip ${status.tone}`}>{status.label}</span>} description={`Last seen: ${lastSeenLabel(device)}`} title="Status" titleId="device-status-title" />
+      {problems.map((problem) => <p className="devices-problem" key={problem} role="alert">{problem}</p>)}
+      <dl className="https-certificate-details">
+        <div><dt>Node name</dt><dd>{device.nodeLabel}</dd></div>
+        <div><dt>Platform</dt><dd>{platformLabel(device.platform, device.architecture)}{device.osVersion ? ` · ${device.osVersion}` : ''}</dd></div>
+        <div><dt>Registered</dt><dd>{when(device.registeredAt)}</dd></div>
+        <div><dt>Companion</dt><dd>{updateLabel(device)}</dd></div>
+        <div><dt>Agent</dt><dd>{device.agentStopped ? 'Stopped by a person on that computer' : 'Accepting work'}</dd></div>
+        <div><dt>Desktop</dt><dd>{device.desktop ? `${device.desktop.ready ? 'Ready' : 'Not ready'}${device.desktop.backend ? ` · ${device.desktop.backend}` : ''}${device.desktop.reason ? ` · ${device.desktop.reason}` : ''}` : 'Reported while online'}</dd></div>
+        <div><dt>Capabilities</dt><dd>{device.capabilities.length > 0 ? device.capabilities.join(', ') : 'Reported while online'}</dd></div>
+      </dl>
+    </section>
+    <section aria-labelledby="device-diagnostics-title" className={workspaceClasses.surface}>
+      <WorkspaceSurfaceHeader description="Renewal, trust and address evidence this device has reported." title="Diagnostics" titleId="device-diagnostics-title" />
+      <dl className="https-certificate-details">
+        <div><dt>Device ID</dt><dd><code>{device.id}</code></dd></div>
+        <div><dt>Certificate</dt><dd>{device.certificate.serial ? <><code>{device.certificate.serial}</code> · expires {when(device.certificate.notAfter)}{device.certificate.generation !== null ? ` · CA generation ${device.certificate.generation}` : ''}</> : 'None issued'}</dd></div>
+        <div><dt>Trust generation</dt><dd>{device.trust.generation ?? 'Not reported'}</dd></div>
+        <div><dt>Successor root installed</dt><dd>{device.trust.successorRootInstalled !== null ? `Generation ${device.trust.successorRootInstalled}` : 'None'}</dd></div>
+        <div><dt>Successor credential in use</dt><dd>{device.trust.successorCredentialInUse !== null ? `Generation ${device.trust.successorCredentialInUse}` : 'None'}</dd></div>
+        <div><dt>Server certificate seen</dt><dd>{device.serverCertificate.serial ? <><code>{device.serverCertificate.serial}</code> · expires {when(device.serverCertificate.notAfter)}</> : 'Not reported'}</dd></div>
+        <div><dt>Companion address in use</dt><dd>{device.companionUrlAcknowledged ?? 'Not reported'}</dd></div>
+      </dl>
+    </section>
+    <section className="cron-danger-zone">
+      <div><strong>Remove registration</strong><p>Revokes this device’s identity. The companion stays installed on that computer, with its trust, and shows that it was removed.</p></div>
+      <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${name}`} disabled={removing !== null} label={`Remove ${name}`} message={removalMessage(name)} onConfirm={() => remove(device.id)}>Remove registration</ConfirmButton>
+    </section>
+  </>
+}
+
+function RootFingerprints({ support }: { support: DeviceSupport }) {
+  if (support.roots.length === 0) return <p className="muted">The Harness root is not available yet.</p>
+  return <ul className="devices-roots">
+    {support.roots.map((root) => <li key={root.generation}>
+      <span>Root{support.roots.length > 1 ? ` generation ${root.generation}` : ''} SHA-256 <code>{root.sha256}</code></span>
+      <a className="button-link" download href={rootCertificatePath(root.generation)}>Download root certificate</a>
+    </li>)}
+  </ul>
+}
+
+function AddDevice({ support, pending, now, request, refresh, remove, removing, openHttpsSettings }: {
+  support: DeviceSupport | null
+  pending: PendingSetup[]
+  now: number
+  request: typeof api
+  refresh: () => void
+  remove: (id: string) => void
+  removing: string | null
+  openHttpsSettings: () => void
+}) {
+  const [targetChoice, setTargetChoice] = useState<string | null>(null)
+  const [creating, setCreating] = useState<'installer' | 'registration' | null>(null)
+  const [createError, setCreateError] = useState<string | null>(null)
+  const [created, setCreated] = useState<CreatedSetup | null>(null)
+  const createdPanel = useRef<HTMLDivElement>(null)
+  // It appears below the platform table, out of sight on a phone.
+  useEffect(() => { if (created) createdPanel.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }) }, [created])
+  if (!support) return <p className="muted" role="status">Loading device support…</p>
+  const target = support.targets.find((item) => targetKey(item) === targetChoice) ?? support.targets[0] ?? null
+
+  async function create(delivery: 'installer' | 'registration') {
+    if (!target) return
+    setCreating(delivery)
+    setCreateError(null)
+    try {
+      const value = await request<unknown>('/api/devices/enrollments', jsonRequest({ platform: target.platform, architecture: target.architecture, delivery }))
+      setCreated(decodeCreatedSetup(value))
+    } catch (failure) {
+      setCreateError(failureText(failure, 'The setup could not be created.'))
+    } finally {
+      setCreating(null)
+      refresh()
+    }
+  }
+
+  const canCreate = support.available && support.https && target !== null && creating === null
+  const createdPending = created ? pending.find((row) => row.enrollmentId === created.enrollmentId) ?? null : null
+  const otherPending = pending.filter((row) => row.enrollmentId !== created?.enrollmentId)
+  return <>
+    <section aria-labelledby="device-consequences-title" className={`${workspaceClasses.surface} devices-notice`}>
+      <WorkspaceSurfaceHeader title="What adding a computer means" titleId="device-consequences-title" />
+      <ul className="devices-consequences">
+        <li><strong>Anyone who can use this web UI can run commands on it,</strong> as the user who installs the companion. There is no per-agent or per-device permission, and no login yet.</li>
+        <li><strong>A command running on it can reach Harness.</strong> From that computer it can call the owner API over the LAN and act on Harness and on your other devices. Treat a prompt injection on one device as reaching all of them.</li>
+        <li><strong>Its screen contents leave it.</strong> Screenshots and recordings go to the conversation’s model provider, which can be a cloud service, and are stored on Harness.</li>
+        <li><strong>It will trust the Harness root for every HTTPS site.</strong> Anyone able to read that root’s key could impersonate any site to this computer.</li>
+        <li><strong>Keep it on your LAN.</strong> Do not publish the companion address or the web UI beyond the trusted network.</li>
+      </ul>
+    </section>
+
+    {!support.available && <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />}
+
+    {support.available && !support.https && <section aria-labelledby="device-https-title" className={`${workspaceClasses.surface} devices-notice`}>
+      <WorkspaceSurfaceHeader description="Setup material contains a secret, so it is generated and downloaded only over HTTPS." title="Open this page over HTTPS" titleId="device-https-title" />
+      {support.httpsUrl
+        ? <div className="form-actions"><a className="button-link" href={support.httpsUrl}>Open {support.httpsUrl}</a></div>
+        : <p className="muted">No HTTPS address is configured yet.</p>}
+      <p>If this browser does not trust Harness yet, install its root certificate first. Compare the fingerprint from a computer or phone that already trusts Harness.</p>
+      <RootFingerprints support={support} />
+    </section>}
+
+    {support.payloadProblem && <p className="error" role="alert">{support.payloadProblem}</p>}
+    {createError && <p className="error" role="alert">{createError}</p>}
+
+    <section aria-labelledby="device-target-title" className={workspaceClasses.surface}>
+      <WorkspaceSurfaceHeader
+        description={support.version ? `Companion ${support.version}${support.unsigned ? ' · unsigned package' : ''}` : undefined}
+        title="Choose a platform"
+        titleId="device-target-title"
+      />
+      {support.targets.length === 0
+        ? <p className="muted">This Harness carries no companion packages.</p>
+        : <table className="devices-table devices-targets">
+          <caption className="visually-hidden">Supported platforms</caption>
+          <thead><tr><th scope="col">Platform</th><th scope="col">Minimum OS</th><th scope="col">Desktops</th><th scope="col">Browsers</th><th scope="col">Download</th></tr></thead>
+          <tbody>
+            {support.targets.map((item) => {
+              const key = targetKey(item)
+              return <tr key={key}>
+                <td data-label="Platform"><label className="devices-target-choice"><input checked={target !== null && targetKey(target) === key} name="device-target" onChange={() => setTargetChoice(key)} type="radio" /><span>{platformLabel(item.platform, item.architecture)}</span></label></td>
+                <td data-label="Minimum OS">{item.osMinimum ?? 'Not stated'}</td>
+                <td data-label="Desktops">{item.desktopBackends.join(', ') || 'Not stated'}</td>
+                <td data-label="Browsers">{item.browsers.join(', ') || 'Not stated'}</td>
+                <td data-label="Download">{targetSizeLabel(item)}</td>
+              </tr>
+            })}
+          </tbody>
+        </table>}
+      <div className="form-actions">
+        <button disabled={!canCreate} onClick={() => void create('installer')} type="button">{creating === 'installer' ? 'Generating…' : 'Generate installer'}</button>
+        <button disabled={!canCreate} onClick={() => void create('registration')} type="button">{creating === 'registration' ? 'Generating…' : 'Already installed? Download registration file'}</button>
+      </div>
+      <p className="muted">A registration file is imported from the companion’s Settings, or by a generic installer. Both options use the same enrollment and register nothing until the file is used.</p>
+    </section>
+
+    {created && <div ref={createdPanel}><CreatedSetupPanel created={created} now={now} pending={createdPending} support={support} /></div>}
+
+    {support.available && support.https && !created && support.roots.length > 0 && <section aria-labelledby="device-root-title" className={workspaceClasses.surface}>
+      <WorkspaceSurfaceHeader description="Compare it from a computer or phone that already trusts Harness." title="Harness root" titleId="device-root-title" />
+      <RootFingerprints support={support} />
+    </section>}
+
+    {otherPending.length > 0 && <section aria-labelledby="device-pending-title" className={workspaceClasses.surface}>
+      <WorkspaceSurfaceHeader description="Not registered devices. Each works until it is used or expires." title="Unused setups" titleId="device-pending-title" />
+      <ul className="devices-pending">
+        {otherPending.map((setup) => <li key={setup.enrollmentId}>
+          <span>
+            <strong>{platformLabel(setup.platform, setup.architecture)} · {setup.delivery === 'installer' ? 'installer' : 'registration file'}</strong>
+            <small className="muted">{setupStateLabel(setup, now)} · expires {when(setup.expiresAt)}</small>
+            {setup.setupSha256 && <small className="muted devices-digest">Last download SHA-256 <code>{setup.setupSha256}</code></small>}
+          </span>
+          <span className="devices-pending-actions">
+            {support.https && setupIsUsable(setup, now) && <a className="button-link" download href={setupDownloadPath(setup)} title="A new download replaces the secret in the previous one, so its digest changes.">Download again</a>}
+            <ConfirmButton className="danger-button" confirmLabel="Confirm discard" disabled={removing !== null} label={`Discard ${platformLabel(setup.platform, setup.architecture)} setup`} message="Discard this setup? Files already downloaded from it stop working." onConfirm={() => remove(setup.deviceId)}>Discard</ConfirmButton>
+          </span>
+        </li>)}
+      </ul>
+    </section>}
+  </>
+}
+
+function CreatedSetupPanel({ created, pending, now, support }: {
+  created: CreatedSetup
+  pending: PendingSetup | null
+  now: number
+  support: DeviceSupport
+}) {
+  const fileName = pending?.setupFileName ?? created.fileName
+  const installer = created.delivery === 'installer'
+  const usable = pending !== null && setupIsUsable(pending, now)
+  return <section aria-labelledby="device-created-title" className={`${workspaceClasses.surface} devices-created`}>
+    <WorkspaceSurfaceHeader
+      description={`${platformLabel(created.platform, created.architecture)} · expires ${when(created.expiresAt)}`}
+      title={installer ? 'Your installer is ready' : 'Your registration file is ready'}
+      titleId="device-created-title"
+    />
+    {pending === null
+      ? <p className="workspace-success" role="status">This setup is no longer waiting: it was used or discarded. A device it registered appears under All devices.</p>
+      : <div className="form-actions">
+        {usable
+          ? <a className="button-link devices-download" download href={setupDownloadPath({ enrollmentId: created.enrollmentId, delivery: created.delivery })}>{pending.setupDownloadedAt ? 'Download again' : 'Download'}{fileName ? ` ${fileName}` : ''}</a>
+          : <span className="status-chip unavailable">{setupStateLabel(pending, now)}</span>}
+      </div>}
+    {pending !== null && !usable && pending.state !== 'redeeming' && !pending.bound && <p className="muted">Generate a new one above.</p>}
+    {pending?.setupDownloadedAt && usable && <p className="muted">Each download carries a fresh secret and replaces the previous one, so only the newest file works, and its digest is the one below.</p>}
+    {installer && <>
+      <h4>Run it</h4>
+      <pre className="devices-commands"><code>{setupRunInstructions(created.platform, fileName).join('\n')}</code></pre>
+      <p>It installs for that user, asks the operating system once for permission to add the Harness root, and then connects. The computer appears under All devices.</p>
+      {created.platform === 'windows' && <p>This file is unsigned. Windows SmartScreen warns about it, and the elevation prompt shows an unknown publisher, on this first install only. Those warnings are accurate: nothing has verified who built this file, and clicking through them does not verify it. Where Smart App Control is on, Windows blocks the file outright. Antivirus software may also flag a program that captures the screen and sends input.</p>}
+    </>}
+    {!installer && <p>Import this file from the companion’s Settings, or give it to a generic installer. It carries the Harness addresses and a secret, so treat it like a password until it is used.</p>}
+    <h4>Check what you downloaded</h4>
+    <p>This download’s authenticity rests on your trusted LAN. It is not cryptographic proof: a machine able to intercept it could substitute the file. To reduce that risk, compare these from a computer or phone that already trusts Harness.</p>
+    <dl className="https-certificate-details">
+      <div><dt>{installer ? 'Installer' : 'File'} SHA-256</dt><dd>{pending?.setupSha256 ? <code>{pending.setupSha256}</code> : pending ? 'Shown after the download starts.' : 'No longer available.'}</dd></div>
+    </dl>
+    <RootFingerprints support={support} />
+  </section>
+}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AcknowledgedResponseError, api, ApiError } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
-import { decodeHttpsAutomationStatus } from './httpsAutomation.ts'
+import { decodeHttpsAutomationStatus, httpsConfigurationBody, transitionRootGeneration } from './httpsAutomation.ts'
 
 const status = { supported: true, configured: true, hostname: 'new.example', state: 'ready', message: null,
   httpsUrl: 'https://new.example/', externalAddress: null, notBefore: null, notAfter: null, renewAt: null,
@@ -56,4 +56,35 @@ test('malformed metadata never proves HTTPS configuration or readiness', () => {
     { ...status, certificateDurationDays: '825' }, { ...status, certificateDurationDays: 2_147_483_648 },
     { ...status, notAfter: 'invalid' }, { ...status, httpsUrl: null }])
     assert.throws(() => decodeHttpsAutomationStatus(value), /metadata/)
+})
+
+const companion = { hostname: 'c.example', previousHostname: null, url: 'https://c.example', state: 'ready', message: null, externalAddress: '172.16.8.19',
+  notAfter: null, deviceCaReady: true, deviceCaNotAfter: null, proxyCertificateStale: false }
+const trust = { generation: 1, phase: 'stable', transitionGeneration: null, transitionStartedAt: null, transitionCutoverAt: null, failure: null, rotatorFailure: null,
+  rotatorLastRunAt: null, rootNotAfter: '2046-09-01T00:00:00Z', rootExpiryWarning: false, downloadableGenerations: [1] }
+
+test('companion and trust status are validated, and absent on a deployment without them', () => {
+  assert.equal(decodeHttpsAutomationStatus(status).companion, undefined)
+  assert.equal(decodeHttpsAutomationStatus({ ...status, companion: null, trust: null }).trust, null)
+  assert.equal(decodeHttpsAutomationStatus({ ...status, companion, trust }).companion?.externalAddress, '172.16.8.19')
+  for (const value of [{ ...status, companion: { ...companion, state: 'other' } }, { ...status, companion: { ...companion, deviceCaReady: 'yes' } },
+    { ...status, trust: { ...trust, phase: 'other' } }, { ...status, trust: { ...trust, downloadableGenerations: ['1'] } }, { ...status, trust: { ...trust, rootNotAfter: 'soon' } }])
+    assert.throws(() => decodeHttpsAutomationStatus(value), /metadata/)
+})
+
+test('the companion hostname is written only when changed, and clearing it is an explicit null', () => {
+  const decoded = decodeHttpsAutomationStatus({ ...status, companion, trust })
+  assert.deepEqual(httpsConfigurationBody('h.example', 'c.example', decoded), { hostname: 'h.example' })
+  assert.deepEqual(httpsConfigurationBody('h.example', ' n.example ', decoded), { hostname: 'h.example', companionHostname: 'n.example' })
+  assert.deepEqual(httpsConfigurationBody('h.example', '  ', decoded), { hostname: 'h.example', companionHostname: null })
+  // Nothing saved and nothing typed: omitted, exactly the body an older page sends.
+  assert.deepEqual(httpsConfigurationBody('h.example', '', decodeHttpsAutomationStatus(status)), { hostname: 'h.example' })
+  assert.deepEqual(httpsConfigurationBody('h.example', '', null), { hostname: 'h.example' })
+})
+
+test('a transition’s new root comes from its generation, and a stable root has none', () => {
+  assert.equal(transitionRootGeneration(null), null)
+  assert.equal(transitionRootGeneration(trust as never), null)
+  assert.equal(transitionRootGeneration({ ...trust, phase: 'staging', transitionGeneration: 2, downloadableGenerations: [1, 2] } as never), 2)
+  assert.equal(transitionRootGeneration({ ...trust, phase: 'cleanup', downloadableGenerations: [1, 2] } as never), 2)
 })

@@ -1,5 +1,7 @@
 import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './icons.tsx'
+import { NodeSelectField } from './NodeControls.tsx'
+import { nodeWriteField } from './nodes.ts'
 import { AcknowledgedResponseError, jsonRequest, type ApiResponseAcknowledgement } from './appApi.ts'
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
@@ -115,6 +117,7 @@ export function CronJobsView({
   const [maximumDuration, setMaximumDuration] = useState<DurationParts>({ days: 0, hours: 1, minutes: 0, seconds: 0 })
   const [isolated, setIsolated] = useState(false)
   const [oneShot, setOneShot] = useState(false)
+  const [nodeId, setNodeId] = useState<string | null>(null)
   const [catalog, setCatalog] = useState<ProviderModelCatalog | null>(null)
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [catalogError, setCatalogError] = useState<string | null>(null)
@@ -296,6 +299,7 @@ export function CronJobsView({
     setMaximumDuration({ days: 0, hours: 1, minutes: 0, seconds: 0 })
     setIsolated(false)
     setOneShot(false)
+    setNodeId(null)
     setPromptEdited(false)
     setSaveAttempted(false)
     setSelection(provider ? { providerId: provider.id, model: provider.model, reasoningEffort: null } : null)
@@ -315,6 +319,7 @@ export function CronJobsView({
     setMaximumDuration(durationParts(job.maxRunDurationSeconds))
     setIsolated(job.isolated)
     setOneShot(job.oneShot)
+    setNodeId(job.nodeId ?? null)
     setPromptEdited(false)
     setSaveAttempted(false)
     setSelection({
@@ -423,6 +428,7 @@ export function CronJobsView({
       maxRunDurationSeconds,
       isolated,
       oneShot,
+      ...nodeWriteField(nodeId, formMode === 'edit' ? selectedJob?.nodeId ?? null : null),
       providerId: selection.providerId,
       model: selection.model,
       reasoningEffort: selection.reasoningEffort,
@@ -629,7 +635,7 @@ export function CronJobsView({
           {agent && !loading && !loadError && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
           {jobs.map((job) => (
             <button aria-current={job.id === selectedJobId ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => openEdit(job)} type="button">
-              <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)} · {job.isolated ? 'isolated' : 'continuous'} · {job.oneShot ? 'one-shot' : `every ${formatCronDuration(job.intervalSeconds)}`}</small></span>
+              <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)} · {job.isolated ? 'isolated' : 'continuous'} · {job.oneShot ? 'one-shot' : `every ${formatCronDuration(job.intervalSeconds)}`}{job.node ? ` · on ${job.node.label}` : ''}</small></span>
             </button>
           ))}
         </div>
@@ -673,6 +679,10 @@ export function CronJobsView({
                 <label>Thinking<select aria-describedby={selectionError ? 'cron-provider-error' : undefined} aria-invalid={selectionError !== null && selectionErrorTarget === 'cron-thinking'} disabled={saving || !selectedModel?.supportedReasoningEfforts?.length} id="cron-thinking" value={selection?.reasoningEffort ?? ''} onChange={(event) => { if (selection) setSelection({ ...selection, reasoningEffort: event.target.value || null }); setError(null) }}><option value="">Provider default</option>{selectedModel?.supportedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}</select></label>
                 {selectionLoading && <small className="muted" role="status">Loading provider models…</small>}
                 {selectionError && <small className="field-error" id="cron-provider-error">{selectionError}</small>}
+              </section>
+              <section aria-labelledby="cron-node-title" className={workspaceClasses.surface}>
+                <WorkspaceSurfaceHeader description="Where this job’s commands and file tools execute." title="Node" titleId="cron-node-title" />
+                <NodeSelectField assignment={{ nodeId: selectedJob?.nodeId ?? null, node: selectedJob?.node ?? null }} disabled={saving} id="cron-node" onChange={(value) => { setNodeId(value); draftGenerationRef.current += 1; setNotice(null); setError(null) }} request={request} value={nodeId} />
               </section>
               <section aria-labelledby="cron-timing-title" className={`${workspaceClasses.surface} cron-timing-controls`}>
                 <WorkspaceSurfaceHeader description="The first run is due one cadence after creation or a cadence change; recurring runs continue at that cadence." title="Timing" titleId="cron-timing-title" />

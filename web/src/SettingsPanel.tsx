@@ -19,7 +19,8 @@ import {
 import { providerModelLabel } from './providerSelection.ts'
 import { providerDeletionBlocker, providerDeletionConsequences } from './providerDeletion.ts'
 import { reservePercentage } from './runtimeSettings.ts'
-import type { GoalLedgerDeploymentStatus } from './appTypes.ts'
+import type { GoalLedgerDeploymentStatus, HttpsCompanionStatus, HttpsTrustStatus } from './appTypes.ts'
+import { transitionRootGeneration, trustPhaseLabels } from './httpsAutomation.ts'
 import { api } from './appApi.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
@@ -411,8 +412,10 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
 }
 
 function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
-  const { configureHttps, disableHttps, httpsAutomation, httpsError, httpsHostname, httpsLoading, httpsNotice,
-    httpsSaving, invalidateHttpsRead, loadHttpsAutomation, setHttpsHostname, setHttpsNotice } = settings
+  const { configureHttps, disableHttps, httpsAutomation, httpsCompanionHostname, httpsError, httpsHostname, httpsLoading, httpsNotice,
+    httpsSaving, invalidateHttpsRead, loadHttpsAutomation, setHttpsCompanionHostname, setHttpsHostname, setHttpsNotice } = settings
+  const companion = httpsAutomation?.companion ?? null
+  const clearingCompanion = Boolean(companion?.hostname) && httpsCompanionHostname.trim().length === 0
   return (
     <form aria-labelledby="managed-https-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} https-settings`} onSubmit={configureHttps}>
         <WorkspaceSurfaceHeader description="Private CA · automatic leaf renewal" meta="Browser trust" title="Managed HTTPS" titleId="managed-https-title" />
@@ -429,12 +432,17 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           {httpsAutomation.externalAddress && <p className="muted">Point the hostname’s DNS record to the ingress address <strong>{httpsAutomation.externalAddress}</strong>.</p>}
           <label htmlFor="settings-https-hostname">Hostname</label>
           <input autoCapitalize="none" autoComplete="off" disabled={!httpsAutomation.supported || httpsSaving} id="settings-https-hostname" maxLength={253} placeholder="harness.example.internal" spellCheck={false} type="text" value={httpsHostname} onChange={(event) => { invalidateHttpsRead(); setHttpsHostname(event.target.value); setHttpsNotice(null) }} />
+          <label htmlFor="settings-https-companion-hostname">Companion hostname</label>
+          <input aria-describedby="settings-https-companion-help" autoCapitalize="none" autoComplete="off" disabled={!httpsAutomation.supported || httpsSaving} id="settings-https-companion-hostname" maxLength={253} placeholder="harness-companion.example.internal" spellCheck={false} type="text" value={httpsCompanionHostname} onChange={(event) => { invalidateHttpsRead(); setHttpsCompanionHostname(event.target.value); setHttpsNotice(null) }} />
+          <p className="muted" id="settings-https-companion-help">The DNS name companions connect to. It must differ from the hostname above{companion?.externalAddress ? <>: point its DNS record to the companion proxy address <strong>{companion.externalAddress}</strong></> : ''}. Changing it moves connected companions after each one has verified the new name; the old name keeps working until then.</p>
+          {clearingCompanion && <p className="https-warning" role="alert">Saving with this field empty clears the companion hostname. Devices become unavailable, and registered computers cannot reach Harness until a name is saved again.</p>}
           {httpsAutomation.configured && <dl className="https-certificate-details">
             <div><dt>HTTPS address</dt><dd>{httpsAutomation.httpsUrl}</dd></div>
             <div><dt>Certificate expires</dt><dd>{httpsAutomation.notAfter ? new Date(httpsAutomation.notAfter).toLocaleString() : 'Issuing…'}</dd></div>
             <div><dt>Automatic renewal</dt><dd>{httpsAutomation.renewAt ? new Date(httpsAutomation.renewAt).toLocaleString() : `At ${httpsAutomation.certificateRenewBeforeDays} days remaining`}</dd></div>
             <div><dt>CA trust expires</dt><dd>{httpsAutomation.caNotAfter ? new Date(httpsAutomation.caNotAfter).toLocaleString() : 'Issuing…'}</dd></div>
           </dl>}
+          <CompanionHttpsStatus companion={companion} trust={httpsAutomation.trust ?? null} />
           {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
           <p className="muted">Browsers must trust the Harness CA before this HTTPS origin—and closed-browser Web Push—will be trusted. Install the downloaded CA as a trusted root; bypassing a browser warning is not equivalent.</p>
           {httpsAutomation.configured && <p className="muted">Disabling HTTPS cuts off tabs on the HTTPS address; they must reopen at the direct HTTP address.</p>}
@@ -443,12 +451,38 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
             <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
             {httpsAutomation.caCertificateAvailable && <a className="button-link" download href="/api/https/ca-certificate">Download Harness CA</a>}
             {httpsAutomation.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm disable" disabled={httpsSaving}
-              message="Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address. The private CA is retained so future certificates remain trusted."
+              message="Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address, and registered devices cannot reach Harness until HTTPS and a companion hostname are saved again. The private CA is retained so future certificates remain trusted."
               onConfirm={() => void disableHttps()}>Disable HTTPS</ConfirmButton>}
           </div>
         </>}
     </form>
   )
+}
+
+const shownDate = (value: string | null, none: string) => value ? new Date(value).toLocaleString() : none
+
+/** Spec 10.2/10.3: the companion endpoint's certificate, and the root's lifecycle with any failure. */
+function CompanionHttpsStatus({ companion, trust }: { companion: HttpsCompanionStatus | null; trust: HttpsTrustStatus | null }) {
+  if (!companion && !trust) return null
+  const transition = transitionRootGeneration(trust)
+  return <>
+    {companion?.proxyCertificateStale && <p className="https-warning" role="alert">The companion proxy has not loaded its renewed certificate: devices still report the previous one. Check the harness-companion-proxy Pod’s log.</p>}
+    {trust?.phase === 'blocked' && <p className="https-warning" role="alert">The root replacement is blocked, and the current root stays in use: {trust.failure ?? 'the reason was not reported.'}</p>}
+    {trust?.rotatorFailure && <p className="https-warning" role="alert">The root rotator’s last run failed: {trust.rotatorFailure}</p>}
+    {trust?.rootExpiryWarning && <p className="https-warning" role="alert">The Harness root expires {shownDate(trust.rootNotAfter, 'soon')} and its replacement has not started. The root rotator should have started it.</p>}
+    <dl aria-label="Companion and root status" className="https-certificate-details">
+      {companion?.hostname && <div><dt>Companion address</dt><dd>{companion.url ?? companion.hostname}{companion.state === 'provisioning' ? ' · certificate provisioning' : ''}{companion.message && companion.state !== 'ready' ? ` · ${companion.message}` : ''}</dd></div>}
+      {companion?.previousHostname && <div><dt>Devices moving from</dt><dd>{companion.previousHostname}</dd></div>}
+      {companion?.hostname && <div><dt>Companion certificate expires</dt><dd>{shownDate(companion.notAfter, 'Issuing…')}</dd></div>}
+      {companion && <div><dt>Device CA</dt><dd>{companion.deviceCaReady ? `Ready · expires ${shownDate(companion.deviceCaNotAfter, 'unknown')}` : 'Not ready yet'}</dd></div>}
+      {trust && <div><dt>Root</dt><dd>Generation {trust.generation} · {trustPhaseLabels[trust.phase]} · expires {shownDate(trust.rootNotAfter, 'unknown')}</dd></div>}
+      {trust && transition !== null && <div><dt>Replacement</dt><dd>Generation {transition}{trust.transitionStartedAt ? ` · started ${shownDate(trust.transitionStartedAt, '')}` : ''}{trust.transitionCutoverAt ? ` · cutover ${shownDate(trust.transitionCutoverAt, '')}` : ''}</dd></div>}
+      {trust?.rotatorLastRunAt && <div><dt>Root rotator last ran</dt><dd>{shownDate(trust.rotatorLastRunAt, '')}</dd></div>}
+    </dl>
+    {trust && trust.downloadableGenerations.length > 1 && <div className="form-actions">
+      {trust.downloadableGenerations.map((generation) => <a className="button-link" download href={`/api/https/ca-certificate?generation=${generation}`} key={generation}>Download root generation {generation}</a>)}
+    </div>}
+  </>
 }
 
 function DesktopNotificationsCard({ settings }: { settings: SettingsController }) {

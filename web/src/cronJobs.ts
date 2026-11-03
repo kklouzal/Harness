@@ -1,4 +1,5 @@
 import { hasServerText, isRecord } from './jsonValues.ts'
+import { decodeNodeAssignment, type NodeAssignment } from './nodes.ts'
 
 const CRON_MINIMUM_SECONDS = 60
 export const CRON_MAXIMUM_INTERVAL_SECONDS = 365 * 24 * 60 * 60
@@ -18,7 +19,7 @@ type CronRun = {
   timedOutAt: string | null
 }
 
-export type CronJob = {
+export type CronJob = Partial<NodeAssignment> & {
   id: string
   ownerUserId: string
   agentId: string
@@ -71,6 +72,7 @@ export function decodeCronJob(value: unknown, agentId: string, expectedId?: stri
       || !optionalTimestamp(lastRun.cancellationRequestedAt) || !optionalTimestamp(lastRun.timedOutAt)
       || !(lastRun.error === null || typeof lastRun.error === 'string')))
     throw new Error('Scheduled job run data is invalid. Refresh the job list.')
+  decodeNodeAssignment(value)
   return value as CronJob
 }
 

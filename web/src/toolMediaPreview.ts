@@ -25,10 +25,12 @@ export async function loadViewedMedia(id: string, signal: AbortSignal, fetcher: 
   return parseViewedMedia(await response.json())
 }
 
+const viewedMediaTools = new Set(['media_view', 'cloak_capture', 'desktop_view', 'desktop_record'])
+
 export function ToolMediaPreview({ tool, expanded }: { tool: PreviewTool; expanded: boolean }) {
   if (!expanded || tool.status !== 'succeeded') return null
   if (tool.providerToolName === 'image_generate') return createElement(GeneratedToolImage, { tool, expanded })
-  if (tool.providerToolName !== 'media_view' && tool.providerToolName !== 'cloak_capture') return null
+  if (!tool.providerToolName || !viewedMediaTools.has(tool.providerToolName)) return null
   return createElement(ViewedMediaPreview, { key: tool.id, id: tool.id })
 }
 

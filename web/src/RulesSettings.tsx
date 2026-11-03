@@ -147,6 +147,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
     <WorkspaceSurfaceHeader description="Guardrails checked before each tool call runs." meta="Deny rules" title="Rules" titleId="rules-title" />
     <p>Rules refuse matching tool calls before they run; the agent receives the reason and the rule's note. Within a scope the last matching rule wins; a deny in any scope wins over an allow elsewhere. Shell commands are fully parsed, including pipes, substitutions, wrappers and workspace scripts; commands that build other commands at run time are refused while shell or path rules apply.</p>
     <p className="muted">Rules are guardrails, not a security boundary: the sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
+    <p className="muted">Shell and path rules apply only to tools running on Harness. On a device, tool rules still apply, but no command or path rule does, so a rule such as the seeded force-push refusal does not cover commands run there.</p>
     {projectFilter && <div className="rules-filter-banner" role="status">
       <p>Showing the global rules and the rules of project <strong>{projectFilter.name}</strong>. Rules of the agent running a
         conversation apply as well.</p>

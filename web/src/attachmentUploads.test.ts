@@ -26,7 +26,7 @@ test('upload descriptors correlate only by authoritative ID, never identical nam
   const rows = decodeUploadInventory([unrelated, own])
   assert.equal(rows.find(row => row.id === id)?.workspacePath, own.workspacePath)
   assert.equal(rows.find(row => row.id === 'absent'), undefined)
-  for (const invalid of [{}, { ...own, byteLength: 25 * 1024 * 1024 + 1 }, { ...own, createdAt: 'invalid' }])
+  for (const invalid of [{}, { ...own, byteLength: 256 * 1024 * 1024 + 1 }, { ...own, createdAt: 'invalid' }])
     assert.throws(() => decodeUploadedAttachment(invalid, id))
   assert.throws(() => decodeUploadInventory([own, {}]), /attachments/)
 })

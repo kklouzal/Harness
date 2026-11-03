@@ -264,6 +264,7 @@ export function RuntimeInspectorBody({
       ),
       createElement('dl', { className: 'job-metadata' },
         value('Job ID', createElement('code', null, selectedJob.id)),
+        selectedJob.nodeLabel ? value('Node', selectedJob.nodeLabel) : null,
         value('Created', createElement('time', { dateTime: selectedJob.createdAt }, new Date(selectedJob.createdAt).toLocaleString())),
         value('Readiness', execJobReadiness(selectedJob)),
         selectedJob.scheduling ? value('Lane', selectedJob.scheduling.lane === 'service' ? 'Unlimited service' : 'Finite command') : null,

@@ -38,6 +38,10 @@ type ChatComposerProps = {
   uploadingAttachments: boolean
   attachmentError: string | null
   attachmentInputRef: RefObject<HTMLInputElement | null>
+  /** The current upload limits, in words. */
+  attachmentLimitsText: string
+  /** What the selected model will do with staged files; selection can change after staging. */
+  attachmentNotices: string[]
   /** This conversation's MCP selection as last read, or null: servers with resources offer "Attach MCP resource". */
   mcpSelection: McpConversationSelection | null
   /** Adds attachments the server staged from an MCP resource to this conversation's files. */
@@ -73,7 +77,7 @@ type ChatComposerProps = {
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
-  attachmentError, attachmentInputRef, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
+  attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
@@ -200,7 +204,7 @@ export const ChatComposer = memo(function ChatComposer({
         >
           <Icon name="link" /><span className="attach-label">Attach MCP resource</span>
         </button>}
-        <span>Up to 6 files, 25 MiB each, 150 MiB total. Paste files into the message box to attach them.</span>
+        <span>{attachmentLimitsText} Paste files into the message box to attach them.</span>
       </div>
       {stagedAttachments.length > 0 && (
         <ul className="staged-attachments" aria-label="Files ready to send">
@@ -222,6 +226,7 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </ul>
       )}
+      {attachmentNotices.map((notice) => <p className="attachment-notice" key={notice} role="status">{notice}</p>)}
       {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
       <div className="queue-status" id="message-queue-status">
         <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status"

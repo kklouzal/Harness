@@ -76,6 +76,36 @@ export type HttpsAutomationStatus = {
   caNotAfter: string | null
   certificateDurationDays: number
   certificateRenewBeforeDays: number
+  companion?: HttpsCompanionStatus | null
+  trust?: HttpsTrustStatus | null
+}
+
+export type HttpsCompanionStatus = {
+  hostname: string | null
+  previousHostname: string | null
+  url: string | null
+  state: 'disabled' | 'provisioning' | 'ready'
+  message: string | null
+  /** The address the companion hostname's DNS record must point to. */
+  externalAddress: string | null
+  notAfter: string | null
+  deviceCaReady: boolean
+  deviceCaNotAfter: string | null
+  proxyCertificateStale: boolean
+}
+
+export type HttpsTrustStatus = {
+  generation: number
+  phase: 'stable' | 'staging' | 'cutover' | 'cleanup' | 'blocked'
+  transitionGeneration: number | null
+  transitionStartedAt: string | null
+  transitionCutoverAt: string | null
+  failure: string | null
+  rotatorFailure: string | null
+  rotatorLastRunAt: string | null
+  rootNotAfter: string | null
+  rootExpiryWarning: boolean
+  downloadableGenerations: number[]
 }
 
 export type StorageGovernanceStatus = {
@@ -377,6 +407,8 @@ export type ExecJobScheduling = {
 export type ExecJob = {
   id: string
   command: string
+  /** The device this job runs on; absent or null on Harness. */
+  nodeLabel?: string | null
   status: ExecJobStatus
   createdAt: string
   startedAt: string | null

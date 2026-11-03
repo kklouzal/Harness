@@ -5,6 +5,7 @@ import test from 'node:test'
 import { captureEditRevision, latestRequestGuard } from './appState.ts'
 import { acknowledgedCronJobPath, cronAgentRequestIsCurrent, decodeCronJob, decodeCronJobs, durationParts, durationSeconds, mergeCronJobSnapshot } from './cronJobs.ts'
 import { AcknowledgedResponseError, ApiError, type ApiResponseAcknowledgement } from './appApi.ts'
+import { nodeWriteField } from './nodes.ts'
 
 const source = readFileSync(new URL('./CronJobsView.tsx', import.meta.url), 'utf8')
 const start = source.indexOf('  async function refreshJobs(')
@@ -15,7 +16,7 @@ assert.ok(start >= 0 && end > start && editStart >= 0 && editEnd > editStart)
 const names = [
   'agent', 'saving', 'unconfirmedWrite', 'formMode', 'editRevision', 'formError', 'selection', 'promptError',
   'cadenceError', 'maximumDurationError', 'selectionErrorTarget', 'prompt', 'cadence',
-  'maximumDuration', 'isolated', 'oneShot', 'mutatingJobId', 'request',
+  'maximumDuration', 'isolated', 'oneShot', 'nodeId', 'selectedJob', 'nodeWriteField', 'mutatingJobId', 'request',
   'currentAgentIdRef', 'currentAgentGenerationRef', 'editorGenerationRef', 'draftGenerationRef',
   'loadGenerationRef', 'selectedJobIdRef', 'defaultSelectionOnCatalog', 'jobsRef',
   'durationSeconds', 'durationParts', 'cronAgentRequestIsCurrent', 'jsonRequest',
@@ -23,7 +24,7 @@ const names = [
   'captureEditRevision', 'latestRequestGuard', 'window', 'document',
   'setSaving', 'setUnconfirmedWrite', 'setError', 'setNotice', 'setJobs', 'setLoadError', 'setLoading',
   'setMutatingJobId', 'setSelectedJobId', 'setFormMode', 'setEditRevision', 'setPrompt',
-  'setCadence', 'setMaximumDuration', 'setIsolated', 'setOneShot', 'setSelection',
+  'setCadence', 'setMaximumDuration', 'setIsolated', 'setOneShot', 'setNodeId', 'setSelection',
   'setPromptEdited', 'setSaveAttempted',
 ]
 const js = stripTypeScriptTypes(`function create({${names.join(',')}}) {
@@ -61,12 +62,13 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     selectedJobId: mode === 'edit' ? selected : null, formMode: mode,
     editRevision: mode === 'edit' ? { id: selected, revision: 1 } : null,
     prompt: 'draft', cadence: durationParts(3600), maximumDuration: durationParts(600),
-    isolated: false, oneShot: false, selection: { providerId: 'provider', model: 'model', reasoningEffort: null },
+    isolated: false, oneShot: false, nodeId: null, selection: { providerId: 'provider', model: 'model', reasoningEffort: null },
     promptEdited: true, saveAttempted: false,
   }
   const env: Record<string, unknown> = {
     ...state, ...refs, agent: { id: 'agent-a' }, formError: null, promptError: null, cadenceError: null,
     maximumDurationError: null, selectionErrorTarget: 'cron-provider',
+    selectedJob: mode === 'edit' ? job(selected) : null, nodeWriteField,
     durationSeconds, durationParts, cronAgentRequestIsCurrent, captureEditRevision, latestRequestGuard,
     AcknowledgedResponseError, acknowledgedCronJobPath, decodeCronJob, decodeCronJobs, mergeCronJobSnapshot,
     jsonRequest: (body: unknown, method: string) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
@@ -89,6 +91,39 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
   }
   return { pending, events, refs, state, handlers: create(env), render: () => create({ ...env, ...state }) }
 }
+
+test('cron node: a write names the node only when it changed, and an edit reopens on the saved node', async () => {
+  const device = '10000000-0000-4000-8000-000000000009'
+  const node = { id: device, kind: 'device', label: 'dev-01', state: 'active', online: true, agentStopped: false, updating: false, removed: false, lastSeenAt: null }
+  const bodyOf = (f: ReturnType<typeof fixture>) => JSON.parse(String(f.pending[0].init?.body))
+
+  const unchanged = fixture('edit')
+  void unchanged.handlers.save({ preventDefault() {} })
+  assert.equal('nodeId' in bodyOf(unchanged), false)
+
+  const created = fixture('create')
+  void created.handlers.save({ preventDefault() {} })
+  assert.equal('nodeId' in bodyOf(created), false)
+
+  const changed = fixture('edit')
+  const changedHandlers = changed.render
+  changed.state.nodeId = device
+  void changedHandlers().save({ preventDefault() {} })
+  assert.equal(bodyOf(changed).nodeId, device)
+
+  const back = fixture('edit')
+  back.state.selectedJob = { ...job('job-a'), nodeId: device, node }
+  void back.render().save({ preventDefault() {} })
+  assert.equal(bodyOf(back).nodeId, null, 'moving a job back to Harness is an explicit null')
+
+  const accepted = fixture('edit')
+  void accepted.handlers.save({ preventDefault() {} })
+  accepted.pending[0].resolve({ ...job('job-a', 2), nodeId: device, node })
+  await flush()
+  assert.equal(accepted.state.nodeId, device)
+  assert.throws(() => decodeCronJob({ ...job('job-a'), nodeId: 'not-a-uuid' }, 'agent-a'))
+  assert.throws(() => decodeCronJob({ ...job('job-a'), nodeId: device, node: { ...node, id: null, kind: 'harness' } }, 'agent-a'))
+})
 
 for (const mode of ['create', 'edit'] as const) {
   test(`cron ${mode}: accepted identity and revision survive a failed post-save refresh`, async () => {

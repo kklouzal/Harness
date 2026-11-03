@@ -1,5 +1,7 @@
 import { FormEvent, ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import { Icon } from './icons.tsx'
+import { NodeSelectField } from './NodeControls.tsx'
+import { nodeOptionLabel, nodeWriteField } from './nodes.ts'
 import { AcknowledgedResponseError, createRequestId, jsonRequest } from './appApi.ts'
 import {
   accountAuthenticationReady,
@@ -74,6 +76,8 @@ type BindingDraft = {
   channelModeSourceId: string | null
   requireAgentName: boolean
   multiUser: boolean
+  /** Tools run on this node; null is Harness. */
+  nodeId: string | null
   voiceCoalescing: boolean
   agentId: string
   providerId: string
@@ -116,6 +120,7 @@ const emptyBinding = (
     channelModeSourceId: null,
     requireAgentName: false,
     multiUser: false,
+    nodeId: null,
     // Saved only for a voice binding, where it is on by default.
     voiceCoalescing: true,
     agentId: agents[0]?.id ?? '',
@@ -294,6 +299,7 @@ export function ChannelSettings({
   const [bindingEditRevision, setBindingEditRevision] = useState<EditRevision | null>(null)
   const [bindingWriteUnconfirmed, setBindingWriteUnconfirmed] = useState(false)
   const editingBindingId = bindingEditRevision?.id ?? null
+  const editingBinding = bindings.find((binding) => binding.id === editingBindingId) ?? null
   const [showBindingForm, setShowBindingForm] = useState(false)
   // A null directory selection can mean an intentional creation draft, not an
   // empty/uninitialized directory. Async list refreshes must preserve that intent.
@@ -789,6 +795,7 @@ export function ChannelSettings({
       channelModeSourceId: binding.nativeConversationId,
       requireAgentName: binding.requireAgentName,
       multiUser: binding.multiUser,
+      nodeId: binding.nodeId,
       voiceCoalescing: binding.channelMode === 'voice' ? binding.voiceCoalescing : true,
       agentId: binding.agentId,
       providerId: binding.providerId,
@@ -926,6 +933,7 @@ export function ChannelSettings({
         // channel refuses them).
         ...(voiceUnverified ? {} : { requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName }),
         multiUser: bindingDraft.conversationKind === 'group' && bindingDraft.multiUser,
+        ...nodeWriteField(bindingDraft.nodeId, editingBinding?.nodeId ?? null),
         // When the adapter discovers the format, a draft not known to be voice (its channel ID was typed, not
         // chosen from the directory) omits the option: the server then applies its default, on for a binding
         // that is or becomes voice, instead of an explicit false the user never saw.
@@ -1237,6 +1245,7 @@ export function ChannelSettings({
               {bindingDraft.channelMode === 'voice' && <label className="checkbox-label"><input aria-describedby="channel-binding-agent-name-help" aria-label="Only respond when agent name is spoken" checked={bindingDraft.requireAgentName} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, requireAgentName: event.target.checked })} /><span>Only respond when agent name is spoken<small id="channel-binding-agent-name-help">Authorized speech is still transcribed. The agent responds only when its configured name appears in the transcript, using a case-insensitive whole-name match.</small></span></label>}
               {bindingDraft.channelMode === 'voice' && <label className="checkbox-label"><input aria-describedby="channel-binding-voice-coalescing-help" aria-label="Combine rapid voice messages" checked={bindingDraft.voiceCoalescing} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, voiceCoalescing: event.target.checked })} /><span>Combine rapid voice messages<small id="channel-binding-voice-coalescing-help">When people speak to the agent in quick succession, before it starts answering, it stops and answers everything they said in one reply.</small></span></label>}
               {bindingDraft.conversationKind === 'group' && <label className="checkbox-label"><input aria-describedby="channel-binding-multi-user-help" aria-label="Multi-user channel" checked={bindingDraft.multiUser} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, multiUser: event.target.checked })} /><span>Multi-user channel<small id="channel-binding-multi-user-help">Several people share this channel: each message reaches the agent prefixed with its sender’s name, as “[user: NAME]: message”, and the agent is told how to read that prefix.</small></span></label>}
+              <NodeSelectField assignment={editingBinding ?? { nodeId: null, node: null }} coding={bindingDraft.channelMode === 'text' && Boolean(bindingDraft.projectId)} id="channel-binding-node" multiUser={bindingDraft.conversationKind === 'group' && bindingDraft.multiUser} onChange={(nodeId) => setBindingDraft({ ...bindingDraft, nodeId })} request={request} value={bindingDraft.nodeId} />
               {bindingDraft.channelMode === 'text' && supportsRichResponses && <>
                 <label className="checkbox-label"><input aria-describedby="channel-binding-thinking-embed-help" aria-label="Thinking embed" checked={bindingDraft.showThinking} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showThinking: event.target.checked })} /><span>Thinking embed<small id="channel-binding-thinking-embed-help">Include the agent’s thinking excerpt in rich responses. Canonical reasoning remains stored when this is off.</small></span></label>
                 <label className="checkbox-label"><input aria-describedby="channel-binding-usage-embed-help" aria-label="Token usage embed" checked={bindingDraft.showTokenUsage} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showTokenUsage: event.target.checked })} /><span>Token usage embed<small id="channel-binding-usage-embed-help">Include context and token utilization at the bottom of rich responses.</small></span></label>
@@ -1256,7 +1265,7 @@ export function ChannelSettings({
                 ].filter(Boolean).join(' · ')
                 return <article className="channel-binding" key={binding.id}>
                   <div><strong>{binding.displayName}</strong><small>{binding.channelMode === 'voice' ? 'Voice channel' : binding.routingMode === 'subconversation' ? kind?.subconversations?.label ?? 'One conversation per sub-conversation' : binding.conversationKind === 'group' ? 'Text channel — one conversation' : kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? binding.nativeAvailable ? 'enabled' : `native route unavailable${binding.nativeAvailabilityReason ? ` (${binding.nativeAvailabilityReason.replaceAll('_', ' ')})` : ''}` : 'disabled'}</small></div>
-                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : voiceSession.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId ? `joined · ${voiceSession.participants.length} participant${voiceSession.participants.length === 1 ? '' : 's'} · ${voiceSession.canListen && voiceSession.canSpeak ? 'duplex media ready' : voiceSession.canSpeak ? 'speech output only; voice_listen not granted' : 'media unavailable'}` : voiceSession.status === 'connected' ? 'another voice channel is joined' : 'not joined'}</dd></div>}</dl>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}<div><dt>Tools run on</dt><dd>{binding.node && !binding.projectId ? nodeOptionLabel(binding.node) : 'Harness'}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : voiceSession.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId ? `joined · ${voiceSession.participants.length} participant${voiceSession.participants.length === 1 ? '' : 's'} · ${voiceSession.canListen && voiceSession.canSpeak ? 'duplex media ready' : voiceSession.canSpeak ? 'speech output only; voice_listen not granted' : 'media unavailable'}` : voiceSession.status === 'connected' ? 'another voice channel is joined' : 'not joined'}</dd></div>}</dl>
                   <div className={workspaceClasses.toolbar}>
                     <button aria-label={`${binding.routingMode === 'subconversation' ? 'Open defaults for' : binding.channelMode === 'voice' ? 'Open voice transcript for' : 'Open chat for'} ${binding.displayName}`} disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">{binding.routingMode === 'subconversation' ? 'Open defaults' : binding.channelMode === 'voice' ? 'Open voice transcript' : 'Open chat'}</button>
                     {binding.channelMode === 'text' && binding.routingMode === 'single' && <ConfirmButton confirmLabel="Confirm fresh start" disabled={mutation} label={`Start fresh conversation for ${binding.displayName}`}

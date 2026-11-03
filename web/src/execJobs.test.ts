@@ -200,3 +200,12 @@ test('the collapsed Runtime toggle name begins with its visible text', async () 
   // axe label-content-name-mismatch / WCAG 2.5.3: the accessible name contains the visible label.
   assert.ok(button[1]!.toLowerCase().startsWith(visible.toLowerCase()), `${button[1]} vs ${visible}`)
 })
+
+test('a job on a device names its node; a job on Harness does not', () => {
+  const render = (nodeLabel: string | null) => renderToStaticMarkup(createElement(RuntimeInspector, {
+    open: true, conversationId: 'conversation-a', jobs: [{ ...job('job-a', 'running', '2026-01-01T00:00:00Z'), nodeLabel }], interactiveSessions: [],
+    selectedJobId: 'job-a', detail: null, detailLoading: false, error: null, cancellingJobId: null, onToggle: () => {}, onSelect: () => {}, onCancel: () => {},
+  }))
+  assert.match(render('dev-01'), /Node<\/dt><dd>dev-01/)
+  assert.doesNotMatch(render(null), /Node<\/dt>/)
+})

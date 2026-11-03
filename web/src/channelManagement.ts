@@ -1,4 +1,5 @@
 import { isRecord } from './jsonValues.ts'
+import { decodeNodeAssignment, type NodeAssignment } from './nodes.ts'
 export type ChannelConfigurationField = {
   key: string
   label: string
@@ -109,7 +110,7 @@ export type ChannelRuntime = {
   failedMaintenance: number
 }
 
-export type ChannelBinding = {
+export type ChannelBinding = NodeAssignment & {
   id: string
   accountId: string
   accountName: string
@@ -472,6 +473,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       channelMode: item.channelMode as ChannelBinding['channelMode'],
       requireAgentName: item.requireAgentName,
       multiUser: item.multiUser,
+      ...decodeNodeAssignment(item),
       voiceCoalescing: item.voiceCoalescing,
       showThinking: item.showThinking,
       showTokenUsage: item.showTokenUsage,

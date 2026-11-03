@@ -25,7 +25,7 @@ import { CompactionSnapshotProtocolError, compareCompactions, liveTailCompaction
 import { decodeExecJobsScheduling } from './execJobScheduling.ts'
 import { createExecJobActions } from './execJobActions.ts'
 import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
-import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploadInventory, MAX_UPLOAD_BATCH_BYTES, MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES,
+import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploadInventory, MAX_UPLOAD_FILES, uploadSizeRefusal,
   uploadedAttachmentId, uploadFileLabel } from './attachmentUploads.ts'
 import {
   appendQueuedTurn,
@@ -172,6 +172,8 @@ import {
 } from './appState.ts'
 import { TurnTimer } from './TurnTimer.tsx'
 import { ChatComposer } from './ChatComposer.tsx'
+import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
+import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
 import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
@@ -700,6 +702,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     : null
   const editedTurn = editingTurn?.conversationId === selectedConversationId ? editingTurn : null
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
+  const conversationNode = useConversationNode({
+    conversationId: shownSubagent?.conversationId ?? selectedConversation?.id ?? null, active, locked: conversationSelectionLocked,
+  })
+  const mediaLimits = useMemo(() => composerMediaLimits(conversationModelCatalog?.providerId === selectedConversation?.providerId ? conversationModelCatalog : null),
+    [conversationModelCatalog, selectedConversation?.providerId])
+  const mediaLimitsRef = useRef<ComposerMediaLimits>(mediaLimits)
+  mediaLimitsRef.current = mediaLimits
+  const attachmentNotices = useMemo(() => visibleStagedAttachments.flatMap((attachment) => {
+    const notice = stagedMediaNotice(attachment, selectedConversationModel, mediaLimits)
+    return notice ? [notice] : []
+  }), [visibleStagedAttachments, selectedConversationModel, mediaLimits])
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const contextSource = useMemo(
     () => captureContextEstimateSource({
@@ -1818,9 +1831,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const linked = conversationRowsRef.current.messages.some(message => message.conversationId === batch.conversationId
       && message.attachments?.some(row => row.id === attachment.id))
     if (queued || linked || stagedAttachmentsRef.current.some(row => row.id === attachment.id)) return
-    if (stagedAttachmentsRef.current.length >= MAX_UPLOAD_FILES
-        || stagedAttachmentsRef.current.reduce((sum, row) => sum + row.byteLength, 0) + attachment.byteLength > MAX_UPLOAD_BATCH_BYTES) {
-      publishStagedReview({ ...review, error: 'Ready files may include at most 6 files and 150 MiB. Remove a selected file first.' })
+    if (uploadRefusal([], [...stagedAttachmentsRef.current, attachment], mediaLimitsRef.current)) {
+      publishStagedReview({ ...review, error: `Ready files are limited: ${composerLimitsText(mediaLimitsRef.current)} Remove a selected file first.` })
       return
     }
     chooseStagedAttachments(current => [...current, attachment])
@@ -1875,8 +1887,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const linked = conversationRowsRef.current.messages.some(message => message.conversationId === operation.batch.conversationId
       && message.attachments?.some(attachment => attachment.id === uploaded.id))
     if (queued || linked || stagedAttachmentsRef.current.some(attachment => attachment.id === uploaded.id)) return
-    if (stagedAttachmentsRef.current.length >= MAX_UPLOAD_FILES)
-      throw new Error('The file was uploaded, but six files are already selected. Remove a selected file before verifying this upload again.')
+    if (stagedAttachmentsRef.current.length >= mediaLimitsRef.current.maxFiles)
+      throw new Error(`The file was uploaded, but ${mediaLimitsRef.current.maxFiles} files are already selected. Remove a selected file before verifying this upload again.`)
     chooseStagedAttachments(current => [...current, uploaded])
   }
 
@@ -1921,8 +1933,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       while (batch.pending.length && ownsAttachmentOperation(operation)) {
         const chosen = stagedAttachmentsRef.current
         const nextFile = batch.pending[0]!
-        if (chosen.length >= MAX_UPLOAD_FILES
-            || chosen.reduce((sum, attachment) => sum + attachment.byteLength, 0) + nextFile.size > MAX_UPLOAD_BATCH_BYTES) {
+        if (uploadRefusal([nextFile], chosen, mediaLimitsRef.current)) {
           batch.problem = 'Ready files already reach this turn’s capacity. Remove a selected file before continuing; remaining files have not been sent.'
           batch.paused = true
           return
@@ -1956,6 +1967,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           if (operation.selectionChangedBeforeIdentity) await readUploadedAttachment(operation, identity)
           else { selectUploadedAttachment(operation, uploaded); batch.unresolved = null; operation.resolved = true }
         } catch (cause) {
+          // A definite refusal, unlike the unknown outcomes below: nothing was stored, so the
+          // remaining files can still go. The server decides by content, so a mislabelled file gets here.
+          const refused = uploadSizeRefusal(cause)
+          if (refused) {
+            batch.notices[item.attempt] = `${item.label} was refused: ${refused}`
+            operation.current = null
+            publishAttachmentBatch(batch)
+            continue
+          }
           const confirmedId = confirmedAttachmentPublicationId(cause)
           const id = operation.attachmentId ?? confirmedId
           const acknowledged = operation.acknowledgement !== null || cause instanceof AcknowledgedResponseError
@@ -2020,24 +2040,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (attachmentInputRef.current) attachmentInputRef.current.value = ''
       return
     }
+    const limits = mediaLimitsRef.current
     const selected: File[] = []
     for (const file of files) {
-      if (selected.length === MAX_UPLOAD_FILES) { setAttachmentAdmissionError('A turn can include at most 6 files.'); return }
+      if (selected.length === limits.maxFiles) { setAttachmentAdmissionError(`A turn can include at most ${limits.maxFiles} files.`); return }
       selected.push(file)
     }
     if (selected.length === 0) return
     const current = stagedOwnerRef.current === currentAttachmentScope() ? stagedAttachmentsRef.current : []
-    if (current.length + selected.length > MAX_UPLOAD_FILES) {
-      setAttachmentAdmissionError('A turn can include at most 6 files.')
-      return
-    }
-    if (selected.some((file) => file.size > MAX_UPLOAD_FILE_BYTES)) {
-      setAttachmentAdmissionError('Each file must be no larger than 25 MiB.')
-      return
-    }
-    const currentBytes = current.reduce((sum, attachment) => sum + attachment.byteLength, 0)
-    if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > MAX_UPLOAD_BATCH_BYTES) {
-      setAttachmentAdmissionError('Files in one turn can total at most 150 MiB.')
+    const refusal = uploadRefusal(selected, current, limits)
+    if (refusal) {
+      setAttachmentAdmissionError(refusal)
       return
     }
     const batch: AttachmentUploadBatch = { agentId, conversationId, title: selectedConversation?.title ?? 'Selected conversation', pending: selected,
@@ -3179,6 +3192,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
               </select>
             </label>
+            <ConversationNodeField locked={conversationSelectionLocked} state={conversationNode} />
             <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
               locked={Boolean(activeRun) || queuedTurns.length > 0} onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
@@ -3208,6 +3222,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           upstream={codingUpstream}
         /></LazyView>}
         {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
+        {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
         {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
         {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">{conversationSelectionLockedNote}</p>}
@@ -3328,6 +3343,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           activeRun={activeRun}
           attachmentError={[attachmentError, attachmentAdmissionError].filter(Boolean).join(' ') || null}
           attachmentInputRef={attachmentInputRef}
+          attachmentLimitsText={composerLimitsText(mediaLimits)}
+          attachmentNotices={attachmentNotices}
           beginQueuedTurnEdit={stableBeginQueuedTurnEdit}
           cancelQueuedTurnEdit={stableCancelQueuedTurnEdit}
           clearConversationContext={stableClearConversationContext}

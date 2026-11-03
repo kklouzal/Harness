@@ -10,6 +10,20 @@ type ProviderModel = {
   defaultReasoningEffort: string | null
   inputModalities: string[] | null
   isDefault: boolean | null
+  /** Each value is min(adapter/model limit, operator override, deployment ceiling). */
+  mediaLimits: ModelMediaLimits | null
+}
+
+export type ModelMediaLimits = { imageBytes: number; videoBytes: number; audioBytes: number; source: 'default' | 'adapter' | 'override' }
+export type CatalogMediaLimits = {
+  /** The most a model media file may be, whatever the model. */
+  ceilingBytes: number
+  /** The most any other file may be. */
+  fileBytes: number
+  maxFiles: number
+  turnBytes: number
+  /** What counts as model media: exactly what a tool can send to a model. */
+  mediaTypes: string[]
 }
 
 export type ProviderModelCatalog = {
@@ -18,6 +32,7 @@ export type ProviderModelCatalog = {
   availability: 'available' | 'unavailable'
   error: string | null
   models: ProviderModel[]
+  media: CatalogMediaLimits | null
 }
 
 export type ConversationProviderSelection = {
@@ -52,6 +67,29 @@ const nullableStringArray = (value: unknown, field: string): string[] | null => 
     throw new Error(`Provider model ${field} is invalid.`)
   }
   return [...value]
+}
+
+const positiveInteger = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0
+
+function decodeCatalogMedia(value: unknown): CatalogMediaLimits | null {
+  if (value === undefined || value === null) return null
+  const media = value as Record<string, unknown>
+  if (typeof value !== 'object' || !positiveInteger(media.ceilingBytes) || !positiveInteger(media.fileBytes) || !positiveInteger(media.maxFiles)
+      || !positiveInteger(media.turnBytes) || !Array.isArray(media.mediaTypes) || !media.mediaTypes.every((type) => typeof type === 'string')) {
+    throw new Error('Provider model catalog media limits are invalid.')
+  }
+  return { ceilingBytes: media.ceilingBytes, fileBytes: media.fileBytes, maxFiles: media.maxFiles, turnBytes: media.turnBytes,
+    mediaTypes: media.mediaTypes as string[] }
+}
+
+function decodeModelMediaLimits(value: unknown): ModelMediaLimits | null {
+  if (value === undefined || value === null) return null
+  const limits = value as Record<string, unknown>
+  if (typeof value !== 'object' || !positiveInteger(limits.imageBytes) || !positiveInteger(limits.videoBytes)
+      || !positiveInteger(limits.audioBytes) || limits.source !== 'default' && limits.source !== 'adapter' && limits.source !== 'override') {
+    throw new Error('Provider model media limits are invalid.')
+  }
+  return { imageBytes: limits.imageBytes, videoBytes: limits.videoBytes, audioBytes: limits.audioBytes, source: limits.source }
 }
 
 export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog {
@@ -125,6 +163,7 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
       defaultReasoningEffort,
       inputModalities: nullableStringArray(model.inputModalities, 'input modalities'),
       isDefault: isDefault as boolean | null,
+      mediaLimits: decodeModelMediaLimits(model.mediaLimits),
     }
   })
   if (record.availability === 'unavailable' && models.length > 0) {
@@ -139,6 +178,7 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
     availability: record.availability,
     error,
     models,
+    media: decodeCatalogMedia(record.media),
   }
 }
 

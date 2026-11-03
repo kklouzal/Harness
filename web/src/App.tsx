@@ -82,6 +82,7 @@ import { ChatWorkspace, type ChatWorkspaceHandle } from './ChatWorkspace.tsx'
 import { MemoryWikiWorkspace } from './MemoryWikiWorkspace.tsx'
 import { rememberAgentPlace, rememberedConversationId, rememberModeSelections, retainAgentPlaces, type AgentPlaces } from './agentPlaces.ts'
 import { SettingsWorkspace, type SettingsWorkspaceHandle } from './SettingsWorkspace.tsx'
+import { RootTransitionBanner } from './RootTransitionBanner.tsx'
 import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } from './ShellChrome.tsx'
 import { LazyView } from './ViewLoading.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
@@ -89,6 +90,7 @@ import { useStableCallback, type WorkspaceControls } from './workspaceControls.t
 // Views without state that must outlive a view switch load on first use.
 const CronJobsView = lazy(() => import('./CronJobsView.tsx').then((module) => ({ default: module.CronJobsView })))
 const HelpView = lazy(() => import('./HelpView.tsx').then((module) => ({ default: module.HelpView })))
+const DevicesView = lazy(() => import('./DevicesView.tsx').then((module) => ({ default: module.DevicesView })))
 const SkillLibraryView = lazy(() => import('./SkillLibraryView.tsx').then((module) => ({ default: module.SkillLibraryView })))
 
 type SettingsSection = SettingsSectionId
@@ -742,6 +744,12 @@ export function App() {
     settingsRef.current?.openProjectRules(project)
   }
 
+  /** Settings → Connections, where Managed HTTPS and the companion hostname live. */
+  function openHttpsSettings() {
+    setSettingsSection('connections')
+    selectView('settings')
+  }
+
   function removeOrphanedUnsentWork(conversationId: string) {
     chatRef.current?.discardPendingAttachments(conversationId)
     setComposerDrafts((current) => removeConversationsFromComposerSession(
@@ -773,6 +781,7 @@ export function App() {
   const stableOpenChannelConversation = useStableCallback(openChannelConversation)
   const stableOpenUnsentWork = useStableCallback(openUnsentWork)
   const stableOpenProjectRules = useStableCallback(openProjectRules)
+  const stableOpenHttpsSettings = useStableCallback(openHttpsSettings)
   const stableRemoveOrphanedUnsentWork = useStableCallback(removeOrphanedUnsentWork)
   const reloadConversation = useCallback(() => chatRef.current?.reloadConversation(), [])
   const openAgents = useCallback(() => stableSelectView('agents'), [stableSelectView])
@@ -825,6 +834,7 @@ export function App() {
         mutationError={mutationError}
         reloadConversation={reloadConversation}
       />
+      <RootTransitionBanner />
       <UnsentWorkNavigation
         agents={agents}
         openUnsentWork={stableOpenUnsentWork}
@@ -847,6 +857,7 @@ export function App() {
           </LazyView>
         ),
         help: () => <LazyView label="Help"><HelpView /></LazyView>,
+        devices: () => <LazyView label="Devices"><DevicesView openHttpsSettings={stableOpenHttpsSettings} /></LazyView>,
         // Rendered by their always-mounted owners below.
         chat: () => null,
         agents: () => null,

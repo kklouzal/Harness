@@ -1,6 +1,6 @@
 import { lazy, memo, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type Ref, type RefObject, type SetStateAction } from 'react'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
-import { decodeHttpsAutomationStatus } from './httpsAutomation.ts'
+import { decodeHttpsAutomationStatus, httpsConfigurationBody } from './httpsAutomation.ts'
 import { providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import {
   defaultPushPreferences,
@@ -241,6 +241,7 @@ function useSettingsController({
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
   const [httpsAutomation, setHttpsAutomation] = useState<HttpsAutomationStatus | null>(null)
   const [httpsHostname, setHttpsHostname] = useState('')
+  const [httpsCompanionHostname, setHttpsCompanionHostname] = useState('')
   const [httpsLoading, setHttpsLoading] = useState(false)
   const [httpsSaving, setHttpsSaving] = useState(false)
   const [httpsError, setHttpsError] = useState<string | null>(null)
@@ -711,6 +712,7 @@ function useSettingsController({
       setHttpsAutomation(loaded)
       setHttpsNotice(null)
       if (loaded.hostname) setHttpsHostname(loaded.hostname)
+      setHttpsCompanionHostname(loaded.companion?.hostname ?? '')
     } catch (error) {
       if (httpsMountedRef.current && isCurrent())
         setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS status could not be loaded.')
@@ -751,7 +753,7 @@ function useSettingsController({
     setHttpsNotice(null)
     let acknowledged = false
     try {
-      const value = await api<unknown>('/api/https', jsonRequest({ hostname }, 'PUT'), () => {
+      const value = await api<unknown>('/api/https', jsonRequest(httpsConfigurationBody(hostname, httpsCompanionHostname, httpsAutomation), 'PUT'), () => {
         acknowledged = true
         if (httpsMountedRef.current) {
           invalidateHttpsRead()
@@ -763,6 +765,7 @@ function useSettingsController({
       const updated = decodeHttpsAutomationStatus(value)
       setHttpsAutomation(updated)
       setHttpsHostname(updated.hostname ?? hostname)
+      setHttpsCompanionHostname(updated.companion?.hostname ?? '')
       setHttpsNotice(updated.state === 'ready'
         ? 'Managed HTTPS is ready.'
         : 'Hostname saved. cert-manager is issuing the certificate; refresh status shortly.')
@@ -797,6 +800,7 @@ function useSettingsController({
       const updated = decodeHttpsAutomationStatus(value)
       setHttpsAutomation(updated)
       setHttpsHostname('')
+      setHttpsCompanionHostname('')
       setHttpsNotice('Managed HTTPS is disabled. The private CA was retained for trust continuity.')
     } catch (error) {
       if (httpsMountedRef.current) setHttpsError(acknowledged
@@ -1091,6 +1095,7 @@ function useSettingsController({
     enableDesktopNotifications,
     goalLedgerDeployment,
     httpsAutomation,
+    httpsCompanionHostname,
     httpsError,
     httpsHostname,
     httpsLoading,
@@ -1144,6 +1149,7 @@ function useSettingsController({
     selectedRegistryProvider,
     selectedSettingsProviderId,
     setAuthenticationPluginType,
+    setHttpsCompanionHostname,
     setHttpsHostname,
     setHttpsNotice,
     setProviderAccountRevision,
