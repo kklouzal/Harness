@@ -47,7 +47,7 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs) |
 | `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs) |
 | `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, `goalLedgerMode`, `goalLedgerEnableThinking` and `compactionEnableThinking`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs) |
-| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?`, `goalLedgerMode?`, `goalLedgerEnableThinking?`, `compactionEnableThinking?` | Validated full update with a stale-revision conflict; omitted optional fields preserve saved values. See configuration ranges. | [handler](../src/Harness.Server/Program.cs) |
+| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?`, `goalLedgerMode?`, `goalLedgerEnableThinking?`, `compactionEnableThinking?`, `deviceCaptureRetentionDays?` (1 to 365, default 7) | Validated full update with a stale-revision conflict; omitted optional fields preserve saved values. See configuration ranges. | [handler](../src/Harness.Server/Program.cs) |
 | `GET /api/storage` | — | owner-scoped logical counts/bytes, database size, dream backlog,120-day new-retirement floor, coherent eligible housekeeping counts, and additive `pendingManagedCopyRetirements`/`blockedManagedCopyRetirements` subset; no content bodies | [handler](../src/Harness.Server/StorageGovernance.cs) |
 
 ### Providers and defaults
@@ -448,7 +448,7 @@ The node-selection object:
 - `source`: which row of the [resolution table](design/companion-implementation.md#172-choosing-the-node) applies: `web`, `coding`, `binding`, `cron` or `subagent`.
 - `editable`: true only for `web`. Otherwise the dropdown is disabled and `reason` says why in plain words (for `binding` and `cron`: change it in that binding's or job's settings; for `coding`: coding conversations stay on Harness in this release, because their worktree and git tools live there; for `subagent`: it follows its parent).
 - `hidden`: true only when no active device exists and the selection is Harness. The dropdown is never hidden while a removed device is selected, so that selection can be changed.
-- `scope`: what a model may name with `node`: `any_device`, or `fixed` for bindings and cron, or `none` for coding in Plan mode. It is informational.
+- `scope`: what a model may name with `node`: `any_device`, or `fixed` for bindings and cron. It is informational. Plan mode refuses every device target when the call is made, so it does not change this field.
 - `nodeId`, `node`: the selection and its summary, including a revoked one.
 - `options`: Harness, every active device, plus the current selection when revoked.
 

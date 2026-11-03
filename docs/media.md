@@ -99,7 +99,7 @@ with a channel event or retained native attachment ID.
 {"path":"artifacts/preview.png"}
 ```
 
-`path` is relative to the agent workspace root (absolute paths are rejected at parsing), names one file per call, and is the `workspace_path` returned by `image_generate` or an earlier view. View several files with several calls in the same turn. A missing file is reported with the path it looked for. The path can also name a video. Detection uses file bytes, not an extension or model-supplied MIME hint. Unsupported modality is rejected before expensive full reads or provider calls. No captioning model, frame-image fallback, transcoding or automatic attachment is added.
+`path` is relative to the agent workspace root (absolute paths are rejected at parsing), names one file per call, and is the `workspace_path` returned by `image_generate` or an earlier view. View several files with several calls in the same turn. A missing file is reported with the path it looked for. The path can also name a video. Detection uses file bytes, not an extension or model-supplied MIME hint. Unsupported modality is rejected before expensive full reads or provider calls, with `model_lacks_modality`, since compression cannot help. No captioning model, frame-image fallback or automatic attachment is added. A file over the current model's limit is compressed if the result is still usable, and otherwise refused loudly: see [Model limits](#model-limits).
 
 | Provider path | Images | Video |
 |---|---|---|
@@ -112,13 +112,50 @@ The vLLM integration targets its supported multimodal contract, originally docum
 
 ### Bounds and lifetime
 
-All inputs are at most **25 MiB**. Static PNG/JPEG/WebP images are at most 8,192 pixels per side and 16 megapixels. MP4/Matroska/WebM video requires one video stream (an attached cover picture is ignored, not counted as video), positive known duration at most 120 seconds, at most 4,096 per side and 8 megapixels. Animated/unsupported images, cover-image-only or audio-only video do not qualify.
+Limits follow the model: see [Model limits](#model-limits). Static PNG/JPEG/WebP images are at most 8,192 pixels per side and 16 megapixels. MP4/Matroska/WebM video requires one video stream (an attached cover picture is ignored, not counted as video), positive known duration at most 120 seconds, at most 4,096 per side and 8 megapixels. Compression fixes dimensions over these limits, because downscaling does not lose a file's meaning; it never trims a video that is too long. Animated/unsupported images, cover-image-only or audio-only video do not qualify.
 
-Images are inspected without a subprocess. Video uses an exact private byte snapshot and installed `ffprobe`, with a ten-second deadline, forced demuxer, disabled network protocols and bounded output; cleanup follows cancellation/termination. Container checks are not full decoding or a provider memory guarantee. Prepare smaller inputs explicitly rather than expecting silent resizing/truncation.
+Images are inspected without a subprocess. Video uses an exact private byte snapshot and installed `ffprobe`, with a ten-second deadline, forced demuxer, disabled network protocols and bounded output; cleanup follows cancellation/termination. Container checks are not full decoding or a provider memory guarantee. Nothing is resized or truncated silently: a compressed copy says so in its receipt.
 
-Visual requests share the **60 MiB** allowance: the 32 MiB conversation request limit for text and 28 MiB for encoded media per deferred group. Base64 needs `4 × ceil(raw_bytes / 3)` characters plus the data URL prefix. The 25 MiB file ceiling is independent: a file below that ceiling may still exceed encoded-group or serialized-request admission, and must be prepared smaller explicitly. One exception keeps a video usable: when a video fits but its decoded audio track would take the group over 28 MiB, the video alone is supplied and the receipt says explicitly that the audio was omitted for the budget (`media_input_admission.status` `audio_omitted_over_budget`). No implicit truncation/resizing or automatic retransmission occurs. Normal text rules still apply. The model’s typed pixels/video live separately from the canonical textual receipt and are released after their supported consumption boundary. Existing maintenance preserves pending media; historical projection does not reread mutable files automatically.
+Visual requests share a **60 MiB** allowance at the default limit: the 32 MiB conversation request limit for text and 28 MiB for encoded media per deferred group. Above the default, the encoded allowance is what one file at the provider's limit needs. Base64 needs `4 × ceil(raw_bytes / 3)` characters plus the data URL prefix. The file limit is independent: a file below it may still exceed encoded-group or serialized-request admission, and must be prepared smaller explicitly. One exception keeps a video usable: when a video fits but its decoded audio track would take the group over 28 MiB, the video alone is supplied and the receipt says explicitly that the audio was omitted for the budget (`media_input_admission.status` `audio_omitted_over_budget`). No implicit truncation/resizing or automatic retransmission occurs. Normal text rules still apply. The model’s typed pixels/video live separately from the canonical textual receipt and are released after their supported consumption boundary. Existing maintenance preserves pending media; historical projection does not reread mutable files automatically.
+
+### Model limits
+
+Each provider and model has a limit per modality:
+
+```
+effective_limit = min(adapter/model limit, operator override, deployment ceiling)
+```
+
+- **Adapter/model limit:** what the adapter or model reports next to its modalities (`HarnessProviderModelSupport.MediaLimits`, `ProviderModel.MediaLimits`). No adapter declares one yet.
+- **Operator override:** the provider configuration field `mediaLimitBytes`, for a local server whose capacity only its operator knows. It is part of the provider's configuration, so changing it starts a new continuation.
+- **Default when nothing is known:** 25 MiB.
+- **Deployment ceiling:** 256 MiB. See [the measurement](../review/companion-20261102/media-ceiling.md).
+
+What may be stored is decided by the file's content, not its declared type or name. Model media is what `media_view` can send: PNG, JPEG, WebP, MP4, Matroska, WebM and WAV, up to the ceiling. Everything else, including PDF and other documents, GIF, MP3 and QuickTime, is never sent to a model as media and keeps the 25 MiB file limit. A turn carries at most 6 files and 512 MiB. An upload answers `413` with `media_over_ceiling` or `file_too_large`. The same limits apply to [MCP](mcp.md#resources) resources and prompts, and channel inbound media.
+
+The limit is checked when media is about to be sent, because the selection can change after a file is staged. Media reaches a model only through a tool result, so a limit is never checked against a user turn.
+
+**Compression.** A file over the limit is compressed if the result is still usable, and otherwise refused:
+
+| Kind | What compression may do | Usable floor | Never |
+| --- | --- | --- | --- |
+| Image | Re-encode, then downscale | Longest side at least 1,024 pixels, or the source's if smaller | Upscale, crop |
+| Video | Lower bitrate, then resolution and frame rate | Shortest side at least 480 pixels and at least 5 fps, or the source's if lower | Trim |
+| WAV audio | Downmix, resample | Mono 16 kHz PCM | Trim |
+
+It runs in the execution sidecar under the launcher's media root: a per-job directory outside every agent root, with Landlock limited to it and read-only tools, no `/proc`, network denied, `-protocol_whitelist file`, and bounded address space and file size. The sidecar accepts only numbers and fixed names, so a job can name no path. One job runs at a time across the server, with at most 3 attempts and a 120-second deadline, cancelled with its run. The `tool-progress` event reports each attempt. The output must pass the same inspection, fit the limit and meet the floors, or it is not used.
+
+The stored file does not change. The copy lives in `Workspaces:RootPath/.harness-media/derived/`, keyed by the file's digest and the limit, and is verified again on every use. A receipt with `compressed: true` states the original and sent sizes and dimensions. If no attempt is usable, or the deadline passes, the tool fails with `media_unusable_after_compression`, naming the file, the limit and the floor. A failed or unsettled job takes this path, never the stop-the-run path of an agent command's uncertain settlement. Compression does not apply to desktop frames: `desktop_act` coordinates come only from `desktop_view`, which is fitted at capture.
+
+`MediaRetentionService` sweeps derived copies after 7 days and under a 2 GiB quota, oldest first, and abandoned job and transfer directories after a day.
+
+### Device captures
+
+`desktop_view`, `desktop_act` and `desktop_record` store their files under the conversation's root at `.harness/device-output/<execution>/`, and supply them through the same media path and budget. `media_view` can reopen them. These files and their previews expire after `deviceCaptureRetentionDays` (7 by default), and an expired preview shows as unavailable. Diagnostics never contain screen content. `recording.start` sets `byte_cap = min(256 MiB, effective video limit)`; if the model has no video path, the recording is still allowed up to the default limit, the receipt says the model cannot view it, and no frames are extracted.
 
 ### Saved previews
+
+A file above 25 MiB is viewed normally, but its receipt says no preview was saved (`preview_saved: false`) and the UI offers the file itself, because that table's 25 MiB check stays.
 
 A successful call atomically saves a bounded `tool_media_previews` snapshot with its result. Expansion lazily loads owner-scoped metadata and original bytes, with range/download support, no-store responses and checked MIME. The snapshot is not an assistant attachment, channel delivery, summary input or another source of model pixels. Calls predating snapshot storage show unavailable rather than the current file. Database storage grows with retained snapshots; conversation/tool deletion follows its existing ownership rules.
 

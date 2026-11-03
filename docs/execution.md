@@ -28,9 +28,54 @@ The command environment is deliberately bounded: Bash and trusted tool PATH, the
 
 System packages cannot be installed at runtime. The reviewed exec image provides `esbuild` 0.28.2 on `PATH`. Bake other common dependencies into the reviewed exec image; put occasional user-owned tools in the workspace. New agent-workspace ignores cover `.harness`, `.tools`, `.home`, `.tmp` and Playwright state without replacing an existing user-maintained ignore file; worktrees are never seeded with one (their runtime directories are excluded through the repository's `info/exclude`). No automatic `STATE.md` is created to compete with the goal ledger.
 
+## Nodes
+
+A **node** is where a tool executes: `harness`, the sidecar described below, or one enrolled [device](companion.md). The exception to "one root per conversation" is here: a node-targeted call runs on that computer, with its user's full authority, and no root, sandbox or Landlock domain applies.
+
+| Tools | Node behavior |
+| --- | --- |
+| `exec`, `exec_interactive` | Optional `node`. Device targets also accept `shell` and `cwd`, which are refused on Harness, where Bash at the workspace root is unchanged. |
+| `exec_status`, `exec_cancel`, `exec_history` | No parameter: the job or session already identifies its node. |
+| `file_read`, `file_list`, `file_search`, `file_edit`, `file_create` | Optional `node`, with the same content limits. A device edit is a hash-checked read and write. Relative device paths resolve against the directory `cwd` last set in this conversation, initially the user's home. |
+| `node_copy` | One file between two nodes, through artifacts. |
+| `desktop_view`, `desktop_act`, `desktop_record` | Device only; a call that resolves to Harness fails with `node_required`. |
+| Everything else | Harness only, with no `node` parameter. |
+
+**Choosing the node.** An explicit `node` if the run's scope permits it; otherwise the run's default, snapshotted at claim (`runs.default_node_id`, `runs.node_scope`), as `runs.multi_user_channel` is. A selection changed while a run is active applies from the next run.
+
+| Conversation, first match wins | Default set by | Explicit `node` |
+| --- | --- | --- |
+| Subagent | Its parent run's default | As the parent |
+| Coding | Harness, in this release | Any device in Build; none in Plan |
+| Cloak-bound, including voice and sub-conversations | The binding's **Tools run on** | Fixed to that node: another value is refused, even `harness`, and `node_copy` moves files only between it and Harness |
+| A cron job's conversation | The job's node | Fixed, as above |
+| Web | The conversation's **Node** dropdown | Any device |
+
+Only the web UI can change a default or scope. `cron_edit`, channel commands and every other model- or channel-facing path have no node field.
+
+**No fallback.** A selected node that is offline, revoked or lacks a capability fails the call, and nothing runs anywhere else. A revoked device stays selected until the owner changes it.
+
+**The catalog does not follow online state.** Node parameters and device tools appear when the conversation can reach a device: a fixed conversation when its node is a device, any other when an active device exists. Pending setups do not count. So the catalog and continuation fingerprint change only at owner events, once, like the language tools. The `[Harness nodes]` runtime frame at a run's input lists the nodes, online state, default and scope, and is recorded only when that list changed in the context window. It is a hint; a call's result is the authority.
+
+**Every node failure reaches the model.** A failure is a normal failed tool result, and the run continues:
+
+```json
+{"status":"node_unavailable","code":"device_offline","node":"dev-01","executed":false,"retryable":true,"last_seen":"2026-11-02T18:00:00Z","available_nodes":["harness"],"error":"Node dev-01 is offline, last seen 4 minutes ago. Nothing was run. Tell the user, try again later, or use another permitted node."}
+```
+
+`executed` is `false` or `"unknown"`, and says whether repeating a call is safe. `retryable` is true for `device_offline`, `desktop_busy`, `device_updating`, `identity_conflict` and `overload`, and false for states the model cannot fix by waiting. `available_nodes` lists only what the scope permits.
+
+**Unknown outcomes.** Harness journals each effectful call in `companion_device_calls` and commits the reservation before the frame leaves: if that fails, nothing is sent. A repeated call ID resolves through its record, and a changed request is `duplicate_id_conflict`. A call with no terminal result gets `call.inspect` when the device is reachable, waiting at most until the call's own deadline. If it is still unknown, the receipt says `outcome_unknown` with `executed: "unknown"`. Harness never repeats the call, and the conversation is not quarantined. This differs on purpose from the stop-the-run rule for uncertain sidecar acknowledgements, which exists because Harness must prove its own processes are settled. It provides duplicate suppression with explicit uncertainty, not exactly-once effects.
+
+**Device jobs.** A background `exec` is an `exec_jobs` row with `device_id` and `device_job_id`, so status, history, wakes and `steer_on_complete` work as usual, with output in the usual log files on Harness. It has no sidecar slot and counts only against the device's own 4-job limit. `DeviceJobSupervisor` follows it with `process.inspect`, resumes from the logs after a server restart, and reports a device that stays away for a minute as `interrupted`, with its partial output and a wake. A device job runs for at most 3,600 seconds, and longer or unlimited is refused rather than shortened. Interactive device sessions live for their run and end with it; they do not appear in the terminal list of the web UI.
+
+**Desktop tools.** A run takes a device's desktop on first use, keeps it with `desktop.keepalive`, and releases it when it ends. Another run gets `desktop_busy` immediately, naming the conversation holding it. There is no server queue, because that would hide a wait the model can reason about. A `desktop_act` batch is at most 64 actions and 61,440 bytes of text, refused with the limit named and nothing partly done. A failed batch reports its progress and failing index.
+
+**Policy.** Every node-targeted call passes `ToolCallPolicyChain` before dispatch, and a refusal names the node. `project_storage` applies only to Harness targets. In Plan mode, every device target is refused, including `node_copy` in either direction and all desktop tools, because a device has no Landlock; `exec_status`, `exec_cancel` and `exec_history` keep working for a job started in Build. `tool` deny rules apply on every node. **`shell` and `path` rules apply to Harness targets only:** they parse Bash and are workspace-relative, and have no meaning on a device. So a device has no command or path rule, and the seeded force-push rule does not cover it. The Harness side of a `node_copy` is an ordinary workspace path, under the path rules. Deny rules remain guardrails, not the security boundary.
+
 ## Execution roots and sandbox policy
 
-Every conversation has one execution root, resolved by `ExecutionRootResolver` from the agent and conversation: a coding conversation (or a subagent child of one, through `subagent_tasks`) runs in its project worktree, everything else in the agent workspace. Runs, background jobs, attachment uploads and retirement, and job-log readers all use this one resolver; readers resolve without creating or repairing a root, and a missing, replaced or symbolic-link worktree fails explicitly instead of being recreated. Coding bindings come from the [coding projects](coding.md) store, which keeps resolving a binding while its worktree exists, also after the conversation was deleted; a run whose worktree is still `pending` creates it before the root is prepared. The browser stays rooted at the agent workspace.
+Every conversation has one execution root, apart from [node-targeted calls](#nodes), resolved by `ExecutionRootResolver` from the agent and conversation: a coding conversation (or a subagent child of one, through `subagent_tasks`) runs in its project worktree, everything else in the agent workspace. Runs, background jobs, attachment uploads and retirement, and job-log readers all use this one resolver; readers resolve without creating or repairing a root, and a missing, replaced or symbolic-link worktree fails explicitly instead of being recreated. Coding bindings come from the [coding projects](coding.md) store, which keeps resolving a binding while its worktree exists, also after the conversation was deleted; a run whose worktree is still `pending` creates it before the root is prepared. The browser stays rooted at the agent workspace.
 
 | Root | Sidecar path | Server path |
 |---|---|---|
@@ -213,7 +258,7 @@ The browser’s terminal inspector is read-only. It has an independent output cu
 
 ## Deny rules
 
-Deny rules are guardrails the user sets in **Settings → Rules** (and, for a coding project, in the versioned `.harness/rules` file). They refuse matching tool calls **before** anything runs. They are not the security boundary: the sandbox and credential separation remain that boundary.
+Deny rules are guardrails the user sets in **Settings → Rules** (and, for a coding project, in the versioned `.harness/rules` file). They refuse matching tool calls **before** anything runs. They are not the security boundary: the sandbox and credential separation remain that boundary. On a [device](#nodes), only `tool` rules apply.
 
 **Where they are checked.** Every accepted call passes the dispatch policy chain (`ToolCallPolicyChain`, seam `IToolCallPolicy`) at the top of `RunWorker.ExecuteAcceptedToolAsync`, for HTTP providers and native Codex/Claude Code callbacks alike, before background jobs are queued. A refused call keeps its call identity and gets a failed receipt (`status: "execution_failed"`, error bounded to 1,000 characters) whose model-facing content is `{"status":"refused","policy":"deny_rules","error":…,"denials":[{subject, construct, reason, suggestion, uncertain?, rule:{scope, kind, pattern, access, note, source}}]}`. Siblings in the same group still run. If rules cannot be loaded, the call is refused (fail closed) and a warning is logged. The chain runs `project_storage` first (an offline [project share](remote-storage.md) refuses every call but `ask_user`), then `plan_mode` ([plan mode](coding.md#plan-mode); it also refuses [MCP tools](mcp.md#policies) not marked read-only), then deny rules; the subject carries the run's coding mode and an MCP call's operation carries its server, tool and read-only flag.
 

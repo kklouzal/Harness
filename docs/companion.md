@@ -101,9 +101,17 @@ During staging, a device that has acknowledged the successor root gets its next 
 3. Creates `harness-device-ca-g<n>` and `harness-device-issuer-g<n>`.
 4. Writes the generation and the schedule to the bundle, which starts staging.
 
-After cutover, at `cleanup_at`, it issues the signed retirement `urn:harness:retire:<instance>:<sha256-of-old-root>` from the new root, with a throwaway key, and deletes the old generation's Certificates and Issuers. A step stops being published only when its old root has expired. It cannot delete Secrets, so a retired root's Secret stays until an administrator removes it. Failures appear in the bundle's `rotator` field and in `GET /api/https`.
+After cutover, at `cleanup_at`, it issues the signed retirement `urn:harness:retire:<instance>:<sha256-of-old-root>` from the new root, with a throwaway key, and deletes the old generation's Issuers, Certificates and then the Secrets holding its keys. A step stops being published only when its old root has expired.
+
+Deleting a CA key is separated between two identities. The rotator's Role can delete the exact old-root and old-device-CA Secret names, and the policy `harness-root-rotator-secrets` admits that only for a generation older than the bundle's `active-generation`, which the rotator's other policy forbids it to change and only the server writes, at cutover. So a stolen rotator token can delete only keys already retired, and a compromised server cannot delete any. A bundle without that key admits nothing. With no bundle at all the policy cannot compare, so it steps aside: refusing would stop every Secret delete in the namespace, for administrators and the namespace controller too, because the API server looks up the parameter before it checks who is asking. The rotator cannot remove the bundle, and in code it refuses to act without one or to touch the active or staged generation.
+
+Failures appear in the bundle's `rotator` field and in `GET /api/https`.
 
 Limits to state plainly: a root change caused by a leaked root key is not protected by this, because whoever holds that key can sign cross-certificates too. Browsers and phones without a companion cannot be reached: they keep working through the cross-certificate until the old root expires and need the new root by hand before then. The rotator is the one automated process that can obtain a new root's key.
+
+## Nodes
+
+Conversations, bindings and cron jobs select where tools run: see [Nodes](execution.md#nodes) for routing and policy, and [the API](api.md#nodes) for the routes. `NodeResolver` is a pure function of the call's argument, the run's snapshot and the device list. `NodeRunSession` holds what lasts for one run: desktop ownership, terminals and recordings. `DeviceCallRunner` is the only path for an effectful device call.
 
 ## Errors
 
