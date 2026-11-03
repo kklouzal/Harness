@@ -221,16 +221,50 @@ public sealed class RootRotatorTests : IDisposable
         Assert.True(rootSecret > Array.FindIndex(deletes, request => request.EndsWith("/certificates/harness-local-ca", StringComparison.Ordinal)));
         Assert.True(deviceSecret > Array.FindIndex(deletes, request => request.EndsWith("/certificates/harness-device-ca", StringComparison.Ordinal)));
         Assert.DoesNotContain(deletes, request => request.Contains("-g2", StringComparison.Ordinal) && request.Contains("/secrets/", StringComparison.Ordinal));
-        // The server's record of the active generation, which admission compares, is untouched by this run.
-        Assert.Equal("2", _api.BundleData(TrustBundleDocument.ActiveGenerationKey));
+        // This run leaves the active generation as the server recorded it.
+        Assert.Equal(2, cleaned.ActiveGeneration);
+    }
+
+    // A76: the cluster may refuse a retired key's delete, as the policy does with no Ready server certificate.
+    // That must not hold back the retirement, must reach Settings, and must clear itself once a later run gets through.
+    [Fact]
+    public async Task ARefusedKeyDeleteIsReportedKeepsTheRetirementAndTheNextRunFinishes()
+    {
+        var start = DateTimeOffset.UtcNow;
+        var bundle = await CutOverAsync(start);
+        var due = new Clock(bundle.CleanupAt!.Value.AddMinutes(1));
+        _api.FailWhen = (method, path) => method == "DELETE" && path == CompanionFakeKubernetes.Secret("harness-local-ca");
+
+        var refused = Rotator(due);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => refused.RunOnceAsync(Token));
+        Assert.Contains("Cleanup is blocked", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("harness-local-ca", failure.Message, StringComparison.Ordinal);
+        Assert.True(RootRotator.IsExpectedFailure(failure));
+        await refused.TryReportFailureAsync(failure, Token);
+
+        var reported = _api.ReadBundle()!;
+        Assert.NotNull(reported.Generation(1)!.RetirementPem);
+        Assert.Equal("failed", reported.Rotator!.Result);
+        Assert.Contains("Cleanup is blocked", reported.Rotator.Failure, StringComparison.Ordinal);
+        Assert.Equal(2, reported.ActiveGeneration);
+
+        _api.FailWhen = null;
+        _api.Requests.Clear();
+        Assert.Equal(RootRotatorResult.CleanedUp, await Rotator(due).RunOnceAsync(Token));
+        var finished = _api.ReadBundle()!;
+        Assert.Null(finished.Rotator!.Failure);
+        Assert.Equal(reported.Generation(1)!.RetirementPem, finished.Generation(1)!.RetirementPem);
+        Assert.DoesNotContain(_api.Requests, request => request.Contains("harness-retire", StringComparison.Ordinal));
     }
 
     [Fact]
-    public async Task TheBundleCarriesTheActiveGenerationForAdmission()
+    public async Task ARunWithNothingToDoClearsAnEarlierFailure()
     {
-        Assert.Equal("1", _pki.Bundle(Instance).RenderData()[TrustBundleDocument.ActiveGenerationKey]);
-        await CutOverAsync(DateTimeOffset.UtcNow, TimeSpan.Zero);
-        Assert.Equal("2", _api.ReadBundle()!.RenderData()[TrustBundleDocument.ActiveGenerationKey]);
+        var rotator = Rotator(new Clock(DateTimeOffset.UtcNow));
+        await rotator.TryReportFailureAsync(new InvalidOperationException("earlier"), Token);
+        Assert.Equal("earlier", _api.ReadBundle()!.Rotator!.Failure![^7..]);
+        Assert.Equal(RootRotatorResult.NothingDue, await rotator.RunOnceAsync(Token));
+        Assert.Null(_api.ReadBundle()!.Rotator!.Failure);
     }
 
     [Fact]

@@ -103,7 +103,13 @@ During staging, a device that has acknowledged the successor root gets its next 
 
 After cutover, at `cleanup_at`, it issues the signed retirement `urn:harness:retire:<instance>:<sha256-of-old-root>` from the new root, with a throwaway key, and deletes the old generation's Issuers, Certificates and then the Secrets holding its keys. A step stops being published only when its old root has expired.
 
-Deleting a CA key is separated between two identities. The rotator's Role can delete the exact old-root and old-device-CA Secret names, and the policy `harness-root-rotator-secrets` admits that only for a generation older than the bundle's `active-generation`, which the rotator's other policy forbids it to change and only the server writes, at cutover. So a stolen rotator token can delete only keys already retired, and a compromised server cannot delete any. A bundle without that key admits nothing. With no bundle at all the policy cannot compare, so it steps aside: refusing would stop every Secret delete in the namespace, for administrators and the namespace controller too, because the API server looks up the parameter before it checks who is asking. The rotator cannot remove the bundle, and in code it refuses to act without one or to touch the active or staged generation.
+Deleting a CA key is separated between two identities. The rotator's Role can delete the exact old-root and old-device-CA Secret names, and the policy `harness-root-rotator-secrets` admits that only for a generation older than the root `harness-companion-tls` has actually been issued from (its `issuerRef`, with `Ready` for that spec). Only the server can patch that Certificate, at cutover. So a stolen rotator token can delete only keys already retired, and a compromised server cannot delete any.
+
+The policy fails closed: with no such Certificate or no Ready condition it refuses, for everyone, on those exact Secret names and nothing else, because the API server looks up the parameter before it checks who is asking. To delete the namespace, delete the binding first. In code the rotator also refuses to act without a bundle or to touch the active or staged generation.
+
+Cleanup publishes the signed retirement first, so a refused delete holds back nothing helpers wait for. A refusal fails the run with `Cleanup is blocked`, which Settings shows, and the next daily run tries again; a run that gets through clears it. No companion hostname means no leaf, so nothing is deleted until one is saved.
+
+The parameter is that Certificate and not `harness-trust-bundle` because of Kubernetes 1.36.6: built-in kinds share an informer started with the first policy's own context, so removing the last such policy freezes that informer until the API server restarts (`policy_source.go`, `informerFactory.Start(instanceContext.Done())`). A custom resource gets its own informer each time.
 
 Failures appear in the bundle's `rotator` field and in `GET /api/https`.
 

@@ -38,8 +38,6 @@ internal sealed record TrustBundleDocument(
     internal const string DocumentKey = "trust.json";
     internal const string ClientRootsKey = "client-roots.pem";
     internal const string CrossCertificatesKey = "cross-certificates.pem";
-    // Read by the admission policy guarding CA-key deletion, which cannot parse the JSON document.
-    internal const string ActiveGenerationKey = "active-generation";
     internal const int MinimumGeneration = 1;
     internal const int MaximumGeneration = 9;
     private const int MaximumDocumentChars = 512 * 1024;
@@ -121,8 +119,7 @@ internal sealed record TrustBundleDocument(
     {
         [DocumentKey] = Serialize(),
         [ClientRootsKey] = RenderClientRoots(),
-        [CrossCertificatesKey] = RenderCrossCertificates(),
-        [ActiveGenerationKey] = ActiveGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture)
+        [CrossCertificatesKey] = RenderCrossCertificates()
     };
 
     internal static string RootFingerprint(string rootPem)

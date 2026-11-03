@@ -110,6 +110,16 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
     {
         var read = await _bundles.ReadAsync(cancellationToken);
         if (read is null) return RootRotatorResult.NoBundle;
+        var result = await RunStepAsync(read, cancellationToken);
+        // A run with nothing to write would otherwise leave an old failure on the Settings page for good.
+        if (result is RootRotatorResult.NothingDue or RootRotatorResult.StageInProgress && read.Document.Rotator?.Failure is not null)
+            await _bundles.UpdateAsync(read.Document with { Rotator = new TrustBundleRotatorStatus(time.GetUtcNow(), "ok", null) },
+                read.ResourceVersion, cancellationToken);
+        return result;
+    }
+
+    private async Task<RootRotatorResult> RunStepAsync(TrustBundleRead read, CancellationToken cancellationToken)
+    {
         var document = read.Document;
         var now = time.GetUtcNow();
 
@@ -259,28 +269,38 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
     {
         var document = read.Document;
         if (document.CleanupAt is not { } cleanupAt || now < cleanupAt) return RootRotatorResult.NothingDue;
-        var generations = document.Generations.ToList();
-        var changed = false;
-        foreach (var old in document.Generations.Where(item => item.Generation < document.ActiveGeneration).ToArray())
+        var older = document.Generations.Where(item => item.Generation < document.ActiveGeneration).ToArray();
+
+        // The retirements are published before anything is deleted: a key the cluster refuses to delete
+        // must not hold back what helpers are waiting for.
+        var missing = older.Where(item => item.RetirementPem is null).ToArray();
+        if (missing.Length != 0)
         {
-            var retired = old;
-            if (retired.RetirementPem is null)
+            var generations = document.Generations.ToList();
+            foreach (var old in missing)
             {
                 var sha256 = TrustBundleDocument.RootFingerprint(old.RootPem);
                 var pem = await IssueRetirementAsync(old.Generation, document.ActiveGeneration, RetirementUri(document.InstanceId, sha256), cancellationToken);
-                retired = old with { RetirementPem = pem };
-                generations[generations.IndexOf(old)] = retired;
-                changed = true;
+                generations[generations.IndexOf(old)] = old with { RetirementPem = pem };
             }
-            await DeleteGenerationObjectsAsync(old.Generation, document, cancellationToken);
-            using var root = X509Certificate2.CreateFromPem(old.RootPem);
-            if (new DateTimeOffset(root.NotAfter.ToUniversalTime()) <= now)
-            {
-                generations.Remove(retired);
-                changed = true;
-            }
+            var published = document with { Phase = "cleanup", Generations = generations, Rotator = new TrustBundleRotatorStatus(now, "cleanup", null) };
+            if (!await _bundles.UpdateAsync(published, read.ResourceVersion, cancellationToken))
+                throw new InvalidOperationException("The trust bundle changed during cleanup; the next run resumes.");
+            read = await _bundles.ReadAsync(cancellationToken)
+                ?? throw new InvalidOperationException("The trust bundle disappeared during cleanup; the next run resumes.");
+            document = read.Document;
         }
-        var finished = generations.Count == 1;
+
+        foreach (var old in older) await DeleteGenerationObjectsAsync(old.Generation, document, cancellationToken);
+
+        // A step stops being published only once its old root has expired.
+        var remaining = document.Generations.Where(item =>
+        {
+            if (item.Generation >= document.ActiveGeneration) return true;
+            using var root = X509Certificate2.CreateFromPem(item.RootPem);
+            return new DateTimeOffset(root.NotAfter.ToUniversalTime()) > now;
+        }).ToArray();
+        var finished = remaining.Length == 1;
         var cleaned = document with
         {
             Phase = finished ? "stable" : "cleanup",
@@ -288,10 +308,12 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
             StartedAt = finished ? null : document.StartedAt,
             CutoverAt = finished ? null : document.CutoverAt,
             CleanupAt = finished ? null : document.CleanupAt,
-            Generations = generations,
+            Generations = remaining,
             Rotator = new TrustBundleRotatorStatus(now, finished ? "finished" : "cleanup", null)
         };
-        if ((changed || cleaned.Phase != document.Phase) && !await _bundles.UpdateAsync(cleaned, read.ResourceVersion, cancellationToken))
+        // Also when only an earlier run's failure is left to clear: this run got past it.
+        if ((remaining.Length != document.Generations.Count || cleaned.Phase != document.Phase || document.Rotator?.Failure is not null)
+            && !await _bundles.UpdateAsync(cleaned, read.ResourceVersion, cancellationToken))
             throw new InvalidOperationException("The trust bundle changed during cleanup; the next run resumes.");
         return RootRotatorResult.CleanedUp;
     }
@@ -315,7 +337,8 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
 
     // The keys go last: cert-manager would recreate a Secret whose Certificate still exists, and a run
     // killed part-way resumes here. The admission policy holds this same line against a bug or a stolen
-    // token, by the active generation only the server can change.
+    // token, by the issuer of the server's certificate, which only the server can change. A refusal fails
+    // the run with a message the Settings page shows, and the next daily run tries again.
     private async Task DeleteGenerationObjectsAsync(int generation, TrustBundleDocument document, CancellationToken cancellationToken)
     {
         if (generation >= document.ActiveGeneration || generation == document.TransitionGeneration)
@@ -327,8 +350,18 @@ internal sealed class RootRotator(KubernetesApiClient api, RootRotatorOptions op
         await api.DeleteAsync($"{CertificateCollection}/{deviceCaName}", cancellationToken);
         await api.DeleteAsync($"{IssuerCollection}/{rootName}", cancellationToken);
         await api.DeleteAsync($"{CertificateCollection}/{rootName}", cancellationToken);
-        await api.DeleteAsync($"api/v1/{Namespaced}/secrets/{deviceCaName}", cancellationToken);
-        await api.DeleteAsync($"api/v1/{Namespaced}/secrets/{rootName}", cancellationToken);
+        foreach (var secret in new[] { deviceCaName, rootName })
+        {
+            try
+            {
+                await api.DeleteAsync($"api/v1/{Namespaced}/secrets/{secret}", cancellationToken);
+            }
+            catch (HttpRequestException exception)
+            {
+                throw new InvalidOperationException(
+                    $"Cleanup is blocked: the retired key Secret {secret} could not be deleted, and the next daily run tries again. {exception.Message}", exception);
+            }
+        }
     }
 
     // A failed Job is reported through the bundle, which the Settings page shows.

@@ -265,14 +265,14 @@ kubectl -n harness create job --from=cronjob/harness-root-rotator harness-rotate
   | kubectl apply -f -
 ```
 
-**Check that the rotator's delete policy is in force** after applying `root-rotator.yaml`, once the server has written `harness-trust-bundle`. This must say the request was denied:
+**Check that the rotator's delete policy is in force** after applying `root-rotator.yaml`. This must say the request is invalid, naming `harness-root-rotator-secrets`, whether or not a companion hostname has been saved:
 
 ```bash
 kubectl -n harness delete secret harness-local-ca --dry-run=server \
   --as=system:serviceaccount:harness:harness-root-rotator
 ```
 
-If it says `deleted (server dry run)`, the policy has failed open, because the API server cannot see the bundle: `no params found` meets `parameterNotFoundAction: Allow`. Kubernetes 1.36.6 does this after the last policy that uses ConfigMap parameters is removed: that removal stops the API server's shared ConfigMap informer, a later policy's start does nothing, and the cache stays frozen until that API server restarts (`policy_source.go`, `informerFactory.Start(instanceContext.Done())`). The rotator's own checks still protect a current key, but a compromised rotator is no longer limited. Restart each API server in turn, then check again. So do not remove `harness-root-rotator-secrets` while it is the only such policy, and remember that a throwaway policy's removal does the same.
+With no companion hostname, so no `harness-companion-tls` to read, this policy also refuses an administrator on those exact CA Secret names, and it never applies to any other Secret. To delete the namespace, delete the binding `harness-root-rotator-secrets` first. If Settings shows `Cleanup is blocked`, the retirement has been published and only the old keys remain; the next daily run tries again once the Certificate is Ready on the new root.
 
 A leaked root key is not protected by this: whoever holds it can sign cross-certificates too, and every computer then needs a freshly downloaded installer. After a transition's cleanup the rotator deletes the retired generation's Secrets as well, which its policy admits only below the active generation ([Root rotator](../../docs/companion.md#root-rotator)). See [Restoring a database](../../docs/setup.md#restoring-a-database) for the restore runbook.
 
