@@ -461,17 +461,25 @@ The dropdown locks with `conversationSelectionLocked`, as the provider selection
 
 A change applies from the next run, because a run snapshots its default and scope at claim. Changing a binding's or job's node changes that conversation's tool catalog, which starts one new continuation; no other node event does.
 
-**Media limits for the composer.** `GET /api/providers/{providerId}/models` gains top-level `media: { ceilingBytes, maxFiles, turnBytes, defaultBytes, previewBytes }`, and each model gains `mediaLimits: { imageBytes, videoBytes, audioBytes, source }` with `source` one of `default`, `adapter` or `override`. Each value is `min(adapter/model limit, operator override, ceiling)` ([media](media.md#model-limits)). Whether the model takes a modality at all remains `inputModalities`. The composer:
+**Media limits for the composer.** `GET /api/providers/{providerId}/models` gains top-level `media: { ceilingBytes, fileBytes, defaultBytes, maxFiles, turnBytes, previewBytes, mediaTypes }`, and each model gains `mediaLimits: { imageBytes, videoBytes, audioBytes, source }` with `source` one of `default`, `adapter` or `override`. Each per-model value is `min(adapter/model limit, operator override, ceiling)` ([media](media.md#model-limits)). Whether the model takes a modality at all remains `inputModalities`.
 
-1. refuses a file above `ceilingBytes` before upload;
-2. accepts a file above the selected model's limit and at or below the ceiling, saying it will be compressed if still usable;
-3. does not treat that as a guarantee: the limit is checked again at admission, since the selection can change after staging.
+- `ceilingBytes` is the most a **model media** file may be, whatever the model (256 MiB).
+- `fileBytes` is the most any **other** file may be (25 MiB). It is not `defaultBytes`, which is the per-model limit used when nothing better is known: they are equal today, but they answer different questions, and an operator override changes neither.
+- `mediaTypes` is the list of what counts as model media: `image/png`, `image/jpeg`, `image/webp`, `video/mp4`, `video/webm`, `video/x-matroska`, `audio/wav`. It is exactly what `media_view` can send to a model. **Everything else is not model media and keeps the 25 MiB limit**, including PDF and other documents, GIF, MP3 and other compressed audio, and QuickTime video: Harness never sends these to a model as media, and compression does not apply to them.
 
-`POST /api/conversations/{conversationId}/attachments` answers `413` with code `media_over_ceiling` above the ceiling. A file that stays over the limit after compression fails the turn or tool with `media_unusable_after_compression`, naming the file, limit and floor reached. The tool path shows it in the tool receipt; the turn path records it as the run's failure.
+The composer:
+
+1. refuses a file whose type is in `mediaTypes` and whose size is above `ceilingBytes`, and any other file above `fileBytes`, before upload;
+2. accepts a media file above the selected model's limit and at or below the ceiling, saying it will be compressed if still usable;
+3. does not treat that as a guarantee: the limit is checked again when the model views the file, since the selection can change after staging.
+
+`POST /api/conversations/{conversationId}/attachments` decides by the file's **content**, not its declared type or name, so a mislabelled file can pass the composer and still be refused. It answers `413` with `{ error, code }`: code `media_over_ceiling` for model media above `ceilingBytes`, and `file_too_large` for any other file above `fileBytes`. A request larger than the ceiling plus multipart overhead is refused as `media_over_ceiling` before its content is read.
+
+Media reaches a model only through a tool result (`media_view`, `desktop_view`, `desktop_record`, MCP and Cloak captures), never inline with a user turn, so limits and compression apply there. A file that stays over the limit after compression fails that tool call with `media_unusable_after_compression`, naming the file, limit and floor reached, and the model has no path for a modality with `model_lacks_modality`. Both appear in the tool receipt, which the web UI shows like any failed tool.
 
 The provider configuration gains `mediaLimitBytes` in the plugin descriptors' `configurationFields`, an optional integer override for a server whose capacity only its operator knows.
 
-**Compression progress.** While a job runs, the `tool-progress` SSE event carries `{ toolExecutionId, message }` with `message` `Compressing <name> for this model…` for a tool, and `conversation-media-compressing` carries `{ conversationId, runId, name, attempt }` for a staged upload at turn admission. Both end when the tool or run event arrives.
+**Compression progress.** While a job runs, the conversation's existing `tool-progress` SSE event reports it in its existing shape, `{ conversationId, runId, sequence, toolExecutionId, progress, total, message }`: `progress` is the attempt number, `total` is the maximum attempts (3), and `message` is `Compressing <name> for this model`. It is the only form of this event. It ends when the tool's receipt arrives.
 
 **Tool executions.** `GET /api/tool-executions/{id}/media` and `/media/content` also serve `desktop_view` and `desktop_record` previews. They answer `404` once a capture's preview has expired after 7 days, or when no preview was saved because the file is above 25 MiB; the tool receipt says which, and the file itself remains reachable through the workspace.
 
