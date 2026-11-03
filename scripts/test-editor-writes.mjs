@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
 
@@ -335,6 +336,9 @@ async function scenario(name, view, body, configure = () => {}) {
       const location = method === 'POST' ? creationLocation === undefined ? `/api/cron-jobs/${saved.id}` : creationLocation : null
       return json(receipt === 'laterRevision' ? external : saved, method === 'POST' ? 201 : 200, location ? { Location: location } : {})
     }
+    // The node controls in the header and the binding and cron forms, for a Harness with no devices.
+    const companion = companionFixtureBody(p, method)
+    if (companion) return json(companion)
     errors.push(`Unexpected API ${method} ${p}`)
     return json({ error: 'Unexpected fixture route.' }, 404)
   })

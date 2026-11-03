@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { EventEmitter, once } from 'node:events'
 import { fileURLToPath } from 'node:url'
+import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { COMPOSER_SESSION_KEY, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
@@ -460,6 +461,9 @@ try {
       if (p === '/api/skills') return json({ skills: [], hasMore: false, nextCursor: null })
       if (p === '/api/skills/mining') return json({ pending: 0, completed: 0, failed: 0, stale: 0, calls: 0, promptTokens: 0,
         completionTokens: 0, unknownUsageCalls: 0, lastFailure: null })
+      // The node controls, for a Harness with no devices.
+      const companion = companionFixtureBody(p, request.method())
+      if (companion) return json(companion)
       return json({ error: 'Outside this fixture' }, 404)
     })
     const gate = (pattern) => { let release; const promise = new Promise((resolve) => { release = resolve }); state.hold.set(pattern, promise)

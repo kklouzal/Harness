@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -189,6 +190,9 @@ try {
     // The conversation header's MCP control reads the selection; this fixture registers no MCP servers.
     if (/^\/api\/conversations\/[^/]+\/mcp$/.test(pathname) && request.method() === 'GET')
       return route.fulfill({ json: { readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } } })
+    // The conversation header's node control, for a Harness with no devices.
+    const companion = companionFixtureBody(pathname, request.method())
+    if (companion) return route.fulfill({ json: companion })
     errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })

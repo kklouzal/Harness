@@ -6,6 +6,7 @@ import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { companionFixtureBody } from './companion-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -122,6 +123,9 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false }
     requests.push(entry)
     const response = await routes(entry, request)
     if (response) return route.fulfill(response).catch(() => {})
+    // The binding and cron forms' node list, for a Harness with no devices.
+    const companion = companionFixtureBody(entry.path, entry.method)
+    if (companion) return route.fulfill({ json: companion }).catch(() => {})
     problems.push('unexpected API request: ' + entry.method + ' ' + entry.path)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } }).catch(() => {})
   })

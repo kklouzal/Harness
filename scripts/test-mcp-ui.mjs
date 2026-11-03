@@ -11,6 +11,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
 
@@ -481,6 +482,9 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation, force
     if (url.pathname.endsWith('/events')) return handle.abort()
     const response = await route(state, request)
     if (response) return handle.fulfill(response).catch(() => {})
+    // The conversation header's node control, for a Harness with no devices.
+    const companion = companionFixtureBody(url.pathname, request.method())
+    if (companion) return handle.fulfill({ json: companion }).catch(() => {})
     state.errors.push(`unexpected API request: ${request.method()} ${url.pathname}${url.search}`)
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
