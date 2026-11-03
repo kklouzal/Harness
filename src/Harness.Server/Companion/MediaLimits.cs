@@ -205,7 +205,7 @@ internal static class MediaCompressionPlan
         var scale = attempt switch { 0 => fit, 1 => Math.Max(floor, Math.Min(fit, 0.7)), _ => Math.Min(fit, floor) };
         var sourceRate = source.FrameRate ?? 30;
         var floorRate = Math.Min(VideoFloorFps, sourceRate);
-        var rate = attempt switch { 0 => sourceRate, 1 => Math.Max(floorRate, Math.Min(sourceRate, 15)), _ => floorRate };
+        var rate = Math.Min(MediaCompressionRunner.MaximumFramesPerSecond, attempt switch { 0 => sourceRate, 1 => Math.Max(floorRate, Math.Min(sourceRate, 15)), _ => floorRate });
         var (width, height) = Scaled(source.Width, source.Height, scale, even: true);
         // Leaves room for the container and a small mono audio track.
         var audioBits = source.HasAudio ? 64_000L : 0L;
@@ -217,7 +217,7 @@ internal static class MediaCompressionPlan
 
     private static MediaCompressionAttempt? NextWav(Guid jobId, MediaFacts source, int attempt, int timeout) => attempt switch
     {
-        0 when source.Channels > 1 => new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: source.SampleRate, Mono: true),
+        0 when source.Channels > 1 => new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: Math.Min(source.SampleRate, MediaCompressionRunner.MaximumSampleRate), Mono: true),
         0 or 1 when source.SampleRate > WavFloorRate || source.Channels > 1 => new(jobId, "wav", "wav", "output.wav", timeout, SampleRate: Math.Min(source.SampleRate, WavFloorRate), Mono: true),
         _ => null
     };

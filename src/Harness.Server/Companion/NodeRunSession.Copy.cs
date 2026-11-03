@@ -27,10 +27,11 @@ internal sealed partial class NodeRunSession
                     await using var output = new FileStream(local, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81_920, useAsync: true);
                     var download = await Router.DownloadArtifactAsync(plan.From.DeviceId!.Value, artifact.ArtifactId, output, cancellationToken);
                     if (!download.Outcome.IsOk) return NodeToolOutcome.Failed(ToReceipt(plan.From, download.Outcome, book, "node_copy"));
+                    // What was read and verified, not what the device first announced.
+                    digest = download.Range?.Sha256 ?? artifact.Sha256;
+                    size = download.BytesWritten;
                 }
                 finally { await DeleteArtifactAsync(plan.From, artifact.ArtifactId); }
-                digest = artifact.Sha256;
-                size = artifact.Size;
             }
             else
             {
@@ -104,10 +105,34 @@ internal sealed partial class NodeRunSession
         if (expectedSha256 is not null && current != expectedSha256)
             return $"{relativePath} on Harness has digest {current ?? "(absent)"}, not expected_sha256; nothing was copied.";
         var temporary = $".node-copy-{Guid.NewGuid():N}";
-        await using (var output = parent.CreateNewFile(temporary, bufferSize: 256 * 1024))
-        await using (var input = File.OpenRead(local))
-            await input.CopyToAsync(output, cancellationToken);
-        parent.Publish(temporary, parent.FileName, overwrite: true);
+        Exception? failure = null;
+        var published = false;
+        try
+        {
+            await using (var output = parent.CreateNewFile(temporary, bufferSize: 256 * 1024))
+            {
+                await using (var input = File.OpenRead(local))
+                    await input.CopyToAsync(output, cancellationToken);
+                await output.FlushAsync(cancellationToken);
+                if (current is not null)
+                {
+                    await using var replaced = parent.OpenFileForRead();
+                    WorkspaceFileSystem.DirectoryHandle.PreserveMode(replaced, output);
+                }
+            }
+            // Replaces only what was checked above: a file that appeared since is a conflict, not a casualty.
+            parent.Publish(temporary, parent.FileName, overwrite: current is not null);
+            published = true;
+        }
+        catch (Exception exception)
+        {
+            failure = exception;
+            throw;
+        }
+        finally
+        {
+            WorkspaceFileSystem.CleanupTemporaryFile(parent, temporary, failure, published);
+        }
         return null;
     }
 }

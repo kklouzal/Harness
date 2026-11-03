@@ -177,7 +177,16 @@ internal sealed class DeviceCallRunner(ICompanionDeviceRouter router, IDeviceCal
 
         var outcome = await router.CallAsync(deviceId, call with { CallId = callId, Params = parameters }, cancellationToken);
         if (outcome.Status == "unknown")
-            outcome = await ReconcileAsync(deviceId, callId, outcome, deadline, cancellationToken);
+        {
+            try
+            {
+                outcome = await ReconcileAsync(deviceId, callId, outcome, deadline, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // The run stopped while asking. What is known so far is still the honest result.
+            }
+        }
         await RecordAsync(callId, outcome);
         return outcome;
     }

@@ -195,11 +195,8 @@ internal sealed class CompanionDeviceSession
             await ObserveAsync(task, string.Empty);
 
         foreach (var pending in _pending.Values) pending.Result.TrySetResult(null);
-        foreach (var transfer in _inbound.Values)
-        {
-            transfer.Chunks.Writer.TryComplete();
-            while (transfer.Chunks.Reader.TryRead(out var chunk)) ArrayPool<byte>.Shared.Return(chunk.Buffer);
-        }
+        // The range that owns each transfer returns what is left: its channel has a single reader.
+        foreach (var transfer in _inbound.Values) transfer.Chunks.Writer.TryComplete();
         while (_chunks.Reader.TryRead(out var abandoned)) abandoned.Sent.TrySetCanceled();
         PulseCredit();
         return reason;
@@ -262,6 +259,9 @@ internal sealed class CompanionDeviceSession
     {
         var control = _control.Reader;
         var chunks = _chunks.Reader;
+        // Kept across wakes: a new wait on an idle channel each time would queue another waiter on it
+        // until it next carried something, which for chunks may be never on a long-lived session.
+        Task<bool>? controlWait = null, chunkWait = null;
         while (true)
         {
             if (control.TryRead(out var message))
@@ -290,7 +290,11 @@ internal sealed class CompanionDeviceSession
                 }
                 continue;
             }
-            await Task.WhenAny(control.WaitToReadAsync(token).AsTask(), chunks.WaitToReadAsync(token).AsTask());
+            controlWait ??= control.WaitToReadAsync(token).AsTask();
+            chunkWait ??= chunks.WaitToReadAsync(token).AsTask();
+            await Task.WhenAny(controlWait, chunkWait);
+            if (controlWait.IsCompleted) controlWait = null;
+            if (chunkWait.IsCompleted) chunkWait = null;
             token.ThrowIfCancellationRequested();
         }
     }
@@ -633,6 +637,11 @@ internal sealed class CompanionDeviceSession
             var read = await ReadArtifactRangeAsync(artifactId, offset, (int)CompanionProtocol.ArtifactChunkBytes, hashing, cancellationToken);
             if (!read.Outcome.IsOk || read.Range is null) return read with { BytesWritten = offset + read.BytesWritten };
             offset += read.BytesWritten;
+            // The total is the device's word, and these bytes land on Harness's disk. No artifact can
+            // properly be larger than the device's whole store.
+            if (read.Range.Total > CompanionProtocol.ArtifactStorageBytes || offset > CompanionProtocol.ArtifactStorageBytes)
+                return new CompanionArtifactRead(Refused(read.Outcome.CallId, CompanionProtocol.Errors.StorageLimit,
+                    $"The device announced an artifact over the {CompanionProtocol.ArtifactStorageBytes}-byte limit.", true), read.Range, offset);
             // Complete says the artifact is final, not that this range reached its end.
             if (offset >= read.Range.Total)
             {
@@ -662,6 +671,7 @@ internal sealed class CompanionDeviceSession
         _outbound[transferId] = transfer;
         var headerBytes = (int)CompanionProtocol.ArtifactHeaderBytes;
         var chunkBytes = (int)CompanionProtocol.ArtifactChunkBytes;
+        var completed = false;
         try
         {
             var offset = 0L;
@@ -687,6 +697,7 @@ internal sealed class CompanionDeviceSession
                 offset += want;
             }
             await WaitForAcknowledgmentAsync(transfer, size, cancellationToken);
+            completed = true;
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
             && exception is ChannelClosedException or WebSocketException or OperationCanceledException or TimeoutException or IOException)
@@ -698,9 +709,46 @@ internal sealed class CompanionDeviceSession
             _outbound.TryRemove(transferId, out _);
             lock (_creditLock) _outboundUnacknowledged -= transfer.Sent - transfer.Acknowledged;
             PulseCredit();
+            // Otherwise the device holds the transfer's temporary file, quota and slot until this
+            // connection ends, and enough of these refuse every later upload.
+            if (!completed) AbortUpload(key);
         }
-        return await CallAsync(new CompanionCall(
-            CompanionProtocol.Methods.ArtifactWriteEnd, new CompanionArtifactWriteEndParams(key)), cancellationToken);
+        var endId = Guid.NewGuid();
+        var ended = await CallAsync(new CompanionCall(
+            CompanionProtocol.Methods.ArtifactWriteEnd, new CompanionArtifactWriteEndParams(key), CallId: endId), cancellationToken);
+        // Asked about once: the device journals this call, and a repeat would find the transfer gone.
+        if (ended.Status != "unknown" || !IsConnectionOpen) return ended;
+        using var bound = new CancellationTokenSource(TimeSpan.FromMilliseconds(CompanionProtocol.RpcTimeoutDefaultMs));
+        var inspected = await CallAsync(new CompanionCall(CompanionProtocol.Methods.CallInspect, new CompanionCallInspectParams(endId.ToString("D"))), bound.Token);
+        if (!inspected.IsOk || inspected.ResultAs<CompanionCallInspectResult>() is not { } state) return ended;
+        return state.State switch
+        {
+            "completed" => new CompanionCallOutcome(endId, "ok", state.Result, null, true),
+            "error" => new CompanionCallOutcome(endId, "error", state.Result, state.Error ?? ended.Error, true),
+            "cancelled" => new CompanionCallOutcome(endId, "cancelled", state.Result, state.Error, true),
+            _ => ended
+        };
+    }
+
+    private bool IsConnectionOpen => Volatile.Read(ref _closeRequested) == 0 && !_ended.IsCancellationRequested;
+
+    // Best effort and unawaited: the caller's outcome stands either way, and a lost abort is cleaned up
+    // when the connection ends. Observed, so a failure here is not an unobserved task exception.
+    private void AbortUpload(string key)
+    {
+        if (!IsConnectionOpen) return;
+        _ = Task.Run(async () =>
+        {
+            using var bound = new CancellationTokenSource(TimeSpan.FromMilliseconds(CompanionProtocol.RpcTimeoutDefaultMs));
+            try
+            {
+                await CallAsync(new CompanionCall(CompanionProtocol.Methods.ArtifactWriteAbort, new CompanionArtifactWriteEndParams(key)), bound.Token);
+            }
+            catch (Exception exception) when (exception is OperationCanceledException or ChannelClosedException or WebSocketException or IOException or TimeoutException)
+            {
+                if (_logger.IsEnabled(LogLevel.Debug)) _logger.LogDebug(exception, "Could not abort an upload on device {DeviceId}", Presence.DeviceId);
+            }
+        }, CancellationToken.None);
     }
 
     private async Task WaitForCreditAsync(int bytes, CancellationToken cancellationToken)
@@ -714,7 +762,15 @@ internal sealed class CompanionDeviceSession
                 changed = _creditChanged.Task;
             }
             _ended.Token.ThrowIfCancellationRequested();
-            await changed.WaitAsync(_options.UploadStall, _time, cancellationToken);
+            try
+            {
+                await changed.WaitAsync(_options.UploadStall, _time, cancellationToken);
+            }
+            catch (TimeoutException)
+            {
+                RequestClose(null, WebSocketCloseStatus.PolicyViolation, "artifact_stalled");
+                throw;
+            }
         }
     }
 

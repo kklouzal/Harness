@@ -52,8 +52,10 @@ internal static class NodeFrames
             builder.Append(node.AgentStopped ? ": stopped by its user; do not try another route to it"
                 : node.Updating ? ": installing an update"
                 : node.Online ? ": online" : ": offline");
-            if (node.Platform is not null) builder.Append(", ").Append(node.Platform);
-            if (node.Shells.Count > 0) builder.Append(", shells ").Append(string.Join("/", node.Shells));
+            // Reported by the device, and this block is Harness's own voice.
+            if (CompanionDeviceManagement.SafeWord(node.Platform, 32) is { } platform) builder.Append(", ").Append(platform);
+            var shells = node.Shells.Select(shell => CompanionDeviceManagement.SafeWord(shell, 32)).OfType<string>().Take(8).ToArray();
+            if (shells.Length > 0) builder.Append(", shells ").Append(string.Join("/", shells));
             if (node.Online) builder.Append(node.DesktopReady ? ", desktop ready" : ", no desktop");
             builder.Append('\n');
         }

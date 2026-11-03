@@ -1,6 +1,9 @@
 //! The Windows clipboard for paste. Only text is saved and put back; other formats are named in the
-//! note. There is no notification that the target has read the text, so `restore` waits a fixed time;
-//! a target slower than that would paste the restored contents, which is why `method: type` exists.
+//! note. `restore` waits a fixed time for the target to read the text, so a target slower than that
+//! would paste the restored contents, which is why `method: type` exists. Delayed rendering
+//! (WM_RENDERFORMAT) does signal a read, and was evaluated and not used yet: Clipboard History and other
+//! listeners render at once, so a timed wait must remain for them, and nothing Windows can be run here.
+//! Reopen it with a measurement from the Windows acceptance run.
 use crate::DesktopError;
 use harness_companion_protocol::errors;
 use std::time::Duration;

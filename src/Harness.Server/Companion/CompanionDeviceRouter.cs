@@ -118,7 +118,8 @@ internal sealed record CompanionArtifactRead(CompanionCallOutcome Outcome, Compa
 internal interface ICompanionRouterPersistence
 {
     Task<CompanionWelcomeContext> GetWelcomeContextAsync(string os, string architecture, string version, CancellationToken cancellationToken);
-    Task ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
+    /// <summary>False when the device is no longer active: it was revoked after this connection authenticated.</summary>
+    Task<bool> ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
     Task ApplyDeviceStateAsync(Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
     Task TouchLastSeenAsync(Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken);
 }
@@ -268,7 +269,12 @@ internal sealed class CompanionDeviceRouter(
             var sessionId = Guid.NewGuid();
             var now = time.GetUtcNow();
             context = await persistence.GetWelcomeContextAsync(hello.Os, hello.Arch, hello.Version, cancellationToken);
-            await persistence.ApplyHelloAsync(device.Device.Id, ToUpdate(hello, device, generation), now, cancellationToken);
+            if (!await persistence.ApplyHelloAsync(device.Device.Id, ToUpdate(hello, device, generation), now, cancellationToken))
+            {
+                await RefuseAsync(socket, new CompanionRefusedFrame(
+                    CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.", false));
+                return;
+            }
             var presence = new CompanionDevicePresence(
                 device.Device.Id, sessionId, generation, protocol, hello.Hostname, hello.Os, hello.Arch, hello.Version,
                 hello.Capabilities, hello.Desktop, hello.Shells, hello.Home, hello.AgentStopped, now, device.NotAfter);

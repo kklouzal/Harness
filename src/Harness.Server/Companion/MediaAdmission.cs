@@ -250,9 +250,13 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
 
     private async Task<(string? Reason, HarnessToolResult? Result, MediaFacts? Facts)> VerifyAsync(MediaAdmissionRequest request, MediaFacts source, string path, long limit, CancellationToken cancellationToken)
     {
-        var length = new FileInfo(path).Length;
+        // A regular file only: this was written by a job that decodes hostile input, and opening a FIFO it
+        // left behind would block, holding the one compression slot.
+        await using var input = WorkspaceFileSystem.OpenFileForRead(Path.GetFileName(path), Path.GetDirectoryName(path)!);
+        var length = input.Length;
         if (length > limit) return ($"it is still {MediaLimits.Describe(length)}", null, null);
-        var bytes = await File.ReadAllBytesAsync(path, cancellationToken);
+        var bytes = new byte[length];
+        await input.ReadExactlyAsync(bytes, cancellationToken);
         try
         {
             var type = MediaViewTool.DetectMediaType(bytes);

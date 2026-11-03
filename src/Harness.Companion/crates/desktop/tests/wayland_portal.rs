@@ -642,7 +642,14 @@ fn typing_rate_sweep() {
             println!("wayland {kind} requested {rate}/s achieved {:.0}/s: {}", text.chars().count() as f64 / elapsed, result.as_ref().map_or_else(|message| message.as_str(), |()| "OK"));
         }
     }
-    // Over the 61,440-byte batch limit, so a measurement rather than a contract.
+    // The batch limit itself, which is the most a tool call can ever ask for: a contract.
+    let client = TextClient::start(&dir, "at-limit.txt");
+    std::thread::sleep(Duration::from_millis(300));
+    let at_limit = "x".repeat(harness_companion_protocol::DESKTOP_TEXT_BYTES as usize);
+    backend.input().unwrap().paste_text(&at_limit).unwrap();
+    client.wait_for(&at_limit).unwrap();
+    println!("wayland paste of {} bytes arrived whole", at_limit.len());
+    // Over that limit, so a measurement rather than a contract. The batch check refuses it before this.
     let client = TextClient::start(&dir, "over-limit.txt");
     std::thread::sleep(Duration::from_millis(300));
     let over = "x".repeat(84_000);

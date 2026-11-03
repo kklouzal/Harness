@@ -130,6 +130,20 @@ public sealed class MediaLimitsTests
         Assert.Equal(256 * MiB, AttachmentLimits.MediaCeilingBytes);
     }
 
+    // Valid sources past the runner's own bounds: a plan it refuses would end every attempt.
+    [Fact]
+    public void APlanStaysInsideWhatTheRunnerAccepts()
+    {
+        var job = Guid.NewGuid();
+        foreach (var attempt in new[] { 0, 1, 2 })
+        {
+            var video = MediaCompressionPlan.Next(job, Video(1920, 1080, fps: 1000), "mov", 25 * MiB, attempt, null, 120)!;
+            Assert.NotEmpty(MediaCompressionRunner.Arguments(video));
+        }
+        foreach (var wav in new[] { Wav(2, 768_000), Wav(2, 4_000) })
+            Assert.NotEmpty(MediaCompressionRunner.Arguments(MediaCompressionPlan.Next(job, wav, "wav", 25 * MiB, 0, null, 120)!));
+    }
+
     private static MediaFacts Image(int width, int height, long bytes = 50 * MiB) => new(MediaKind.Image, width, height, 0, null, false, 0, 0, bytes);
     private static MediaFacts Video(int width, int height, double seconds = 60, double? fps = 30, long bytes = 50 * MiB) => new(MediaKind.Video, width, height, seconds, fps, false, 0, 0, bytes);
     private static MediaFacts Wav(int channels, int rate, double seconds = 60, long bytes = 50 * MiB) => new(MediaKind.Wav, 0, 0, seconds, null, false, channels, rate, bytes);

@@ -32,7 +32,13 @@ internal sealed partial class NodeRunSession
             var read = await CallAsync(target, CompanionProtocol.Methods.FileRead, new CompanionReadParams(devicePath, 0, DirectReadBytes), Guid.Empty, null, cancellationToken);
             if (!read.IsOk) return (null, ToReceipt(target, read, book, "file_read"));
             var result = read.ResultAs<CompanionReadResult>() ?? throw new ProviderProtocolException("The device returned no file content.");
-            await output.WriteAsync(Convert.FromBase64String(result.DataB64), cancellationToken);
+            var bytes = Convert.FromBase64String(result.DataB64);
+            // The file grew past one read after the stat. Its digest covers the whole file, so an edit of
+            // this prefix would pass the compare-and-swap and replace the file with a truncated copy.
+            if (bytes.Length != result.Size)
+                return (null, NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.FileChanged,
+                    $"{devicePath} on {target.Label} changed while it was being read. Nothing changed; try again.", Available(book)));
+            await output.WriteAsync(bytes, cancellationToken);
             return (result.Sha256, null);
         }
         var created = await CallAsync(target, CompanionProtocol.Methods.ArtifactFromPath, new CompanionArtifactFromPathParams(devicePath), Guid.Empty,
@@ -42,7 +48,8 @@ internal sealed partial class NodeRunSession
         try
         {
             var download = await Router.DownloadArtifactAsync(target.DeviceId!.Value, artifact.ArtifactId, output, cancellationToken);
-            return download.Outcome.IsOk ? (artifact.Sha256, null) : (null, ToReceipt(target, download.Outcome, book, "file_read"));
+            // The digest of the verified read, not what the device first announced.
+            return download.Outcome.IsOk ? (download.Range?.Sha256 ?? artifact.Sha256, null) : (null, ToReceipt(target, download.Outcome, book, "file_read"));
         }
         finally
         {
@@ -147,7 +154,7 @@ internal sealed partial class NodeRunSession
         var devicePath = await DevicePathAsync(target, arguments.Path == "." ? "" : arguments.Path, cancellationToken);
         // Filtered here: asking for more than the limit keeps a filter from hiding later matches.
         var listed = await CallAsync(target, CompanionProtocol.Methods.FileList,
-            new CompanionListParams(devicePath, FileTools.MaxVisitedEntries / 10, arguments.Recursive), Guid.Empty, TimeSpan.FromSeconds(30), cancellationToken);
+            new CompanionListParams(devicePath, (int)CompanionProtocol.FileListEntriesMax, arguments.Recursive), Guid.Empty, TimeSpan.FromSeconds(30), cancellationToken);
         if (!listed.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, listed, book, "file_list"));
         var result = listed.ResultAs<CompanionListResult>() ?? throw new ProviderProtocolException("The device returned no listing.");
         var separators = new[] { '/', '\\' };

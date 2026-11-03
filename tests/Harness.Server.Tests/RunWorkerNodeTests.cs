@@ -281,6 +281,39 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal("succeeded", await RunStatusAsync(rig));
     }
 
+    // A device's unreadable answer says nothing about what it did, and it is still only a tool result.
+    [PostgreSqlFact]
+    public async Task AnUnreadableDeviceAnswerIsAnUnknownOutcomeAndTheRunContinues()
+    {
+        await using var rig = await NodeRigAsync();
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        rig.Router.OnCall = (call, _) => new CompanionCallOutcome(call.CallId ?? Guid.NewGuid(), "ok", null, null, true);
+        var results = await NodeTurnAsync(rig, claim, [(FileTools.ReadName, new { path = "a" })]);
+        var receipt = JsonNode.Parse(results[0].Content)!;
+        Assert.False(results[0].Success);
+        Assert.Equal("unknown", (string)receipt["executed"]!);
+        Assert.Equal("succeeded", await RunStatusAsync(rig));
+    }
+
+    // Its digest covers the whole file: the prefix would pass the compare-and-swap and replace it.
+    [PostgreSqlFact]
+    public async Task AFileThatGrewPastOneReadIsNotEdited()
+    {
+        await using var rig = await NodeRigAsync();
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.FileStat
+            ? FakeDeviceRouter.Ok(call, new CompanionStatResult("/home/me/a", "file", 2, null, null))
+            : call.Method == CompanionProtocol.Methods.FileRead
+                ? FakeDeviceRouter.Ok(call, new CompanionReadResult("/home/me/a", Convert.ToBase64String("hi"u8), 0, 500_000, new string('0', 64)))
+                : FakeDeviceRouter.Ok(call, new { });
+        var results = await NodeTurnAsync(rig, claim, [(FileTools.EditName, new { path = "a", old_text = "hi", new_text = "ho" })]);
+        var receipt = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal(CompanionProtocol.Errors.FileChanged, (string)receipt["code"]!);
+        Assert.DoesNotContain(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.FileWrite);
+    }
+
     [PostgreSqlFact]
     public async Task AnUnknownOutcomeReachesTheModelNothingIsRepeatedAndTheRunContinues()
     {

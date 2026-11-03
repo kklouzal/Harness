@@ -137,6 +137,14 @@ internal sealed class CompanionLifecycleWorker(
     private async Task ReconcileTransitionAsync(TrustBundleRead read, CompanionInstance instance, CancellationToken cancellationToken)
     {
         var document = read.Document;
+        // A crash or database failure after the bundle recorded a cutover and before this was cleared. Left
+        // open, it would freeze the recorded generation, and the next rotation would skip moving its
+        // leaves and judge them by stale revisions.
+        if (instance.CutoverAttemptStartedAt is not null && document.Phase is not ("staging" or "blocked"))
+        {
+            await instances.FinishCutoverAttemptAsync(document.ActiveGeneration, null, cancellationToken);
+            return;
+        }
         if (document.Phase is not ("staging" or "blocked") || document.TransitionGeneration is not { } next
             || document.CutoverAt is not { } cutoverAt || time.GetUtcNow() < cutoverAt) return;
         var staged = document.Generation(next);
@@ -192,6 +200,8 @@ internal sealed class CompanionLifecycleWorker(
         var active = read.Document.ActiveGeneration;
         await LeafIssuers.ApplyLeafIssuersAsync(active, cancellationToken);
         await instances.FinishCutoverAttemptAsync(active, time.GetUtcNow() + CutoverRetryInterval, cancellationToken);
+        // Again: a PUT /api/https between those two read the attempt's generation as still current.
+        await LeafIssuers.ApplyLeafIssuersAsync(active, cancellationToken);
         await BlockAsync(read, "A new server certificate could not be issued from the new root. The current chain keeps serving; the cutover will be retried.", cancellationToken);
         logger.LogError("Cutover to trust generation {Generation} is blocked; restored generation {Active}", read.Document.TransitionGeneration, active);
     }

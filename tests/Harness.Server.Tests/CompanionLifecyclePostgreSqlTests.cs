@@ -287,6 +287,26 @@ public sealed class CompanionLifecyclePostgreSqlTests
     }
 
     // A74: the new certificate cannot be issued: blocked, reported, old chain still serving, no trust removed.
+    // A crash between the bundle recording a cutover and this database clearing the attempt.
+    [PostgreSqlFact]
+    public async Task AnAttemptLeftOpenByACrashAfterCutoverIsClosed()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("companion.example.test"), Token);
+        await fixture.StageAsync(TimeSpan.FromMinutes(1));
+        fixture.Time.Now += TimeSpan.FromMinutes(2);
+        await fixture.Worker.TickAsync(Token); // Adopts the bundle and starts the attempt.
+        var started = await fixture.Instances.GetInstanceAsync(Token);
+        Assert.NotNull(started.CutoverAttemptStartedAt);
+
+        fixture.Api.SeedBundle(fixture.Api.ReadBundle()! with { ActiveGeneration = 2, Phase = "cutover" });
+        await fixture.Worker.TickAsync(Token);
+        var healed = await fixture.Instances.GetInstanceAsync(Token);
+        Assert.Null(healed.CutoverAttemptStartedAt);
+        Assert.Equal(2, healed.TrustGeneration);
+    }
+
     [PostgreSqlFact]
     public async Task ACutoverThatCannotIssueIsBlockedRestoredAndRetried()
     {

@@ -16,6 +16,15 @@ internal sealed partial class NodeRunSession
         internal int Rows = ExecInteractiveTool.DefaultRows;
         internal int Columns = ExecInteractiveTool.DefaultColumns;
         internal DateTime StartedAt;
+        // Output arrives in arbitrary pieces, and a character can straddle two of them (15.2).
+        private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
+
+        internal string Decode(byte[] bytes, bool final)
+        {
+            var characters = new char[_decoder.GetCharCount(bytes, final)];
+            var count = _decoder.GetChars(bytes, characters, final);
+            return new string(characters, 0, count);
+        }
     }
 
     /// <summary>Builds the spawn for a model's shell command, represented correctly for that interpreter.</summary>
@@ -94,6 +103,8 @@ internal sealed partial class NodeRunSession
         {
             await stdoutPipe.Writer.CompleteAsync();
             await stderrPipe.Writer.CompleteAsync();
+            // Joined on every path: the captures these write into are disposed when this method leaves.
+            await Task.WhenAll(stdoutCopy, stderrCopy).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
         await Task.WhenAll(stdoutCopy, stderrCopy);
         var outResult = stdout.GetResult();
@@ -143,15 +154,52 @@ internal sealed partial class NodeRunSession
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         var jobId = await supervisor.ReserveAsync(Claim, request.AgentId, request.ExecutionId, request.Command!, target.DeviceId!.Value,
             request.TimeoutSeconds is null ? "default" : "override", seconds, request.SteerOnComplete, cancellationToken);
-        var started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
-        if (!started.IsOk)
+        // The reservation row says running until something settles it, and only an attached job is followed,
+        // so every way out of here settles it.
+        CompanionCallOutcome started;
+        try
+        {
+            started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            var notSent = new CompanionCallOutcome(request.ExecutionId, "cancelled", null,
+                new CompanionErrorBody(CompanionProtocol.Errors.Cancelled, "The run stopped before this command was sent.", false, false), false);
+            await supervisor.AbandonAsync(Claim, jobId, notSent, notSent.Error!.Message, CancellationToken.None);
+            throw;
+        }
+        CompanionStartResult? job = null;
+        if (started.IsOk)
+        {
+            try { job = started.ResultAs<CompanionStartResult>(); }
+            catch (Exception exception) when (exception is System.Text.Json.JsonException or FormatException)
+            {
+                job = null;
+            }
+            if (job is null)
+                started = new CompanionCallOutcome(started.CallId, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown,
+                    "The device answered that it started this command, with no usable job handle.", true, false), true);
+        }
+        if (job is null)
         {
             var receipt = ToReceipt(target, started, book, "exec");
             await supervisor.AbandonAsync(Claim, jobId, started, receipt.Error, CancellationToken.None);
             return NodeToolOutcome.Failed(receipt);
         }
-        var job = started.ResultAs<CompanionStartResult>() ?? throw new ProviderProtocolException("The device returned no job handle.");
-        await supervisor.AttachAsync(Claim.OwnerUserId, jobId, job.JobId, CancellationToken.None);
+        try
+        {
+            await supervisor.AttachAsync(Claim.OwnerUserId, jobId, job.JobId, CancellationToken.None);
+        }
+        catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException or InvalidOperationException)
+        {
+            // Harness could not record the handle, so it could never follow or report this job.
+            await CancelJobAsync(target, job.JobId);
+            var unrecorded = new CompanionCallOutcome(started.CallId, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown,
+                "Harness could not record this job, so it asked the device to cancel it. It may have run for a moment.", true, false), true);
+            var receipt = ToReceipt(target, unrecorded, book, "exec");
+            await supervisor.AbandonAsync(Claim, jobId, unrecorded, receipt.Error, CancellationToken.None);
+            return NodeToolOutcome.Failed(receipt);
+        }
         if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
         return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
         {
@@ -245,7 +293,7 @@ internal sealed partial class NodeRunSession
                 if (ended) _terminals.TryRemove(session.Id, out _);
                 var exit = state.ExitCode ?? (state.Signal is { } signal ? 128 + signal : null);
                 var payload = ExecInteractiveTool.ToProviderPayload(new InteractiveResult(session.Id, ended ? "exited" : "running", exit,
-                    Encoding.UTF8.GetString(output.ToArray()), session.Offset - output.Length, session.Offset, session.Offset, full && !ended,
+                    session.Decode(output.ToArray(), ended), session.Offset - output.Length, session.Offset, session.Offset, full && !ended,
                     session.Rows, session.Columns, session.StartedAt, ended ? Service.Time.GetUtcNow().UtcDateTime : null, state.Reason));
                 return NodeToolOutcome.Succeeded(WithNode(payload, session.Target.Label).ToJsonString(ModelInputJson.Options));
             }

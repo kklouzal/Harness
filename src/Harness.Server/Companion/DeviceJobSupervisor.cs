@@ -102,9 +102,17 @@ internal sealed class DeviceJobSupervisor(
             await SettleCrashWindowAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
-                foreach (var job in await ReadRunningAsync(stoppingToken))
-                    if (_following.TryAdd(job.Id, Task.CompletedTask))
-                        _following[job.Id] = FollowObservedAsync(job, stoppingToken);
+                try
+                {
+                    foreach (var job in await ReadRunningAsync(stoppingToken))
+                        if (_following.TryAdd(job.Id, Task.CompletedTask))
+                            _following[job.Id] = FollowObservedAsync(job, stoppingToken);
+                }
+                catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException)
+                {
+                    // A database outage ends no job, and an unhandled failure here would stop the host.
+                    logger.LogWarning(exception, "Could not read running device jobs; trying again");
+                }
                 foreach (var (id, task) in _following)
                     if (task.IsCompleted) _following.TryRemove(id, out _);
                 await _attached.WaitAsync(ScanInterval, stoppingToken);

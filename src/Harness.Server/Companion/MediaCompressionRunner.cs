@@ -107,6 +107,9 @@ internal static class MediaCompressionRunner
 
     private static string Int(long value) => value.ToString(CultureInfo.InvariantCulture);
 
+    internal const int MaximumFramesPerSecond = 240;
+    internal const int MaximumSampleRate = 384_000;
+
     /// <summary>Validated argv. Everything variable is a bounded number or a value from a fixed set.</summary>
     internal static IReadOnlyList<string> Arguments(MediaCompressionAttempt attempt)
     {
@@ -135,7 +138,7 @@ internal static class MediaCompressionRunner
             case "video":
                 RequireDimensions(attempt, 8_192);
                 if (attempt.VideoBitsPerSecond is not (>= 1_000 and <= 1_000_000_000)) throw new ArgumentException("A video job's bitrate is out of range.");
-                if (attempt.FramesPerSecond is not (>= 1 and <= 240)) throw new ArgumentException("A video job's frame rate is out of range.");
+                if (attempt.FramesPerSecond is not (>= 1 and <= MaximumFramesPerSecond)) throw new ArgumentException("A video job's frame rate is out of range.");
                 var bits = attempt.VideoBitsPerSecond.Value;
                 argv.AddRange(["-map", "0:v:0", "-vf", $"scale={Int(attempt.Width!.Value)}:{Int(attempt.Height!.Value)}:flags=bicubic,fps={Int(attempt.FramesPerSecond.Value)}",
                     "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-b:v", Int(bits), "-maxrate", Int(bits), "-bufsize", Int(bits * 2)]);
@@ -143,7 +146,7 @@ internal static class MediaCompressionRunner
                 argv.AddRange(["-movflags", "+faststart", "-f", "mp4"]);
                 break;
             case "wav":
-                if (attempt.SampleRate is not (>= 8_000 and <= 384_000)) throw new ArgumentException("A WAV job's sample rate is out of range.");
+                if (attempt.SampleRate is not (>= 1_000 and <= MaximumSampleRate)) throw new ArgumentException("A WAV job's sample rate is out of range.");
                 argv.AddRange(["-map", "0:a:0", "-vn"]);
                 if (attempt.Mono) argv.AddRange(["-ac", "1"]);
                 argv.AddRange(["-ar", Int(attempt.SampleRate.Value), "-c:a", "pcm_s16le", "-f", "wav"]);

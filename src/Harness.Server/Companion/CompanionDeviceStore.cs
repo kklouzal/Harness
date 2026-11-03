@@ -710,7 +710,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         return pending;
     }
 
-    internal async Task ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
+    internal async Task<bool> ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -747,7 +747,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         command.Parameters.AddWithValue("stopped", update.AgentStopped);
         command.Parameters.AddWithValue("capabilities", update.CapabilitySummary);
         command.Parameters.AddWithValue("generation", update.SessionGeneration);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     // Applies only the fields a device_state frame carried.

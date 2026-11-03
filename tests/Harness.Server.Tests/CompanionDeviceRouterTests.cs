@@ -31,15 +31,16 @@ public sealed class CompanionDeviceRouterTests
         internal readonly List<DeviceHelloUpdate> Hellos = [];
         internal readonly List<DeviceStateUpdate> States = [];
         internal int LastSeenWrites;
+        internal bool DeviceActive = true;
 
         public Task<CompanionWelcomeContext> GetWelcomeContextAsync(string os, string architecture, string version, CancellationToken cancellationToken) =>
             Task.FromResult(new CompanionWelcomeContext("https://companion.example.test", 1, "stable",
                 new CompanionUpdateOffer("9.9.9+abc", new string('a', 64), 123, "executable")));
 
-        public Task ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
+        public Task<bool> ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
         {
             lock (Hellos) Hellos.Add(update);
-            return Task.CompletedTask;
+            return Task.FromResult(DeviceActive);
         }
 
         public Task ApplyDeviceStateAsync(Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
@@ -676,6 +677,47 @@ public sealed class CompanionDeviceRouterTests
             Assert.True(read.Outcome.IsOk);
             Assert.Equal(content.Length, read.BytesWritten);
             Assert.Equal(content, destination.ToArray());
+        }
+    }
+
+    // Removed after this connection authenticated, and before admission: CloseDevice had no session to close.
+    [Fact]
+    public async Task ADeviceRevokedDuringAdmissionIsToldSoAndGetsNoSession()
+    {
+        var (router, persistence) = NewRouter();
+        persistence.DeviceActive = false;
+        var id = Guid.NewGuid();
+        await using var device = new FakeDevice();
+        var connection = router.RunConnectionAsync(device.Server, Authenticated(id, DateTimeOffset.UtcNow.AddHours(1)), CancellationToken.None);
+        await device.SendHelloAsync();
+        using var refused = await device.ReceiveAsync("refused");
+        Assert.Equal("registration_removed", refused.RootElement.GetProperty("code").GetString());
+        await connection.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.False(router.IsOnline(id));
+    }
+
+    // An enrolled device's word for a size it then writes to Harness's disk.
+    [Fact]
+    public async Task AnArtifactAnnouncedOverTheDeviceStoreIsRefused()
+    {
+        var (router, _) = NewRouter();
+        var id = Guid.NewGuid();
+        var (device, _, _) = await ConnectAsync(router, id);
+        await using (device)
+        {
+            var slice = new byte[100];
+            using var destination = new MemoryStream();
+            var download = router.DownloadArtifactAsync(id, "artifact-1", destination, CancellationToken.None);
+            using var call = await device.ReceiveAsync("call");
+            var transfer = Guid.Parse(call.RootElement.GetProperty("params").GetProperty("transfer_id").GetString()!);
+            await device.Client.SendAsync(ChunkFrame(transfer, 0, slice), WebSocketMessageType.Binary, true, CancellationToken.None);
+            using var ack = await device.ReceiveAsync("artifact_ack");
+            var result = JsonSerializer.SerializeToElement(new CompanionArtifactReadResult(
+                transfer.ToString("D"), 0, slice.Length, CompanionProtocol.ArtifactStorageBytes + 1, new string('a', 64), "video/mp4", true));
+            await device.SendAsync("result", new CompanionResultFrame(call.RootElement.GetProperty("call_id").GetString()!, "ok", result, null));
+            var read = await download.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.False(read.Outcome.IsOk);
+            Assert.Equal(CompanionProtocol.Errors.StorageLimit, read.Outcome.Error?.Code);
         }
     }
 

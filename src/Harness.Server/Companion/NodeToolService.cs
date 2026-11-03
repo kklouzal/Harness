@@ -233,22 +233,33 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         var target = route.Target ?? throw new InvalidOperationException("A device tool has no resolved device.");
         var book = await Service.Books.ReadAsync(cancellationToken);
         if (Preflight(target, book, CapabilityFor(request.ToolName)) is { } refused) return NodeToolOutcome.Failed(refused);
-        return request.ToolName switch
+        try
         {
-            ExecTool.Name when request.Background => await ExecBackgroundAsync(target, route.Arguments, request, book, cancellationToken),
-            ExecTool.Name => await ExecForegroundAsync(target, route.Arguments, request, book, cancellationToken),
-            ExecInteractiveTool.Name => await InteractiveAsync(target, route.Arguments, request, book, cancellationToken),
-            FileTools.ReadName => await FileReadAsync(target, request, book, cancellationToken),
-            FileTools.ListName => await FileListAsync(target, request, book, cancellationToken),
-            FileTools.SearchName => await FileSearchAsync(target, request, book, cancellationToken),
-            FileTools.EditName => await FileEditAsync(target, request, book, cancellationToken),
-            FileTools.CreateName => await FileCreateAsync(target, request, book, cancellationToken),
-            NodeTools.DesktopViewName => await DesktopViewAsync(target, request, book, cancellationToken),
-            NodeTools.DesktopActName => await DesktopActAsync(target, request, book, cancellationToken),
-            NodeTools.DesktopRecordName => await DesktopRecordAsync(target, request, book, cancellationToken),
+            return await DispatchAsync(target, route, request, book, cancellationToken);
+        }
+        catch (Exception exception) when (exception is ProviderProtocolException or System.Text.Json.JsonException or FormatException)
+        {
+            // A device's answer that cannot be read says nothing about what it did.
+            return NodeToolOutcome.Failed(NodeReceipts.Unknown(target.Label, request.ToolName, Available(book)));
+        }
+    }
+
+    private Task<NodeToolOutcome> DispatchAsync(NodeTarget target, NodeRoute route, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken) =>
+        request.ToolName switch
+        {
+            ExecTool.Name when request.Background => ExecBackgroundAsync(target, route.Arguments, request, book, cancellationToken),
+            ExecTool.Name => ExecForegroundAsync(target, route.Arguments, request, book, cancellationToken),
+            ExecInteractiveTool.Name => InteractiveAsync(target, route.Arguments, request, book, cancellationToken),
+            FileTools.ReadName => FileReadAsync(target, request, book, cancellationToken),
+            FileTools.ListName => FileListAsync(target, request, book, cancellationToken),
+            FileTools.SearchName => FileSearchAsync(target, request, book, cancellationToken),
+            FileTools.EditName => FileEditAsync(target, request, book, cancellationToken),
+            FileTools.CreateName => FileCreateAsync(target, request, book, cancellationToken),
+            NodeTools.DesktopViewName => DesktopViewAsync(target, request, book, cancellationToken),
+            NodeTools.DesktopActName => DesktopActAsync(target, request, book, cancellationToken),
+            NodeTools.DesktopRecordName => DesktopRecordAsync(target, request, book, cancellationToken),
             _ => throw new InvalidOperationException($"{request.ToolName} has no device implementation.")
         };
-    }
 
     private static string CapabilityFor(string tool) => tool switch
     {

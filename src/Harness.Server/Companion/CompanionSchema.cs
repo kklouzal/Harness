@@ -223,6 +223,9 @@ internal static class CompanionSchema
         CREATE INDEX IF NOT EXISTS companion_device_outputs_due_idx
             ON companion_device_outputs (created_at) WHERE expired_at IS NULL;
 
+        -- What the device job supervisor scans every two seconds.
+        CREATE INDEX IF NOT EXISTS exec_jobs_running_on_device_idx ON exec_jobs (device_id) WHERE device_id IS NOT NULL AND status = 'running';
+
         -- Copies of an uploaded file can reach the deployment ceiling now (16.3).
         DO $companion_retirement_bound$
         BEGIN

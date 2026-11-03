@@ -133,7 +133,7 @@ internal sealed partial class NodeRunSession
     private async Task<NodeToolOutcome> FrameOutcomeAsync(NodeTarget target, CompanionCaptureResult frame, NodeToolRequest request, JsonObject receipt, NodeBook book, bool success, CancellationToken cancellationToken)
     {
         var extension = frame.MimeType == "image/jpeg" ? ".jpg" : frame.MimeType == "image/webp" ? ".webp" : ".png";
-        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, frame.ArtifactId, $"frame-{frame.FrameId}{extension}", request, book, cancellationToken);
+        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, frame.ArtifactId, $"frame-{(Guid.TryParse(frame.FrameId, out var frameId) ? frameId : Guid.NewGuid()):N}{extension}", request, book, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         receipt["node"] = target.Label;
         receipt["frame_id"] = frame.FrameId;
@@ -168,10 +168,19 @@ internal sealed partial class NodeRunSession
         try
         {
             using var parent = WorkspaceFileSystem.OpenParent(request.Workspace, relative, createParents: true);
-            await using (var output = parent.CreateNewFile(parent.FileName, bufferSize: 256 * 1024))
+            var finished = false;
+            try
             {
+                await using var output = parent.CreateNewFile(parent.FileName, bufferSize: 256 * 1024);
                 var download = await Router.DownloadArtifactAsync(target.DeviceId!.Value, artifactId, output, cancellationToken);
                 if (!download.Outcome.IsOk) return (null, null, ToReceipt(target, download.Outcome, book, "artifact.read"));
+                finished = true;
+            }
+            finally
+            {
+                // Only a finished file gets a row and so an expiry. A partial one is of no use and could be
+                // up to a recording's size, so it does not stay behind in the conversation's root.
+                if (!finished) parent.TryDeleteFile(parent.FileName);
             }
             await Service.Media.RecordDeviceOutputAsync(Claim, request.AgentId, request.ExecutionId, cancellationToken);
             // Read back so the bytes that go to the model are the ones stored, not whatever the device
@@ -203,6 +212,8 @@ internal sealed partial class NodeRunSession
         if (!TryParse<DesktopActArguments>(request.ArgumentsJson, NodeTools.DesktopActName, out var arguments, out var parseError))
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams, parseError!, Available(book)));
         var actions = arguments!.Actions ?? [];
+        if (actions.Any(action => action is null))
+            return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams, "desktop_act's actions must be objects. Nothing was done.", Available(book)));
         var textBytes = actions.Sum(action => action.Text is null ? 0L : Encoding.UTF8.GetByteCount(action.Text));
         if (actions.Count is 0 or > (int)CompanionProtocol.DesktopBatchActions)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,

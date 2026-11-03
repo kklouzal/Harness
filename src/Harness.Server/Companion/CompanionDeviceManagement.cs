@@ -101,16 +101,40 @@ internal sealed class CompanionDeviceManagement(
     }
 
     // The node label is the hostname, with a short ID suffix only while another active device shares it.
+    /// <summary>
+    /// A device reports its own name, and a label goes into every conversation's Harness-authored node
+    /// block, whichever device it is using. So it is reduced to what a computer name needs: letters and
+    /// digits of any script, and <c>-</c>, <c>_</c>, <c>.</c>. The stored hostname stays as reported. It
+    /// must not read as a device ID either, because those are looked up first.
+    /// </summary>
+    internal static string? SafeLabel(string? hostname) => SafeWord(hostname, 64) is { } word
+        ? Guid.TryParse(word, out _) ? $"host-{word}" : word
+        : null;
+
+    internal static string? SafeWord(string? text, int maximumLength)
+    {
+        if (string.IsNullOrEmpty(text)) return null;
+        var builder = new System.Text.StringBuilder(Math.Min(text.Length, maximumLength));
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (builder.Length + rune.Utf16SequenceLength > maximumLength) break;
+            builder.Append(System.Text.Rune.IsLetterOrDigit(rune) || rune.Value is '-' or '_' or '.' ? rune.ToString() : "-");
+        }
+        var word = builder.ToString().Trim('-', '.');
+        return word.Length == 0 ? null : word;
+    }
+
     internal static IReadOnlyDictionary<Guid, string> NodeLabels(IEnumerable<CompanionDevice> devices)
     {
         var active = devices.Where(device => device.State == "active").ToArray();
-        var counts = active.GroupBy(device => device.Hostname ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+        var counts = active.GroupBy(device => SafeLabel(device.Hostname) ?? string.Empty, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
         var labels = new Dictionary<Guid, string>();
         foreach (var device in devices)
         {
-            var name = device.Hostname ?? device.Id.ToString("D")[..8];
-            labels[device.Id] = device.State == "active" && counts.GetValueOrDefault(device.Hostname ?? string.Empty) > 1
+            var safe = SafeLabel(device.Hostname);
+            var name = safe ?? device.Id.ToString("D")[..8];
+            labels[device.Id] = device.State == "active" && counts.GetValueOrDefault(safe ?? string.Empty) > 1
                 ? $"{name}-{device.Id.ToString("N")[..6]}"
                 : name;
         }
