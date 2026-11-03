@@ -89,7 +89,9 @@ struct Job {
     stdin: Mutex<Option<SyncSender<Vec<u8>>>>,
     pty: Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>,
     /// Quota held while the retained output exists.
-    _reservation: Option<Reservation>,
+    /// The job's whole output limit while it runs, and what it actually retained once it has ended,
+    /// so that finished jobs waiting out their retention do not fill the quota.
+    reservation: Mutex<Option<Reservation>>,
 }
 
 type EventSink = Arc<dyn Fn(JobStateFrame) + Send + Sync>;
@@ -105,11 +107,15 @@ fn job_frame(record: &JobRecord) -> JobStateFrame {
     JobStateFrame { job_id: record.job_id.clone(), state: record.state.as_str().to_string(), exit_code: record.exit_code, signal: record.signal, reason: record.reason.clone() }
 }
 
-fn write_record(dir: &Path, record: &JobRecord) {
-    // A lost record means this job reads as unknown after a crash, never as something else.
-    if let Ok(bytes) = serde_json::to_vec(record) {
-        let _ = write_private(&dir.join("job.json"), &bytes);
-    }
+fn write_record(dir: &Path, record: &JobRecord) -> Result<(), CallError> {
+    let bytes = serde_json::to_vec(record).map_err(|e| CallError::new(codes::STORAGE_LIMIT, e.to_string()))?;
+    write_private(&dir.join("job.json"), &bytes).map_err(|e| CallError::new(codes::STORAGE_LIMIT, e.message))
+}
+
+/// For a job already running, whose first record was stored: a failure here leaves the state before
+/// it, and a restart reads a running job as unknown, which is honest.
+fn update_record(dir: &Path, record: &JobRecord) {
+    let _ = write_record(dir, record);
 }
 
 impl JobManager {
@@ -118,13 +124,15 @@ impl JobManager {
     pub fn open(dir: &Path, artifacts: Arc<ArtifactStore>, events: EventSink, now: i64) -> Result<Self, crate::failure::Failure> {
         ensure_private_dir(dir)?;
         let mut jobs = HashMap::new();
+        let mut found = Vec::new();
         if let Ok(reader) = std::fs::read_dir(dir) {
-            for entry in reader.flatten().take(MAX_RESTORED_JOBS) {
+            for entry in reader.flatten() {
                 let job_dir = entry.path();
                 let Some(mut record) = std::fs::read(job_dir.join("job.json")).ok().and_then(|b| serde_json::from_slice::<JobRecord>(&b).ok()) else {
                     let _ = std::fs::remove_dir_all(&job_dir);
                     continue;
                 };
+                // Every one of these, however many there are: a job left running must not outlive this.
                 if record.state == JobState::Running {
                     if let Some(pid) = record.pid {
                         process::kill_orphan_group(pid, record.pid_start);
@@ -132,30 +140,32 @@ impl JobManager {
                     record.state = JobState::Unknown;
                     record.reason = Some("The companion restarted while this job ran.".into());
                     record.finished_at = Some(now);
-                    write_record(&job_dir, &record);
+                    update_record(&job_dir, &record);
                 }
-                let segment = segment_size_for(record.output_limit);
-                let reservation = artifacts.reserve(record.output_limit).ok();
-                let job = Job {
-                    id: record.job_id.clone(),
-                    label: record.job_id.clone(),
-                    dir: job_dir.clone(),
-                    shared: Mutex::new(Shared {
-                        stdout: OutputLog::reopen(&job_dir, "stdout", segment),
-                        stderr: OutputLog::reopen(&job_dir, "stderr", segment),
-                        record,
-                        tail: VecDeque::new(),
-                        readers_open: 0,
-                        ending: None,
-                        active: false,
-                    }),
-                    changed: Condvar::new(),
-                    stdin: Mutex::new(None),
-                    pty: Mutex::new(None),
-                    _reservation: reservation,
-                };
-                jobs.insert(job.id.clone(), Arc::new(job));
+                found.push((job_dir, record));
             }
+        }
+        // The newest stay readable. An older one's retained output goes, and it reads as an unknown job.
+        found.sort_by_key(|(_, record)| std::cmp::Reverse(record.started_at));
+        for (job_dir, _) in found.drain(MAX_RESTORED_JOBS.min(found.len())..) {
+            let _ = std::fs::remove_dir_all(&job_dir);
+        }
+        for (job_dir, record) in found {
+            let segment = segment_size_for(record.output_limit);
+            let stdout = OutputLog::reopen(&job_dir, "stdout", segment);
+            let stderr = OutputLog::reopen(&job_dir, "stderr", segment);
+            let reservation = artifacts.reserve(stdout.retained() + stderr.retained()).ok();
+            let job = Job {
+                id: record.job_id.clone(),
+                label: record.job_id.clone(),
+                dir: job_dir.clone(),
+                shared: Mutex::new(Shared { stdout, stderr, record, tail: VecDeque::new(), readers_open: 0, ending: None, active: false }),
+                changed: Condvar::new(),
+                stdin: Mutex::new(None),
+                pty: Mutex::new(None),
+                reservation: Mutex::new(reservation),
+            };
+            jobs.insert(job.id.clone(), Arc::new(job));
         }
         Ok(Self { dir: dir.to_path_buf(), artifacts, jobs: Mutex::new(jobs), events })
     }
@@ -223,7 +233,14 @@ impl JobManager {
             reason: None,
             finished_at: None,
         };
-        write_record(&job_dir, &record);
+        // Without this record a crash could not find the job to end it (spec 5.3: no durable state, no effect).
+        let mut spawned = spawned;
+        if let Err(error) = write_record(&job_dir, &record) {
+            spawned.child.kill();
+            let _ = spawned.child.try_wait();
+            let _ = std::fs::remove_dir_all(&job_dir);
+            return Err(error);
+        }
         let label = executable.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let Spawned { mut child, stdout, stderr, stdin, pty: master } = spawned;
         let readers_open = 1 + usize::from(stderr.is_some());
@@ -243,7 +260,7 @@ impl JobManager {
             changed: Condvar::new(),
             stdin: Mutex::new(None),
             pty: Mutex::new(master),
-            _reservation: Some(reservation),
+            reservation: Mutex::new(Some(reservation)),
         });
         if let Err(error) = on_spawned(&job_id) {
             child.kill();
@@ -261,18 +278,16 @@ impl JobManager {
         if let Some(stdin) = stdin {
             let (sender, receiver) = sync_channel::<Vec<u8>>(2);
             *job.stdin.lock().expect("stdin lock") = Some(sender);
-            std::thread::Builder::new()
-                .name("job-stdin".into())
-                .spawn(move || write_stdin(stdin, receiver))
-                .map_err(|e| CallError::new(codes::OVERLOAD, format!("No thread for job input: {e}")))?;
+            if let Err(error) = std::thread::Builder::new().name("job-stdin".into()).spawn(move || write_stdin(stdin, receiver)) {
+                return Err(unsupervised(&job, Some(&mut child), &error));
+            }
         }
         let deadline = Instant::now() + Duration::from_millis(params.runtime_timeout_ms as u64);
         let events = self.events.clone();
         let supervised = job.clone();
-        std::thread::Builder::new()
-            .name("job-supervisor".into())
-            .spawn(move || supervise(supervised, child, deadline, events))
-            .map_err(|e| CallError::new(codes::OVERLOAD, format!("No thread for job supervision: {e}")))?;
+        if let Err(error) = std::thread::Builder::new().name("job-supervisor".into()).spawn(move || supervise(supervised, child, deadline, events)) {
+            return Err(unsupervised(&job, None, &error));
+        }
         Ok((job_id, pid))
     }
 
@@ -514,6 +529,29 @@ fn request_end(job: &Job, kill_at: Instant, state: JobState, reason: &str) {
     job.changed.notify_all();
 }
 
+/// No thread could be started for a job that has spawned: it would run with no limit and hold a slot
+/// for good, so it ends here. Without the child in hand its group is ended by its recorded identity.
+fn unsupervised(job: &Job, child: Option<&mut Box<dyn OwnedChild>>, error: &std::io::Error) -> CallError {
+    let mut shared = job.shared.lock().expect("job lock");
+    match child {
+        Some(child) => {
+            child.kill();
+            let _ = child.try_wait();
+        }
+        None => {
+            if let Some(pid) = shared.record.pid {
+                process::kill_orphan_group(pid, shared.record.pid_start);
+            }
+        }
+    }
+    shared.record.state = JobState::Failed;
+    shared.record.reason = Some(format!("No thread could supervise this job: {error}"));
+    shared.record.finished_at = Some(harness_companion_trust::now_unix());
+    shared.active = false;
+    update_record(&job.dir, &shared.record);
+    CallError::new(codes::OVERLOAD, format!("No thread could supervise this job, so it was ended: {error}"))
+}
+
 fn supervise(job: Arc<Job>, mut child: Box<dyn OwnedChild>, runtime_deadline: Instant, events: EventSink) {
     if let Ok(shared) = job.shared.lock() {
         events(job_frame(&shared.record));
@@ -591,9 +629,12 @@ fn supervise(job: Arc<Job>, mut child: Box<dyn OwnedChild>, runtime_deadline: In
                 record.reason = Some(format!("{}: the process did not end after a forced kill or could not be observed.", codes::TERMINATION_FAILED));
             }
         }
-        write_record(&job.dir, record);
+        update_record(&job.dir, record);
         let frame = job_frame(record);
         shared.active = false;
+        if let Some(reservation) = job.reservation.lock().expect("reservation lock").as_mut() {
+            reservation.shrink_to(shared.stdout.retained() + shared.stderr.retained());
+        }
         frame
     };
     job.pty.lock().expect("pty lock").take();
@@ -620,4 +661,74 @@ fn shell_candidates() -> &'static [(&'static str, &'static str)] {
 #[cfg(windows)]
 fn shell_candidates() -> &'static [(&'static str, &'static str)] {
     &[("pwsh", "pwsh.exe"), ("powershell", "powershell.exe"), ("cmd", "cmd.exe"), ("bash", "bash.exe")]
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn store(quota: u64) -> (PathBuf, Arc<ArtifactStore>) {
+        let root = std::env::temp_dir().join(format!("harness-jobs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let artifacts = ArtifactStore::open_with_quota(&root.join("artifacts"), quota).unwrap();
+        (root, artifacts)
+    }
+
+    fn params(limit: i64) -> StartParams {
+        StartParams {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), "printf done".into()],
+            cwd: Some("/".into()),
+            env: None,
+            runtime_timeout_ms: 10_000,
+            output_limit_bytes: limit,
+            pty_rows: None,
+            pty_columns: None,
+        }
+    }
+
+    // A busy agent runs far more than quota / limit commands inside the 24-hour retention.
+    #[test]
+    fn finished_jobs_hold_only_what_they_retained_of_the_quota() {
+        let limit = 1024 * 1024;
+        let (root, artifacts) = store(2 * limit as u64);
+        let manager = JobManager::open(&root.join("jobs"), artifacts.clone(), Arc::new(|_| {}), 0).unwrap();
+        for _ in 0..8 {
+            let (id, _) = manager.start(&params(limit), |_| Ok(())).unwrap();
+            let job = manager.job(&id).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while job.shared.lock().unwrap().active {
+                assert!(Instant::now() < deadline, "the job did not finish");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(artifacts.used_bytes() < 1024, "eight finished jobs still hold {} bytes", artifacts.used_bytes());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_restart_keeps_the_newest_jobs_and_removes_the_directories_of_the_rest() {
+        let (root, artifacts) = store(1 << 30);
+        let jobs = root.join("jobs");
+        for index in 0..(MAX_RESTORED_JOBS as i64 + 5) {
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = jobs.join(&id);
+            std::fs::create_dir_all(&dir).unwrap();
+            let record = JobRecord {
+                job_id: id, pid: None, pid_start: None, output_limit: 1024, started_at: index, state: JobState::Running,
+                exit_code: None, signal: None, reason: None, finished_at: None,
+            };
+            write_record(&dir, &record).unwrap();
+        }
+        let manager = JobManager::open(&jobs, artifacts, Arc::new(|_| {}), 100).unwrap();
+        let held = manager.jobs.lock().unwrap();
+        assert_eq!(held.len(), MAX_RESTORED_JOBS);
+        assert!(held.values().all(|job| {
+            let shared = job.shared.lock().unwrap();
+            shared.record.state == JobState::Unknown && shared.record.started_at >= 5
+        }));
+        assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), MAX_RESTORED_JOBS);
+        drop(held);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

@@ -165,6 +165,17 @@ pub fn apply_repair(store: &ConfigStore, registration: &Registration) -> Result<
     })
 }
 
+/// The Settings import, after Harness at the file's address has proved itself: its addresses only.
+/// The file's roots and trust generation are unsigned claims, and here nothing has approved them.
+pub fn apply_verified_origin(store: &ConfigStore, registration: &Registration) -> Result<(), Failure> {
+    store.update(|config| {
+        config.harness_url = registration.harness_url.clone();
+        config.companion_url = registration.companion_url.clone();
+        config.control_url = registration.control_url.clone();
+        config.companion_url_ack_pending = None;
+    })
+}
+
 /// Resumes or starts the persisted enrollment. On success the credential is installed atomically
 /// and the consumed secret cleared.
 pub async fn run_enrollment(http: &HttpClient, store: &ConfigStore, keys: &dyn KeyStore, facts: &DeviceFacts, now: i64) -> Result<(), Failure> {

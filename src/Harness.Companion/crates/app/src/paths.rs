@@ -24,9 +24,8 @@ impl Paths {
         let xdg = |name: &str, fallback: PathBuf| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or(fallback);
         let data_home = xdg("XDG_DATA_HOME", home.join(".local/share"));
         let install_root = data_home.join("harness-companion");
-        // SAFETY: getuid has no preconditions.
-        let uid = unsafe { libc::getuid() };
-        let runtime = xdg("XDG_RUNTIME_DIR", std::env::temp_dir().join(format!("harness-companion-{uid}"))).join("harness-companion");
+        // Not a shared temporary directory, where another user could create this name first.
+        let runtime = xdg("XDG_RUNTIME_DIR", install_root.join("run")).join("harness-companion");
         Ok(Self { data: install_root.join("state"), install_root, runtime, autostart: xdg("XDG_CONFIG_HOME", home.join(".config")).join("autostart") })
     }
 

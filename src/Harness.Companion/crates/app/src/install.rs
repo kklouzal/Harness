@@ -124,7 +124,15 @@ fn load_registration(executable: &Path, options: &SetupOptions) -> Result<(Regis
 }
 
 pub fn read_registration_file(path: &Path) -> Result<Registration, Failure> {
-    let bytes = std::fs::read(path).map_err(|e| Failure::new(codes::SETUP_INVALID, format!("{} cannot be read: {e}", path.display())))?;
+    use std::io::Read;
+    let unreadable = |e: std::io::Error| Failure::new(codes::SETUP_INVALID, format!("{} cannot be read: {e}", path.display()));
+    // This runs elevated too, so the file's own claim about its size is not what bounds the read.
+    let metadata = std::fs::metadata(path).map_err(unreadable)?;
+    if !metadata.is_file() || metadata.len() > crate::registration::MAX_REGISTRATION_BYTES {
+        return Err(Failure::new(codes::SETUP_INVALID, format!("{} is not a registration file.", path.display())));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).map_err(unreadable)?.take(crate::registration::MAX_REGISTRATION_BYTES + 1).read_to_end(&mut bytes).map_err(unreadable)?;
     Registration::parse(&bytes)
 }
 
@@ -197,7 +205,7 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
     let up_to_date = ledger.as_ref().is_some_and(|l| {
         l.helper_contract == TRUST_HELPER_CONTRACT && l.instance(&registration.instance_id).is_some_and(|i| roots.iter().all(|r| i.roots.iter().any(|e| e.fingerprint_sha256 == r.fingerprint && !e.pending)))
     });
-    if up_to_date {
+    if up_to_date && machine.helper.exists() {
         return Ok("The Harness root is already installed.".to_string());
     }
     if options.no_trust_prompt {
@@ -313,7 +321,7 @@ pub async fn run_uninstall(options: &UninstallOptions) -> Result<String, Failure
     if remove {
         match platform::run_elevated(&machine.helper, &["trust-remove", "--remove-helper"]) {
             Ok(true) => report.push_str(" The owned root certificates and the trust helper were removed."),
-            Ok(false) => report.push_str(" Trust removal was declined, so the root and the trust helper remain."),
+            Ok(false) => report.push_str(" Trust removal was declined or did not finish, so the root and the trust helper may remain."),
             Err(failure) => report.push_str(&format!(" Trust removal could not run: {}.", failure.message)),
         }
     }

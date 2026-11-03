@@ -53,6 +53,8 @@ pub fn plan_document(bytes: &[u8], ledger: &Ledger, now: i64, installed: &dyn Fn
     let mut plan = Plan::default();
     // Generation progress per instance, and roots validated earlier in this document.
     let mut progress: Vec<(String, i64)> = Vec::new();
+    let mut recognized = false;
+    let mut unrecognized_spent: Option<String> = None;
     for step in &document.steps {
         let cross = Cert::from_pem(&step.cross_certificate_pem)?;
         let (instance, generation) = cert::root_urn(&cross)?;
@@ -60,12 +62,17 @@ pub fn plan_document(bytes: &[u8], ledger: &Ledger, now: i64, installed: &dyn Fn
         let current = progress.iter().find(|(i, _)| *i == instance).map(|(_, g)| *g).unwrap_or(entry.generation);
         let root = Cert::from_pem(&step.root_pem)?;
         if generation <= current {
-            // Spent steps stay published. The signed claim must still be the root recorded for it.
+            // Spent steps stay published until their root expires. The signed claim must still be the
+            // root recorded for it. One already retired from the ledger has no record, and it changes
+            // nothing here, so it must not stop the document's later steps: a document with no step
+            // this ledger knows and nothing new is refused below.
             if entry.roots.iter().any(|r| r.generation == generation && r.fingerprint_sha256 == root.fingerprint) {
+                recognized = true;
                 plan.notes.push(format!("generation {generation} already applied"));
-                continue;
+            } else {
+                unrecognized_spent.get_or_insert(format!("generation {generation} is not above the installed generation {current}"));
             }
-            return Err(format!("generation {generation} is not above the installed generation {current}"));
+            continue;
         }
         if generation != current + 1 {
             return Err(format!("generation {generation} skips from {current}"));
@@ -88,6 +95,12 @@ pub fn plan_document(bytes: &[u8], ledger: &Ledger, now: i64, installed: &dyn Fn
             Some(slot) => slot.1 = generation,
             None => progress.push((instance, generation)),
         }
+    }
+    if let Some(refused) = unrecognized_spent
+        && !recognized
+        && plan.add.is_empty()
+    {
+        return Err(refused);
     }
     for pem in &document.retirements {
         let leaf = Cert::from_pem(pem)?;

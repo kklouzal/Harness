@@ -167,6 +167,7 @@ impl App {
             }
         });
         let jobs = Arc::new(JobManager::open(&options.paths.jobs(), artifacts.clone(), job_events, now())?);
+        journal.close_jobs_of_earlier_runs();
 
         let lost_link = link.clone();
         let lost: Arc<dyn Fn(wire::DesktopLostFrame) + Send + Sync> = Arc::new(move |frame| {
@@ -1201,6 +1202,9 @@ impl App {
         if metadata.len() > crate::registration::MAX_REGISTRATION_BYTES {
             return Err("That file is too large to be a registration file.".to_string());
         }
+        if !metadata.is_file() {
+            return Err("That is not a registration file.".to_string());
+        }
         let bytes = std::fs::read(path).map_err(|e| format!("The file cannot be read: {e}"))?;
         let registration = Registration::parse(&bytes).map_err(|f| f.message)?;
         let config = self.config.get();
@@ -1221,12 +1225,42 @@ impl App {
             RegistrationState::Removed => Err("This computer's registration was removed. Enroll it as a new device with a fresh setup file.".to_string()),
             _ if config.instance_id != registration.instance_id => Err("This file belongs to another Harness. To replace this computer's registration, run that Harness's setup file with --replace.".to_string()),
             _ => {
-                credentials::apply_repair(&self.config, &registration).map_err(|f| f.message)?;
+                self.prove_repair_origin(&registration)?;
+                credentials::apply_verified_origin(&self.config, &registration).map_err(|f| f.message)?;
                 self.wake.notify_one();
                 self.planned_reconnect.notify_one();
                 Ok("Connection details updated. The device identity is unchanged.".to_string())
             }
         }
+    }
+
+    /// A repair moves this device's session, which runs commands, to the file's address, and nothing
+    /// about a file proves who wrote it: it needs no elevation, and a registration's identifiers are
+    /// public. So, as for a hostname change (spec 8.2), the address must first answer for this instance
+    /// under a root this instance already had, not merely any root in the platform store, which holds
+    /// every public CA. A file naming others too can still repair; they gain nothing here.
+    fn prove_repair_origin(self: &Arc<Self>, registration: &Registration) -> Result<(), String> {
+        let config = self.config.get();
+        if registration.trust_generation < config.trust_generation {
+            return Err("This registration file is older than this computer's trust generation.".to_string());
+        }
+        let mut known = config.root_fingerprints.clone();
+        known.extend(machine_trust::read_machine_view(&self.options.machine, &config.instance_id).fingerprints);
+        let Some(trust) = self.options.trust.restricted_to(&known) else {
+            return Err("None of this Harness's root certificates is installed here. Run a freshly downloaded setup file from the Add device page.".to_string());
+        };
+        let mut http = self.http();
+        http.trust = trust;
+        let url = registration.companion_url.clone();
+        let instance = config.instance_id.clone();
+        let probe = async move { machine_trust::fetch(&http, &url, &instance, 0).await.map(|_| ()) };
+        // The Settings window's thread has no runtime of its own, and a caller already on one must not block it.
+        let result = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(|| self.runtime.block_on(probe))
+        } else {
+            self.runtime.block_on(probe)
+        };
+        result.map_err(|failure| format!("{} could not be verified as this Harness, so nothing changed: {}", registration.companion_url, failure.message))
     }
 
     pub fn set_start_at_sign_in(&self, enabled: bool) {

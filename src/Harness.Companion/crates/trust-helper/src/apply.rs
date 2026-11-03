@@ -14,8 +14,52 @@ pub struct RunReport {
     pub refused: Vec<(String, String)>,
 }
 
+/// One writer of the ledger at a time: the scheduled helper and an elevated setup both load, change
+/// and save it, and a lost entry here is a root nobody owns. Released when dropped.
+struct LedgerLock {
+    _file: Option<std::fs::File>,
+}
+
+const LEDGER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn lock_ledger(paths: &MachinePaths) -> Result<LedgerLock, String> {
+    let Some(parent) = paths.ledger.parent().filter(|parent| parent.is_dir()) else { return Ok(LedgerLock { _file: None }) };
+    platform::require_machine_owned(parent)?;
+    let path = parent.join("trust-ledger.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&path).map_err(|e| format!("ledger lock: {e}"))?;
+    let deadline = std::time::Instant::now() + LEDGER_LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(LedgerLock { _file: Some(file) }),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(std::fs::TryLockError::WouldBlock) => return Err("another trust step holds the ledger".into()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("ledger lock: {e}")),
+        }
+    }
+}
+
+/// See the platform implementations: a machine-wide directory must not belong to an ordinary user.
+pub(crate) fn require_machine_owned(directory: &std::path::Path) -> Result<(), String> {
+    platform::require_machine_owned(directory)
+}
+
+/// A machine directory that may not exist yet. One that does must already be the machine's, or it may
+/// have been planted with its contents before anything here ran.
+pub(crate) fn ensure_machine_directory(directory: &std::path::Path) -> Result<(), String> {
+    if directory.exists() {
+        return platform::require_machine_owned(directory);
+    }
+    std::fs::create_dir_all(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
+    platform::claim_for_machine(directory)
+}
+
 /// The helper's one scheduled job. With no ledger there is nothing it may authorize against.
 pub fn run(paths: &MachinePaths, store: &mut dyn MachineStore, now: i64) -> Result<RunReport, String> {
+    let _lock = lock_ledger(paths)?;
     let mut report = RunReport::default();
     let Some(mut ledger) = Ledger::load(&paths.ledger)? else { return Ok(report) };
     let mut changed = finish_pending(&mut ledger, store)?;
@@ -175,8 +219,10 @@ pub fn trust_apply(paths: &MachinePaths, store: &mut dyn MachineStore, request: 
 
 /// `trust-remove` (spec 11.1, 18.3): only exact owned entries; adds nothing.
 pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Result<Vec<String>, String> {
+    let _lock = lock_ledger(paths)?;
     let Some(mut ledger) = Ledger::load(&paths.ledger)? else { return Ok(Vec::new()) };
     let mut removed = Vec::new();
+    let mut failures = Vec::new();
     for instance in &mut ledger.instances {
         instance.roots.retain(|root| {
             if !root.owned {
@@ -188,7 +234,7 @@ pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Resul
                     false
                 }
                 Err(reason) => {
-                    eprintln!("could not remove {}: {reason}", root.fingerprint_sha256);
+                    failures.push(format!("{}: {reason}", root.fingerprint_sha256));
                     true
                 }
             }
@@ -207,6 +253,9 @@ pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Resul
     } else {
         ledger.save(&paths.ledger)?;
     }
+    if !failures.is_empty() {
+        return Err(format!("removed {} roots, but could not remove {}", removed.len(), failures.join("; ")));
+    }
     Ok(removed)
 }
 
@@ -215,7 +264,7 @@ pub fn install_helper(paths: &MachinePaths, helper: &[u8]) -> Result<(), String>
     let parent = paths.helper.parent().ok_or("helper path has no parent")?;
     std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     if let Some(dir) = paths.ledger.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        ensure_machine_directory(dir)?;
     }
     crate::write_atomic(&paths.helper, helper, 0o755).map_err(|e| format!("{}: {e}", paths.helper.display()))?;
     platform::prepare_spool(&paths.spool)?;
@@ -231,6 +280,15 @@ pub fn uninstall_helper(paths: &MachinePaths) -> Result<(), String> {
 
 #[cfg(unix)]
 mod platform {
+    /// Its parents are root's and nobody else's on the supported systems, so nothing can be planted here.
+    pub fn require_machine_owned(_directory: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn claim_for_machine(_directory: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
+
     use crate::MachinePaths;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -354,8 +412,13 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::process::Command;
-    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetFileSecurityW};
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, DACL_SECURITY_INFORMATION, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE, SetFileSecurityW,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 
     const TASK: &str = r"Harness Companion\Trust Helper";
@@ -370,9 +433,55 @@ mod platform {
         text.encode_wide().chain(Some(0)).collect()
     }
 
+    /// From the API, never the environment: an elevated process inherits one the user's HKCU can set.
     fn system32(tool: &str) -> std::path::PathBuf {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        std::path::PathBuf::from(root).join("System32").join(tool)
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = [0u16; 260];
+        // SAFETY: the buffer is valid for its stated length.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        let directory = if length == 0 || length >= buffer.len() { std::ffi::OsString::from(r"C:\Windows\System32") } else { std::ffi::OsString::from_wide(&buffer[..length]) };
+        std::path::PathBuf::from(directory).join(tool)
+    }
+
+    /// %ProgramData% lets any user create a directory. Its creator stays its owner, and an owner can
+    /// always change the permissions back, so a planted one is refused rather than taken over.
+    pub fn require_machine_owned(directory: &Path) -> Result<(), String> {
+        let path = wide(directory.as_os_str());
+        let mut owner: PSID = std::ptr::null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated; on success `owner` points into `descriptor`, freed below.
+        let status = unsafe {
+            GetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut descriptor)
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("owner of {}: error {status}", directory.display()));
+        }
+        // SAFETY: `owner` is valid while `descriptor` lives.
+        let machine = unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0 || IsWellKnownSid(owner, WinLocalSystemSid) != 0 };
+        // SAFETY: allocated by GetNamedSecurityInfoW and used no further.
+        unsafe { LocalFree(descriptor as _) };
+        if machine {
+            Ok(())
+        } else {
+            Err(format!("{} belongs to an ordinary user and may have been planted. An administrator must check and remove it before Harness trust can be installed.", directory.display()))
+        }
+    }
+
+    /// A directory just created by this elevated process. Who owns it depends on a local policy, so it says so.
+    pub fn claim_for_machine(directory: &Path) -> Result<(), String> {
+        let path = wide(directory.as_os_str());
+        let mut sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut size = sid.len() as u32;
+        // SAFETY: the buffer is valid for `size` bytes.
+        if unsafe { CreateWellKnownSid(WinBuiltinAdministratorsSid, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut size) } == 0 {
+            return Err(format!("administrators group: {}", std::io::Error::last_os_error()));
+        }
+        // SAFETY: `path` is NUL-terminated and `sid` holds a valid SID.
+        let status = unsafe { SetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, sid.as_mut_ptr().cast(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        if status != ERROR_SUCCESS {
+            return Err(format!("owner of {}: error {status}", directory.display()));
+        }
+        Ok(())
     }
 
     pub fn prepare_spool(spool: &Path) -> Result<(), String> {

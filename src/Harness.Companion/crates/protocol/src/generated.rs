@@ -33,8 +33,14 @@ pub const DRAG_POINTS_MAX: i64 = 1024;
 pub const DRAG_DURATION_MS_MAX: i64 = 10000;
 pub const HOLD_MS_MAX: i64 = 10000;
 pub const WAIT_MS_MAX: i64 = 30000;
+pub const SCROLL_TICKS_MAX: i64 = 1000;
+pub const SCROLL_PIXELS_MAX: i64 = 100000;
 pub const DESKTOP_TEXT_BYTES: i64 = 61440;
 pub const TEXT_TYPE_THRESHOLD_BYTES: i64 = 4096;
+pub const FILE_READ_BYTES_MAX: i64 = 131072;
+pub const FILE_WRITE_BYTES_MAX: i64 = 184320;
+pub const FILE_LIST_ENTRIES_MAX: i64 = 10000;
+pub const FILE_SEARCH_MATCHES_MAX: i64 = 2000;
 pub const RECORDING_SECONDS_MAX: i64 = 60;
 pub const RECORDING_FPS_MAX: i64 = 15;
 pub const RECORDING_WIDTH_MAX: i64 = 1920;
@@ -149,6 +155,7 @@ pub mod methods {
     pub const ARTIFACT_DELETE: &str = "artifact.delete";
     pub const ARTIFACT_WRITE_BEGIN: &str = "artifact.write_begin";
     pub const ARTIFACT_WRITE_END: &str = "artifact.write_end";
+    pub const ARTIFACT_WRITE_ABORT: &str = "artifact.write_abort";
 }
 
 pub const EFFECTFUL_METHODS: &[&str] = &["desktop.acquire", "desktop.release", "desktop.perform", "process.start", "process.stdin", "process.resize", "process.cancel", "file.write", "recording.start", "recording.stop", "artifact.delete", "artifact.write_begin", "artifact.write_end"];

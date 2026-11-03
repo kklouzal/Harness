@@ -248,6 +248,15 @@ impl Journal {
         })
     }
 
+    /// At startup: every job of an earlier run ended with it, or was ended by JobManager::open, so no
+    /// event will ever close these. The association stays readable until the record is evicted.
+    pub fn close_jobs_of_earlier_runs(&self) {
+        let open: Vec<String> = self.inner.lock().expect("journal lock").records.values().filter(|r| r.job_open).filter_map(|r| r.job_id.clone()).collect();
+        for job_id in open {
+            self.job_finished(&job_id);
+        }
+    }
+
     pub fn job_finished(&self, job_id: &str) {
         let call_id = {
             let inner = self.inner.lock().expect("journal lock");
@@ -287,7 +296,9 @@ impl Journal {
 
 /// A record may go only after its request can no longer be admitted, and after its job ended.
 fn evictable(record: &Record, now: i64) -> bool {
-    record.state.is_terminal() && !record.job_open && record.expires_at + RETAIN_AFTER_EXPIRY_SECONDS < now
+    // A call left started with its job known has no further state to reach after a restart.
+    let settled = record.state.is_terminal() || (record.state == CallState::Started && record.job_id.is_some());
+    settled && !record.job_open && record.expires_at + RETAIN_AFTER_EXPIRY_SECONDS < now
 }
 
 /// SHA-256 over method, normalized arguments and run association (spec 13.3). Keys are sorted here,
@@ -418,6 +429,22 @@ mod tests {
         journal.job_finished("j1");
         drop(journal);
         assert!(Journal::open(&dir, 110 + RETAIN_AFTER_EXPIRY_SECONDS + 2).unwrap().inspect("job").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_job_of_an_earlier_run_no_longer_holds_its_record() {
+        let dir = dir();
+        {
+            let journal = Journal::open(&dir, 100).unwrap();
+            journal.reserve("job", "d", "m", 110, 100).unwrap();
+            journal.mark_started("job").unwrap();
+            journal.set_job("job", "j1").unwrap();
+            journal.finish("job", CallState::Completed, "ok", None, None).unwrap();
+            journal.close_jobs_of_earlier_runs();
+            assert!(!journal.inspect("job").unwrap().job_open);
+        }
+        assert!(Journal::open(&dir, 110 + RETAIN_AFTER_EXPIRY_SECONDS + 1).unwrap().inspect("job").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -90,7 +90,8 @@ pub fn read_machine_view(machine: &MachinePaths, instance_id: &str) -> MachineVi
         Ok(Some(ledger)) => {
             let entry = ledger.instance(instance_id);
             MachineView {
-                helper_installed: true,
+                // The ledger can outlive the helper: trust removal keeps it for a root it does not own.
+                helper_installed: machine.helper.exists(),
                 helper_outdated: ledger.helper_contract != TRUST_HELPER_CONTRACT,
                 generation: entry.map(|i| i.generation),
                 fingerprints: entry.map(|i| i.roots.iter().filter(|r| !r.pending).map(|r| r.fingerprint_sha256.clone()).collect()).unwrap_or_default(),

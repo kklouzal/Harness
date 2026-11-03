@@ -397,15 +397,26 @@ pub fn prune_slots(paths: &Paths, record: &UpdateRecord) {
 /// cannot overwrite a running executable.
 fn replace_launcher(paths: &Paths, version: &str) -> Result<(), Failure> {
     let launcher = paths.launcher();
+    #[cfg(windows)]
     let aside = launcher.with_extension("old");
     let temp = launcher.with_extension("new");
     std::fs::copy(paths.slot(version), &temp).map_err(|e| Failure::io("launcher", e))?;
     make_runnable(&temp)?;
-    let _ = std::fs::remove_file(&aside);
-    if launcher.exists() {
-        std::fs::rename(&launcher, &aside).map_err(|e| Failure::io("launcher", e))?;
+    // A rename over it is atomic where the system allows that, so no moment has no launcher.
+    #[cfg(unix)]
+    return std::fs::rename(&temp, &launcher).map_err(|e| Failure::io("launcher", e));
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(&aside);
+        if launcher.exists() {
+            std::fs::rename(&launcher, &aside).map_err(|e| Failure::io("launcher", e))?;
+        }
+        if let Err(error) = std::fs::rename(&temp, &launcher) {
+            let _ = std::fs::rename(&aside, &launcher);
+            return Err(Failure::io("launcher", error));
+        }
+        Ok(())
     }
-    std::fs::rename(&temp, &launcher).map_err(|e| Failure::io("launcher", e))
 }
 
 fn remove_aside(paths: &Paths) {

@@ -100,6 +100,7 @@ fn known_method(method: &str) -> bool {
             | methods::ARTIFACT_DELETE
             | methods::ARTIFACT_WRITE_BEGIN
             | methods::ARTIFACT_WRITE_END
+            | methods::ARTIFACT_WRITE_ABORT
     )
 }
 
@@ -480,7 +481,7 @@ impl Dispatcher {
             }
             methods::ARTIFACT_READ => {
                 let p: wire::ArtifactReadParams = params(raw)?;
-                json(self.artifact_read(p, link, deadline).await?)
+                json(self.artifact_read(p, link, deadline, cancel).await?)
             }
             methods::ARTIFACT_FROM_PATH => {
                 let p: wire::ArtifactFromPathParams = params(raw)?;
@@ -503,6 +504,12 @@ impl Dispatcher {
                 let inbound = link.inbound.clone();
                 json(blocking(move || inbound.end(&p.transfer_id)).await?)
             }
+            methods::ARTIFACT_WRITE_ABORT => {
+                let p: wire::ArtifactWriteEndParams = params(raw)?;
+                let inbound = link.inbound.clone();
+                blocking(move || inbound.abort(&p.transfer_id)).await?;
+                Ok(None)
+            }
             other => Err(CallError::new(codes::UNKNOWN_METHOD, format!("Unknown method {other}."))),
         }
     }
@@ -524,7 +531,7 @@ impl Dispatcher {
     }
 
     /// One bounded range: credit, one frame, acknowledgment, then the RPC finishes (spec 16.2).
-    async fn artifact_read(&self, p: wire::ArtifactReadParams, link: &Arc<SessionLink>, deadline: Instant) -> Result<wire::ArtifactReadResult, CallError> {
+    async fn artifact_read(&self, p: wire::ArtifactReadParams, link: &Arc<SessionLink>, deadline: Instant, cancel: CancelToken) -> Result<wire::ArtifactReadResult, CallError> {
         if p.offset < 0 || p.length < 0 || i64::from(p.length) > ARTIFACT_CHUNK_BYTES {
             return Err(invalid(format!("A read is an offset and up to {ARTIFACT_CHUNK_BYTES} bytes.")));
         }
@@ -540,30 +547,61 @@ impl Dispatcher {
         }
         let flow = &link.flow;
         flow.begin(transfer, offset);
-        let abandon = |message: &str| {
-            flow.finish(&transfer);
-            link.end_connection.notify_one();
-            CallError::temporary(codes::REQUEST_EXPIRED, message.to_string())
-        };
-        if !flow.wait_credit(sent, deadline).await {
-            return Err(abandon("No transfer credit became available before the deadline."));
-        }
+        // Dropped by the call's outer deadline as well: unacknowledged credit must not stay taken.
+        let range = RangeGuard { link, transfer, armed: true };
         let header = ArtifactChunkHeader { version: REVISION as u8, transfer_id: transfer, offset, length: sent as u32 };
         let mut message = Vec::with_capacity(ArtifactChunkHeader::LEN + bytes.len());
         message.extend_from_slice(&header.encode());
         message.extend_from_slice(&bytes);
         drop(bytes);
+        // Recorded before the send, or an acknowledgment that overtakes this task reads as beyond what was sent.
+        if !flow.reserve_and_record(&transfer, offset, sent, deadline).await {
+            return Err(CallError::temporary(codes::REQUEST_EXPIRED, "No transfer credit became available before the deadline."));
+        }
         let send = tokio::time::timeout_at(deadline.into(), link.binary.send(message)).await;
         if !matches!(send, Ok(Ok(()))) {
-            return Err(abandon("The connection could not take this chunk before the deadline."));
+            return Err(CallError::temporary(codes::REQUEST_EXPIRED, "The connection could not take this chunk before the deadline."));
         }
-        flow.record_sent(&transfer, offset, sent);
-        if !flow.wait_acked(&transfer, offset + sent, deadline).await {
-            // Stale credit must not accumulate: end through ordinary loss handling.
-            return Err(abandon("This chunk was not acknowledged before the deadline."));
+        loop {
+            // Harness cancels a range it no longer wants, and will never acknowledge it. It said so
+            // itself, so this is not a stalled connection: other calls on it carry on.
+            if cancel.is_cancelled() {
+                range.release();
+                return Err(CallError::new(codes::CANCELLED, "The artifact read was cancelled."));
+            }
+            let step = deadline.min(Instant::now() + std::time::Duration::from_millis(100));
+            if flow.wait_acked(&transfer, offset + sent, step).await {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(CallError::temporary(codes::REQUEST_EXPIRED, "This chunk was not acknowledged before the deadline."));
+            }
         }
-        flow.finish(&transfer);
+        range.release();
         Ok(result)
+    }
+}
+
+/// While armed, leaving a range ends the connection through ordinary loss handling (spec 16.2).
+struct RangeGuard<'a> {
+    link: &'a Arc<SessionLink>,
+    transfer: [u8; 16],
+    armed: bool,
+}
+
+impl RangeGuard<'_> {
+    fn release(mut self) {
+        self.armed = false;
+        self.link.flow.finish(&self.transfer);
+    }
+}
+
+impl Drop for RangeGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.link.flow.finish(&self.transfer);
+            self.link.end_connection.notify_one();
+        }
     }
 }
 

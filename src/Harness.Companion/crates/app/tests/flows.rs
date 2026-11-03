@@ -1119,6 +1119,24 @@ async fn a03_a07_settings_import_repairs_but_never_adds_a_root_or_redeems() {
     assert_eq!(harness.observed(|o| o.enroll_requests.len()), enrolls);
     let saved = std::fs::read_to_string(bed.paths.config()).unwrap();
     assert!(!saved.contains(&secret()));
+
+    // A file naming this Harness's root beside its own, and its own address: it may not move the
+    // session anywhere that cannot prove itself under a root this instance already had.
+    let mut redirect = stranger.registration(now() + 3600);
+    redirect.instance_id = common::INSTANCE.into();
+    redirect.root_certificates_pem.extend(harness.registration(now() + 3600).root_certificates_pem);
+    std::fs::write(&file, serde_json::to_vec(&redirect).unwrap()).unwrap();
+    let refusal = app.import_registration(&file).unwrap_err();
+    assert!(refusal.contains("could not be verified"), "{refusal}");
+    assert_eq!(app.config.get().companion_url, after.companion_url);
+
+    // An unsigned, inflated generation must not make this device refuse its real trust documents.
+    let mut inflated = harness.registration(now() + 3600);
+    inflated.trust_generation = 9;
+    std::fs::write(&file, serde_json::to_vec(&inflated).unwrap()).unwrap();
+    assert!(app.import_registration(&file).unwrap().contains("identity is unchanged"));
+    assert_eq!(app.config.get().trust_generation, after.trust_generation);
+    assert_eq!(app.config.get().root_fingerprints, after.root_fingerprints);
     app.begin_exit();
 }
 

@@ -6,7 +6,7 @@ use crate::failure::{CallError, codes, invalid};
 use crate::registration::format_time;
 use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, Input, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
 use harness_companion_protocol::{
-    Action, CANCEL_GRACE_SECONDS, CLICK_COUNT_MAX, CaptureParams, CaptureResult, DESKTOP_BATCH_ACTIONS, DESKTOP_LEASE_SECONDS, DESKTOP_TEXT_BYTES, DRAG_DURATION_MS_MAX, DRAG_POINTS_MAX, DescribeResult,
+    Action, CANCEL_GRACE_SECONDS, CLICK_COUNT_MAX, CaptureParams, CaptureResult, DESKTOP_BATCH_ACTIONS, DESKTOP_LEASE_SECONDS, DESKTOP_TEXT_BYTES, SCROLL_PIXELS_MAX, SCROLL_TICKS_MAX, DRAG_DURATION_MS_MAX, DRAG_POINTS_MAX, DescribeResult,
     DesktopLostFrame, DesktopReadiness, Display, ErrorBody, HOLD_MS_MAX, PerformParams, PerformResult, RECORDING_BYTES_MAX, RECORDING_FPS_MAX, RECORDING_HEIGHT_MAX, RECORDING_SECONDS_MAX,
     RECORDING_WIDTH_MAX, RecordingResult, RecordingStartParams, TEXT_TYPE_THRESHOLD_BYTES, WAIT_MS_MAX,
 };
@@ -274,6 +274,14 @@ pub fn validate_batch(actions: &[Action], frame: Option<&FrameMap>, caps: &Batch
                 let (dx, dy) = (action.dx.unwrap_or(0), action.dy.unwrap_or(0));
                 if dx == 0 && dy == 0 {
                     return Err(invalid("scroll requires dx or dy."));
+                }
+                // X11 sends a wheel tick as its own events, so the size of a scroll is how long it holds the input lock.
+                let maximum = match unit {
+                    ScrollUnit::WheelTicks => SCROLL_TICKS_MAX,
+                    ScrollUnit::Pixels => SCROLL_PIXELS_MAX,
+                };
+                if i64::from(dx).abs() > maximum || i64::from(dy).abs() > maximum {
+                    return Err(invalid(format!("A scroll moves at most {maximum} {} on each axis.", scroll_unit_name(unit))));
                 }
                 Step::Scroll { at: optional_point(action, frame)?, dx, dy, unit }
             }
@@ -1197,6 +1205,9 @@ mod tests {
         };
         check(Action { x: Some(100), y: Some(0), ..action("click") }, codes::COORDINATES_INVALID);
         check(action("click"), codes::INVALID_PARAMS);
+        // X11 sends a tick as its own events, under the input lock, with nothing to stop it part-way.
+        check(Action { unit: Some("wheel_ticks".into()), dy: Some(SCROLL_TICKS_MAX as i32 + 1), ..action("scroll") }, codes::INVALID_PARAMS);
+        check(Action { unit: Some("wheel_ticks".into()), dx: Some(i32::MIN), ..action("scroll") }, codes::INVALID_PARAMS);
         check(Action { x: Some(1), y: Some(1), count: Some(4), ..action("click") }, codes::INVALID_PARAMS);
         check(Action { x: Some(1), y: Some(1), button: Some("back".into()), ..action("click") }, codes::INVALID_PARAMS);
         check(Action { keys: Some(vec!["NOPE".into()]), ..action("key_chord") }, codes::INVALID_PARAMS);

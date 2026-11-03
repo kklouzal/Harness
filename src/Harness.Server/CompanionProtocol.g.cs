@@ -36,8 +36,14 @@ internal static class CompanionProtocol
     internal const long DragDurationMsMax = 10000;
     internal const long HoldMsMax = 10000;
     internal const long WaitMsMax = 30000;
+    internal const long ScrollTicksMax = 1000;
+    internal const long ScrollPixelsMax = 100000;
     internal const long DesktopTextBytes = 61440;
     internal const long TextTypeThresholdBytes = 4096;
+    internal const long FileReadBytesMax = 131072;
+    internal const long FileWriteBytesMax = 184320;
+    internal const long FileListEntriesMax = 10000;
+    internal const long FileSearchMatchesMax = 2000;
     internal const long RecordingSecondsMax = 60;
     internal const long RecordingFpsMax = 15;
     internal const long RecordingWidthMax = 1920;
@@ -154,6 +160,7 @@ internal static class CompanionProtocol
         internal const string ArtifactDelete = "artifact.delete";
         internal const string ArtifactWriteBegin = "artifact.write_begin";
         internal const string ArtifactWriteEnd = "artifact.write_end";
+        internal const string ArtifactWriteAbort = "artifact.write_abort";
     }
 
     internal static readonly IReadOnlySet<string> EffectfulMethods = new HashSet<string>(StringComparer.Ordinal)

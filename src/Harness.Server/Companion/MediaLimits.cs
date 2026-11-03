@@ -34,7 +34,7 @@ internal static class MediaLimits
     internal const long DefaultBytes = 25L * 1024 * 1024;
     // The most an upload, a stored attachment or a recording may be. Above the model ceiling such a file
     // is only usable compressed. Measured: review/companion-20261102/media-ceiling.md.
-    internal const long CeilingBytes = 256L * 1024 * 1024;
+    internal const long CeilingBytes = CompanionProtocol.RecordingBytesMax;
     // The most one request may carry. Every adapter writes a data URL as one JSON string, and
     // Utf8JsonWriter refuses a string over 166,666,666 characters: 119 MiB is the largest whole number of
     // MiB whose base64 and prefix fit. It also keeps a request's memory well inside the server's limit.

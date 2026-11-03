@@ -62,6 +62,16 @@ pub struct Reservation {
     bytes: u64,
 }
 
+impl Reservation {
+    /// Gives back what the reserved work turned out not to need.
+    pub fn shrink_to(&mut self, bytes: u64) {
+        if bytes < self.bytes {
+            self.store.inner.lock().expect("artifact lock").reserved -= self.bytes - bytes;
+            self.bytes = bytes;
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         self.store.inner.lock().expect("artifact lock").reserved -= self.bytes;

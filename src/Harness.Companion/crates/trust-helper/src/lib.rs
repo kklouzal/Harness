@@ -20,6 +20,22 @@ pub struct MachinePaths {
     pub helper: PathBuf,
 }
 
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    let mut found: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `id` is a valid GUID and `found` receives a NUL-terminated string this function frees.
+    unsafe {
+        let status = windows_sys::Win32::UI::Shell::SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut found);
+        let path = (status == 0 && !found.is_null()).then(|| {
+            let length = (0..).take_while(|&i| *found.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(found, length))
+        });
+        windows_sys::Win32::System::Com::CoTaskMemFree(found.cast());
+        path
+    }
+}
+
 impl MachinePaths {
     #[cfg(unix)]
     pub fn system() -> Self {
@@ -32,9 +48,10 @@ impl MachinePaths {
 
     #[cfg(windows)]
     pub fn system() -> Self {
-        // Known folders from the machine environment; never from the command line.
-        let program_data = std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into());
-        let program_files = std::env::var_os("ProgramFiles").unwrap_or_else(|| r"C:\Program Files".into());
+        // Known folders, from the machine's registry through the API. Never the environment: an
+        // elevated process inherits one that the user's own HKCU\Environment can set.
+        let program_data = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramData).unwrap_or_else(|| r"C:\ProgramData".into());
+        let program_files = known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_ProgramFilesX64).unwrap_or_else(|| r"C:\Program Files".into());
         let data = PathBuf::from(program_data).join("Harness Companion");
         Self {
             ledger: data.join("trust-ledger.json"),

@@ -115,13 +115,30 @@ impl FlowControl {
         unacked
     }
 
-    pub fn record_sent(&self, transfer: &[u8; 16], offset: u64, bytes: u64) {
-        self.ledger.lock().expect("flow lock").record_sent(transfer, offset, bytes);
-    }
-
-    /// Waits for credit. False if the deadline passed first.
-    pub async fn wait_credit(&self, bytes: u64, deadline: Instant) -> bool {
-        self.wait_until(deadline, |ledger| ledger.has_credit(bytes)).await
+    /// Waits for credit and takes it in one step, so concurrent ranges cannot pass the limit together.
+    /// False if the deadline passed first.
+    pub async fn reserve_and_record(&self, transfer: &[u8; 16], offset: u64, bytes: u64, deadline: Instant) -> bool {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut ledger = self.ledger.lock().expect("flow lock");
+                if ledger.has_credit(bytes) {
+                    ledger.record_sent(transfer, offset, bytes);
+                    return true;
+                }
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|d| *d > Duration::ZERO) else { return false };
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                let mut ledger = self.ledger.lock().expect("flow lock");
+                if ledger.has_credit(bytes) {
+                    ledger.record_sent(transfer, offset, bytes);
+                    return true;
+                }
+                return false;
+            }
+        }
     }
 
     /// Waits until a range is acknowledged through `end`. False if the deadline passed first.
@@ -186,11 +203,11 @@ mod tests {
     async fn waiting_sees_credit_and_deadlines() {
         let flow = std::sync::Arc::new(FlowControl::default());
         flow.begin(T, 0);
-        flow.record_sent(&T, 0, ARTIFACT_OUTSTANDING_BYTES as u64);
-        assert!(!flow.wait_credit(1, Instant::now() + Duration::from_millis(30)).await);
+        assert!(flow.reserve_and_record(&T, 0, ARTIFACT_OUTSTANDING_BYTES as u64, Instant::now()).await);
+        assert!(!flow.reserve_and_record(&[9; 16], 0, 1, Instant::now() + Duration::from_millis(30)).await);
         let waiter = {
             let flow = flow.clone();
-            tokio::spawn(async move { flow.wait_credit(10, Instant::now() + Duration::from_secs(5)).await })
+            tokio::spawn(async move { flow.reserve_and_record(&[9; 16], 0, 10, Instant::now() + Duration::from_secs(5)).await })
         };
         tokio::time::sleep(Duration::from_millis(20)).await;
         flow.acknowledge(&T, 10).unwrap();

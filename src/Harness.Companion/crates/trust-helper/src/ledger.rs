@@ -63,6 +63,10 @@ impl Ledger {
         if !metadata.is_file() || metadata.len() > MAX_LEDGER_BYTES {
             return Err("ledger is not a regular bounded file".into());
         }
+        // A directory someone else planted, with a forged ledger in it, would decide what machine rights add.
+        if let Some(parent) = path.parent() {
+            crate::apply::require_machine_owned(parent)?;
+        }
         let bytes = std::fs::read(path).map_err(|e| format!("ledger: {e}"))?;
         let ledger: Ledger = serde_json::from_slice(&bytes).map_err(|e| format!("ledger: {e}"))?;
         if ledger.schema != SCHEMA {
@@ -73,7 +77,7 @@ impl Ledger {
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("ledger directory: {e}"))?;
+            crate::apply::ensure_machine_directory(parent).map_err(|e| format!("ledger directory: {e}"))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("ledger: {e}"))?;
         crate::write_atomic(path, &bytes, 0o644).map_err(|e| format!("ledger: {e}"))

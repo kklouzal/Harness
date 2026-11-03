@@ -10,8 +10,8 @@ using System.Text.RegularExpressions;
 internal sealed partial class NodeRunSession
 {
     // file.read and file.write carry bounded chunks; a larger file moves as an artifact.
-    internal const int DirectReadBytes = 128 * 1024;
-    internal const int DirectWriteBytes = 180 * 1024;
+    internal const int DirectReadBytes = (int)CompanionProtocol.FileReadBytesMax;
+    internal const int DirectWriteBytes = (int)CompanionProtocol.FileWriteBytesMax;
     internal const long MaxLocalCopyBytes = 64 * 1024 * 1024;
 
     private async Task<(CompanionStatResult? Stat, NodeReceipt? Failure)> StatAsync(NodeTarget target, string devicePath, NodeBook book, CancellationToken cancellationToken)
@@ -173,7 +173,7 @@ internal sealed partial class NodeRunSession
         var pattern = arguments.Regex ? arguments.Query : Regex.Escape(arguments.Query);
         if (!arguments.CaseSensitive) pattern = "(?i)" + pattern;
         var searched = await CallAsync(target, CompanionProtocol.Methods.FileSearch,
-            new CompanionSearchParams(devicePath, pattern, true, arguments.Glob, Math.Min(arguments.Limit * 4, 2000)), Guid.Empty, TimeSpan.FromSeconds(60), cancellationToken);
+            new CompanionSearchParams(devicePath, pattern, true, arguments.Glob, Math.Min(arguments.Limit * 4, (int)CompanionProtocol.FileSearchMatchesMax)), Guid.Empty, TimeSpan.FromSeconds(60), cancellationToken);
         if (!searched.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, searched, book, "file_search"));
         var result = searched.ResultAs<CompanionSearchResult>() ?? throw new ProviderProtocolException("The device returned no search result.");
         var separators = new[] { '/', '\\' };

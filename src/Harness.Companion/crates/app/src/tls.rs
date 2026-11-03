@@ -47,6 +47,18 @@ impl TrustSource {
         Ok(roots)
     }
 
+    /// Only the installed certificates with these fingerprints: the roots of one Harness, without the
+    /// public CAs of the platform store. None if none of them is installed.
+    pub fn restricted_to(&self, fingerprints: &[String]) -> Option<Self> {
+        let matches = |der: &[u8]| fingerprints.iter().any(|f| *f == harness_companion_trust::sha256_hex(der));
+        let certs: Vec<_> = match self {
+            Self::Platform => rustls_native_certs::load_native_certs().certs,
+            Self::Fixed(certs) => certs.clone(),
+        };
+        let kept: Vec<_> = certs.into_iter().filter(|c| matches(c.as_ref())).collect();
+        (!kept.is_empty()).then_some(Self::Fixed(kept))
+    }
+
     /// Whether a certificate with any of these SHA-256 fingerprints is trusted now (spec 12.2 step 4).
     pub fn contains_fingerprint(&self, fingerprints: &[String]) -> bool {
         let matches = |der: &[u8]| fingerprints.iter().any(|f| *f == harness_companion_trust::sha256_hex(der));

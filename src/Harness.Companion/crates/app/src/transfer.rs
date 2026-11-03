@@ -53,6 +53,7 @@ impl InboundTransfers {
         if !target.is_absolute() {
             return Err(CallError::new(codes::PATH_INVALID, format!("{} is not an absolute path.", target.display())));
         }
+        let target = crate::files::write_target(&target)?;
         // With no expected digest this creates: an existing file is replaced only against its digest.
         crate::files::check_preconditions(&target, params.expected_sha256.as_deref(), params.expected_sha256.is_none())?;
         let mut transfers = self.transfers.lock().expect("transfers lock");
@@ -119,6 +120,16 @@ impl InboundTransfers {
             let _ = std::fs::remove_file(&temp);
         }
         finish
+    }
+
+    /// Abandons one transfer Harness gave up on, so it does not hold a slot and quota until the
+    /// connection ends. Idempotent, because Harness cannot know how far begin got.
+    pub fn abort(&self, transfer_id: &str) -> Result<(), CallError> {
+        let id = parse_transfer_id(transfer_id)?;
+        if let Some(inbound) = self.transfers.lock().expect("transfers lock").remove(&id) {
+            let _ = std::fs::remove_file(&inbound.temp);
+        }
+        Ok(())
     }
 
     /// Abandons everything on disconnect (spec 16.2).

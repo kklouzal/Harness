@@ -12,7 +12,9 @@
     "RPC_TIMEOUT_DEFAULT_MS": 15000, "RPC_TIMEOUT_MAX_MS": 120000, "PENDING_CALLS": 32,
     "DESKTOP_KEEPALIVE_SECONDS": 10, "DESKTOP_LEASE_SECONDS": 120, "DESKTOP_BATCH_ACTIONS": 64,
     "CLICK_COUNT_MAX": 3, "DRAG_POINTS_MAX": 1024, "DRAG_DURATION_MS_MAX": 10000, "HOLD_MS_MAX": 10000, "WAIT_MS_MAX": 30000,
+    "SCROLL_TICKS_MAX": 1000, "SCROLL_PIXELS_MAX": 100000,
     "DESKTOP_TEXT_BYTES": 61440, "TEXT_TYPE_THRESHOLD_BYTES": 4096,
+    "FILE_READ_BYTES_MAX": 131072, "FILE_WRITE_BYTES_MAX": 184320, "FILE_LIST_ENTRIES_MAX": 10000, "FILE_SEARCH_MATCHES_MAX": 2000,
     "RECORDING_SECONDS_MAX": 60, "RECORDING_FPS_MAX": 15, "RECORDING_WIDTH_MAX": 1920, "RECORDING_HEIGHT_MAX": 1080, "RECORDING_BYTES_MAX": 268435456,
     "CANCEL_GRACE_SECONDS": 3, "SHUTDOWN_DEADLINE_SECONDS": 5,
     "LEAF_RENEW_BEFORE_DAYS": 30, "UPDATE_CHECK_SECONDS": 21600, "UPDATE_HEALTH_SECONDS": 120, "UPDATE_IDLE_SECONDS": 60, "UPDATE_DRAIN_AFTER_SECONDS": 7200,
@@ -133,6 +135,7 @@
     "artifact.from_path": { "params": "ArtifactFromPathParams", "result": "ArtifactInfo", "effectful": false },
     "artifact.delete": { "params": "ArtifactDeleteParams", "result": null, "effectful": true },
     "artifact.write_begin": { "params": "ArtifactWriteBeginParams", "result": null, "effectful": true },
-    "artifact.write_end": { "params": "ArtifactWriteEndParams", "result": "WriteResult", "effectful": true }
+    "artifact.write_end": { "params": "ArtifactWriteEndParams", "result": "WriteResult", "effectful": true },
+    "artifact.write_abort": { "params": "ArtifactWriteEndParams", "result": null, "effectful": false }
   }
 }

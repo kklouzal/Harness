@@ -23,8 +23,9 @@ fn run() -> i32 {
             println!("added {} removed {} refused {}", report.added.len(), report.removed.len(), report.refused.len());
             for (name, reason) in report.refused {
                 // The name is user-chosen: bound and neutralize it before logging.
-                let name: String = name.chars().take(64).map(|c| if c.is_control() { '?' } else { c }).collect();
-                eprintln!("refused {name}: {reason}");
+                let neutral = |text: &str, limit: usize| text.chars().take(limit).map(|c| if c.is_control() { '?' } else { c }).collect::<String>();
+                // So is the reason, which can quote a document's unsigned text.
+                eprintln!("refused {}: {}", neutral(&name, 64), neutral(&reason, 300));
             }
             0
         }

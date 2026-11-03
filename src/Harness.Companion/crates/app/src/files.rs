@@ -5,21 +5,19 @@ use crate::failure::{CallError, codes, invalid};
 use crate::registration::format_time;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use harness_companion_protocol::{ListEntry, ListParams, ListResult, ReadParams, ReadResult, SearchMatch, SearchParams, SearchResult, StatParams, StatResult, WriteParams, WriteResult};
+use harness_companion_protocol::{FILE_LIST_ENTRIES_MAX as LIST_MAX, FILE_READ_BYTES_MAX, FILE_SEARCH_MATCHES_MAX as SEARCH_MAX, FILE_WRITE_BYTES_MAX, ListEntry, ListParams, ListResult, ReadParams, ReadResult, SearchMatch, SearchParams, SearchResult, StatParams, StatResult, WriteParams, WriteResult};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Raw bytes in one `file.read`; base64 and JSON overhead still fit a control message.
-pub const READ_MAX_BYTES: usize = 128 * 1024;
+pub const READ_MAX_BYTES: usize = FILE_READ_BYTES_MAX as usize;
 /// Largest `file.write` body the control-message limit allows after base64.
-pub const WRITE_MAX_BYTES: usize = 180 * 1024;
+pub const WRITE_MAX_BYTES: usize = FILE_WRITE_BYTES_MAX as usize;
 /// Whole-file digests are computed up to this size; above it `sha256` is empty.
 pub const DIGEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const LIST_DEFAULT: i32 = 1000;
-const LIST_MAX: i32 = 10_000;
 const SEARCH_DEFAULT: i32 = 200;
-const SEARCH_MAX: i32 = 2000;
 const SEARCH_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SEARCH_LINE_CHARS: usize = 1000;
 /// Encoded reply budget, keeping a list or search result inside one control message.
@@ -61,6 +59,19 @@ fn modified(metadata: &std::fs::Metadata) -> Option<String> {
     Some(format_time(at.as_secs() as i64))
 }
 
+/// Only a regular file may be opened or digested: a FIFO blocks the open, and a device such as
+/// /dev/zero never ends, either of which would hold one of the blocking pool's threads for good.
+pub fn regular_file(path: &Path) -> Result<std::fs::Metadata, CallError> {
+    let metadata = std::fs::metadata(path).map_err(|e| io_error(path, e))?;
+    if metadata.is_dir() {
+        return Err(CallError::new(codes::PATH_IS_DIRECTORY, format!("{} is a directory.", path.display())));
+    }
+    if !metadata.is_file() {
+        return Err(CallError::new(codes::PATH_INVALID, format!("{} is not a regular file.", path.display())));
+    }
+    Ok(metadata)
+}
+
 fn digest_within(path: &Path, size: u64) -> Option<String> {
     (size <= DIGEST_MAX_BYTES).then(|| crate::artifacts::digest_file(path).ok().map(|(_, d)| d)).flatten()
 }
@@ -83,10 +94,7 @@ pub fn read(params: &ReadParams) -> Result<ReadResult, CallError> {
     if max < 0 || max as usize > READ_MAX_BYTES {
         return Err(invalid(format!("max_bytes must be 0 to {READ_MAX_BYTES}.")));
     }
-    let metadata = std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
-    if metadata.is_dir() {
-        return Err(CallError::new(codes::PATH_IS_DIRECTORY, format!("{} is a directory.", path.display())));
-    }
+    let metadata = regular_file(&path)?;
     let mut file = std::fs::File::open(&path).map_err(|e| io_error(&path, e))?;
     file.seek(SeekFrom::Start(offset as u64)).map_err(|e| io_error(&path, e))?;
     let mut data = Vec::new();
@@ -103,7 +111,7 @@ pub fn read(params: &ReadParams) -> Result<ReadResult, CallError> {
 pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Result<ListResult, CallError> {
     let path = absolute(&params.path)?;
     let max = params.max_entries.unwrap_or(LIST_DEFAULT);
-    if !(1..=LIST_MAX).contains(&max) {
+    if !(1..=LIST_MAX as i32).contains(&max) {
         return Err(invalid(format!("max_entries must be 1 to {LIST_MAX}.")));
     }
     let metadata = std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
@@ -125,7 +133,15 @@ pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Res
             truncated = true;
             break;
         }
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(entry) => entry,
+            // The directory asked about cannot be read, which is not an empty directory.
+            Err(error) if error.depth() == 0 => return Err(walk_error(&path, error)),
+            Err(_) => {
+                truncated = true;
+                continue;
+            }
+        };
         let text = entry.path().display().to_string();
         let cost = text.len() + 48;
         if entries.len() >= max as usize || cost > budget {
@@ -143,10 +159,17 @@ pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Res
     Ok(ListResult { entries, truncated })
 }
 
+fn walk_error(path: &Path, error: walkdir::Error) -> CallError {
+    match error.into_io_error() {
+        Some(error) => io_error(path, error),
+        None => CallError::new(codes::FILE_IO_ERROR, format!("{} could not be read.", path.display())),
+    }
+}
+
 pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) -> Result<SearchResult, CallError> {
     let path = absolute(&params.path)?;
     let max = params.max_matches.unwrap_or(SEARCH_DEFAULT);
-    if !(1..=SEARCH_MAX).contains(&max) {
+    if !(1..=SEARCH_MAX as i32).contains(&max) {
         return Err(invalid(format!("max_matches must be 1 to {SEARCH_MAX}.")));
     }
     if params.pattern.is_empty() || params.pattern.len() > 4096 {
@@ -170,7 +193,14 @@ pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) ->
             truncated = true;
             break;
         }
-        let Ok(entry) = entry else { continue };
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.depth() == 0 => return Err(walk_error(&path, error)),
+            Err(_) => {
+                truncated = true;
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
@@ -179,12 +209,19 @@ pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) ->
         {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else { continue };
+        let Ok(metadata) = entry.metadata() else {
+            truncated = true;
+            continue;
+        };
         if metadata.len() > SEARCH_FILE_MAX_BYTES {
             truncated = true;
             continue;
         }
-        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        // An unreadable file means not everything was searched, so "no match" could mislead.
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            truncated = true;
+            continue;
+        };
         // Binary files have no lines worth reporting.
         if bytes.iter().take(8192).any(|b| *b == 0) {
             continue;
@@ -214,6 +251,7 @@ pub fn write(params: &WriteParams) -> Result<WriteResult, CallError> {
     if data.len() > WRITE_MAX_BYTES {
         return Err(CallError::new(codes::FILE_TOO_LARGE, format!("One write carries at most {WRITE_MAX_BYTES} bytes; use an artifact transfer for more.")));
     }
+    let path = write_target(&path)?;
     check_preconditions(&path, params.expected_sha256.as_deref(), params.create_only == Some(true))?;
     let temp = temp_beside(&path)?;
     let result = (|| -> std::io::Result<()> {
@@ -229,12 +267,31 @@ pub fn write(params: &WriteParams) -> Result<WriteResult, CallError> {
     Ok(WriteResult { path: params.path.clone(), size: data.len() as i64, sha256: harness_companion_trust::sha256_hex(&data) })
 }
 
-pub fn check_preconditions(path: &Path, expected: Option<&str>, create_only: bool) -> Result<(), CallError> {
-    if path.is_dir() {
-        return Err(CallError::new(codes::PATH_IS_DIRECTORY, format!("{} is a directory.", path.display())));
+/// The file a write lands on. Writing through a symbolic link changes what it points at: the atomic
+/// rename would otherwise replace the link and leave its target as it was.
+pub fn write_target(path: &Path) -> Result<PathBuf, CallError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(target) => Ok(target),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(CallError::new(codes::FILE_CHANGED, format!("{} is a symbolic link to something that does not exist.", path.display())))
+            }
+            Err(error) => Err(io_error(path, error)),
+        },
+        _ => Ok(path.to_path_buf()),
     }
-    if create_only && path.exists() {
+}
+
+pub fn check_preconditions(path: &Path, expected: Option<&str>, create_only: bool) -> Result<(), CallError> {
+    if create_only && std::fs::symlink_metadata(path).is_ok() {
         return Err(CallError::new(codes::FILE_CHANGED, format!("{} already exists.", path.display())));
+    }
+    match std::fs::metadata(path) {
+        Ok(_) => {
+            regular_file(path)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(path, error)),
     }
     if let Some(expected) = expected {
         let (_, current) = crate::artifacts::digest_file(path).map_err(|e| io_error(path, e))?;
@@ -289,6 +346,62 @@ pub fn publish(temp: &Path, target: &Path, create_only: bool) -> Result<(), Call
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_refused_rather_than_blocking() {
+        let dir = dir();
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        for path in [fifo.to_str().unwrap(), "/dev/zero"] {
+            let error = read(&ReadParams { path: path.into(), offset: None, max_bytes: None }).unwrap_err();
+            assert_eq!(error.code, codes::PATH_INVALID, "{path}");
+            let error = check_preconditions(Path::new(path), Some("00"), false).unwrap_err();
+            assert_eq!(error.code, codes::PATH_INVALID, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_link_keeps_the_link_and_changes_its_target() {
+        let dir = dir();
+        let target = dir.join("target");
+        let link = dir.join("link");
+        std::fs::write(&target, b"old").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write(&WriteParams { path: link.to_str().unwrap().into(), data_b64: STANDARD.encode(b"new"), expected_sha256: None, create_only: None }).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(dir.join("nothing"), &dangling).unwrap();
+        let error = write(&WriteParams { path: dangling.to_str().unwrap().into(), data_b64: STANDARD.encode(b"x"), expected_sha256: None, create_only: None }).unwrap_err();
+        assert_eq!(error.code, codes::FILE_CHANGED);
+        assert!(!dir.join("nothing").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_is_an_error_and_a_partly_unreadable_tree_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = dir();
+        let root = dir.join("root");
+        let hidden = root.join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(root.join("seen.txt"), "needle").unwrap();
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&hidden).is_ok() {
+            std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return; // root reads everything
+        }
+        let listed = list(&ListParams { path: hidden.to_str().unwrap().into(), recursive: None, max_entries: None }, deadline(), &CancelToken::default());
+        assert_eq!(listed.unwrap_err().code, codes::FILE_IO_ERROR);
+        let searched = search(&SearchParams { path: root.to_str().unwrap().into(), pattern: "needle".into(), regex: None, glob: None, max_matches: None }, deadline(), &CancelToken::default()).unwrap();
+        assert_eq!(searched.matches.len(), 1);
+        assert!(searched.truncated, "a directory could not be searched");
+        std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     fn dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("harness-files-{}", uuid::Uuid::new_v4()));

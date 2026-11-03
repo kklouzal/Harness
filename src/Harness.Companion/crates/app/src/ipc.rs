@@ -168,7 +168,9 @@ mod platform {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
@@ -186,12 +188,22 @@ mod platform {
 
     pub fn serve(paths: &Paths, handler: Arc<dyn Fn(Verb) + Send + Sync>) -> std::io::Result<()> {
         let name: Vec<u16> = std::ffi::OsStr::new(&pipe_name(paths)).encode_wide().chain(Some(0)).collect();
+        let sddl: Vec<u16> = std::ffi::OsStr::new("D:P(A;;GA;;;OW)").encode_wide().chain(Some(0)).collect();
+        let mut descriptor = std::ptr::null_mut();
+        // SAFETY: `sddl` is NUL-terminated. The block lives for the life of the process, as the pipe does.
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let descriptor = descriptor as usize;
         std::thread::Builder::new().name("instance-ipc".into()).spawn(move || {
+            let attributes = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor as *mut _, bInheritHandle: 0 };
             loop {
-                // SAFETY: `name` is NUL-terminated; default security limits the pipe to this user and
-                // administrators; PIPE_REJECT_REMOTE_CLIENTS keeps it off the network.
+                // SAFETY: `name` is NUL-terminated and `attributes` outlives the call. The default
+                // security would let any user read, enough to hold this one instance open, so the
+                // pipe names its owner alone, and the first-instance flag fails on a name someone
+                // else took first. PIPE_REJECT_REMOTE_CLIENTS keeps it off the network.
                 let pipe = unsafe {
-                    CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 256, 256, 0, std::ptr::null())
+                    CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 256, 256, 0, &attributes)
                 };
                 if pipe == INVALID_HANDLE_VALUE {
                     return;
