@@ -224,6 +224,19 @@ fn a73b_applies_two_missed_generations_in_order() {
     assert!(validate::plan_document(&swapped, &ledger, now_unix(), &|_| true).is_err());
 }
 
+// A step stays published until its root expires, and the root may have left the ledger long before.
+#[test]
+fn a_spent_step_whose_root_was_retired_does_not_stop_a_later_step() {
+    let r1 = root("Root 1");
+    let r2 = root("Root 2");
+    let r3 = root("Root 3");
+    let r4 = root("Root 4");
+    let ledger = ledger_with(vec![entry(&r3, 3, true)], 3);
+    let bytes = doc(vec![(r2.pem(), cross(&r2, &r1, urn(2), true)), (r3.pem(), cross(&r3, &r2, urn(3), true)), (r4.pem(), cross(&r4, &r3, urn(4), true))], vec![]);
+    let plan = plan(&bytes, &ledger).unwrap();
+    assert_eq!(plan.add.iter().map(|a| a.generation).collect::<Vec<_>>(), vec![4]);
+}
+
 fn retirement(signer: &Ca, old_fingerprint: &str, is_ca: bool) -> String {
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = ca_params("retire", is_ca);
