@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 /// Frames per second requested from the compositor: the most a recording may use. An unchanged
 /// screen delivers none.
 const MAX_FPS: u32 = 15;
-/// How long a stream waits for a session manager to link it before linking itself. Plasma does not
-/// depend on a session manager, and Dev-01 has none installed.
+/// How long a stream waits for a session manager to link it before this process links it. Plasma does
+/// not depend on a session manager, and Dev-01 has none installed.
 const SELF_LINK_AFTER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,14 +152,16 @@ pub(crate) struct PipewireHandle {
 }
 
 impl PipewireHandle {
-    pub fn start(fd: OwnedFd, nodes: Vec<u32>, frames: Arc<FrameStore>, commands: async_channel::Sender<Command>) -> Result<Self, String> {
+    /// `fd` is the portal's connection, for the streams. `link_fd` is a connection for linking them
+    /// when nothing else does; `None` means this user's default PipeWire socket.
+    pub fn start(fd: OwnedFd, link_fd: Option<OwnedFd>, nodes: Vec<u32>, frames: Arc<FrameStore>, commands: async_channel::Sender<Command>) -> Result<Self, String> {
         let (quit, quit_receiver) = pw::channel::channel::<()>();
         let (started, started_receiver) = std::sync::mpsc::channel();
         let (thread_nodes, thread_frames) = (nodes.clone(), frames.clone());
         let thread = std::thread::Builder::new()
             .name("pipewire".into())
             .spawn(move || {
-                if let Err(error) = run_loop(fd, &thread_nodes, &thread_frames, &commands, quit_receiver, &started) {
+                if let Err(error) = run_loop(fd, link_fd, &thread_nodes, &thread_frames, &commands, quit_receiver, &started) {
                     let _ = started.send(Err(error));
                 }
             })
@@ -184,6 +186,7 @@ impl Drop for PipewireHandle {
 
 fn run_loop(
     fd: OwnedFd,
+    link_fd: Option<OwnedFd>,
     nodes: &[u32],
     frames: &Arc<FrameStore>,
     commands: &async_channel::Sender<Command>,
@@ -248,11 +251,15 @@ fn run_loop(
             .map_err(|error| error.to_string())?;
         streams.push((stream, node_id, listener));
     }
-    // The timer owns the streams and any links it makes, so all of them live until the loop ends; the
-    // daemon removes the links with the connection.
-    let timer_core = core.clone();
+    // The portal's connection hides everything but its own nodes, the link factory included, so a link
+    // has to come from a connection of its own. Any process of this user can open that one; the portal's
+    // grant is still what gave this process the stream. The timer owns the streams and any links it
+    // makes, so all of them live until the loop ends, and the daemon removes the links with the connection.
+    let timer_context = context.clone();
     let timer_frames = frames.clone();
+    let link_core = std::cell::RefCell::new(None);
     let links = std::cell::RefCell::new(Vec::<pw::link::Link>::new());
+    let link_fd = std::cell::RefCell::new(link_fd);
     let self_link = main_loop.loop_().add_timer(move |_| {
         for (stream, target, _listener) in &streams {
             if timer_frames.negotiated_size(*target).is_some() {
@@ -263,7 +270,16 @@ fn run_loop(
                 "link.input.node" => stream.node_id().to_string(),
                 "object.linger" => "false",
             };
-            if let Ok(link) = timer_core.create_object::<pw::link::Link>("link-factory", &properties) {
+            let mut core_slot = link_core.borrow_mut();
+            if core_slot.is_none() {
+                *core_slot = match link_fd.borrow_mut().take() {
+                    Some(fd) => timer_context.connect_fd_rc(fd, None).ok(),
+                    None => timer_context.connect_rc(None).ok(),
+                };
+            }
+            if let Some(core) = core_slot.as_ref()
+                && let Ok(link) = core.create_object::<pw::link::Link>("link-factory", &properties)
+            {
                 links.borrow_mut().push(link);
             }
         }

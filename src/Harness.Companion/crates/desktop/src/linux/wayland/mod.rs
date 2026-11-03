@@ -24,7 +24,7 @@ const REQUEST_COOLDOWN: Duration = Duration::from_secs(60);
 /// Longest a capture waits for the first frame of a just-started stream.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 /// Measured against real clients; see `crates/desktop/INPUT-RATES.md`.
-pub(crate) const TYPING_RATE: u32 = 100;
+pub(crate) const TYPING_RATE: u32 = 200;
 
 /// One monitor of the granted session.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +113,14 @@ impl WaylandBackend {
     /// arrives in `readiness`.
     pub fn request_permission_now(&self) {
         self.shared.request_session_forced();
+    }
+}
+
+impl Drop for WaylandBackend {
+    /// The portal thread holds the shared state, so it has to be told: without this the portal session,
+    /// its streams and its clipboard would outlive the backend.
+    fn drop(&mut self) {
+        let _ = self.shared.commands.try_send(Command::Shutdown);
     }
 }
 
@@ -213,7 +221,7 @@ impl FrameSource for Shared {
         let (x, y, width, height) = crate::crop_rect(display, region.crop)?;
         let frame = self.frames.latest(stream.node_id, FIRST_FRAME_WAIT).ok_or_else(|| DesktopError::Failed {
             code: errors::NO_INTERACTIVE_DESKTOP,
-            message: format!("the portal stream for display {} has delivered no frame", display.id),
+            message: format!("the portal stream for display {} has delivered no frame; PipeWire may have nothing linking it", display.id),
         })?;
         let rgba = frame.to_rgba_in_units((display.width, display.height), (x - display.x, y - display.y, width, height));
         Ok(RawFrame { width, height, rgba, display_id: display.id.clone(), origin_x: x, origin_y: y, generation: layout.generation })

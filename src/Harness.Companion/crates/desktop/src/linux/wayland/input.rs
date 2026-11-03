@@ -21,6 +21,11 @@ const SELECTION_SETTLE: Duration = Duration::from_millis(150);
 const BTN_LEFT: i32 = 0x110;
 const BTN_RIGHT: i32 = 0x111;
 const BTN_MIDDLE: i32 = 0x112;
+/// KDE's portal (xdg-desktop-portal-kde 6.6, `waylandintegration.cpp`) passes "discrete" steps straight
+/// to the compositor as axis values, where one wheel click is ten units, and negates a smooth vertical
+/// value. Plasma is the only advertised Wayland desktop; another compositor gets the portal's documented
+/// meaning until it has been measured.
+const KDE_UNITS_PER_WHEEL_TICK: i32 = 10;
 
 pub(crate) struct WaylandInput {
     shared: Arc<Shared>,
@@ -90,9 +95,13 @@ impl Input for WaylandInput {
 
     fn scroll(&mut self, dx: i32, dy: i32, unit: ScrollUnit) -> Result<(), DesktopError> {
         self.streams()?;
+        let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop.split(':').any(|name| name.eq_ignore_ascii_case("KDE")));
         match unit {
-            ScrollUnit::WheelTicks => self.send(InputOp::Wheel { dx, dy }),
-            ScrollUnit::Pixels => self.send(InputOp::Smooth { dx: f64::from(dx), dy: f64::from(dy) }),
+            ScrollUnit::WheelTicks => {
+                let units = if kde { KDE_UNITS_PER_WHEEL_TICK } else { 1 };
+                self.send(InputOp::Wheel { dx: dx.saturating_mul(units), dy: dy.saturating_mul(units) })
+            }
+            ScrollUnit::Pixels => self.send(InputOp::Smooth { dx: f64::from(dx), dy: if kde { -f64::from(dy) } else { f64::from(dy) } }),
         }
     }
 

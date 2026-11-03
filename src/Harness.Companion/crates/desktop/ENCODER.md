@@ -64,10 +64,13 @@ Fragmented MP4, written by about 400 lines in this crate, over a classic `moov`-
   `Copyright (c) 2013, Cisco Systems. All rights reserved.` and the BSD-2-Clause text. The `openh264` and
   `openh264-sys2` crates are BSD-2-Clause as well.
 - **H.264 is patent-encumbered, and the code license does not cover that.** Cisco pays royalties only for
-  the binaries it distributes itself. A binary built from source, as this one is, is not covered by
-  that arrangement. Whether that matters depends on how the companion is distributed: the owner decides. If
-  it does, the alternatives are VP9 with libvpx (above) or the `libloading` feature of the `openh264` crate,
-  which fetches Cisco's own binary at run time and would change the one-executable payload.
+  the binaries it distributes itself. The OpenH264 binaries Harness distributes are built from source, so
+  **they are not covered by Cisco's patent license.**
+
+  The owner has kept H.264 from source selected, and plans to open source Harness at some point. VP9 with
+  libvpx (above) stays the recorded alternative if this needs revisiting before public release. The
+  `libloading` feature of the `openh264` crate, which fetches Cisco's own binary at run time, is the other
+  known route, and would change the one-executable payload.
 
 ## Payload effects
 

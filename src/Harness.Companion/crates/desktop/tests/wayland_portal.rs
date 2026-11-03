@@ -3,12 +3,14 @@
 //! grants a first session without a dialog; that session's keyboard then answers the real dialog raised
 //! by later ones, as a person would.
 //!
-//! A virtual KWin without GPU access composites in software and refuses to stream ("Unsupported
-//! compositing type"), so capture and pointer motion cannot be exercised here. `SessionKind::InputOnly`
-//! exercises everything else on the real portal, and the refusal itself is checked.
+//! Which full-session path runs follows from the machine, and neither can pass in place of the other:
+//! with a usable render node KWin composites in OpenGL and a full session must deliver real frames and
+//! real pointer motion; without one it composites in software and must refuse with a reason. Input and
+//! clipboard use `SessionKind::InputOnly` in both cases. This is a headless virtual KWin, not a person's
+//! Plasma session: no panel, no real outputs, and the portal's own dialog on a private store.
 #![cfg(target_os = "linux")]
 use harness_companion_desktop::linux::wayland::{SessionKind, WaylandBackend};
-use harness_companion_desktop::{CaptureRegion, DesktopBackend, Input};
+use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, Input, RawFrame, RecordingRequest, ScrollUnit};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -34,6 +36,345 @@ fn set_portal_answer(answer: &str) {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[derive(Debug, PartialEq)]
+enum CompositorCase {
+    Streams,
+    Software,
+}
+
+/// Decides the case from two independent facts, and refuses when they disagree, so a compositor that
+/// silently fell back to software cannot skip the frame checks.
+fn compositor_case() -> CompositorCase {
+    let render_node = std::fs::read_dir("/dev/dri").is_ok_and(|entries| {
+        entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("renderD") && std::fs::OpenOptions::new().read(true).write(true).open(entry.path()).is_ok())
+    });
+    let output = Command::new("gdbus").args(["call", "--session", "-d", "org.kde.KWin", "-o", "/KWin", "-m", "org.kde.KWin.supportInformation"]).output().unwrap();
+    let information = String::from_utf8_lossy(&output.stdout).replace("\\n", "\n");
+    let compositing = information.lines().find_map(|line| line.strip_prefix("Compositing Type: ")).expect("KWin names its compositing type").trim().to_owned();
+    println!("compositor case: render node usable {render_node}, compositing {compositing}");
+    match (render_node, compositing.as_str()) {
+        (true, "OpenGL") => CompositorCase::Streams,
+        (false, "QPainter") => CompositorCase::Software,
+        other => panic!("the render node and the compositing type disagree: {other:?}"),
+    }
+}
+
+/// Without a GPU a full session is refused and says so, without hanging.
+fn full_session_is_refused(dir: &Path) {
+    let backend = WaylandBackend::open_with(&dir.join("software-token"), SessionKind::Full).unwrap();
+    backend.request_permission();
+    let started = Instant::now();
+    while !backend.readiness().reason.is_some_and(|reason| reason.contains("not granted")) {
+        assert!(started.elapsed() < Duration::from_secs(20), "a full session neither started nor failed: {:?}", backend.readiness());
+        assert!(!backend.readiness().ready, "software compositing cannot stream, yet a session started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+const RED: [u8; 3] = [200, 30, 40];
+const GREEN: [u8; 3] = [40, 200, 60];
+const BLUE: [u8; 3] = [30, 60, 210];
+
+fn pixel_at(frame: &RawFrame, x: u32, y: u32) -> [u8; 3] {
+    let at = ((y * frame.width + x) * 4) as usize;
+    [frame.rgba[at], frame.rgba[at + 1], frame.rgba[at + 2]]
+}
+
+/// Within rounding of the compositor's color handling; a wrong channel order is far outside this.
+fn close_to(actual: [u8; 3], expected: [u8; 3]) -> bool {
+    actual.iter().zip(expected).all(|(&a, e)| a.abs_diff(e) <= 4)
+}
+
+/// A fullscreen client painted in known colors, which logs what the pointer does to it.
+struct PointerClient {
+    child: Child,
+    log: PathBuf,
+}
+
+impl PointerClient {
+    fn start(dir: &Path) -> Self {
+        let log = dir.join("pointer.log");
+        let _ = std::fs::remove_file(&log);
+        let child = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/gtk_pointer_client.py")).arg(&log).spawn().unwrap();
+        let ready = log.with_extension("log.ready");
+        let started = Instant::now();
+        while !ready.exists() {
+            assert!(started.elapsed() < Duration::from_secs(15), "the pointer client never drew");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Self { child, log }
+    }
+
+    fn lines(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.log).unwrap_or_default().lines().map(str::to_owned).collect()
+    }
+
+    fn wait_line(&self, what: &str, matches: impl Fn(&str) -> bool) -> String {
+        let started = Instant::now();
+        loop {
+            if let Some(line) = self.lines().iter().rev().find(|line| matches(line)) {
+                return line.clone();
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "{what} never reached the client: {:?}", self.lines());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for PointerClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Saves the PipeWire graph beside the session's logs, to show why frames did not arrive.
+fn dump_graph() {
+    let Some(logs) = std::env::var_os("HARNESS_TEST_KEEP_LOGS") else { return };
+    let dump = Command::new("pw-dump").output().unwrap();
+    std::fs::write(Path::new(&logs).join("pw-dump.json"), dump.stdout).unwrap();
+}
+
+/// Captures until a frame satisfies `check`, returning it and how long that took.
+fn capture_until(backend: &dyn DesktopBackend, region: &CaptureRegion, what: &str, check: impl Fn(&RawFrame) -> bool) -> (RawFrame, Duration) {
+    let started = Instant::now();
+    loop {
+        let frame = backend.capture(region).unwrap_or_else(|error| {
+            dump_graph();
+            panic!("{what}: {error}");
+        });
+        if check(&frame) {
+            return (frame, started.elapsed());
+        }
+        let (x, y) = (frame.width / 4, frame.height / 2);
+        assert!(started.elapsed() < Duration::from_secs(10), "{what}: the frame never matched; at {x},{y} it is {:?}", pixel_at(&frame, x, y));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Every frame of a recording, decoded as stored, as consecutive RGB images.
+fn recording_frames(path: &Path, width: u32, height: u32) -> Vec<Vec<u8>> {
+    let output = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(path).args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    output.stdout.chunks_exact((width * height * 3) as usize).map(<[u8]>::to_vec).collect()
+}
+
+/// Real frames, pointer and recording, on a stream KWin really produces. There is no session manager
+/// in this session, as on Dev-01, so frames arriving at all answers whether one is needed.
+fn full_session_with_real_frames(dir: &Path, person: &WaylandBackend) {
+    let managers = Command::new("pgrep").arg("-x").arg("wireplumber").output().unwrap();
+    println!("session manager running: {}", !String::from_utf8_lossy(&managers.stdout).trim().is_empty());
+
+    // The real dialog for a full session, answered by keyboard: the person's Enter accepts or not, and
+    // either way the state stays honest. Its outcome is reported rather than assumed.
+    set_portal_answer("ask");
+    let dialog_token = dir.join("dialog-token");
+    let through_dialog = WaylandBackend::open_with(&dialog_token, SessionKind::Full).unwrap();
+    through_dialog.request_permission();
+    std::thread::sleep(Duration::from_secs(2));
+    let waiting = through_dialog.readiness();
+    println!("full session with the dialog up: {waiting:?}");
+    assert!(!waiting.ready);
+    assert_eq!(waiting.code, Some("permission_required"));
+    let mut keys = person.input().unwrap();
+    keys.key("ENTER", true).unwrap();
+    keys.key("ENTER", false).unwrap();
+    drop(keys);
+    let started = Instant::now();
+    while !through_dialog.readiness().ready && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("full session after Enter in the dialog: {:?}; token stored: {}", through_dialog.readiness(), dialog_token.exists());
+    drop(through_dialog);
+
+    set_portal_answer("yes");
+    let token = dir.join("full-token");
+    let backend = WaylandBackend::open_with(&token, SessionKind::Full).unwrap();
+    backend.request_permission();
+    wait_ready(&backend, 20);
+    assert!(token.exists(), "a granted full session stores its restore token");
+    let first_token = std::fs::read_to_string(&token).unwrap();
+
+    let layout = backend.layout().unwrap();
+    println!("layout: {:?}", layout);
+    assert!(!layout.displays.is_empty());
+    assert_eq!(layout.displays.iter().filter(|display| display.primary).count(), 1);
+    let display = layout.displays.iter().find(|display| display.primary).unwrap().clone();
+
+    let client = PointerClient::start(dir);
+    println!("client: {:?}", client.lines().first());
+    let (width, height) = (display.width, display.height);
+    let region = CaptureRegion::default();
+
+    // Content: the client's two halves, in the right places and in the right channel order. A blank or
+    // stale frame, swapped channels and a wrong scale all fail this.
+    let is_painted = |frame: &RawFrame| close_to(pixel_at(frame, width / 4, height / 2), RED) && close_to(pixel_at(frame, width * 3 / 4, height / 2), BLUE);
+    let started = Instant::now();
+    let (frame, took) = capture_until(&backend, &region, "the client's colors", is_painted);
+    println!("first frame showing the client after {took:?}, {:?} since the client drew", started.elapsed());
+    assert_eq!((frame.width, frame.height), (width, height));
+    assert_eq!(frame.rgba.len() as u32, width * height * 4);
+    assert_eq!((frame.origin_x, frame.origin_y), (display.x, display.y));
+    assert!(close_to(pixel_at(&frame, width / 2 - 4, 40), RED) && close_to(pixel_at(&frame, width / 2 + 4, 40), BLUE), "the boundary between the halves moved");
+    let sample: Vec<[u8; 3]> = [(8, 8), (width / 2 - 8, height - 8), (width / 2 + 8, 8), (width - 8, height - 8)].iter().map(|&(x, y)| pixel_at(&frame, x, y)).collect();
+    assert!(close_to(sample[0], RED) && close_to(sample[1], RED) && close_to(sample[2], BLUE) && close_to(sample[3], BLUE), "the frame does not match the surface: {sample:?}");
+
+    // A crop is the same picture, from where it says.
+    let crop = backend.capture(&CaptureRegion { display_id: Some(display.id.clone()), crop: Some(((width / 2 - 10) as i32, 20, 20, 10)) }).unwrap();
+    assert_eq!((crop.width, crop.height, crop.origin_x, crop.origin_y), (20, 10, display.x + (width / 2 - 10) as i32, display.y + 20));
+    assert!(close_to(pixel_at(&crop, 4, 4), RED) && close_to(pixel_at(&crop, 15, 4), BLUE));
+    let error = backend.capture(&CaptureRegion { display_id: None, crop: Some(((width - 5) as i32, 0, 10, 10)) }).unwrap_err().to_string();
+    assert!(error.starts_with("coordinates_invalid"), "{error}");
+
+    // Timing of a capture when a frame is already held.
+    let mut times = Vec::new();
+    for _ in 0..40 {
+        let started = Instant::now();
+        backend.capture(&region).unwrap();
+        times.push(started.elapsed());
+    }
+    times.sort();
+    println!("capture of {width}x{height}: median {:?}, p90 {:?}, max {:?} over 40", times[20], times[36], times[39]);
+
+    // Pointer: motion to an exact pixel, then a click the client reports at that pixel.
+    let mut input = backend.input().unwrap();
+    let (target_x, target_y) = ((width / 4 + 13) as i32, (height / 3 + 7) as i32);
+    input.move_pointer(display.x + target_x, display.y + target_y).unwrap();
+    let motion = format!("motion {target_x} {target_y}");
+    client.wait_line("pointer motion", |line| line == motion);
+    input.button(Button::Left, true).unwrap();
+    input.button(Button::Left, false).unwrap();
+    let press = format!("press 1 {target_x} {target_y}");
+    client.wait_line("the left press", |line| line == press);
+    client.wait_line("the left release", |line| line == format!("release 1 {target_x} {target_y}"));
+
+    // A click changes the screen, so a live stream must show it: this is what a stale frame cannot pass.
+    let clicked = Instant::now();
+    let (_, _) = capture_until(&backend, &region, "the click's color change", |frame| close_to(pixel_at(frame, width / 4, height * 3 / 4), GREEN));
+    println!("the click's color change was in a captured frame after {:?}", clicked.elapsed());
+
+    input.button(Button::Right, true).unwrap();
+    input.button(Button::Right, false).unwrap();
+    client.wait_line("the right press", |line| line == format!("press 3 {target_x} {target_y}"));
+
+    // Scrolling: positive means down, and a tick is what a wheel click is to a toolkit, one GTK unit.
+    let scrolled = |client: &PointerClient, from: usize| -> (f64, f64) {
+        client.lines()[from..].iter().filter_map(|line| line.strip_prefix("scroll ")).fold((0.0, 0.0), |sum, deltas| {
+            let mut parts = deltas.split(' ').map(|value| value.parse::<f64>().unwrap());
+            (sum.0 + parts.next().unwrap(), sum.1 + parts.next().unwrap())
+        })
+    };
+    let from = client.lines().len();
+    input.scroll(1, 2, ScrollUnit::WheelTicks).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let ticks = scrolled(&client, from);
+    println!("one tick right and two down reached the client as {ticks:?}");
+    assert!((ticks.0 - 1.0).abs() < 0.01 && (ticks.1 - 2.0).abs() < 0.01, "{ticks:?}");
+    let from = client.lines().len();
+    input.scroll(10, 30, ScrollUnit::Pixels).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let pixels = scrolled(&client, from);
+    println!("10 pixels right and 30 down reached the client as {pixels:?}");
+    assert!(pixels.0 > 0.0 && pixels.1 > 0.0, "{pixels:?}");
+
+    let error = input.move_pointer(display.x + width as i32 + 5000, 0).unwrap_err().to_string();
+    assert!(error.starts_with("coordinates_invalid"), "{error}");
+
+    // Every display: its own frame, and the pointer reaching it through its own stream, which shows in
+    // the frame because the stream embeds the cursor.
+    for other in &layout.displays {
+        let region = CaptureRegion { display_id: Some(other.id.clone()), crop: None };
+        let (x, y) = (other.width as i32 / 2, other.height as i32 / 2);
+        input.move_pointer(other.x + 20, other.y + 20).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let before = backend.capture(&region).unwrap();
+        assert_eq!((before.width, before.height, before.origin_x, before.origin_y), (other.width, other.height, other.x, other.y));
+        input.move_pointer(other.x + x, other.y + y).unwrap();
+        let (_, took) = capture_until(&backend, &region, &format!("the cursor on {}", other.id), |frame| {
+            (0..24).any(|offset| pixel_at(frame, x as u32 + offset, y as u32 + offset) != pixel_at(&before, x as u32 + offset, y as u32 + offset))
+        });
+        println!("display {}: the cursor appeared at its center after {took:?}", other.id);
+    }
+    input.move_pointer(display.x + target_x, display.y + target_y).unwrap();
+
+    // Recording: valid to ffprobe, and the pictures in it are the screen's, before and after a change.
+    let path = dir.join("full.mp4");
+    let mut session = backend
+        .start_recording(RecordingRequest { region: region.clone(), max_duration: Duration::from_secs(3), fps: 15, max_width: 1920, max_height: 1080, byte_cap: 8 << 20, output: path.clone() })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    input.button(Button::Left, true).unwrap();
+    input.button(Button::Left, false).unwrap();
+    let started = Instant::now();
+    let outcome = loop {
+        if let Some(outcome) = session.poll() {
+            break outcome;
+        }
+        assert!(started.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    println!("recording: {outcome:?}");
+    assert_eq!(outcome.state, "complete", "{:?}", outcome.reason);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), outcome.bytes);
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-count_frames", "-show_entries", "stream=codec_type,codec_name,width,height,nb_read_frames:format=duration,format_name", "-of", "default=noprint_wrappers=1"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    let probe_text = String::from_utf8(probe.stdout).unwrap();
+    println!("ffprobe: {}", probe_text.replace('\n', " "));
+    assert!(probe.status.success() && probe.stderr.is_empty(), "{}", String::from_utf8_lossy(&probe.stderr));
+    assert!(probe_text.contains("codec_name=h264") && probe_text.contains("codec_type=video") && probe_text.contains(&format!("width={}", outcome.width)), "{probe_text}");
+    assert_eq!(probe_text.matches("codec_type=").count(), 1, "one stream");
+    let (recorded_width, recorded_height) = (outcome.width, outcome.height);
+    let rgb_at = |frame: &[u8], x: u32, y: u32| -> [u8; 3] {
+        let at = ((y * recorded_width + x) * 3) as usize;
+        [frame[at], frame[at + 1], frame[at + 2]]
+    };
+    let near = |actual: [u8; 3], expected: [u8; 3]| actual.iter().zip(expected).all(|(&a, e)| a.abs_diff(e) <= 24);
+    let decoded = recording_frames(&path, recorded_width, recorded_height);
+    assert!(decoded.len() >= 2, "{} frames", decoded.len());
+    let (early, late) = (&decoded[0], &decoded[decoded.len() - 1]);
+    let (x, y) = (recorded_width / 4, recorded_height * 3 / 4);
+    println!("{} frames stored; recorded pixel at {x},{y}: early {:?}, late {:?}; right half {:?}", decoded.len(), rgb_at(early, x, y), rgb_at(late, x, y), rgb_at(late, recorded_width * 3 / 4, y));
+    assert!(near(rgb_at(early, x, y), GREEN), "the recording does not show the screen before the click");
+    assert!(near(rgb_at(late, x, y), RED), "the recording does not show the click");
+    assert!(near(rgb_at(late, recorded_width * 3 / 4, y), BLUE));
+
+    // The graph, for the record: who linked the stream.
+    let dump = Command::new("pw-link").arg("-l").output().unwrap();
+    println!("pw-link -l: {}", String::from_utf8_lossy(&dump.stdout).replace('\n', " | "));
+
+    drop(input);
+    drop(backend);
+
+    // Restart with the store no longer answering yes and no one to answer a dialog: only the token can
+    // start this session, and it must deliver frames again.
+    set_portal_answer("ask");
+    let restored = WaylandBackend::open_with(&token, SessionKind::Full).unwrap();
+    wait_ready(&restored, 15);
+    let (_, took) = capture_until(&restored, &region, "frames after restoring", |frame| close_to(pixel_at(frame, width * 3 / 4, height / 2), BLUE));
+    println!("restored full session: frame after {took:?}; token changed: {}", std::fs::read_to_string(&token).unwrap() != first_token);
+    assert_eq!(restored.layout().unwrap().displays.iter().find(|candidate| candidate.primary).map(|candidate| candidate.id.clone()), Some(display.id.clone()), "the same display after restoring");
+    drop(restored);
+
+    // A token is only a request. Neither a damaged one nor one the portal never issued grants anything:
+    // the person is asked, the state says so, and nothing starts without an answer.
+    for (kind, bad_token) in [("damaged", "not-a-real-token"), ("unknown", "00000000-0000-4000-8000-000000000000")] {
+        std::fs::write(&token, bad_token).unwrap();
+        let invalid = WaylandBackend::open_with(&token, SessionKind::Full).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        let after_invalid = invalid.readiness();
+        println!("with a {kind} token and no answer: {after_invalid:?}");
+        assert!(!after_invalid.ready, "a {kind} token must not grant anything");
+        assert_eq!(after_invalid.code, Some("permission_required"));
+        assert!(after_invalid.reason.is_some_and(|reason| reason.contains("Waiting for approval")));
+        drop(invalid);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drop(client);
 }
 
 struct TextClient {
@@ -161,18 +502,14 @@ fn portal_permission_input_clipboard_and_restore() {
     drop(person_keys);
     set_portal_answer("yes");
 
-    // The compositor cannot stream here, so a full session is refused, and says so, without hanging.
-    set_portal_answer("yes");
-    let cannot_stream = WaylandBackend::open_with(&dir.join("unused-token"), SessionKind::Full).unwrap();
-    cannot_stream.request_permission();
-    let started = Instant::now();
-    while !cannot_stream.readiness().reason.is_some_and(|reason| reason.contains("not granted")) {
-        assert!(started.elapsed() < Duration::from_secs(20), "a full session neither started nor failed: {:?}", cannot_stream.readiness());
-        std::thread::sleep(Duration::from_millis(50));
+    // What a full session must do depends on how this compositor renders, and the test says which.
+    match compositor_case() {
+        CompositorCase::Streams => full_session_with_real_frames(&dir, &person),
+        CompositorCase::Software => full_session_is_refused(&dir),
     }
-    drop(cannot_stream);
 
     // Granted.
+    set_portal_answer("yes");
     let _ = std::fs::remove_file(&token);
     let backend = WaylandBackend::open_with(&token, SessionKind::InputOnly).unwrap();
     backend.request_permission();
@@ -183,6 +520,7 @@ fn portal_permission_input_clipboard_and_restore() {
     let first_token = std::fs::read_to_string(&token).unwrap();
     assert!(!first_token.is_empty());
 
+    // The dialogs above are gone with their sessions, so the keyboard reaches the next client.
     let client = TextClient::start(&dir, "typed.txt");
     let mut input = backend.input().unwrap();
 

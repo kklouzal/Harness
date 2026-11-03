@@ -164,7 +164,7 @@ fn frames_arrive_through_a_real_daemon_without_a_session_manager() {
 
     let frames = FrameStore::new();
     let (commands, events) = async_channel::unbounded();
-    let handle = PipewireHandle::start(daemon.fd(), vec![node], frames.clone(), commands).unwrap();
+    let handle = PipewireHandle::start(daemon.fd(), Some(daemon.fd()), vec![node], frames.clone(), commands).unwrap();
     let frame = frames.latest(node, Duration::from_secs(10)).expect("a frame arrives after the stream links itself");
     assert_eq!(frames.negotiated_size(node), Some((WIDTH, HEIGHT)));
     let rgba = frame.to_rgba_in_units((WIDTH, HEIGHT), (0, 0, WIDTH, HEIGHT));
@@ -212,7 +212,7 @@ fn losing_the_daemon_reports_the_stream_lost() {
     let node = node_receiver.recv_timeout(Duration::from_secs(10)).unwrap();
     let frames = FrameStore::new();
     let (commands, events) = async_channel::unbounded();
-    let handle = PipewireHandle::start(daemon.fd(), vec![node], frames.clone(), commands).unwrap();
+    let handle = PipewireHandle::start(daemon.fd(), Some(daemon.fd()), vec![node], frames.clone(), commands).unwrap();
     frames.latest(node, Duration::from_secs(10)).expect("a frame");
     daemon.stop();
     let started = Instant::now();

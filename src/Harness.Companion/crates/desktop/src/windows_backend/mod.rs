@@ -31,8 +31,8 @@ mod imp {
     use windows::core::PWSTR;
 
     const BACKEND: &str = "windows";
-    /// Not measured yet: this is the lowest rate measured on the Linux backends, used until the owner's
-    /// `windows-input` self-test reports the real limit. See `crates/desktop/INPUT-RATES.md`.
+    /// Not measured yet: a cautious value below every rate measured on the Linux backends, used until
+    /// the owner's `windows-input` self-test reports the real limit. See `crates/desktop/INPUT-RATES.md`.
     pub(crate) const TYPING_RATE: u32 = 100;
     const WTS_SESSIONSTATE_LOCK: i32 = 0;
 

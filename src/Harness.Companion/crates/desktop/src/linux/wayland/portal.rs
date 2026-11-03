@@ -52,6 +52,8 @@ pub(crate) enum Command {
     /// A clipboard writer thread finished.
     TransferDone(u32, bool),
     SessionClosed,
+    /// The backend is gone: close the session and end this thread.
+    Shutdown,
     Transfer(String, u32),
     OwnerChanged { mime_types: Vec<String>, is_owner: bool },
 }
@@ -95,6 +97,12 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                     close(session).await;
                     end_session(shared, Status::Denied { at: Instant::now(), reason });
                 }
+            }
+            Command::Shutdown => {
+                if let Some(session) = live.take() {
+                    close(session).await;
+                }
+                return;
             }
             Command::SessionClosed => {
                 if let Some(session) = live.take() {
@@ -248,7 +256,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
     let session = proxy.create_session(Default::default()).await.map_err(unavailable)?;
 
     let token = read_token(&shared.token_path);
-    proxy
+    let selected_devices = proxy
         .select_devices(
             &session,
             SelectDevicesOptions::default()
@@ -256,8 +264,16 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
                 .set_persist_mode(PersistMode::ExplicitlyRevoked)
                 .set_restore_token(token.as_deref()),
         )
-        .await
-        .map_err(unavailable)?;
+        .await;
+    if let Err(error) = selected_devices {
+        // A damaged token is refused outright. It is only ever a request, so it goes, and the person
+        // is asked again. Removing it first means this happens once.
+        if token.is_some() && std::fs::remove_file(&shared.token_path).is_ok() {
+            let _ = session.close().await;
+            return Box::pin(start_session(shared)).await;
+        }
+        return Err(unavailable(error));
+    }
     if shared.kind == SessionKind::Full {
         screencast
             .select_sources(
@@ -304,11 +320,14 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
     let streams: Vec<PortalStream> = selected
         .streams()
         .iter()
-        .map(|stream| {
+        .enumerate()
+        .map(|(index, stream)| {
             let (x, y) = stream.position().unwrap_or((0, 0));
             PortalStream {
                 node_id: stream.pipe_wire_node_id(),
-                id: stream.id().map_or_else(|| format!("stream-{}", stream.pipe_wire_node_id()), str::to_owned),
+                // KDE's portal gives no stream id, and a node id changes with every session. The
+                // position stays while the layout does, which is what a display id has to mean.
+                id: stream.id().map_or_else(|| format!("display-{index}-{x}-{y}"), str::to_owned),
                 x,
                 y,
                 logical: stream.size().and_then(|(width, height)| Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))),
@@ -322,7 +341,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
         }
         let fd: OwnedFd = screencast.open_pipe_wire_remote(&session, Default::default()).await.map_err(unavailable)?;
         Some(
-            PipewireHandle::start(fd, streams.iter().map(|stream| stream.node_id).collect(), shared.frames.clone(), shared.commands.clone())
+            PipewireHandle::start(fd, None, streams.iter().map(|stream| stream.node_id).collect(), shared.frames.clone(), shared.commands.clone())
                 .map_err(|reason| Status::Unavailable(format!("PipeWire could not start: {reason}")))?,
         )
     } else {
