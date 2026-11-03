@@ -194,8 +194,25 @@ fn run_loop(
     let main_loop = pw::main_loop::MainLoopRc::new(None).map_err(|error| error.to_string())?;
     let context = pw::context::ContextRc::new(&main_loop, None).map_err(|error| error.to_string())?;
     let core = context.connect_fd_rc(fd, None).map_err(|error| error.to_string())?;
+    // Set once this side is ending, after which a stream going away is expected.
+    let exiting = std::rc::Rc::new(std::cell::Cell::new(false));
     let exit_loop = main_loop.clone();
-    let _quit = quit.attach(main_loop.loop_(), move |()| exit_loop.quit());
+    let exit_flag = exiting.clone();
+    let _quit = quit.attach(main_loop.loop_(), move |()| {
+        exit_flag.set(true);
+        exit_loop.quit();
+    });
+    // The daemon going away surfaces here, as an error on the core object itself.
+    let core_lost = commands.clone();
+    let core_exit_flag = exiting.clone();
+    let _core_listener = core
+        .add_listener_local()
+        .error(move |id, _, _, message| {
+            if id == pw::core::PW_ID_CORE && !core_exit_flag.get() {
+                let _ = core_lost.try_send(Command::StreamLost(format!("the screen stream failed: {message}")));
+            }
+        })
+        .register();
 
     let mut streams = Vec::new();
     for &node_id in nodes {
@@ -207,10 +224,16 @@ fn run_loop(
         let stream = pw::stream::StreamRc::new(core.clone(), "harness-companion-capture", properties).map_err(|error| error.to_string())?;
         let (param_frames, process_frames) = (frames.clone(), frames.clone());
         let lost = commands.clone();
+        let stream_exit_flag = exiting.clone();
         let listener = stream
             .add_local_listener_with_user_data(())
             .state_changed(move |_, (), _, new| {
-                if let pw::stream::StreamState::Error(reason) = new {
+                let reason = match new {
+                    pw::stream::StreamState::Error(reason) => reason,
+                    pw::stream::StreamState::Unconnected => "it disconnected".to_owned(),
+                    _ => return,
+                };
+                if !stream_exit_flag.get() {
                     let _ = lost.try_send(Command::StreamLost(format!("the screen stream failed: {reason}")));
                 }
             })
@@ -378,7 +401,6 @@ fn newest_buffer(stream: &pw::stream::Stream) -> Option<pw::buffer::Buffer<'_>> 
 }
 
 #[cfg(test)]
-#[path = "pipewire_thread/pipewire_tests.rs"]
 mod pipewire_tests;
 
 #[cfg(test)]

@@ -366,9 +366,8 @@ impl EncodeState<'_> {
         let end = ticks(self.last_at).max(writer.last_pts() + ticks(Duration::from_secs_f64(1.0 / f64::from(job.fps))));
         let finish = match &ending {
             Ending::Failed(..) => writer.finish_committed(),
-            _ => writer.finish(end).or_else(|error| {
+            _ => writer.finish(end).inspect_err(|_| {
                 let _ = writer.finish_committed();
-                Err(error)
             }),
         };
         let writer = self.writer.take().expect("checked above");

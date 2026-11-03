@@ -24,7 +24,7 @@ const REQUEST_COOLDOWN: Duration = Duration::from_secs(60);
 /// Longest a capture waits for the first frame of a just-started stream.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
 /// Measured against real clients; see `crates/desktop/INPUT-RATES.md`.
-pub(crate) const TYPING_RATE: u32 = 200;
+pub(crate) const TYPING_RATE: u32 = 100;
 
 /// One monitor of the granted session.
 #[derive(Debug, Clone, PartialEq)]

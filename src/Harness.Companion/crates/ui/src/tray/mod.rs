@@ -1,0 +1,52 @@
+//! The system tray behind one small interface; a new platform adds one implementation.
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+#[cfg(windows)]
+mod windows;
+
+use crate::TrayState;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrayCommand {
+    Activity,
+    Settings,
+    ToggleAgent,
+    Exit,
+}
+
+/// What the tray shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrayView {
+    pub state: TrayState,
+    pub tooltip: String,
+    pub agent_stopped: bool,
+}
+
+pub(crate) trait Tray {
+    fn update(&mut self, view: &TrayView);
+    fn take_commands(&mut self) -> Vec<TrayCommand>;
+    /// False once the desktop stopped hosting the icon, so the window must take over.
+    fn is_hosted(&self) -> bool;
+    /// Waits up to `timeout` with no window open, doing whatever the platform needs meanwhile and
+    /// returning early when a command arrives.
+    fn wait(&mut self, timeout: Duration);
+}
+
+/// `None` means this desktop has no tray host.
+pub(crate) fn start(view: &TrayView) -> Option<Box<dyn Tray>> {
+    #[cfg(target_os = "linux")]
+    return linux::SniTray::start(view).map(|tray| Box::new(tray) as Box<dyn Tray>);
+    #[cfg(windows)]
+    return windows::Win32Tray::start(view).map(|tray| Box::new(tray) as Box<dyn Tray>);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = view;
+        None
+    }
+}
+
+/// The menu text of the agent action.
+pub(crate) fn agent_action_label(agent_stopped: bool) -> &'static str {
+    if agent_stopped { "Resume Agent" } else { "Stop Agent" }
+}

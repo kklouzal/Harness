@@ -55,10 +55,35 @@ fn request(path: &std::path::Path, seconds: f64, fps: u32, byte_cap: u64) -> Rec
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("harness-companion-rec-{}", std::process::id()));
+/// A file in a directory of its own, both removed with the test.
+struct ScratchFile(PathBuf);
+
+impl std::ops::Deref for ScratchFile {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for ScratchFile {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
+fn scratch(name: &str) -> ScratchFile {
+    let dir = std::env::temp_dir().join(format!("harness-companion-rec-{}-{}", std::process::id(), name.replace('/', "-")));
     std::fs::create_dir_all(&dir).unwrap();
-    dir.join(name)
+    ScratchFile(dir.join(name))
 }
 
 struct Probe {
@@ -293,11 +318,11 @@ fn the_bitrate_follows_the_cap_and_duration_up_to_the_ceiling() {
 #[test]
 fn a_full_disk_finishes_as_partial_with_the_last_commit_intact() {
     const CHILD: &str = "HARNESS_RECORDING_FSIZE_CHILD";
-    let Some(path) = std::env::var_os(CHILD).map(PathBuf::from) else {
+    let Some(child_path) = std::env::var_os(CHILD).map(PathBuf::from) else {
         let path = scratch("fsize.mp4");
         let status = Command::new(std::env::current_exe().unwrap())
             .args(["recording::tests::a_full_disk_finishes_as_partial_with_the_last_commit_intact", "--exact", "--nocapture"])
-            .env(CHILD, &path)
+            .env(CHILD, &*path)
             .status()
             .unwrap();
         assert!(status.success());
@@ -305,8 +330,11 @@ fn a_full_disk_finishes_as_partial_with_the_last_commit_intact() {
         assert!(probe.frames >= 1 && probe.duration > 0.0);
         return;
     };
+    #[cfg(not(unix))]
+    drop(child_path);
     #[cfg(unix)]
     {
+        let path = child_path;
         const LIMIT: u64 = 2 << 20;
         let limit = libc::rlimit { rlim_cur: LIMIT, rlim_max: LIMIT };
         // SAFETY: plain libc calls with valid arguments, before this process starts other work.
@@ -316,7 +344,8 @@ fn a_full_disk_finishes_as_partial_with_the_last_commit_intact() {
         }
         let mut source = FakeSource::new(1280, 720);
         source.noisy = true;
-        let mut session = start_with_bitrate(Arc::new(source), request(&path, 30.0, 30, 64 << 20), Some(40_000_000)).unwrap();
+        // A rate whose one-second fragments fit well under the limit, so at least one always commits.
+        let mut session = start_with_bitrate(Arc::new(source), request(&path, 30.0, 30, 64 << 20), Some(4_000_000)).unwrap();
         let started = Instant::now();
         let outcome = loop {
             if let Some(outcome) = session.poll() {
@@ -329,4 +358,47 @@ fn a_full_disk_finishes_as_partial_with_the_last_commit_intact() {
         assert!(outcome.reason.as_deref().unwrap().contains(errors::STORAGE_LIMIT));
         assert!(outcome.bytes <= LIMIT);
     }
+}
+
+/// Pipeline cost at the largest recording size. Not a pass or fail: run with `--release --ignored
+/// --nocapture` to compare builds. The source repeats a precomputed frame sequence, so its own cost
+/// stays out of the numbers.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_pipeline_at_1080p() {
+    const FRAMES: usize = 120;
+    let (from, to) = ((2560u32, 1440u32), (1920u32, 1080u32));
+    let frames: Vec<Vec<u8>> = (0..8u32)
+        .map(|shift| {
+            let mut rgba = vec![255u8; (from.0 * from.1 * 4) as usize];
+            for (index, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (index as u32 % from.0, index as u32 / from.0);
+                // Text-like edges over a flat background, with a band that moves.
+                let band = (x / 7 + shift * 40) % 200 < 20 && y % 24 < 14;
+                let value = if band { 30 } else { 240 };
+                pixel[..3].copy_from_slice(&[value, value, value.saturating_sub(10)]);
+            }
+            rgba
+        })
+        .collect();
+    let mut encoder = VideoEncoder::new(target_bitrate(256 << 20, Duration::from_secs(60), to.0, to.1, 15), 15).unwrap();
+    let mut picture = I420::new(to.0, to.1);
+    let (mut scale, mut convert, mut encode) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+    let mut bytes = 0usize;
+    for index in 0..FRAMES {
+        let started = Instant::now();
+        let pixels = downscale_rgba(&frames[index % frames.len()], from, to);
+        let scaled = Instant::now();
+        picture.read_rgba(&pixels, to.0, to.1);
+        let converted = Instant::now();
+        let (w, h) = (to.0 as usize, to.1 as usize);
+        let source = YUVSlices::new((&picture.y, &picture.u, &picture.v), (w, h), (w, w / 2, w / 2));
+        bytes += encoder.encoder.encode(&source).unwrap().to_vec().len();
+        let encoded = Instant::now();
+        scale += scaled - started;
+        convert += converted - scaled;
+        encode += encoded - converted;
+    }
+    let per_frame = |total: Duration| total / FRAMES as u32;
+    println!("per frame: scale {:?}, convert {:?}, encode {:?}; {} kB/s at 15 fps", per_frame(scale), per_frame(convert), per_frame(encode), bytes * 15 / FRAMES / 1000);
 }

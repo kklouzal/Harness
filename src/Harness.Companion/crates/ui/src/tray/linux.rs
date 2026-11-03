@@ -1,0 +1,142 @@
+//! StatusNotifierItem through `ksni`, on X11 and Wayland alike. A missing or vanished watcher is
+//! reported, so the always-visible window can take over; the icon comes back with the watcher.
+use super::{Tray, TrayCommand, TrayView, agent_action_label};
+use crate::{TrayState, render_icon};
+use ksni::blocking::{Handle, TrayMethods};
+use ksni::menu::StandardItem;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
+const ICON_SIZES: [u32; 3] = [22, 32, 64];
+
+pub(crate) struct SniItem {
+    view: TrayView,
+    commands: Sender<TrayCommand>,
+    hosted: Arc<AtomicBool>,
+}
+
+impl SniItem {
+    fn send(&self, command: TrayCommand) {
+        let _ = self.commands.send(command);
+    }
+}
+
+fn menu_entry(label: String, command: TrayCommand) -> ksni::MenuItem<SniItem> {
+    StandardItem { label, activate: Box::new(move |item: &mut SniItem| item.send(command)), ..Default::default() }.into()
+}
+
+impl ksni::Tray for SniItem {
+    fn id(&self) -> String {
+        "harness-companion".into()
+    }
+
+    fn title(&self) -> String {
+        "Harness Companion".into()
+    }
+
+    fn category(&self) -> ksni::Category {
+        ksni::Category::ApplicationStatus
+    }
+
+    fn status(&self) -> ksni::Status {
+        match self.view.state {
+            TrayState::Controlling | TrayState::Stopped => ksni::Status::NeedsAttention,
+            _ => ksni::Status::Active,
+        }
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        ICON_SIZES
+            .iter()
+            .map(|&size| {
+                let mut data = render_icon(self.view.state, size);
+                // The specification wants ARGB in network byte order.
+                for pixel in data.chunks_exact_mut(4) {
+                    pixel.rotate_right(1);
+                }
+                ksni::Icon { width: size as i32, height: size as i32, data }
+            })
+            .collect()
+    }
+
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip { title: "Harness Companion".into(), description: self.view.tooltip.clone(), ..Default::default() }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.send(TrayCommand::Activity);
+    }
+
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        vec![
+            menu_entry("Activity".into(), TrayCommand::Activity),
+            menu_entry("Settings".into(), TrayCommand::Settings),
+            menu_entry(agent_action_label(self.view.agent_stopped).into(), TrayCommand::ToggleAgent),
+            menu_entry("Exit".into(), TrayCommand::Exit),
+        ]
+    }
+
+    fn watcher_online(&self) {
+        self.hosted.store(true, Ordering::SeqCst);
+    }
+
+    fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+        self.hosted.store(false, Ordering::SeqCst);
+        // Keep serving: the item registers again when a watcher returns.
+        true
+    }
+}
+
+pub(crate) struct SniTray {
+    handle: Handle<SniItem>,
+    commands: Receiver<TrayCommand>,
+    hosted: Arc<AtomicBool>,
+    pending: Option<TrayCommand>,
+    shown: TrayView,
+}
+
+impl SniTray {
+    pub fn start(view: &TrayView) -> Option<Self> {
+        let (sender, commands) = channel();
+        let hosted = Arc::new(AtomicBool::new(true));
+        let item = SniItem { view: view.clone(), commands: sender, hosted: hosted.clone() };
+        // Refuses to start when no watcher is on the bus, or the session has no bus at all.
+        let handle = item.assume_sni_available(false).spawn().ok()?;
+        Some(Self { handle, commands, hosted, pending: None, shown: view.clone() })
+    }
+}
+
+impl Tray for SniTray {
+    fn update(&mut self, view: &TrayView) {
+        if *view != self.shown {
+            self.shown = view.clone();
+            let next = view.clone();
+            let _ = self.handle.update(move |item: &mut SniItem| item.view = next);
+        }
+    }
+
+    fn take_commands(&mut self) -> Vec<TrayCommand> {
+        let mut commands: Vec<TrayCommand> = self.pending.take().into_iter().collect();
+        commands.extend(self.commands.try_iter());
+        commands
+    }
+
+    fn is_hosted(&self) -> bool {
+        self.hosted.load(Ordering::SeqCst) && !self.handle.is_closed()
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        match self.commands.recv_timeout(timeout) {
+            Ok(command) => self.pending = Some(command),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        }
+    }
+}
+
+impl Drop for SniTray {
+    fn drop(&mut self) {
+        self.handle.shutdown().wait();
+    }
+}

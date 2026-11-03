@@ -15,7 +15,7 @@ read-only:
 input (acts on the focused window):
   move X Y | click X Y | scroll DX DY [pixels]
   key NAME | chord NAME...     named keys
-  type TEXT | type-file FILE [RATE_MEASURE_ONLY]
+  type TEXT | type-file FILE [RATE]   RATE overrides characters per second, for measuring
   paste TEXT | paste-file FILE
 windows only:
   windows-input                full round trip against a window it creates";
@@ -140,7 +140,11 @@ fn run(command: &str, arguments: &[String]) -> Result<(), String> {
             } else {
                 std::fs::read_to_string(arguments.first().ok_or("missing file")?).map_err(|error| error.to_string())?
             };
-            let mut input = backend.input().map_err(text)?;
+            let rate = if command == "type-file" { arguments.get(1).map(|_| number(1)) } else { None };
+            let mut input = match rate {
+                Some(rate) => backend.input_at_rate(rate? as u32).map_err(text)?,
+                None => backend.input().map_err(text)?,
+            };
             let started = Instant::now();
             input.type_text(&content).map_err(text)?;
             let elapsed = started.elapsed().as_secs_f64();
@@ -176,4 +180,286 @@ fn describe(backend: &dyn DesktopBackend) -> Result<(), String> {
         Err(error) => println!("layout: {error}"),
     }
     Ok(())
+}
+
+/// The full round trip on Windows: a window of this program, with an edit control and a pointer log,
+/// on every display in turn. Nothing outside it is touched, unless something steals the focus; it
+/// then reports the difference rather than typing on.
+#[cfg(windows)]
+mod windows_input {
+    use harness_companion_desktop::windows_backend::WindowsBackend;
+    use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, ScrollUnit};
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::{PCWSTR, w};
+
+    /// `EM_SETLIMITTEXT`, from a Win32 header the crate's enabled features do not include.
+    const EM_SETLIMITTEXT: u32 = 0x00c5;
+
+    static LAST_X: AtomicI32 = AtomicI32::new(i32::MIN);
+    static LAST_Y: AtomicI32 = AtomicI32::new(i32::MIN);
+    static LEFT_CLICKS: AtomicU32 = AtomicU32::new(0);
+    static RIGHT_CLICKS: AtomicU32 = AtomicU32::new(0);
+    static WHEEL: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let position = || ((lparam.0 & 0xffff) as i16 as i32, ((lparam.0 >> 16) & 0xffff) as i16 as i32);
+        match message {
+            WM_LBUTTONDOWN => {
+                let (x, y) = position();
+                LAST_X.store(x, Ordering::SeqCst);
+                LAST_Y.store(y, Ordering::SeqCst);
+                LEFT_CLICKS.fetch_add(1, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                RIGHT_CLICKS.fetch_add(1, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                WHEEL.fetch_add(((wparam.0 >> 16) & 0xffff) as i16 as i32, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            // SAFETY: forwards the same arguments this procedure received.
+            _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+        }
+    }
+
+    struct TestWindow {
+        window: HWND,
+        edit: HWND,
+    }
+
+    impl TestWindow {
+        fn create() -> Result<Self, String> {
+            // SAFETY: Win32 calls with valid arguments; the class name and procedure live for the program.
+            unsafe {
+                let instance: HINSTANCE = GetModuleHandleW(None).map_err(|error| error.to_string())?.into();
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(window_procedure),
+                    hInstance: instance,
+                    lpszClassName: w!("HarnessDesktopSelfTest"),
+                    hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+                    ..Default::default()
+                };
+                RegisterClassW(&raw const class);
+                let window = CreateWindowExW(WS_EX_TOPMOST, class.lpszClassName, w!("Harness desktop self-test"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 900, 600, None, None, Some(instance), None).map_err(|error| error.to_string())?;
+                let edit = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("EDIT"),
+                    PCWSTR::null(),
+                    WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32),
+                    0,
+                    0,
+                    880,
+                    300,
+                    Some(window),
+                    None,
+                    Some(instance),
+                    None,
+                )
+                .map_err(|error| error.to_string())?;
+                SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(1 << 24)), None);
+                Ok(Self { window, edit })
+            }
+        }
+
+        /// Handles this thread's messages for a while; typing arrives through them.
+        fn pump(&self, duration: Duration) {
+            let until = Instant::now() + duration;
+            while Instant::now() < until {
+                // SAFETY: a valid message buffer, used by this thread only.
+                unsafe {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&raw mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&raw const message);
+                        DispatchMessageW(&raw const message);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn focus_edit(&self) {
+            // SAFETY: both windows belong to this thread.
+            unsafe {
+                let _ = SetForegroundWindow(self.window);
+                let _ = SetFocus(Some(self.edit));
+            }
+            self.pump(Duration::from_millis(200));
+        }
+
+        fn is_foreground(&self) -> bool {
+            // SAFETY: takes no pointers.
+            unsafe { GetForegroundWindow() == self.window }
+        }
+
+        fn text(&self) -> String {
+            // SAFETY: the buffer is as long as the length passed.
+            unsafe {
+                let length = GetWindowTextLengthW(self.edit) as usize;
+                let mut buffer = vec![0u16; length + 1];
+                let copied = GetWindowTextW(self.edit, &mut buffer) as usize;
+                String::from_utf16_lossy(&buffer[..copied])
+            }
+        }
+
+        fn clear(&self) {
+            // SAFETY: a valid window and an empty string.
+            unsafe {
+                let _ = SetWindowTextW(self.edit, w!(""));
+            }
+            self.pump(Duration::from_millis(50));
+        }
+
+        fn move_to(&self, x: i32, y: i32) {
+            // SAFETY: a valid window of this thread.
+            unsafe {
+                let _ = SetWindowPos(self.window, Some(HWND_TOPMOST), x, y, 900, 600, SET_WINDOW_POS_FLAGS(0));
+            }
+            self.pump(Duration::from_millis(300));
+        }
+
+        /// Client (0, 0) in OS input units.
+        fn client_origin(&self) -> (i32, i32) {
+            let mut point = windows::Win32::Foundation::POINT::default();
+            // SAFETY: a valid window and out pointer.
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.window, &raw mut point);
+            }
+            (point.x, point.y)
+        }
+    }
+
+    struct Report {
+        failures: u32,
+    }
+
+    impl Report {
+        fn check(&mut self, what: &str, ok: bool, detail: impl std::fmt::Display) {
+            println!("{} {what}: {detail}", if ok { "ok  " } else { "FAIL" });
+            if !ok {
+                self.failures += 1;
+            }
+        }
+    }
+
+    pub fn run() -> Result<(), String> {
+        let backend = WindowsBackend::open();
+        let mut report = Report { failures: 0 };
+        let readiness = backend.readiness();
+        println!("readiness: {readiness:?}");
+        if !readiness.ready {
+            return Err("the desktop is not ready; see the reason above".into());
+        }
+        let layout = backend.layout().map_err(|error| error.to_string())?;
+        for display in &layout.displays {
+            println!("display {display:?}");
+        }
+        let window = TestWindow::create()?;
+        window.pump(Duration::from_millis(300));
+
+        for display in &layout.displays {
+            window.move_to(display.x + 50, display.y + 50);
+            window.focus_edit();
+            let region = CaptureRegion { display_id: Some(display.id.clone()), crop: None };
+            let started = Instant::now();
+            let frame = backend.capture(&region).map_err(|error| error.to_string())?;
+            let duplicated = backend.last_capture_used_duplication();
+            report.check(&format!("capture {}", display.id), (frame.width, frame.height) == (display.width, display.height), format!("{}x{} in {:?}, duplication {duplicated}", frame.width, frame.height, started.elapsed()));
+            // Rotation and channel order: both paths must see the same picture of the same display.
+            let gdi = backend.capture_gdi(&region).map_err(|error| error.to_string())?;
+            let same_size = (gdi.width, gdi.height) == (frame.width, frame.height);
+            let difference = if same_size {
+                frame.rgba.iter().zip(&gdi.rgba).step_by(97).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / (frame.rgba.len() / 97) as f64
+            } else {
+                f64::MAX
+            };
+            report.check(&format!("duplication and GDI agree on {}", display.id), difference < 16.0, format!("mean difference {difference:.1}"));
+
+            let mut input = backend.input().map_err(|error| error.to_string())?;
+            let (client_x, client_y) = window.client_origin();
+            let (target_x, target_y) = (client_x + 300, client_y + 450);
+            input.move_pointer(target_x, target_y).map_err(|error| error.to_string())?;
+            input.button(Button::Left, true).map_err(|error| error.to_string())?;
+            input.button(Button::Left, false).map_err(|error| error.to_string())?;
+            window.pump(Duration::from_millis(100));
+            let (x, y) = (LAST_X.load(Ordering::SeqCst), LAST_Y.load(Ordering::SeqCst));
+            report.check(&format!("click lands exactly on {}", display.id), (x, y) == (300, 450), format!("client {x},{y}"));
+            drop(input);
+        }
+
+        // Back on the primary for the rest.
+        let primary = layout.displays.iter().find(|display| display.primary).ok_or("no primary display")?;
+        window.move_to(primary.x + 50, primary.y + 50);
+        window.focus_edit();
+        let mut input = backend.input().map_err(|error| error.to_string())?;
+
+        let (client_x, client_y) = window.client_origin();
+        input.move_pointer(client_x + 300, client_y + 450).map_err(|error| error.to_string())?;
+        let before_right = RIGHT_CLICKS.load(Ordering::SeqCst);
+        input.button(Button::Right, true).map_err(|error| error.to_string())?;
+        input.button(Button::Right, false).map_err(|error| error.to_string())?;
+        window.pump(Duration::from_millis(100));
+        report.check("right button", RIGHT_CLICKS.load(Ordering::SeqCst) == before_right + 1, "");
+        WHEEL.store(0, Ordering::SeqCst);
+        input.scroll(0, 2, ScrollUnit::WheelTicks).map_err(|error| error.to_string())?;
+        window.pump(Duration::from_millis(100));
+        report.check("two ticks down is minus 240", WHEEL.load(Ordering::SeqCst) == -240, WHEEL.load(Ordering::SeqCst));
+
+        window.focus_edit();
+        for text in ["Hello, World! CTRL+A ~!@#$%^&*()", "é€ñ日本語Ω😀"] {
+            window.clear();
+            input.type_text(text).map_err(|error| error.to_string())?;
+            window.pump(Duration::from_millis(300));
+            report.check(&format!("typed {text:?}"), window.text() == text, window.text());
+        }
+        report.check("still in front", window.is_foreground(), "");
+
+        // The paste threshold and rate: what the edit control keeps at each rate.
+        let sample: String = "The quick brown fox, JUMPS over 13 lazy dogs! é€😀 ".chars().cycle().take(1500).collect();
+        for rate in [50u32, 100, 200, 400, 800, 1600] {
+            window.clear();
+            let mut rated = backend.input_at_rate(rate).map_err(|error| error.to_string())?;
+            let started = Instant::now();
+            // Typing happens on another thread, because this one must keep pumping for the edit control.
+            let text = sample.clone();
+            let typing = std::thread::spawn(move || rated.type_text(&text).map_err(|error| error.to_string()));
+            while !typing.is_finished() {
+                window.pump(Duration::from_millis(5));
+            }
+            typing.join().map_err(|_| "the typing thread panicked")??;
+            let achieved = sample.chars().count() as f64 / started.elapsed().as_secs_f64();
+            window.pump(Duration::from_millis(500));
+            let got = window.text();
+            println!("rate {rate}/s achieved {achieved:.0}/s: {}", if got == sample { "exact".to_owned() } else { format!("DIFFERENT, {} of {} characters", got.chars().count(), sample.chars().count()) });
+        }
+
+        window.clear();
+        let pasted: String = "pasted ünïcödé 😀 line\r\n".repeat(1900);
+        let started = Instant::now();
+        let note = input.paste_text(&pasted).map_err(|error| error.to_string())?;
+        window.pump(Duration::from_millis(500));
+        report.check(&format!("paste of {} bytes in {:?}, note {note:?}", pasted.len(), started.elapsed()), window.text() == pasted, format!("{} of {} characters", window.text().chars().count(), pasted.chars().count()));
+
+        input.key("CTRL", true).map_err(|error| error.to_string())?;
+        input.key("A", true).map_err(|error| error.to_string())?;
+        input.key("A", false).map_err(|error| error.to_string())?;
+        input.key("CTRL", false).map_err(|error| error.to_string())?;
+        input.key("DELETE", true).map_err(|error| error.to_string())?;
+        input.key("DELETE", false).map_err(|error| error.to_string())?;
+        window.pump(Duration::from_millis(300));
+        report.check("Ctrl+A then Delete empties the edit control", window.text().is_empty(), "");
+
+        if report.failures > 0 {
+            return Err(format!("{} checks failed", report.failures));
+        }
+        println!("all checks passed");
+        Ok(())
+    }
 }

@@ -1058,6 +1058,7 @@ impl App {
                 DesktopReadiness { ready: true, backend, .. } => format!("Ready ({})", backend.unwrap_or_default()),
                 DesktopReadiness { reason, .. } => reason.unwrap_or_else(|| "Not ready".into()),
             },
+            desktop_permission_required: self.desktop.permission_required(),
             version: self.options.version.clone(),
             update_state: match update.error {
                 Some(error) => format!("{}: {error}", update.state),
@@ -1287,6 +1288,9 @@ impl UiHost for UiBridge {
     }
     fn take_show_settings_request(&self) -> bool {
         self.0.show_settings.swap(false, Ordering::SeqCst)
+    }
+    fn request_desktop_permission(&self) {
+        self.0.request_desktop_permission();
     }
 }
 

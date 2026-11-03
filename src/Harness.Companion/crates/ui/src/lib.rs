@@ -2,6 +2,13 @@
 //! the UI owns no protocol, key or job logic and takes the main thread.
 use std::sync::Arc;
 
+mod icons;
+mod shell;
+mod tray;
+mod windows;
+
+pub use icons::render_icon;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {
     Idle,
@@ -45,6 +52,8 @@ pub struct SettingsSnapshot {
     pub update_state: String,
     pub agent_stopped: bool,
     pub tooltip: String,
+    /// The desktop waits for a permission a person can give, so Settings offers to ask for it.
+    pub desktop_permission_required: bool,
 }
 
 /// What the UI asks of the app. All calls return quickly; the app does the work elsewhere.
@@ -65,6 +74,8 @@ pub trait UiHost: Send + Sync {
     fn should_exit(&self) -> bool;
     /// True when another launch asked to show Settings; clears the request.
     fn take_show_settings_request(&self) -> bool;
+    /// A person asked in Settings for the desktop's permission dialog.
+    fn request_desktop_permission(&self);
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -75,6 +86,5 @@ pub enum UiError {
 
 /// Runs until `host.should_exit()`. Falls back to an always-visible window when no tray host exists.
 pub fn run(host: Arc<dyn UiHost>) -> Result<(), UiError> {
-    let _ = host;
-    Err(UiError::Unavailable("UI not implemented yet".into()))
+    shell::run(host)
 }

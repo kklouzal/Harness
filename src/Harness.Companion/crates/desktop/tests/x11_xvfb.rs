@@ -162,11 +162,9 @@ impl TestClient {
                     let pressed = button.response_type & 0x7f == BUTTON_PRESS_EVENT;
                     events.lock().unwrap().buttons.push((button.detail, pressed, button.event_x, button.event_y));
                 }
-                Event::SelectionNotify(notify) => {
-                    if notify.property != x11rb::NONE {
-                        let reply = conn.get_property(true, window, property, AtomEnum::ANY, 0, u32::MAX / 4).unwrap().reply().unwrap();
-                        events.lock().unwrap().pasted.push(String::from_utf8(reply.value).unwrap());
-                    }
+                Event::SelectionNotify(notify) if notify.property != x11rb::NONE => {
+                    let reply = conn.get_property(true, window, property, AtomEnum::ANY, 0, u32::MAX / 4).unwrap().reply().unwrap();
+                    events.lock().unwrap().pasted.push(String::from_utf8(reply.value).unwrap());
                 }
                 _ => {}
             }

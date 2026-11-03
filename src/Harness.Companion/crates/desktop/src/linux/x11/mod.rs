@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 const BACKEND: &str = "x11";
 /// Measured against real clients; see `crates/desktop/INPUT-RATES.md`.
-pub(crate) const TYPING_RATE: u32 = 200;
+pub(crate) const TYPING_RATE: u32 = 400;
 
 pub(crate) fn unavailable(reason: impl std::fmt::Display) -> DesktopError {
     DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: format!("the X11 display is unavailable: {reason}") }

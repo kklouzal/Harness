@@ -68,6 +68,8 @@ struct Live {
     transfers_done: Option<Sender<()>>,
     /// Formats the current owner offers, from the last owner-change signal.
     owner_formats: Option<Vec<String>>,
+    /// This session holds the selection, as far as the signals say.
+    is_owner: bool,
     pipewire: Option<PipewireHandle>,
 }
 
@@ -120,6 +122,7 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                         if outcome.is_ok() {
                             session.offered = Some(text);
                             session.transfers_done = Some(done);
+                            session.is_owner = true;
                         }
                         outcome.map_err(|error| error.to_string())
                     }
@@ -130,9 +133,12 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
             }
             Command::RestoreClipboard(data, reply) => {
                 let result = match &mut live {
+                    // Someone else copied during the paste, and that is what stays.
+                    Some(session) if !session.is_owner => Err("something else took the clipboard during the paste".into()),
                     Some(session) => {
                         session.transfers_done = None;
                         let mime_types: &[&str] = if data.is_some() { &TEXT_MIME_TYPES } else { &[] };
+                        session.is_owner = data.is_some();
                         session.offered = data;
                         session.clipboard.set_selection(&*session.session, SetSelectionOptions::default().set_mime_types(mime_types)).await.map_err(|error| error.to_string())
                     }
@@ -154,12 +160,15 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                 }
             }
             Command::OwnerChanged { mime_types, is_owner } => {
-                if let Some(session) = &mut live
-                    && !is_owner
-                {
-                    session.owner_formats = Some(mime_types);
-                    // Someone else owns the selection now, so a restore must not overwrite it.
-                    session.offered = None;
+                // KDE also signals an empty list around this session's own changes, which says nothing
+                // about another owner, so only a list with formats counts.
+                if let Some(session) = &mut live {
+                    if is_owner {
+                        session.is_owner = true;
+                    } else if !mime_types.is_empty() {
+                        session.owner_formats = Some(mime_types);
+                        session.is_owner = false;
+                    }
                 }
             }
         }
@@ -173,17 +182,24 @@ fn forward_signals(session: Arc<Session<RemoteDesktop>>, clipboard: Arc<Clipboar
     let (subscribed, wait_subscribed) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("portal-signals".into()).spawn(move || {
         async_io::block_on(async {
+            // Clipboard signals arrive for every session on the shared bus connection.
+            let ours = format!("{session:?}");
+            let mine = |other: &Session<RemoteDesktop>| format!("{other:?}") == ours;
             let mut streams: Vec<LocalBoxStream<'_, Command>> = Vec::new();
             if let Ok(closed) = session.receive_closed().await {
                 streams.push(closed.map(|_| Command::SessionClosed).boxed_local());
             }
             if let Ok(transfers) = clipboard.receive_selection_transfer::<RemoteDesktop>().await {
-                streams.push(transfers.map(|(_, mime_type, serial)| Command::Transfer(mime_type, serial)).boxed_local());
+                let mine = &mine;
+                streams.push(transfers.filter_map(move |(from, mime_type, serial)| futures_util::future::ready(mine(&from).then_some(Command::Transfer(mime_type, serial)))).boxed_local());
             }
             if let Ok(owners) = clipboard.receive_selection_owner_changed::<RemoteDesktop>().await {
+                let mine = &mine;
                 streams.push(
                     owners
-                        .map(|(_, change)| Command::OwnerChanged { mime_types: change.mime_types().to_vec(), is_owner: change.session_is_owner().unwrap_or(false) })
+                        .filter_map(move |(from, change)| {
+                            futures_util::future::ready(mine(&from).then(|| Command::OwnerChanged { mime_types: change.mime_types().to_vec(), is_owner: change.session_is_owner().unwrap_or(false) }))
+                        })
                         .boxed_local(),
                 );
             }
@@ -304,7 +320,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
             let _ = session.close().await;
             return Err(denied("no screen was selected".into()));
         }
-        let fd: OwnedFd = screencast.open_pipe_wire_remote(&session, Default::default()).await.map_err(unavailable)?.into();
+        let fd: OwnedFd = screencast.open_pipe_wire_remote(&session, Default::default()).await.map_err(unavailable)?;
         Some(
             PipewireHandle::start(fd, streams.iter().map(|stream| stream.node_id).collect(), shared.frames.clone(), shared.commands.clone())
                 .map_err(|reason| Status::Unavailable(format!("PipeWire could not start: {reason}")))?,
@@ -322,7 +338,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
     }
     let (session, clipboard) = (Arc::new(session), Arc::new(clipboard));
     let signals = forward_signals(session.clone(), clipboard.clone(), shared.commands.clone());
-    Ok(Live { proxy, clipboard, session, _signals: signals, clipboard_enabled, offered: None, transfers_done: None, owner_formats: None, pipewire })
+    Ok(Live { proxy, clipboard, session, _signals: signals, clipboard_enabled, offered: None, transfers_done: None, owner_formats: None, is_owner: false, pipewire })
 }
 
 async fn send_input(session: &Live, op: InputOp) -> ashpd::Result<()> {
@@ -352,6 +368,14 @@ async fn read_clipboard(session: &Live, reply: Sender<PreviousClipboard>) {
     let formats = session.owner_formats.clone();
     if !session.clipboard_enabled {
         let _ = reply.send(PreviousClipboard::Unrestorable("the portal session has no clipboard access, so nothing was restored".into()));
+        return;
+    }
+    // Text this session already holds is here. Asking the portal for it would also deadlock
+    // xdg-desktop-portal-kde 6.6, which then waits on its own thread for this session's reply.
+    if session.is_owner
+        && let Some(text) = &session.offered
+    {
+        let _ = reply.send(PreviousClipboard::Text { text: text.clone(), lost_formats: Vec::new() });
         return;
     }
     // Without an owner-change signal yet, the formats are unknown, so the standard text one is tried.

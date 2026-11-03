@@ -1,0 +1,103 @@
+//! The Win32 notification area through `tray-icon`. Its hidden window needs this thread's messages
+//! pumped: `wait` does that with no window open, and `winit` does it otherwise.
+use super::{Tray, TrayCommand, TrayView, agent_action_label};
+use crate::render_icon;
+use std::time::Duration;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage};
+
+const ICON_SIZE: u32 = 32;
+
+pub(crate) struct Win32Tray {
+    icon: TrayIcon,
+    agent_item: MenuItem,
+    activity_id: tray_icon::menu::MenuId,
+    settings_id: tray_icon::menu::MenuId,
+    agent_id: tray_icon::menu::MenuId,
+    exit_id: tray_icon::menu::MenuId,
+    shown: TrayView,
+}
+
+fn icon_for(view: &TrayView) -> Option<Icon> {
+    Icon::from_rgba(render_icon(view.state, ICON_SIZE), ICON_SIZE, ICON_SIZE).ok()
+}
+
+/// Windows limits a notification tip to 127 characters.
+fn tip(text: &str) -> String {
+    text.chars().take(127).collect()
+}
+
+impl Win32Tray {
+    pub fn start(view: &TrayView) -> Option<Self> {
+        let activity = MenuItem::new("Activity", true, None);
+        let settings = MenuItem::new("Settings", true, None);
+        let agent_item = MenuItem::new(agent_action_label(view.agent_stopped), true, None);
+        let exit = MenuItem::new("Exit", true, None);
+        let menu = Menu::new();
+        menu.append_items(&[&activity, &settings, &agent_item, &exit]).ok()?;
+        let icon = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(tip(&view.tooltip)).with_icon(icon_for(view)?).build().ok()?;
+        Some(Self {
+            icon,
+            activity_id: activity.id().clone(),
+            settings_id: settings.id().clone(),
+            agent_id: agent_item.id().clone(),
+            exit_id: exit.id().clone(),
+            agent_item,
+            shown: view.clone(),
+        })
+    }
+}
+
+impl Tray for Win32Tray {
+    fn update(&mut self, view: &TrayView) {
+        if view.state != self.shown.state {
+            let _ = self.icon.set_icon(icon_for(view));
+        }
+        if view.tooltip != self.shown.tooltip {
+            let _ = self.icon.set_tooltip(Some(tip(&view.tooltip)));
+        }
+        if view.agent_stopped != self.shown.agent_stopped {
+            self.agent_item.set_text(agent_action_label(view.agent_stopped));
+        }
+        self.shown = view.clone();
+    }
+
+    fn take_commands(&mut self) -> Vec<TrayCommand> {
+        let mut commands = Vec::new();
+        while let Ok(event) = MenuEvent::receiver().try_recv() {
+            if event.id == self.activity_id {
+                commands.push(TrayCommand::Activity);
+            } else if event.id == self.settings_id {
+                commands.push(TrayCommand::Settings);
+            } else if event.id == self.agent_id {
+                commands.push(TrayCommand::ToggleAgent);
+            } else if event.id == self.exit_id {
+                commands.push(TrayCommand::Exit);
+            }
+        }
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                commands.push(TrayCommand::Activity);
+            }
+        }
+        commands
+    }
+
+    fn is_hosted(&self) -> bool {
+        // Windows always has a notification area in an interactive session.
+        true
+    }
+
+    fn wait(&mut self, timeout: Duration) {
+        // SAFETY: waits on no handles and pumps this thread's own queue with valid message storage.
+        unsafe {
+            MsgWaitForMultipleObjects(0, std::ptr::null(), 0, timeout.as_millis() as u32, QS_ALLINPUT);
+            let mut message = std::mem::zeroed();
+            while PeekMessageW(&raw mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&raw const message);
+                DispatchMessageW(&raw const message);
+            }
+        }
+    }
+}

@@ -403,6 +403,11 @@ impl DesktopManager {
         }
     }
 
+    /// Whether the desktop is waiting for a permission a person can give.
+    pub fn permission_required(&self) -> bool {
+        self.backend.as_ref().is_some_and(|backend| backend.readiness().code == Some(codes::PERMISSION_REQUIRED))
+    }
+
     /// A person's explicit request, from Settings, to be asked for desktop access now.
     pub fn request_permission(&self) {
         if let Some(backend) = &self.backend {

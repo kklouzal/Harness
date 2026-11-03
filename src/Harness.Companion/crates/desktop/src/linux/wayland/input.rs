@@ -13,7 +13,10 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 const CTRL_L: i32 = 0xffe3;
 const LETTER_V: i32 = 0x76;
 const REQUEST_WAIT: Duration = Duration::from_millis(1000);
-const QUIET_AFTER_REQUEST: Duration = Duration::from_millis(100);
+/// After the portal has the data it still moves through the desktop's clipboard service to the client,
+/// and replacing the selection mid-way loses the paste. Measured sufficient at the 61,440-byte limit.
+const QUIET_AFTER_REQUEST: Duration = Duration::from_millis(250);
+const SELECTION_SETTLE: Duration = Duration::from_millis(150);
 /// Linux input event codes the portal's button call takes.
 const BTN_LEFT: i32 = 0x110;
 const BTN_RIGHT: i32 = 0x111;
@@ -135,6 +138,9 @@ impl Input for WaylandInput {
         self.shared.commands.try_send(Command::Offer(text.as_bytes().to_vec(), reply, transfer_done)).map_err(failed)?;
         receive.recv_timeout(REPLY_TIMEOUT).map_err(failed)?.map_err(failed)?;
 
+        // Focused clients learn of the new selection asynchronously, and the portal offers no signal
+        // for that; a chord sent at once finds the old selection, or none.
+        std::thread::sleep(SELECTION_SETTLE);
         let chord = (|| {
             self.send(InputOp::Key { keysym: CTRL_L, down: true })?;
             self.send(InputOp::Key { keysym: LETTER_V, down: true })?;

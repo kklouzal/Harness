@@ -31,8 +31,8 @@ mod imp {
     use windows::core::PWSTR;
 
     const BACKEND: &str = "windows";
-    /// Assumed until the owner's self-test measures it; `SendInput` queues without loss below it on
-    /// every source Microsoft documents, and `windows-input` in the self-test reports the real limit.
+    /// Not measured yet: this is the lowest rate measured on the Linux backends, used until the owner's
+    /// `windows-input` self-test reports the real limit. See `crates/desktop/INPUT-RATES.md`.
     pub(crate) const TYPING_RATE: u32 = 100;
     const WTS_SESSIONSTATE_LOCK: i32 = 0;
 
@@ -67,10 +67,6 @@ mod imp {
             self.shared.capture.lock().unwrap().last_used_duplication()
         }
 
-        pub fn input_at_rate(&self, rate: u32) -> Result<Box<dyn Input>, DesktopError> {
-            desktop_state().map_err(|(code, message)| DesktopError::Failed { code, message })?;
-            Ok(Box::new(input::WindowsInput::new(rate)))
-        }
     }
 
     /// `Ok` when this session's interactive desktop can be captured and driven. The UAC secure desktop
@@ -161,8 +157,9 @@ mod imp {
             self.shared.grab(region)
         }
 
-        fn input(&self) -> Result<Box<dyn Input>, DesktopError> {
-            self.input_at_rate(TYPING_RATE)
+        fn input_at_rate(&self, rate: u32) -> Result<Box<dyn Input>, DesktopError> {
+            check()?;
+            Ok(Box::new(input::WindowsInput::new(rate)))
         }
 
         fn key_names(&self) -> &'static [&'static str] {
