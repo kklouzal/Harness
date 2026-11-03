@@ -58,9 +58,17 @@ internal sealed record NodeBook(IReadOnlyList<NodeBookEntry> Devices)
     internal NodeBookEntry? FindByName(string name)
     {
         if (Guid.TryParse(name, out var id)) return Find(id);
-        var exact = Devices.Where(device => string.Equals(device.Label, name, StringComparison.Ordinal)).ToArray();
+        // A removed device keeps its row, and a computer enrolled again keeps its hostname, so a tombstone
+        // must not make the live device's name ambiguous. It answers only when no live device does.
+        return Match(Active.ToArray(), name) ?? Match(Devices, name);
+    }
+
+    private static NodeBookEntry? Match(IReadOnlyCollection<NodeBookEntry> devices, string name)
+    {
+        var exact = devices.Where(device => string.Equals(device.Label, name, StringComparison.Ordinal)).ToArray();
         if (exact.Length == 1) return exact[0];
-        var loose = Devices.Where(device => string.Equals(device.Label, name, StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (exact.Length > 1) return null;
+        var loose = devices.Where(device => string.Equals(device.Label, name, StringComparison.OrdinalIgnoreCase)).ToArray();
         return loose.Length == 1 ? loose[0] : null;
     }
 

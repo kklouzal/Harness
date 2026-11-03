@@ -19,6 +19,17 @@ public sealed class NodeRoutingTests
     ]);
 
     [Fact]
+    public void AComputerEnrolledAgainKeepsItsNameOverItsTombstone()
+    {
+        var book = new NodeBook([new(Win, "dev-01", "revoked", null, null), new(Dev, "dev-01", "active", null, null)]);
+        var resolved = NodeResolver.Resolve("dev-01", null, NodeScopes.AnyDevice, book);
+        Assert.Equal(Dev, resolved.Target?.DeviceId);
+        // With no live device of that name, the removed one still answers, so the receipt can say so.
+        var removed = NodeResolver.Resolve("dev-01", null, NodeScopes.AnyDevice, new NodeBook([new(Win, "dev-01", "revoked", null, null)]));
+        Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, removed.Failure?.Code);
+    }
+
+    [Fact]
     public void AnExplicitNodeWinsThenTheRunDefaultThenHarness()
     {
         Assert.Equal(NodeTarget.Harness, NodeResolver.Resolve(null, null, NodeScopes.AnyDevice, Book).Target);
