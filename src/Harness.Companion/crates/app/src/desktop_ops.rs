@@ -448,6 +448,11 @@ impl DesktopManager {
             return None;
         }
         let code = readiness.code.unwrap_or(codes::NO_INTERACTIVE_DESKTOP);
+        if code == codes::PERMISSION_REQUIRED {
+            // The first desktop use is what shows the dialog (spec 11.3), and this is that use. Reading the
+            // layout asks, within the backend's cooldown after a refusal; the call still reports the wait.
+            let _ = backend.layout();
+        }
         Some(CallError::new(code, readiness.reason.unwrap_or_else(|| "The desktop is not available.".into())))
     }
 
@@ -1082,6 +1087,48 @@ mod tests {
 
     fn frame(width: u32, height: u32, source_width: u32, source_height: u32, origin: (i32, i32)) -> FrameMap {
         FrameMap { frame_id: "f".into(), display_id: "d".into(), generation: 1, origin_x: origin.0, origin_y: origin.1, source_width, source_height, width, height }
+    }
+
+    /// A backend waiting for a person's permission, as Wayland is before its first grant.
+    struct AwaitingPermission(std::sync::atomic::AtomicUsize);
+
+    impl DesktopBackend for AwaitingPermission {
+        fn readiness(&self) -> harness_companion_desktop::Readiness {
+            harness_companion_desktop::Readiness { ready: false, backend: "test", reason: Some("waiting".into()), code: Some(codes::PERMISSION_REQUIRED) }
+        }
+        fn layout(&self) -> Result<harness_companion_desktop::Layout, harness_companion_desktop::DesktopError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(harness_companion_desktop::DesktopError::Failed { code: codes::PERMISSION_REQUIRED, message: "waiting".into() })
+        }
+        fn capture(&self, _region: &harness_companion_desktop::CaptureRegion) -> Result<harness_companion_desktop::RawFrame, harness_companion_desktop::DesktopError> {
+            unreachable!("nothing is captured before permission")
+        }
+        fn input_at_rate(&self, _rate: u32) -> Result<Box<dyn harness_companion_desktop::Input>, harness_companion_desktop::DesktopError> {
+            unreachable!("no input before permission")
+        }
+        fn key_names(&self) -> &'static [&'static str] {
+            &[]
+        }
+        fn scroll_units(&self) -> &'static [harness_companion_desktop::ScrollUnit] {
+            &[]
+        }
+        fn typing_rate_per_second(&self) -> u32 {
+            100
+        }
+        fn start_recording(&self, _request: harness_companion_desktop::RecordingRequest) -> Result<Box<dyn harness_companion_desktop::RecordingSession>, harness_companion_desktop::DesktopError> {
+            unreachable!("no recording before permission")
+        }
+    }
+
+    #[test]
+    fn a79_the_first_desktop_use_asks_for_permission() {
+        let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
+        let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0)));
+        let manager = DesktopManager::new(Ok(backend.clone()), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
+        let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None).err().expect("no desktop until permission");
+        assert_eq!(refused.code, codes::PERMISSION_REQUIRED);
+        assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1, "reading the layout is what raises the dialog");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
