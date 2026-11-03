@@ -249,7 +249,7 @@ kubectl -n harness create secret generic harness-companion-proxy-key \
   --from-literal=proxy-key="$(openssl rand -hex 32)"
 ```
 
-Apply the additions in this order: the Secret, then the kustomization's `tls-automation-rbac.yaml`, `admission-policy.yaml`, `ingress-automation.yaml`, `root-rotator.yaml`, `network-policy.yaml`, then the server and web images, then `companion-proxy.yaml`. Everything is additive, and rolling server and web images back leaves it in place: companions see their routes unavailable and retry with backoff. Then:
+Apply the additions in this order: the Secret, then the kustomization's `tls-automation-rbac.yaml`, `admission-policy.yaml`, `ingress-automation.yaml`, `root-rotator.yaml`, `network-policy.yaml`, then the server and web images, then `companion-proxy.yaml`. `companion-proxy.yaml` and `root-rotator.yaml` name the same image tags as `web.yaml` and `server.yaml`; a release that selects images must select them there too, because images older than this feature have neither the proxy's configuration nor the rotator mode. Everything is additive, and rolling server and web images back leaves it in place: companions see their routes unavailable and retry with backoff. Then:
 
 1. Create an A record for the companion hostname, here `harness-companion.ad.kklouzal.com`, pointing at `172.16.8.19`.
 2. Save it as **Companion hostname** in Settings → HTTPS, or `PUT /api/https` with `companionHostname`. Harness creates `harness-device-ca`, `harness-device-issuer` and `harness-companion-tls`. Within a minute or two the kubelet projects the device CA, the server creates `harness-trust-bundle`, and the proxy's watcher loads both.
