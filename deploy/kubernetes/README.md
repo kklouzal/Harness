@@ -276,6 +276,12 @@ If it says `deleted (server dry run)`, the policy has failed open, because the A
 
 A leaked root key is not protected by this: whoever holds it can sign cross-certificates too, and every computer then needs a freshly downloaded installer. After a transition's cleanup the rotator deletes the retired generation's Secrets as well, which its policy admits only below the active generation ([Root rotator](../../docs/companion.md#root-rotator)). See [Restoring a database](../../docs/setup.md#restoring-a-database) for the restore runbook.
 
+**Rolling back to a release that predates the companion** is the server and web images alone: the schema, proxy, policies and CAs stay, companions back off and return when it does. One thing needs a decision first. That release's attachment check stops at 25 MiB and it refuses to start while a larger file exists, so look for them, and remove or save them:
+
+```sql
+SELECT id, conversation_id, original_file_name, byte_length FROM message_attachments WHERE byte_length > 26214400;
+```
+
 ## Moving browser HTTPS off the Ingress
 
 `harness-web` serves the `harness-tls` certificate itself on `harness-web-lan`'s port 443, reloading on renewal, with port 80 kept for LAN recovery. During a root transition it adds the cross-certificate to the chain. The Ingress keeps working meanwhile, and both paths serve the same certificate, because the owner must move DNS first and the browser path must never be without a route.

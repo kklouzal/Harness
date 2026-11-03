@@ -166,7 +166,6 @@ public sealed class DatabaseInitializerPostgreSqlTests
             foreach (var canonical in new[] { false, true })
             {
                 await using (var custom = new NpgsqlCommand(canonical ? """
-                    ALTER TABLE message_attachments DROP CONSTRAINT message_attachments_byte_length_check;
                     ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
                         CHECK (byte_length BETWEEN 0 AND 1024);
                     """ : """

@@ -5455,8 +5455,7 @@ internal sealed class DatabaseInitializer(
                 CHECK (kind IN ('file', 'image', 'video', 'audio')),
             media_type text CHECK (
                 media_type IS NULL OR char_length(media_type) BETWEEN 1 AND 200),
-            byte_length bigint NOT NULL CHECK (
-                byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}}),
+            byte_length bigint NOT NULL,
             sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32),
             content bytea NOT NULL CHECK (octet_length(content) = byte_length),
             workspace_relative_path text NOT NULL CHECK (
@@ -5470,8 +5469,11 @@ internal sealed class DatabaseInitializer(
             UNIQUE (message_id, ordinal)
         );
 
-        -- Compare parser-owned expressions, not guessed deparser text. Only the
-        -- known former bound may be widened; independent limits remain intact.
+        -- The file bound is a trigger, not a CHECK: a release that predates the media ceiling refuses to
+        -- start on a size CHECK it does not recognize, and rolling back to one has to work. A trigger stays
+        -- in place harmlessly under it, and that release adds its own smaller CHECK, which is removed here
+        -- on the way forward. Compare parser-owned expressions, not guessed deparser text: only a known
+        -- former bound may be replaced, and independent limits remain intact.
         CREATE TEMPORARY TABLE expected_attachment_file_checks (
             byte_length bigint,
             content bytea,
@@ -5479,7 +5481,7 @@ internal sealed class DatabaseInitializer(
                 CHECK (byte_length BETWEEN 0 AND 10485760),
             CONSTRAINT expected_attachment_previous_bytes_check
                 CHECK (byte_length BETWEEN 0 AND 26214400),
-            CONSTRAINT expected_attachment_current_bytes_check
+            CONSTRAINT expected_attachment_ceiling_bytes_check
                 CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}}),
             CONSTRAINT expected_attachment_content_check
                 CHECK (octet_length(content) = byte_length)
@@ -5487,22 +5489,14 @@ internal sealed class DatabaseInitializer(
         DO $attachment_file_bound$
         DECLARE
             actual record;
-            legacy_expression text;
-            previous_expression text;
-            current_expression text;
+            former_expressions text[];
             content_expression text;
             independent_constraint text;
             size_columns smallint[];
         BEGIN
-            SELECT pg_get_expr(conbin,conrelid) INTO STRICT legacy_expression
+            SELECT array_agg(pg_get_expr(conbin,conrelid)) INTO STRICT former_expressions
             FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
-                AND conname='expected_attachment_legacy_bytes_check';
-            SELECT pg_get_expr(conbin,conrelid) INTO STRICT previous_expression
-            FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
-                AND conname='expected_attachment_previous_bytes_check';
-            SELECT pg_get_expr(conbin,conrelid) INTO STRICT current_expression
-            FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
-                AND conname='expected_attachment_current_bytes_check';
+                AND conname IN ('expected_attachment_legacy_bytes_check','expected_attachment_previous_bytes_check','expected_attachment_ceiling_bytes_check');
             SELECT pg_get_expr(conbin,conrelid) INTO STRICT content_expression
             FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
                 AND conname='expected_attachment_content_check';
@@ -5517,28 +5511,33 @@ internal sealed class DatabaseInitializer(
             WHERE conrelid='message_attachments'::regclass AND contype='c'
                 AND conkey && size_columns
                 AND conname<>'message_attachments_byte_length_check'
-                AND pg_get_expr(conbin,conrelid) NOT IN (current_expression,content_expression)
+                AND pg_get_expr(conbin,conrelid) <> content_expression
             ORDER BY conname LIMIT 1;
             IF independent_constraint IS NOT NULL THEN
                 RAISE EXCEPTION 'message_attachments has an unrecognized size-related constraint: %; reconcile it with the configured file limit before starting Harness',
                     independent_constraint USING ERRCODE='23514';
             END IF;
-            IF actual.oid IS NULL THEN
-                ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
-                    CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}});
-            ELSIF actual.contype='c' AND NOT actual.connoinherit AND actual.expression IN (legacy_expression, previous_expression) THEN
-                ALTER TABLE message_attachments DROP CONSTRAINT message_attachments_byte_length_check;
-                ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
-                    CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}});
-            ELSIF actual.contype='c' AND NOT actual.connoinherit AND actual.expression=current_expression THEN
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE message_attachments VALIDATE CONSTRAINT message_attachments_byte_length_check;
+            IF actual.oid IS NOT NULL THEN
+                IF actual.contype='c' AND NOT actual.connoinherit AND actual.expression = ANY (former_expressions) THEN
+                    ALTER TABLE message_attachments DROP CONSTRAINT message_attachments_byte_length_check;
+                ELSE
+                    RAISE EXCEPTION 'message_attachments has an unrecognized file-size constraint; reconcile it with the configured file limit before starting Harness'
+                        USING ERRCODE='23514';
                 END IF;
-            ELSE
-                RAISE EXCEPTION 'message_attachments has an unrecognized file-size constraint; reconcile it with the configured file limit before starting Harness'
-                    USING ERRCODE='23514';
             END IF;
         END $attachment_file_bound$;
+        CREATE OR REPLACE FUNCTION harness_message_attachment_within_ceiling()
+        RETURNS trigger LANGUAGE plpgsql AS $attachment_ceiling$
+        BEGIN
+            IF NEW.byte_length NOT BETWEEN 0 AND {{AttachmentFileBytesSql}} THEN
+                RAISE EXCEPTION 'message_attachments.byte_length is outside the file bound' USING ERRCODE='23514';
+            END IF;
+            RETURN NEW;
+        END $attachment_ceiling$;
+        DROP TRIGGER IF EXISTS message_attachments_within_ceiling ON message_attachments;
+        CREATE TRIGGER message_attachments_within_ceiling
+            BEFORE INSERT OR UPDATE OF byte_length ON message_attachments
+            FOR EACH ROW EXECUTE FUNCTION harness_message_attachment_within_ceiling();
         ALTER TABLE message_attachments
             ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'file';
         UPDATE message_attachments

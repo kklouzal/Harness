@@ -90,7 +90,6 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             {
                 await using var legacy = await fixture.OpenAsync();
                 await using var oldBound = new NpgsqlCommand("""
-                    ALTER TABLE message_attachments DROP CONSTRAINT message_attachments_byte_length_check;
                     ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
                         CHECK (byte_length BETWEEN 0 AND 10485760);
                     """, legacy);
@@ -129,13 +128,34 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
                 Assert.Equal(expectedHash, await SHA256.HashDataAsync(saved, TestContext.Current.CancellationToken));
             }
             await using var verify = await fixture.OpenAsync();
-            // The stored bound follows the deployment ceiling, from a fresh schema or a known older bound.
+            // The bound follows the deployment ceiling, from a fresh schema or a known older bound, and it is not a size
+            // CHECK: a release predating the ceiling refuses to start on one it does not recognize.
             await using (var bound = new NpgsqlCommand("""
-                SELECT pg_get_constraintdef(oid) FROM pg_constraint
-                WHERE conrelid='message_attachments'::regclass AND conname='message_attachments_byte_length_check';
+                SELECT count(*) FROM pg_constraint
+                WHERE conrelid='message_attachments'::regclass AND contype='c'
+                    AND conkey && (SELECT array_agg(attnum) FROM pg_attribute
+                        WHERE attrelid='message_attachments'::regclass AND attname='byte_length')
+                    AND pg_get_expr(conbin,conrelid) NOT LIKE '%octet_length(content)%';
                 """, verify))
-                Assert.Contains(AttachmentLimits.MediaCeilingBytes.ToString(CultureInfo.InvariantCulture),
-                    Assert.IsType<string>(await bound.ExecuteScalarAsync(TestContext.Current.CancellationToken)));
+                Assert.Equal(0L, Assert.IsType<long>(await bound.ExecuteScalarAsync(TestContext.Current.CancellationToken)));
+            await using (var trigger = new NpgsqlCommand("""
+                SELECT tgfoid::regproc::text, pg_get_functiondef(tgfoid) FROM pg_trigger
+                WHERE tgrelid='message_attachments'::regclass AND tgname='message_attachments_within_ceiling' AND tgenabled='O';
+                """, verify))
+            await using (var definition = await trigger.ExecuteReaderAsync(TestContext.Current.CancellationToken))
+            {
+                Assert.True(await definition.ReadAsync(TestContext.Current.CancellationToken));
+                Assert.Contains(AttachmentLimits.MediaCeilingBytes.ToString(CultureInfo.InvariantCulture), definition.GetString(1));
+            }
+            await using (var over = new NpgsqlCommand($"""
+                UPDATE message_attachments SET byte_length = {AttachmentLimits.MediaCeilingBytes + 1}
+                WHERE id = (SELECT id FROM message_attachments LIMIT 1);
+                """, verify))
+            {
+                var refusal = await Assert.ThrowsAsync<PostgresException>(() => over.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+                Assert.Equal(PostgresErrorCodes.CheckViolation, refusal.SqlState);
+                Assert.Contains("file bound", refusal.MessageText, StringComparison.Ordinal);
+            }
             // A file that can never be a model's media keeps the old 25 MiB limit, decided by its content.
             var overFile = new byte[checked((int)AttachmentLimits.MaxFileBytes) + 1];
             using (var overBody = new MultipartFormDataContent())
