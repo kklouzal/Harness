@@ -430,6 +430,22 @@ mod tests {
         (paths, root)
     }
 
+    // No moment without a launcher: startup entries point at it.
+    #[cfg(unix)]
+    #[test]
+    fn a_launcher_is_replaced_in_one_step_while_it_runs() {
+        let (paths, root) = paths();
+        std::fs::create_dir_all(paths.slot("2").parent().unwrap()).unwrap();
+        std::fs::write(paths.launcher(), b"old").unwrap();
+        let running = std::fs::File::open(paths.launcher()).unwrap();
+        std::fs::write(paths.slot("2"), b"new").unwrap();
+        replace_launcher(&paths, "2").unwrap();
+        assert_eq!(std::fs::read(paths.launcher()).unwrap(), b"new");
+        drop(running);
+        assert!(!paths.launcher().with_extension("new").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn version_and_digest_validation_keep_server_text_out_of_paths() {
         for good in ["0.1.0", "0.1.0+abcdef012345", "1.2.3-rc.1"] {
