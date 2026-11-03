@@ -25,6 +25,8 @@ internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IEx
             fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
         pid, master = pty.fork()
         if pid == 0:
+            # As the launcher does: a test runner started under nohup must not leave the shell deaf to the hangup.
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
             os.execv("/bin/bash", ["/bin/bash", "--noprofile", "--norc", "-c", sys.argv[1]])
         size(master, rows, columns)
         pending, sources = b"", [0, master]
