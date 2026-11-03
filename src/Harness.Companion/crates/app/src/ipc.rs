@@ -65,6 +65,10 @@ pub fn send(paths: &Paths, verb: Verb) -> std::io::Result<Reply> {
     let mut reply = String::new();
     let mut limited = stream.take(MAX_MESSAGE as u64);
     limited.read_to_string(&mut reply)?;
+    // An instance dying as it was asked closes without an answer, and nothing was done.
+    if reply.trim().is_empty() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
     Ok(if reply.trim() == "other-session" { Reply::OtherSession } else { Reply::Done })
 }
 
@@ -93,7 +97,7 @@ mod platform {
 
     const IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-    fn socket_path(paths: &Paths) -> std::path::PathBuf {
+    pub(super) fn socket_path(paths: &Paths) -> std::path::PathBuf {
         paths.runtime.join("instance.sock")
     }
 
@@ -217,6 +221,19 @@ mod platform {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn an_instance_that_closes_without_answering_is_not_an_answer() {
+        let root = std::env::temp_dir().join(format!("hc-ipc-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        let paths = Paths::under(&root);
+        std::fs::create_dir_all(&paths.runtime).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(platform::socket_path(&paths)).unwrap();
+        let dying = std::thread::spawn(move || drop(listener.accept()));
+        assert_eq!(send(&paths, Verb::ShowSettings).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        dying.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_single_holder_and_a_second_launch_reaches_it() {
