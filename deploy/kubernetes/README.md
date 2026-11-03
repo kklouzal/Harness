@@ -265,7 +265,7 @@ kubectl -n harness create job --from=cronjob/harness-root-rotator harness-rotate
   | kubectl apply -f -
 ```
 
-A leaked root key is not protected by this: whoever holds it can sign cross-certificates too, and every computer then needs a freshly downloaded installer. After a transition's cleanup, the retired generation's Secrets stay until an administrator deletes them, because the rotator has no right to delete Secrets. See [Restoring a database](../../docs/setup.md#restoring-a-database) for the restore runbook.
+A leaked root key is not protected by this: whoever holds it can sign cross-certificates too, and every computer then needs a freshly downloaded installer. After a transition's cleanup the rotator deletes the retired generation's Secrets as well, which its policy admits only below the active generation ([Root rotator](../../docs/companion.md#root-rotator)). See [Restoring a database](../../docs/setup.md#restoring-a-database) for the restore runbook.
 
 ## Moving browser HTTPS off the Ingress
 
