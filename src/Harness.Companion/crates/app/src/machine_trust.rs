@@ -16,16 +16,6 @@ pub struct DeviceCaGenerations {
     pub staged_generation: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct Transition {
-    #[serde(default)]
-    pub started_at: Option<String>,
-    #[serde(default)]
-    pub cutover_at: Option<String>,
-    #[serde(default)]
-    pub failure: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocumentStep {
     pub root_pem: String,
@@ -45,8 +35,6 @@ pub struct TrustDocument {
     pub steps: Vec<DocumentStep>,
     #[serde(default)]
     pub retirements: Vec<String>,
-    #[serde(default)]
-    pub transition: Option<Transition>,
     #[serde(default)]
     pub device_ca: DeviceCaGenerations,
 }

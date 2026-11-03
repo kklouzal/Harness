@@ -110,8 +110,8 @@ Native companions need this deployment, because cert-manager issues their certif
 The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs, ingress and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
 
 Attachment uploads send one file per HTTP request. Both the web proxy and newly
-configured managed HTTPS ingress allow the canonical **25 MiB + 64 KiB multipart**
-body (26,279,936 bytes); the separate per-turn allowance remains six files / 150 MiB.
+configured managed HTTPS ingress allow the deployment ceiling of **256 MiB + 64 KiB multipart**
+(268,500,992 bytes), for model media; anything else stops at 25 MiB in the server. The separate per-turn allowance is six files / 512 MiB.
 An older managed Ingress may retain the former 11 MiB proxy limit: a source/image
 upgrade alone does not change that existing resource. During an authorized upgrade,
 save its existing hostname again in Settings → HTTPS to reconcile the annotation,

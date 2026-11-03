@@ -633,10 +633,11 @@ internal static class ConversationEvents
             ORDER BY te.run_created_at, te.ordered_run_id, te.run_sequence, te.id;
 
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at, device_id,
+                   (SELECT d.hostname FROM companion_devices d WHERE d.id = recent_jobs.device_id)
             FROM (
                 SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                       stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at
+                       stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at, device_id
                 FROM exec_jobs
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
                 ORDER BY created_at DESC, id DESC LIMIT 20
@@ -826,7 +827,9 @@ internal static class ConversationEvents
                 reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.IsDBNull(11) ? null : reader.GetString(11),
                 ExecJobSchedulingPolicy.Describe(reader.GetString(2), !reader.IsDBNull(4),
-                    reader.GetInt32(12), capacity, !reader.IsDBNull(13))));
+                    reader.GetInt32(12), capacity, !reader.IsDBNull(13)),
+                reader.IsDBNull(14) ? null : reader.GetGuid(14),
+                reader.IsDBNull(15) ? null : reader.GetString(15)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -985,6 +988,7 @@ internal static class ConversationEvents
     private sealed record ExecJobState(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
         DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
-        string? StdoutPath, string? StderrPath, ExecJobSchedulingPolicy.Scheduling Scheduling);
+        string? StdoutPath, string? StderrPath, ExecJobSchedulingPolicy.Scheduling Scheduling,
+        Guid? NodeId = null, string? NodeLabel = null);
 
 }

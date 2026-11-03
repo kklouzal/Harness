@@ -40,6 +40,8 @@ What remains: commands share the server Pod's network identity, so a service tha
 
 Application libraries remain in the same backend unless an actual isolation or protocol boundary requires a process. Shared readers and parsers consolidate identical contracts; different admission, transaction, credential, or lifecycle policies remain separate.
 
+**Native companion.** A Rust workspace, [`src/Harness.Companion`](../src/Harness.Companion), one executable acting as installer, launcher and app ([companion](companion.md)). Selected: `rustls` over `ring` for TLS and the signed renewal proof, `eframe` with `ksni` and `tray-icon` for windows and the tray, and OpenH264 built from source in an own fragmented MP4 writer for recording ([encoder decision](../src/Harness.Companion/crates/desktop/ENCODER.md)).
+
 ## End-to-end turn
 
 1. Web or an authorized channel submits input. Core validates ownership, scope, attachments, request identity, pending questions, and the conversation’s active-work guard.

@@ -24,7 +24,6 @@ internal static class CompanionCertificates
     private const string EcPublicKeyOid = "1.2.840.10045.2.1";
     private const string P256Oid = "1.2.840.10045.3.1.7";
     private const string EcdsaSha256Oid = "1.2.840.10045.4.3.2";
-    private const string ExtensionRequestOid = "1.2.840.113549.1.9.14";
     private const string SubjectAltNameOid = "2.5.29.17";
     private const string ClientAuthOid = "1.3.6.1.5.5.7.3.2";
     private static readonly Asn1Tag UriNameTag = new(TagClass.ContextSpecific, 6);

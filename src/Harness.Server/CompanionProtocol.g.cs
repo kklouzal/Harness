@@ -19,7 +19,6 @@ internal static class CompanionProtocol
     internal const long ArtifactStorageBytes = 1073741824;
     internal const long ArtifactRetentionSeconds = 86400;
     internal const long ManagedJobs = 4;
-    internal const long JobRuntimeDefaultMs = 120000;
     internal const long JobRuntimeMaxMs = 3600000;
     internal const long OutputRetainedDefaultBytes = 8388608;
     internal const long OutputRetainedMaxBytes = 33554432;

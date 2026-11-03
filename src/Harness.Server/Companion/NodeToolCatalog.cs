@@ -38,8 +38,6 @@ internal static class NodeTools
     internal static readonly IReadOnlySet<string> DeviceOnly =
         DeviceDefinitions.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal);
 
-    internal static bool IsRouted(string toolName) => NodeCapable.Contains(toolName) || DeviceOnly.Contains(toolName);
-
     /// <summary>The catalog form of a tool in a conversation that can reach a device.</summary>
     internal static HarnessToolDefinition WithNodeParameters(HarnessToolDefinition tool)
     {

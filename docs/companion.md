@@ -40,6 +40,8 @@ All are additive in [`CompanionSchema`](../src/Harness.Server/Companion/Companio
 | `companion_enrollments` | One setup: hash of its secret, expiry, digest of the last download, and the bound operation, key and exact CSR |
 | `companion_issuances` | One result per operation, unique across devices: the CSR, issuer generation, serial, chain, validity, and whether its CertificateRequest was deleted |
 | `companion_renewal_challenges` | One-time proofs, bound to device, key, operation, audience and CSR digest; at most 16 outstanding per device |
+| `companion_device_calls` | Harness's side of a device call's journal: reservation before sending, request digest, outcome (13.3). |
+| `companion_device_outputs` | Device captures on Harness, for their 7-day expiry (16.4). |
 | `conversation_node_state`, and `conversations.default_node_id`, `channel_bindings.node_id`, `cron_jobs.node_id`, `runs.default_node_id`, `runs.node_scope`, `exec_jobs.device_id`, `exec_jobs.device_job_id` | Node selection, for node routing |
 
 ## Enrollment and issuance

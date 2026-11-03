@@ -130,6 +130,14 @@ fn button_of(name: Option<&str>) -> Result<(Button, ButtonName), CallError> {
     }
 }
 
+fn crop_of(x: Option<i32>, y: Option<i32>, width: Option<i32>, height: Option<i32>) -> Result<Option<(i32, i32, u32, u32)>, CallError> {
+    match (x, y, width, height) {
+        (None, None, None, None) => Ok(None),
+        (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => Ok(Some((x, y, w as u32, h as u32))),
+        _ => Err(invalid("A crop needs x, y and a positive width and height.")),
+    }
+}
+
 fn scroll_unit_name(unit: ScrollUnit) -> &'static str {
     match unit {
         ScrollUnit::Pixels => "pixels",
@@ -532,11 +540,7 @@ impl DesktopManager {
         if let Some(error) = self.readiness_error(backend) {
             return Err(error);
         }
-        let crop = match (params.crop_x, params.crop_y, params.crop_width, params.crop_height) {
-            (None, None, None, None) => None,
-            (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => Some((x, y, w as u32, h as u32)),
-            _ => return Err(invalid("A crop needs x, y and a positive width and height.")),
-        };
+        let crop = crop_of(params.crop_x, params.crop_y, params.crop_width, params.crop_height)?;
         for limit in [params.max_width, params.max_height].into_iter().flatten() {
             if limit < 1 {
                 return Err(invalid("Image bounds must be positive."));
@@ -908,11 +912,7 @@ impl DesktopManager {
         if max_width < 1 || i64::from(max_width) > RECORDING_WIDTH_MAX || max_height < 1 || i64::from(max_height) > RECORDING_HEIGHT_MAX {
             return Err(invalid(format!("Recording bounds are at most {RECORDING_WIDTH_MAX}x{RECORDING_HEIGHT_MAX}.")));
         }
-        let crop = match (params.crop_x, params.crop_y, params.crop_width, params.crop_height) {
-            (None, None, None, None) => None,
-            (Some(x), Some(y), Some(w), Some(h)) if w > 0 && h > 0 => Some((x, y, w as u32, h as u32)),
-            _ => return Err(invalid("A crop needs x, y and a positive width and height.")),
-        };
+        let crop = crop_of(params.crop_x, params.crop_y, params.crop_width, params.crop_height)?;
         let mut inner = self.inner.lock().expect("desktop lock");
         let owner_id = Self::check_owner(&mut inner, &params.desktop_session_id, binding)?.id.clone();
         if inner.recording.is_some() {

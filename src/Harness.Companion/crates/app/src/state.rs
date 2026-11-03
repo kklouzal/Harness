@@ -71,7 +71,6 @@ pub struct Config {
     pub successor_root_acknowledged: Option<i64>,
     pub agent_stopped: bool,
     pub start_at_sign_in: bool,
-    pub last_authenticated_state: Option<String>,
 }
 
 impl Config {

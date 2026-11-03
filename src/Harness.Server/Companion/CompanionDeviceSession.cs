@@ -762,20 +762,25 @@ internal sealed class CompanionDeviceSession
                 changed = _creditChanged.Task;
             }
             _ended.Token.ThrowIfCancellationRequested();
-            try
-            {
-                await changed.WaitAsync(_options.UploadStall, _time, cancellationToken);
-            }
-            catch (TimeoutException)
-            {
-                RequestClose(null, WebSocketCloseStatus.PolicyViolation, "artifact_stalled");
-                throw;
-            }
+            await WaitOrEndStalledAsync(changed, cancellationToken);
         }
     }
 
     // An upload stalled with unacknowledged payload ends the connection through ordinary loss
     // handling, so stale credit cannot accumulate (section 16.2).
+    private async Task WaitOrEndStalledAsync(Task changed, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await changed.WaitAsync(_options.UploadStall, _time, cancellationToken);
+        }
+        catch (TimeoutException)
+        {
+            RequestClose(null, WebSocketCloseStatus.PolicyViolation, "artifact_stalled");
+            throw;
+        }
+    }
+
     private async Task WaitForAcknowledgmentAsync(OutboundTransfer transfer, long size, CancellationToken cancellationToken)
     {
         while (true)
@@ -787,15 +792,7 @@ internal sealed class CompanionDeviceSession
                 changed = _creditChanged.Task;
             }
             _ended.Token.ThrowIfCancellationRequested();
-            try
-            {
-                await changed.WaitAsync(_options.UploadStall, _time, cancellationToken);
-            }
-            catch (TimeoutException)
-            {
-                RequestClose(null, WebSocketCloseStatus.PolicyViolation, "artifact_stalled");
-                throw;
-            }
+            await WaitOrEndStalledAsync(changed, cancellationToken);
         }
     }
 

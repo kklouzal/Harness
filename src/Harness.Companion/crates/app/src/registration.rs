@@ -118,7 +118,6 @@ pub fn is_uuid(value: &str) -> bool {
 /// A configured origin: scheme, DNS host and optional port only (spec 6.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
-    pub scheme: String,
     pub host: String,
     pub port: u16,
     pub authority: String,
@@ -145,7 +144,7 @@ pub fn check_origin(url: &str, scheme: &str) -> Result<Origin, String> {
         return Err(format!("{url} must name a DNS host."));
     }
     let port = authority.port_u16().unwrap_or(443);
-    Ok(Origin { scheme: found.to_string(), host, port, authority: authority.as_str().to_ascii_lowercase() })
+    Ok(Origin { host, port, authority: authority.as_str().to_ascii_lowercase() })
 }
 
 pub fn control_url_for(companion: &Origin) -> String {

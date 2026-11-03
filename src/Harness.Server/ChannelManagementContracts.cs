@@ -143,7 +143,7 @@ internal sealed class ChannelAttachmentLimitException(string message)
     : Exception(message);
 
 /// <summary>
-/// One inbound file is over Harness's per-file limit (<see cref="AttachmentLimits.MaxFileBytes"/>):
+/// One inbound file is over Harness's per-file limit (<see cref="AttachmentLimits.MediaCeilingBytes"/>):
 /// the message is still delivered, and the turn names the file as not attached.
 /// <paramref name="byteLength"/> is the observed size when the adapter knows it.
 /// </summary>

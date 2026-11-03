@@ -28,12 +28,6 @@ pub struct Manifest {
     pub size: i64,
     pub format: String,
     #[serde(default)]
-    pub protocol_min: i32,
-    #[serde(default)]
-    pub protocol_max: i32,
-    #[serde(default)]
-    pub os_minimum: String,
-    #[serde(default)]
     pub launcher_contract: i64,
 }
 

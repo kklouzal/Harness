@@ -158,6 +158,10 @@ git, Landlock and the stalled-share failure contract; see
 [Remote project storage](remote-storage.md#verification) for its prerequisites (root, Docker, the
 host `nfsd` module) and command.
 
+### Native companion
+
+From `src/Harness.Companion`: `cargo test --workspace`, and `cargo clippy --workspace --all-targets -- -D warnings`, also with `--target x86_64-pc-windows-gnu`. Windows here is compile-only. `node scripts/generate-companion-protocol.mjs --check` from the repository root proves the wire definitions match [`protocol.json`](../src/Harness.Companion/protocol/protocol.json). Real desktop tests: [`crates/desktop/SELFTEST.md`](../src/Harness.Companion/crates/desktop/SELFTEST.md). The proxy: `node scripts/test-companion-proxy.mjs`.
+
 ### Isolated PostgreSQL
 
 The full backend integration suite requires a disposable **`harness_test`** database. Never use the production `harness` database or its `harness-postgres-client` secret. Without `HARNESS_TEST_POSTGRES`, database-backed facts are skipped and must be reported as such.
