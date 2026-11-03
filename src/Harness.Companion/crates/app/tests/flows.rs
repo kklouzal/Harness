@@ -1165,3 +1165,23 @@ async fn a72_a_published_step_reaches_the_spool_and_is_acknowledged_after_the_le
     assert_eq!(app.config.get().trust_generation, 2);
     app.begin_exit();
 }
+
+/// The real rehearsal's defect: an offline device came back after cutover with a leaf the proxy now refuses. The
+/// document names no staged generation any more, so nothing moved the credential and it retried forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a72_a_device_returning_after_cutover_moves_its_credential() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, _session) = connected(&harness).await;
+    app.refresh_trust().await;
+    assert!(app.config.get().renew_for_device_ca.is_none(), "a credential on the active generation stays");
+
+    harness.script(|s| {
+        s.trust_document = Some(serde_json::json!({
+            "schema": 1, "instance_id": INSTANCE, "trust_generation": 2, "companion_url": harness.url, "phase": "cutover",
+            "steps": [], "retirements": [], "device_ca": { "active_generation": 2, "staged_generation": null }, "roots_to_retire": []
+        }));
+    });
+    app.refresh_trust().await;
+    assert_eq!(app.config.get().renew_for_device_ca, Some(2), "with no new root installed yet, renewal is still how it comes back");
+    app.begin_exit();
+}

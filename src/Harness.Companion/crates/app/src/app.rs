@@ -591,8 +591,13 @@ impl App {
                 let staged = document.device_ca.staged_generation;
                 let credential_generation = config.credential.as_ref().map(|c| c.device_ca_generation).unwrap_or(0);
                 let new_generation = view.generation.unwrap_or(config.trust_generation).max(config.trust_generation);
+                let active = document.device_ca.active_generation;
                 let move_credential = match (staged, installed) {
                     (Some(g), Some(_)) if g > credential_generation => Some(g),
+                    // Past cutover, a leaf from the older device CA can no longer connect at all, so a device
+                    // returning from offline moves now. Renewal needs no client certificate and no new root,
+                    // since the server's chain still reaches the old root through the cross-certificate.
+                    _ if config.credential.is_some() && active > credential_generation => Some(active),
                     _ => None,
                 };
                 let _ = self.config.update(|c| {
