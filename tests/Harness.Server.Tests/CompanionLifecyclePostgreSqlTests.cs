@@ -172,6 +172,31 @@ public sealed class CompanionLifecyclePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AHostnameChangeClearsAnErrorAboutThePreviousName()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("first.example.test"), Token);
+        var deviceId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Token);
+        await using (var insert = new NpgsqlCommand(
+            """
+            INSERT INTO companion_devices (id, owner_user_id, state, public_key_spki, spki_sha256, registered_at, companion_url_ack, companion_url_error)
+            VALUES (@id, @owner, 'active', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(), 'https://first.example.test', 'https://second.example.test: no such host')
+            """, connection))
+        {
+            insert.Parameters.AddWithValue("id", deviceId);
+            insert.Parameters.AddWithValue("owner", fixture.Owner.Id);
+            await insert.ExecuteNonQueryAsync(Token);
+        }
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("third.example.test"), Token);
+        await using var read = new NpgsqlCommand("SELECT companion_url_error FROM companion_devices WHERE id = @id", connection);
+        read.Parameters.AddWithValue("id", deviceId);
+        Assert.Equal(DBNull.Value, await read.ExecuteScalarAsync(Token));
+    }
+
+    [PostgreSqlFact]
     public async Task TheOldNameStaysUntilDevicesAcknowledgeOrTheOverlapEnds()
     {
         await using var fixture = await Fixture.CreateAsync();

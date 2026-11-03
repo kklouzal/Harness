@@ -119,8 +119,9 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
         _managedHostname = new(hostname);
     }
 
-    public Task SetCompanionHostnameAsync(string? hostname, string? previous, DateTimeOffset? changedAt, CancellationToken cancellationToken) =>
-        UpdateAsync(
+    public async Task SetCompanionHostnameAsync(string? hostname, string? previous, DateTimeOffset? changedAt, CancellationToken cancellationToken)
+    {
+        await UpdateAsync(
             "companion_hostname = @hostname, companion_previous_hostname = @previous, companion_hostname_changed_at = @changed",
             command =>
             {
@@ -129,6 +130,14 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
                 command.Parameters.AddWithValue("changed", (object?)changedAt ?? DBNull.Value);
             },
             cancellationToken);
+        // An error about the name being left behind says nothing about this one. A device reports again if it still applies.
+        await using var connection = new NpgsqlConnection(RequireConnectionString());
+        await connection.OpenAsync(cancellationToken);
+        await using var clear = new NpgsqlCommand(
+            "UPDATE companion_devices SET companion_url_error = NULL WHERE owner_user_id = @owner AND companion_url_error IS NOT NULL;", connection);
+        clear.Parameters.AddWithValue("owner", identity.User.Id);
+        await clear.ExecuteNonQueryAsync(cancellationToken);
+    }
 
     // Section 10.2's only proxy evidence: online devices reporting an older certificate than the
     // Certificate's status mean the proxy has not loaded the renewal.
