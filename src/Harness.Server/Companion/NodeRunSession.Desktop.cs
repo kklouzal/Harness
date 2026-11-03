@@ -218,23 +218,15 @@ internal sealed partial class NodeRunSession
         if (!performed.IsOk)
         {
             if (LostOwnership(performed)) await ForgetDesktopAsync(target.DeviceId!.Value);
-            return NodeToolOutcome.Failed(ToReceipt(target, performed, book, NodeTools.DesktopActName));
+            var refused = ToReceipt(target, performed, book, NodeTools.DesktopActName);
+            // A failed batch carries its progress beside the error: the first N actions did run.
+            return NodeToolOutcome.Failed(performed.Result is { ValueKind: JsonValueKind.Object } && performed.ResultAs<CompanionPerformResult>() is { } progress
+                ? refused with { Partial = BatchProgress(progress) }
+                : refused);
         }
         var result = performed.ResultAs<CompanionPerformResult>() ?? throw new ProviderProtocolException("The device returned no action result.");
         if (result.Error is { } actionError)
-        {
-            // Partial progress is part of the failure: the first N actions did run.
-            var partial = NodeReceipts.FromDevice(target.Label, actionError with { MayHaveExecuted = actionError.MayHaveExecuted || result.Completed > 0 }, Available(book)) with
-            {
-                Partial = new JsonObject
-                {
-                    ["completed"] = result.Completed,
-                    ["failed_index"] = result.FailedIndex,
-                    ["notes"] = JsonSerializer.SerializeToNode(result.Notes)
-                }
-            };
-            return NodeToolOutcome.Failed(partial);
-        }
+            return NodeToolOutcome.Failed(NodeReceipts.FromDevice(target.Label, actionError with { MayHaveExecuted = actionError.MayHaveExecuted || result.Completed > 0 }, Available(book)) with { Partial = BatchProgress(result) });
         var receipt = new JsonObject
         {
             ["status"] = "performed",
@@ -247,6 +239,13 @@ internal sealed partial class NodeRunSession
         receipt["node"] = target.Label;
         return NodeToolOutcome.Succeeded(receipt.ToJsonString(ModelInputJson.Options));
     }
+
+    private static JsonObject BatchProgress(CompanionPerformResult result) => new()
+    {
+        ["completed"] = result.Completed,
+        ["failed_index"] = result.FailedIndex,
+        ["notes"] = JsonSerializer.SerializeToNode(result.Notes)
+    };
 
     // The batch's own durations plus typing time, within the RPC ceiling; the device refuses a batch it
     // cannot finish inside this before doing anything.

@@ -16,15 +16,16 @@ public sealed class MediaMemoryGateTests
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     [Fact]
-    public async Task TheDefaultBudgetAdmitsTwoFilesAtTheCeilingAndNotAThird()
+    public async Task TheDefaultBudgetAdmitsTwoUploadsAtTheCeilingAndNotAThird()
     {
         var gate = new MediaMemoryGate();
-        using var first = await gate.AcquireAsync(MediaLimits.CeilingBytes, Long, Token);
-        using var second = await gate.AcquireAsync(MediaLimits.CeilingBytes, Long, Token);
+        // An upload weighs its whole request, so the file's multipart overhead has to fit too.
+        using var first = await gate.AcquireAsync(AttachmentLimits.MaxMultipartBytes, Long, Token);
+        using var second = await gate.AcquireAsync(AttachmentLimits.MaxMultipartBytes, Long, Token);
         Assert.NotNull(first);
         Assert.NotNull(second);
         Assert.Null(await gate.AcquireAsync(1, TimeSpan.FromMilliseconds(20), Token));
-        Assert.Equal(2 * MediaLimits.CeilingBytes, gate.HeldBytes);
+        Assert.Equal(2 * AttachmentLimits.MaxMultipartBytes, gate.HeldBytes);
     }
 
     [Fact]

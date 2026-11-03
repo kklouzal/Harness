@@ -8,9 +8,9 @@
 /// </summary>
 internal sealed class MediaMemoryGate(long budgetBytes = MediaMemoryGate.DefaultBudgetBytes, int maximumWaiters = MediaMemoryGate.DefaultMaximumWaiters, TimeProvider? time = null)
 {
-    // Two files at the ceiling. Their measured cost, about 3 GiB at worst, leaves room for the server itself,
-    // and their spool stays under half of /tmp.
-    internal const long DefaultBudgetBytes = 512L * 1024 * 1024;
+    // Two files at the ceiling, as uploads with their multipart overhead. Their measured cost leaves room for
+    // the server itself, and their spool stays near half of /tmp.
+    internal const long DefaultBudgetBytes = 2 * AttachmentLimits.MaxMultipartBytes;
     internal const int DefaultMaximumWaiters = 32;
     internal const int RetryAfterSeconds = 15;
     // A browser or model waits this long for a turn before being told to retry.
