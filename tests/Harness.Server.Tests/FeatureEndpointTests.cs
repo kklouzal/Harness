@@ -1430,7 +1430,16 @@ public sealed class FeatureEndpointTests
     [PostgreSqlFact]
     public async Task CancelRun_CancelsQueuedExactlyOnceAndReleasesConversation()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        // ClaimAsync takes any queued run in the database. In its own schema it cannot take another test's run, which
+        // failed this test, left that run for a restart recovery, and left a due wake that failed others.
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"harness_cancel_run_{Guid.NewGuid():N}";
+        await using var administrative = new NpgsqlConnection(administrativeConnectionString);
+        await administrative.OpenAsync();
+        await using (var create = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\"", administrative))
+            await create.ExecuteNonQueryAsync();
+        var connectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        { SearchPath = $"{schema},public", Pooling = false }.ConnectionString;
         var user = await DatabaseInitializer.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"cancel-{Guid.NewGuid():N}", "Cancel User"));
         try
@@ -1457,7 +1466,8 @@ public sealed class FeatureEndpointTests
         }
         finally
         {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", administrative);
+            await drop.ExecuteNonQueryAsync();
         }
     }
 
