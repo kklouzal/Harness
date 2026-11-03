@@ -416,6 +416,7 @@ fn remove_aside(paths: &Paths) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn paths() -> (Paths, PathBuf) {
         let root = std::env::temp_dir().join(format!("harness-update-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();

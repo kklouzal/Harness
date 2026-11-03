@@ -393,6 +393,7 @@ async fn a33_a34_processes_report_output_by_offset_and_correct_diagnostics() {
     app.begin_exit();
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jobs_take_input_time_out_cancel_their_tree_and_respect_the_limit() {
     let harness = FakeHarness::start().await;
