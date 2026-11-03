@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ApiError } from './appApi.ts'
-import { uploadRefusal } from './attachmentUploads.ts'
+import { uploadDefiniteRefusal } from './attachmentUploads.ts'
 import { composerLimitsText, composerMediaLimits, isModelMedia, stagedMediaNotice, UNKNOWN_MEDIA_LIMITS, uploadRefusal } from './mediaLimits.ts'
 import { isMcpToolProgress, mcpProgressText } from './mcp.ts'
 import { decodeProviderModelCatalog } from './providerSelection.ts'
@@ -80,12 +80,12 @@ test('a file that never reaches a model as media gets no compression promise', (
 })
 
 test('a size refusal from the server is told apart from an unknown upload outcome', () => {
-  assert.equal(uploadRefusal(new ApiError('This file is over 25 MiB.', 413, 'file_too_large')), 'This file is over 25 MiB.')
-  assert.equal(uploadRefusal(new ApiError('Over the ceiling.', 413, 'media_over_ceiling')), 'Over the ceiling.')
-  assert.equal(uploadRefusal(new ApiError('413 Request Entity Too Large', 413)), '413 Request Entity Too Large', 'a proxy refusal has no code')
-  assert.equal(uploadRefusal(new ApiError('Busy', 503)), null)
-  assert.equal(uploadRefusal(new ApiError('The server is busy.', 503, 'media_busy')), 'The server is busy.', 'nothing was stored, so the remaining files can still go')
-  assert.equal(uploadRefusal(new Error('network')), null)
+  assert.equal(uploadDefiniteRefusal(new ApiError('This file is over 25 MiB.', 413, 'file_too_large')), 'This file is over 25 MiB.')
+  assert.equal(uploadDefiniteRefusal(new ApiError('Over the ceiling.', 413, 'media_over_ceiling')), 'Over the ceiling.')
+  assert.equal(uploadDefiniteRefusal(new ApiError('413 Request Entity Too Large', 413)), '413 Request Entity Too Large', 'a proxy refusal has no code')
+  assert.equal(uploadDefiniteRefusal(new ApiError('Busy', 503)), null)
+  assert.equal(uploadDefiniteRefusal(new ApiError('The server is busy.', 503, 'media_busy')), 'The server is busy.', 'nothing was stored, so the remaining files can still go')
+  assert.equal(uploadDefiniteRefusal(new Error('network')), null)
 })
 
 test('compression progress uses the one tool-progress form: attempt of total attempts', () => {
