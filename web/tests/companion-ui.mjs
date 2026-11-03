@@ -70,6 +70,9 @@ function state() {
   }
 }
 
+// A poll already waiting when the Add pane opens keeps its 15 s list delay, as long as the default timeout.
+const AFTER_NEXT_POLL_MS = 20_000
+
 async function open(browser, origin, width, height, s) {
   const context = await browser.newContext({ viewport: { width, height }, locale: 'en-US', acceptDownloads: false })
   const page = await context.newPage()
@@ -257,7 +260,7 @@ try {
       await page.getByText('Shown after the download starts.').waitFor()
       // The server records the digest when the file is served; the list reports it.
       s.list = { ...s.list, pending: [pendingRow({ setupSha256: digest, setupFileName: windowsTarget.fileName, setupDownloadedAt: stamp })] }
-      await page.getByText(digest).waitFor()
+      await page.getByText(digest).waitFor({ timeout: AFTER_NEXT_POLL_MS })
       await page.getByRole('link', { name: /Download again/ }).waitFor()
       await shot(page, `${label}-devices-created`)
       await context.close()
@@ -277,7 +280,7 @@ try {
       assert.equal(await file.getAttribute('href'), `/api/devices/enrollments/${enrollmentId}/registration`)
       assert.deepEqual(s.writes.find((write) => write.pathname === '/api/devices/enrollments')?.body, { platform: 'linux', architecture: 'x86_64', delivery: 'registration' })
       s.list = { ...s.list, pending: [] }
-      await page.getByText(/no longer waiting/).waitFor()
+      await page.getByText(/no longer waiting/).waitFor({ timeout: AFTER_NEXT_POLL_MS })
       await page.getByRole('button', { name: 'Generate installer' }).click()
       await page.locator('.devices-commands').filter({ hasText: 'chmod +x' }).waitFor()
       await context.close()
