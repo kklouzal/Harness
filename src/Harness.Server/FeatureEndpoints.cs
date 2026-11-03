@@ -2733,9 +2733,9 @@ internal static class FeatureEndpoints
                 model.ReasoningEffortAliases,
                 ModelMediaLimits.From(global::MediaLimits.Resolve(configurationJson, model.MediaLimits)));
     }
-    private sealed record ModelMediaLimits(long ImageBytes, long VideoBytes, long AudioBytes, string Source)
+    private sealed record ModelMediaLimits(long ImageBytes, long VideoBytes, long AudioBytes, long SendableBytes, string Source)
     {
-        internal static ModelMediaLimits From(EffectiveMediaLimits limits) => new(limits.ImageBytes, limits.VideoBytes, limits.AudioBytes, limits.Source);
+        internal static ModelMediaLimits From(EffectiveMediaLimits limits) => new(limits.ImageBytes, limits.VideoBytes, limits.AudioBytes, limits.AllowanceBytes, limits.Source);
     }
     // What the composer checks before an upload (docs/api.md#nodes); the server decides by content.
     private sealed record ComposerMediaLimits(long CeilingBytes, long FileBytes, long DefaultBytes, int MaxFiles, long TurnBytes, long PreviewBytes, IReadOnlyList<string> MediaTypes)

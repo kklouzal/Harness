@@ -14,7 +14,7 @@ type ProviderModel = {
   mediaLimits: ModelMediaLimits | null
 }
 
-export type ModelMediaLimits = { imageBytes: number; videoBytes: number; audioBytes: number; source: 'default' | 'adapter' | 'override' }
+export type ModelMediaLimits = { imageBytes: number; videoBytes: number; audioBytes: number; sendableBytes: number; source: 'default' | 'adapter' | 'override' }
 export type CatalogMediaLimits = {
   /** The most a model media file may be, whatever the model. */
   ceilingBytes: number
@@ -86,10 +86,10 @@ function decodeModelMediaLimits(value: unknown): ModelMediaLimits | null {
   if (value === undefined || value === null) return null
   const limits = value as Record<string, unknown>
   if (typeof value !== 'object' || !positiveInteger(limits.imageBytes) || !positiveInteger(limits.videoBytes)
-      || !positiveInteger(limits.audioBytes) || limits.source !== 'default' && limits.source !== 'adapter' && limits.source !== 'override') {
+      || !positiveInteger(limits.audioBytes) || !positiveInteger(limits.sendableBytes) || limits.source !== 'default' && limits.source !== 'adapter' && limits.source !== 'override') {
     throw new Error('Provider model media limits are invalid.')
   }
-  return { imageBytes: limits.imageBytes, videoBytes: limits.videoBytes, audioBytes: limits.audioBytes, source: limits.source }
+  return { imageBytes: limits.imageBytes, videoBytes: limits.videoBytes, audioBytes: limits.audioBytes, sendableBytes: limits.sendableBytes, source: limits.source }
 }
 
 export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog {

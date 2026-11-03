@@ -10,7 +10,7 @@ const MiB = 1024 * 1024
 const mediaTypes = ['image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/webm', 'video/x-matroska', 'audio/wav']
 const media = { ceilingBytes: 256 * MiB, fileBytes: 25 * MiB, defaultBytes: 25 * MiB, maxFiles: 6, turnBytes: 150 * MiB, previewBytes: 25 * MiB, mediaTypes }
 const model = { id: 'm', name: null, displayName: null, description: null, contextMaximum: null, supportedReasoningEfforts: null, defaultReasoningEffort: null,
-  inputModalities: ['text', 'image', 'video', 'audio'], isDefault: null, mediaLimits: { imageBytes: 20 * MiB, videoBytes: 10 * MiB, audioBytes: 25 * MiB, source: 'adapter' } }
+  inputModalities: ['text', 'image', 'video', 'audio'], isDefault: null, mediaLimits: { imageBytes: 20 * MiB, videoBytes: 10 * MiB, audioBytes: 25 * MiB, sendableBytes: 22 * MiB, source: 'adapter' } }
 const catalog = (extra: Record<string, unknown> = {}) => ({ providerId: 'p', providerType: 't', availability: 'available', error: null, models: [model], media, ...extra })
 const limits = composerMediaLimits(decodeProviderModelCatalog(catalog()))
 const selected = decodeProviderModelCatalog(catalog()).models[0]!
@@ -71,6 +71,12 @@ test('a staged file’s notice follows the selected model, so it changes when th
   // An unknown modality list is not a statement that the model lacks one.
   assert.match(stagedMediaNotice(video, { ...selected, inputModalities: null }, limits)!, /over this model/)
   assert.equal(stagedMediaNotice(video, null, limits), null)
+})
+
+test('a file within the limit but over what one request carries says it will be compressed', () => {
+  const audio = { fileName: 'a.wav', mediaType: 'audio/wav', byteLength: 23 * MiB }
+  assert.match(stagedMediaNotice(audio, selected, limits)!, /within this model’s limit.*about 22 MiB.*compressed/)
+  assert.equal(stagedMediaNotice({ ...audio, byteLength: 21 * MiB }, selected, limits), null)
 })
 
 test('a file that never reaches a model as media gets no compression promise', () => {

@@ -88,6 +88,11 @@ export function stagedMediaNotice(
   if (model.inputModalities && !model.inputModalities.includes(modality.modality))
     return `${attachment.fileName}: this model cannot view ${modality.noun}. It stays available as a file.`
   const limit = model.mediaLimits?.[modality.limit]
-  if (limit === undefined || attachment.byteLength <= limit) return null
+  if (limit === undefined) return null
+  // The limit can be more than a request carries: the 25 MiB default has a smaller encoded allowance.
+  const sendable = model.mediaLimits!.sendableBytes
+  if (attachment.byteLength <= limit && attachment.byteLength > sendable)
+    return `${attachment.fileName} is within this model’s limit, but one request carries about ${mib(sendable)} of it. It will be compressed when the model views it, if the result is still usable; otherwise that view fails. The original stays as it is.`
+  if (attachment.byteLength <= limit) return null
   return `${attachment.fileName} is over this model’s ${mib(limit)} limit for ${modality.noun}. It will be compressed when the model views it, if the result is still usable; otherwise that view fails. The original stays as it is.`
 }

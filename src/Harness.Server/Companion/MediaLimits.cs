@@ -17,7 +17,10 @@ internal sealed record EffectiveMediaLimits(long ImageBytes, long VideoBytes, lo
     /// keeps its older 28 MiB allowance, which base64 fills at about 22 MiB, so a file between those must be
     /// compressed like one over the limit: raw, the request would refuse it with nothing else to try.
     /// </summary>
-    internal long SendableBytes(string mediaType) => Math.Min(For(mediaType), (EncodedBudget - MediaLimits.DataUrlOverheadCharacters) / 4 * 3);
+    internal long SendableBytes(string mediaType) => Math.Min(For(mediaType), AllowanceBytes);
+
+    /// <summary>What the request's encoded allowance holds of a raw file.</summary>
+    internal long AllowanceBytes => (EncodedBudget - MediaLimits.DataUrlOverheadCharacters) / 4 * 3;
 
     /// <summary>The encoded allowance of one request group, large enough for the largest limit here.</summary>
     internal int EncodedBudget => MediaLimits.EncodedBudget(Math.Max(ImageBytes, Math.Max(VideoBytes, AudioBytes)));
