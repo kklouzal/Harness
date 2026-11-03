@@ -173,6 +173,7 @@ pub struct TrustApply<'a> {
 
 /// The elevated trust step (spec 11.1): changes only these certificates and the owned policy.
 pub fn trust_apply(paths: &MachinePaths, store: &mut dyn MachineStore, request: &TrustApply<'_>, now: i64) -> Result<(), String> {
+    let _lock = lock_ledger(paths)?;
     let mut parsed = Vec::with_capacity(request.roots_der.len());
     if request.roots_der.is_empty() {
         return Err("the setup carries no root".into());
@@ -249,6 +250,10 @@ pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Resul
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("ledger: {e}")),
+        }
+        // Nothing of this product stays behind. A writer waiting on it finds no ledger either way.
+        if let Some(parent) = paths.ledger.parent() {
+            let _ = std::fs::remove_file(parent.join("trust-ledger.lock"));
         }
     } else {
         ledger.save(&paths.ledger)?;
