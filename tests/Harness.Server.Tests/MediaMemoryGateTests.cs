@@ -212,6 +212,12 @@ public sealed class MediaMemoryGateTests
             Assert.Equal("gate", await served.Content.ReadAsStringAsync(Token));
             Assert.Equal(0, filled.HeldBytes);
         }
-        finally { Directory.Delete(workspace, recursive: true); }
+        finally
+        {
+            // Its admitted turn is interrupted when these hosts stop, which leaves a due wake. Left in the shared
+            // database, that wake fails every later test that asks for the next due wake, in later runs too.
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            Directory.Delete(workspace, recursive: true);
+        }
     }
 }

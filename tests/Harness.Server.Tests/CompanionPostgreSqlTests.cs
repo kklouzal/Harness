@@ -1131,8 +1131,9 @@ public sealed class CompanionPostgreSqlTests
                 "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name=@table AND column_name=@column)",
                 ("table", table), ("column", column)), $"{table}.{column}");
         // Running initialization again changes nothing and fails on nothing.
-        await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var repeat = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
             fixture.ConnectionString, $"companion-repeat-{Guid.NewGuid():N}", "Repeat"));
+        await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, repeat.Id);
     }
 
     // The hostname the origin gate needs comes from PostgreSQL: a Kubernetes outage cannot refuse it.
