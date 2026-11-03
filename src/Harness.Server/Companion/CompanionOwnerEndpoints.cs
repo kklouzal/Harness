@@ -12,6 +12,7 @@ internal static class CompanionOwnerEndpoints
         app.MapPost("/api/devices/enrollments", CreateEnrollmentAsync);
         app.MapGet("/api/devices/enrollments/{id:guid}/setup", DownloadSetupAsync);
         app.MapGet("/api/devices/enrollments/{id:guid}/registration", DownloadRegistrationAsync);
+        app.MapGet("/api/devices/installers/{platform}/{architecture}", DownloadGenericInstallerAsync);
         app.MapDelete("/api/devices/{id:guid}", RemoveAsync);
     }
 
@@ -114,6 +115,8 @@ internal static class CompanionOwnerEndpoints
                 fileName = entry.SetupFileName,
                 size = entry.Size,
                 sha256 = entry.Sha256,
+                genericInstallerPath = GenericInstallerPath(entry),
+                genericInstallerFileName = GenericInstallerFileName(entry),
                 osMinimum = entry.OsMinimum,
                 desktopBackends = entry.DesktopBackends,
                 browsers = entry.Browsers
@@ -250,6 +253,44 @@ internal static class CompanionOwnerEndpoints
         if (RefuseSetup(result) is { } refusal) return refusal;
         MarkPrivate(context.Response);
         return Results.File(json, "application/json", fileName, enableRangeProcessing: false);
+    }
+
+    private static string GenericInstallerPath(CompanionPayloadEntry entry) =>
+        $"/api/devices/installers/{Uri.EscapeDataString(entry.Platform)}/{Uri.EscapeDataString(entry.Arch)}";
+
+    private static string GenericInstallerFileName(CompanionPayloadEntry entry)
+    {
+        var extension = Path.GetExtension(entry.SetupFileName);
+        return string.Equals(extension, ".exe", StringComparison.OrdinalIgnoreCase)
+            ? $"{entry.SetupFileName[..^extension.Length]}-generic{extension}"
+            : $"{entry.SetupFileName}-generic";
+    }
+
+    // Section 6.3: the same binary with no trailer, which asks for a registration file. It holds no
+    // secret, but it is what gets the elevation prompt, so it comes over HTTPS like setup material.
+    private static async Task DownloadGenericInstallerAsync(
+        string platform, string architecture, HttpContext context, CompanionInstanceStore instances, CompanionPayloadStore payloads, ICompanionHttpsRule https)
+    {
+        var cancellationToken = context.RequestAborted;
+        var instance = await instances.GetInstanceAsync(cancellationToken);
+        if (!https.IsHttps(context.Request, instance))
+        {
+            await HttpsRequired(instance).ExecuteAsync(context);
+            return;
+        }
+        var payload = payloads.Find(platform, architecture);
+        if (payload is null)
+        {
+            await Results.Json(new { error = payloads.Problem ?? "Harness carries no companion for this platform and architecture.", code = "payload_missing" },
+                statusCode: StatusCodes.Status404NotFound).ExecuteAsync(context);
+            return;
+        }
+        MarkPrivate(context.Response);
+        context.Response.ContentType = "application/octet-stream";
+        context.Response.Headers.ContentDisposition = $"attachment; filename=\"{GenericInstallerFileName(payload)}\"";
+        context.Response.Headers["X-Harness-Setup-Sha256"] = payload.Sha256;
+        context.Response.ContentLength = payload.Size;
+        await context.Response.SendFileAsync(payloads.PathOf(payload), cancellationToken);
     }
 
     private static async Task<IResult> RemoveAsync(Guid id, CompanionDeviceManagement management, CancellationToken cancellationToken) =>

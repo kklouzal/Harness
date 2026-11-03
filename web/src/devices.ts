@@ -53,6 +53,8 @@ export type DeviceTarget = {
   fileName: string
   size: number
   sha256: string
+  genericInstallerPath: string
+  genericInstallerFileName: string
   osMinimum: string | null
   desktopBackends: string[]
   browsers: string[]
@@ -164,10 +166,12 @@ export function decodeDeviceSupport(value: unknown): DeviceSupport {
   const targets = value.targets.map((target): DeviceTarget => {
     if (!isRecord(target) || !text(target.platform) || !text(target.architecture) || !text(target.format) || !text(target.fileName)
         || !Number.isSafeInteger(target.size) || !text(target.sha256) || !nullableText(target.osMinimum ?? null)
+        || !text(target.genericInstallerPath) || !target.genericInstallerPath.startsWith('/api/devices/installers/') || !text(target.genericInstallerFileName)
         || !stringArray(target.desktopBackends ?? []) || !stringArray(target.browsers ?? []))
       throw new Error('Device support data is invalid.')
     return { platform: target.platform, architecture: target.architecture, format: target.format, fileName: target.fileName,
-      size: target.size as number, sha256: target.sha256, osMinimum: (target.osMinimum ?? null) as string | null,
+      size: target.size as number, sha256: target.sha256, genericInstallerPath: target.genericInstallerPath, genericInstallerFileName: target.genericInstallerFileName,
+      osMinimum: (target.osMinimum ?? null) as string | null,
       desktopBackends: (target.desktopBackends ?? []) as string[], browsers: (target.browsers ?? []) as string[] }
   })
   const roots = value.roots.map((root) => {

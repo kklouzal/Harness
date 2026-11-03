@@ -32,7 +32,7 @@ const device = {
 const pending = { enrollmentId, deviceId: id, platform: 'windows', architecture: 'x86_64', delivery: 'installer', state: 'pending', createdAt: '2026-11-02T00:00:00Z',
   expiresAt: '2026-11-04T00:00:00Z', setupSha256: null, setupFileName: null, setupDownloadedAt: null, bound: false }
 const support = { available: true, code: null, reason: null, https: true, httpsUrl: 'https://h.example/', companionUrl: 'https://c.example', payloadProblem: null,
-  version: '0.1.0+a', unsigned: true, targets: [{ platform: 'linux', architecture: 'x86_64', format: 'executable', fileName: 'f', size: 1024, sha256: 'aa',
+  version: '0.1.0+a', unsigned: true, targets: [{ platform: 'linux', architecture: 'x86_64', format: 'executable', fileName: 'f', genericInstallerPath: '/api/devices/installers/linux/x86_64', genericInstallerFileName: 'g', size: 1024, sha256: 'aa',
     osMinimum: 'Ubuntu 26.04', desktopBackends: ['x11'], browsers: ['chrome'] }], roots: [{ generation: 1, sha256: 'bb' }] }
 const decoded = (overrides: Record<string, unknown> = {}) => decodeDeviceList({ devices: [{ ...device, ...overrides }], pending: [] }).devices[0]!
 const unavailable = (code: string): DeviceSupport => decodeDeviceSupport({ ...support, available: false, code, reason: 'why' })

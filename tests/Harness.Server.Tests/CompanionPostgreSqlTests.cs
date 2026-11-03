@@ -334,6 +334,38 @@ public sealed class CompanionPostgreSqlTests
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
     }
 
+    // A02, sections 3.2 and 6.3: the same payload with no trailer, no secret and no enrollment.
+    [PostgreSqlFact]
+    public async Task TheGenericInstallerIsThePayloadWithNoTrailerAndComesOnlyOverHttps()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        const string path = "/api/devices/installers/linux/x86_64";
+        using var request = fixture.HttpsOwner(HttpMethod.Get, path);
+        using var response = await fixture.Owners.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Contains("no-store", response.Headers.CacheControl?.ToString(), StringComparison.Ordinal);
+        Assert.Equal("harness-companion-setup-0.1.0+abcdef012345-x86_64-generic", response.Content.Headers.ContentDisposition?.FileName?.Trim('"'));
+        var bytes = await response.Content.ReadAsByteArrayAsync();
+        Assert.StartsWith("PREBUILT-COMPANION-BINARY", Encoding.ASCII.GetString(bytes), StringComparison.Ordinal);
+        Assert.DoesNotContain("HARNESS-SETUP-v1", Encoding.ASCII.GetString(bytes), StringComparison.Ordinal);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(bytes)), response.Headers.GetValues("X-Harness-Setup-Sha256").Single());
+
+        using var support = fixture.HttpsOwner(HttpMethod.Get, "/api/devices/support");
+        using var supported = await fixture.Owners.SendAsync(support);
+        var target = JsonDocument.Parse(await supported.Content.ReadAsStringAsync()).RootElement.GetProperty("targets")[0];
+        Assert.Equal(path, target.GetProperty("genericInstallerPath").GetString());
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(bytes)), target.GetProperty("sha256").GetString());
+
+        using var plain = new HttpRequestMessage(HttpMethod.Get, path);
+        plain.Headers.TryAddWithoutValidation("Host", "localhost");
+        using var refused = await fixture.Owners.SendAsync(plain);
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+
+        using var unknownRequest = fixture.HttpsOwner(HttpMethod.Get, "/api/devices/installers/windows/..%2F..%2Fsecret");
+        using var unknown = await fixture.Owners.SendAsync(unknownRequest);
+        Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+    }
+
     [PostgreSqlFact]
     public async Task EachSetupDownloadCarriesAFreshSecretAndRecordsTheDigestOfItsBytes()
     {

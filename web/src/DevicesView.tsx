@@ -363,6 +363,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
         <button disabled={!canCreate} onClick={() => void create('registration')} type="button">{creating === 'registration' ? 'Generating…' : 'Already installed? Download registration file'}</button>
       </div>
       <p className="muted">A registration file is imported from the companion’s Settings, or by a generic installer. Both options use the same enrollment and register nothing until the file is used.</p>
+      {support.https && target !== null && <p className="muted devices-generic-installer">Generic installer for {platformLabel(target.platform)}: <a download={target.genericInstallerFileName} href={target.genericInstallerPath}>{target.genericInstallerFileName}</a>. It holds no secret and asks for a registration file when run. SHA-256 <code>{target.sha256}</code>.</p>}
     </section>
 
     {created && <div ref={createdPanel}><CreatedSetupPanel created={created} now={now} pending={createdPending} support={support} /></div>}
