@@ -268,7 +268,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
     if let Err(error) = selected_devices {
         // A damaged token is refused outright. It is only ever a request, so it goes, and the person
         // is asked again. Removing it first means this happens once.
-        if token.is_some() && std::fs::remove_file(&shared.token_path).is_ok() {
+        if token.is_some() && token_refused(&error) && std::fs::remove_file(&shared.token_path).is_ok() {
             let _ = session.close().await;
             return Box::pin(start_session(shared)).await;
         }
@@ -358,6 +358,12 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
     let (session, clipboard) = (Arc::new(session), Arc::new(clipboard));
     let signals = forward_signals(session.clone(), clipboard.clone(), shared.commands.clone());
     Ok(Live { proxy, clipboard, session, _signals: signals, clipboard_enabled, offered: None, transfers_done: None, owner_formats: None, is_owner: false, pipewire })
+}
+
+/// Whether the portal refused the token itself. Any other failure says nothing about it: at logout the
+/// portal can go before this process does, and that must not cost the person their grant.
+fn token_refused(error: &ashpd::Error) -> bool {
+    matches!(error, ashpd::Error::Portal(ashpd::PortalError::InvalidArgument(_)))
 }
 
 async fn send_input(session: &Live, op: InputOp) -> ashpd::Result<()> {
@@ -504,5 +510,18 @@ fn write_token(path: &Path, token: &str) {
     if written.is_err() {
         // Without a stored token the next start asks again, which is the safe direction.
         let _ = std::fs::remove_file(&temporary);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_refused;
+
+    #[test]
+    fn only_a_refusal_of_the_token_costs_the_grant() {
+        assert!(token_refused(&ashpd::Error::Portal(ashpd::PortalError::InvalidArgument("Restore token is not a valid UUID string".into()))));
+        assert!(!token_refused(&ashpd::Error::Zbus(zbus::Error::InvalidReply)), "a portal that has gone says nothing about the token");
+        assert!(!token_refused(&ashpd::Error::Portal(ashpd::PortalError::Failed("unavailable".into()))));
+        assert!(!token_refused(&ashpd::Error::NoResponse));
     }
 }
