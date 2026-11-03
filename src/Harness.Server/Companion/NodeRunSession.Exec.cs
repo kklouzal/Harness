@@ -115,7 +115,7 @@ internal sealed partial class NodeRunSession
             errResult.ByteCount, errResult.Truncated, errResult.Spilled, errResult.SpillPath, errResult.SpillError,
             ProcessSettlementConfirmed: true);
         var content = WithNode(ExecTool.ToProviderPayload(result), target.Label).ToJsonString(ModelInputJson.Options);
-        return new(new(content, status == "succeeded"), status == "succeeded" ? null : error ?? $"The command ended as {status}.");
+        return new(new(content, status == "succeeded"), status == "succeeded" ? null : error ?? $"The command ended as {status}.") { Exec = result };
     }
 
     private async Task CancelJobAsync(NodeTarget target, string jobId)
@@ -191,7 +191,8 @@ internal sealed partial class NodeRunSession
         if (interactive.Action == "close")
         {
             await CallAsync(target, CompanionProtocol.Methods.ProcessCancel, new CompanionJobParams(open.JobId), request.ExecutionId, null, cancellationToken);
-            var closed = await ReadTerminalAsync(open, 0, book, cancellationToken);
+            // Cancelling signals the process and gives it its grace; the receipt reports how it ended.
+            var closed = await ReadTerminalAsync(open, (int)CompanionProtocol.ShutdownDeadlineSeconds, book, cancellationToken, untilEnded: true);
             _terminals.TryRemove(open.Id, out _);
             return closed;
         }
@@ -220,7 +221,7 @@ internal sealed partial class NodeRunSession
         return Encoding.UTF8.GetBytes(text);
     }
 
-    private async Task<NodeToolOutcome> ReadTerminalAsync(InteractiveDeviceSession session, int waitSeconds, NodeBook book, CancellationToken cancellationToken)
+    private async Task<NodeToolOutcome> ReadTerminalAsync(InteractiveDeviceSession session, int waitSeconds, NodeBook book, CancellationToken cancellationToken, bool untilEnded = false)
     {
         var device = session.Target.DeviceId!.Value;
         var deadline = Service.Time.GetUtcNow() + TimeSpan.FromSeconds(waitSeconds);
@@ -239,7 +240,7 @@ internal sealed partial class NodeRunSession
             var ended = state.State != "running";
             var full = output.Length >= ExecInteractiveTool.MaxResultOutputBytes;
             if ((ended && chunk.Length == 0) || full || Service.Time.GetUtcNow() >= deadline
-                || (output.Length > 0 && quiet >= ExecInteractiveTool.InputObservationQuietPeriod))
+                || (!untilEnded && output.Length > 0 && quiet >= ExecInteractiveTool.InputObservationQuietPeriod))
             {
                 if (ended) _terminals.TryRemove(session.Id, out _);
                 var exit = state.ExitCode ?? (state.Signal is { } signal ? 128 + signal : null);

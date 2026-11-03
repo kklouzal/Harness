@@ -53,7 +53,8 @@ impl InboundTransfers {
         if !target.is_absolute() {
             return Err(CallError::new(codes::PATH_INVALID, format!("{} is not an absolute path.", target.display())));
         }
-        crate::files::check_preconditions(&target, params.expected_sha256.as_deref(), false)?;
+        // With no expected digest this creates: an existing file is replaced only against its digest.
+        crate::files::check_preconditions(&target, params.expected_sha256.as_deref(), params.expected_sha256.is_none())?;
         let mut transfers = self.transfers.lock().expect("transfers lock");
         if transfers.contains_key(&id) {
             return Err(invalid("This transfer is already open."));
@@ -110,8 +111,8 @@ impl InboundTransfers {
             file.sync_all().map_err(|e| CallError::new(codes::FILE_IO_ERROR, e.to_string()))?;
             drop(file);
             // The file may have changed while the transfer ran.
-            crate::files::check_preconditions(&target, expected_current.as_deref(), false)?;
-            crate::files::publish(&temp, &target, false)?;
+            crate::files::check_preconditions(&target, expected_current.as_deref(), expected_current.is_none())?;
+            crate::files::publish(&temp, &target, expected_current.is_none())?;
             Ok(WriteResult { path: target.display().to_string(), size: size as i64, sha256: actual })
         })();
         if finish.is_err() {
@@ -150,6 +151,24 @@ mod tests {
             sha256: harness_companion_trust::sha256_hex(data),
             expected_sha256: None,
         }
+    }
+
+    #[test]
+    fn an_existing_file_is_replaced_only_against_its_digest() {
+        let dir = std::env::temp_dir().join(format!("harness-transfer-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("file.txt");
+        std::fs::write(&target, b"old").unwrap();
+        let artifacts = ArtifactStore::open(&dir.join("artifacts")).unwrap();
+        let transfers = InboundTransfers::default();
+        let refused = transfers.begin(&begin_params(&target, b"new"), &artifacts).unwrap_err();
+        assert_eq!(refused.code, codes::FILE_CHANGED);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+
+        let mut replacing = begin_params(&target, b"new");
+        replacing.expected_sha256 = Some(harness_companion_trust::sha256_hex(b"old"));
+        transfers.begin(&replacing, &artifacts).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn frame(offset: u64, payload: &[u8]) -> Vec<u8> {

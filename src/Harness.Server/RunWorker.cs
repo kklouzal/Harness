@@ -3115,7 +3115,9 @@ internal sealed class RunWorker(
                 if (noded.Result.Image is not null || noded.Result.Video is not null || noded.Result.Audio is not null)
                     noded = noded with { Result = await AdmitMediaResultAsync(context, call, noded.Result, retainCapture: true, cancellationToken) };
                 EnsureProviderToolResultBound(noded.Result.Content);
-                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, noded.Result.Content,
+                if (noded.Exec is { } execResult)
+                    await PersistToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, execResult, noded.Result.Content, cancellationToken);
+                else await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, noded.Result.Content,
                     noded.Result.Success ? "succeeded" : "execution_failed",
                     noded.Result.Success ? null : noded.Error, cancellationToken, mediaPreview: noded.Result.MediaPreview);
                 NotifyChanged();

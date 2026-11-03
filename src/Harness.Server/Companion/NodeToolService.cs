@@ -52,6 +52,8 @@ internal sealed record NodeToolRequest(
 
 internal sealed record NodeToolOutcome(HarnessToolResult Result, string? Error)
 {
+    /// <summary>A foreground command's result, stored as a Harness command's is: the transcript shows its output and exit code.</summary>
+    internal ExecTool.ExecResult? Exec { get; init; }
     internal static NodeToolOutcome Failed(NodeReceipt receipt) => new(new(receipt.Content(), false), receipt.Error);
     internal static NodeToolOutcome Succeeded(string content) => new(new(content, true), null);
 }

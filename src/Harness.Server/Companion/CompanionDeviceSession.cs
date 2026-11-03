@@ -633,7 +633,8 @@ internal sealed class CompanionDeviceSession
             var read = await ReadArtifactRangeAsync(artifactId, offset, (int)CompanionProtocol.ArtifactChunkBytes, hashing, cancellationToken);
             if (!read.Outcome.IsOk || read.Range is null) return read with { BytesWritten = offset + read.BytesWritten };
             offset += read.BytesWritten;
-            if (read.Range.Complete || offset >= read.Range.Total)
+            // Complete says the artifact is final, not that this range reached its end.
+            if (offset >= read.Range.Total)
             {
                 if (offset != read.Range.Total || !string.Equals(Convert.ToHexStringLower(hash.GetCurrentHash()), read.Range.Sha256, StringComparison.OrdinalIgnoreCase))
                     return new CompanionArtifactRead(Refused(read.Outcome.CallId, CompanionProtocol.Errors.DigestMismatch,

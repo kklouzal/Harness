@@ -669,7 +669,7 @@ public sealed class CompanionDeviceRouterTests
                 Assert.Equal(offset + slice.Length, ack.RootElement.GetProperty("next_offset").GetInt64());
                 offset += slice.Length;
                 var result = JsonSerializer.SerializeToElement(new CompanionArtifactReadResult(
-                    transfer.ToString("D"), offset - slice.Length, slice.Length, content.Length, digest, "video/mp4", offset == content.Length));
+                    transfer.ToString("D"), offset - slice.Length, slice.Length, content.Length, digest, "video/mp4", true));
                 await device.SendAsync("result", new CompanionResultFrame(call.RootElement.GetProperty("call_id").GetString()!, "ok", result, null));
             }
             var read = await download.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
