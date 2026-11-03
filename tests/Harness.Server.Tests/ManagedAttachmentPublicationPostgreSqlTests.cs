@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Net;
@@ -128,16 +129,52 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
                 Assert.Equal(expectedHash, await SHA256.HashDataAsync(saved, TestContext.Current.CancellationToken));
             }
             await using var verify = await fixture.OpenAsync();
-            await using (var beyond = new NpgsqlCommand("""
-                UPDATE message_attachments SET byte_length=byte_length+1,
-                    content=content||decode('00','hex'), sha256=sha256(content||decode('00','hex'))
-                WHERE id=@id;
+            // The stored bound follows the deployment ceiling, from a fresh schema or a known older bound.
+            await using (var bound = new NpgsqlCommand("""
+                SELECT pg_get_constraintdef(oid) FROM pg_constraint
+                WHERE conrelid='message_attachments'::regclass AND conname='message_attachments_byte_length_check';
                 """, verify))
+                Assert.Contains(AttachmentLimits.MediaCeilingBytes.ToString(CultureInfo.InvariantCulture),
+                    Assert.IsType<string>(await bound.ExecuteScalarAsync(TestContext.Current.CancellationToken)));
+            // A file that can never be a model's media keeps the old 25 MiB limit, decided by its content.
+            var overFile = new byte[checked((int)AttachmentLimits.MaxFileBytes) + 1];
+            using (var overBody = new MultipartFormDataContent())
+            using (var overContent = new ByteArrayContent(overFile))
             {
-                beyond.Parameters.AddWithValue("id", receipt.Id);
-                var failure = await Assert.ThrowsAsync<PostgresException>(() => beyond.ExecuteNonQueryAsync());
-                Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
-                Assert.Equal("message_attachments_byte_length_check", failure.ConstraintName);
+                overContent.Headers.ContentType = new("application/octet-stream");
+                overBody.Add(overContent, "file", "over.bin");
+                using var refused = await client.PostAsync(
+                    $"/api/conversations/{fixture.Identity.ConversationId}/attachments", overBody,
+                    TestContext.Current.CancellationToken);
+                Assert.Equal(HttpStatusCode.RequestEntityTooLarge, refused.StatusCode);
+                using var error = JsonDocument.Parse(await refused.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+                Assert.Equal("file_too_large", error.RootElement.GetProperty("code").GetString());
+            }
+            // The same size of a recognized media file is admitted: compression or refusal comes at model admission.
+            ReadOnlySpan<byte> pngSignature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+            pngSignature.CopyTo(overFile);
+            using (var mediaBody = new MultipartFormDataContent())
+            using (var mediaContent = new ByteArrayContent(overFile))
+            {
+                mediaContent.Headers.ContentType = new("image/png");
+                mediaBody.Add(mediaContent, "file", "large.png");
+                using var admitted = await client.PostAsync(
+                    $"/api/conversations/{fixture.Identity.ConversationId}/attachments", mediaBody,
+                    TestContext.Current.CancellationToken);
+                Assert.Equal(HttpStatusCode.Created, admitted.StatusCode);
+                var large = (await admitted.Content.ReadFromJsonAsync<AttachmentResponse>(TestContext.Current.CancellationToken))!;
+                Assert.Equal(overFile.LongLength, large.ByteLength);
+            }
+            // Above the ceiling the declared length is enough: nothing is read.
+            using (var overCeiling = new HttpRequestMessage(HttpMethod.Post, $"/api/conversations/{fixture.Identity.ConversationId}/attachments"))
+            {
+                overCeiling.Content = new ByteArrayContent([]);
+                overCeiling.Content.Headers.ContentType = new("multipart/form-data") { Parameters = { new("boundary", "x") } };
+                overCeiling.Content.Headers.ContentLength = AttachmentLimits.MaxMultipartBytes + 1;
+                using var refused = await client.SendAsync(overCeiling, TestContext.Current.CancellationToken);
+                Assert.Equal(HttpStatusCode.RequestEntityTooLarge, refused.StatusCode);
+                using var error = JsonDocument.Parse(await refused.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+                Assert.Equal("media_over_ceiling", error.RootElement.GetProperty("code").GetString());
             }
             await using var persisted = new NpgsqlCommand("""
                 SELECT byte_length,octet_length(content),sha256,sha256(content)

@@ -133,7 +133,7 @@ internal sealed partial class NodeRunSession
     private async Task<NodeToolOutcome> FrameOutcomeAsync(NodeTarget target, CompanionCaptureResult frame, NodeToolRequest request, JsonObject receipt, NodeBook book, bool success, CancellationToken cancellationToken)
     {
         var extension = frame.MimeType == "image/jpeg" ? ".jpg" : frame.MimeType == "image/webp" ? ".webp" : ".png";
-        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, frame.ArtifactId, frame.Size, frame.Sha256, $"frame-{frame.FrameId}{extension}", request, book, cancellationToken);
+        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, frame.ArtifactId, $"frame-{frame.FrameId}{extension}", request, book, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         receipt["node"] = target.Label;
         receipt["frame_id"] = frame.FrameId;
@@ -155,12 +155,13 @@ internal sealed partial class NodeRunSession
             return new(new(receipt.ToJsonString(ModelInputJson.Options), success), success ? null : "The desktop action failed; see the receipt.");
         }
         receipt["model_can_see"] = true;
-        var visual = await MediaViewTool.ReadSnapshotAsync(relative!, bytes!, true, false, cancellationToken);
+        var visual = MediaAdmission.WithPreviewRule(await MediaViewTool.ReadSnapshotAsync(relative!, bytes!, true, false, cancellationToken, maximumBytes: MediaLimits.CeilingBytes));
+        if (visual.MediaPreview is null) receipt["preview_saved"] = false;
         return new(new(receipt.ToJsonString(ModelInputJson.Options), success, Image: visual.Image, MediaPreview: visual.MediaPreview),
             success ? null : "The desktop action failed; see the receipt.");
     }
 
-    private async Task<(string? Relative, byte[]? Bytes, NodeReceipt? Failure)> SaveDeviceOutputAsync(NodeTarget target, string artifactId, long size, string? sha256, string name,
+    private async Task<(string? Relative, byte[]? Bytes, NodeReceipt? Failure)> SaveDeviceOutputAsync(NodeTarget target, string artifactId, string name,
         NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
         var relative = MediaStorage.DeviceOutputPath(request.ExecutionId, name);
@@ -173,12 +174,9 @@ internal sealed partial class NodeRunSession
                 if (!download.Outcome.IsOk) return (null, null, ToReceipt(target, download.Outcome, book, "artifact.read"));
             }
             await Service.Media.RecordDeviceOutputAsync(Claim, request.AgentId, request.ExecutionId, cancellationToken);
-            // Never above the ceiling (recording.start set the cap), and read back so the bytes that go
-            // to the model are the ones stored, not whatever the device said they were.
-            var bytes = size <= MediaLimits.CeilingBytes
-                ? await ReadBackAsync(relative, request.Workspace, cancellationToken)
-                : null;
-            return (relative, bytes, null);
+            // Read back so the bytes that go to the model are the ones stored, not whatever the device
+            // said they were. Above the ceiling this fails, whatever the device reported.
+            return (relative, await ReadBackAsync(relative, request.Workspace, cancellationToken), null);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -337,7 +335,7 @@ internal sealed partial class NodeRunSession
             return NodeToolOutcome.Failed(new(NodeReceipts.DeviceError, CompanionProtocol.Errors.RecordingFailed, target.Label, JsonValue.Create(false), false, null, Available(book),
                 $"The recording on {target.Label} produced no usable file: {result.Reason ?? result.State}."));
         var extension = result.MimeType switch { "video/webm" => ".webm", "video/x-matroska" => ".mkv", _ => ".mp4" };
-        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, artifactId, result.Size, result.Sha256, "recording" + extension, request, book, cancellationToken);
+        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, artifactId, "recording" + extension, request, book, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         var receipt = RecordingReceipt(target, result, relative, request.SupportsVideos);
         receipt["note"] = result.State == "complete" ? null

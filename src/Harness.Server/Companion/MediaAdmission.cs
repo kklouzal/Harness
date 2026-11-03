@@ -163,7 +163,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
                 if (await UseDerivedAsync(request, source, mediaType, derivedPath, limit, deadline.Token) is { } raced) return raced;
                 var jobId = Guid.NewGuid();
                 var jobDirectory = Path.Combine(Root, MediaStorage.JobsDirectory, jobId.ToString("D"));
-                Directory.CreateDirectory(jobDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute);
+                CreatePrivateDirectory(jobDirectory);
                 try
                 {
                     await File.WriteAllBytesAsync(Path.Combine(jobDirectory, MediaStorage.InputFile), request.Bytes, deadline.Token);
@@ -189,7 +189,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
                         lastBytes = output.Length;
                         var verdict = await VerifyAsync(request, source, outputPath, limit, deadline.Token);
                         if (verdict.Reason is not null) { reason = verdict.Reason; continue; }
-                        Directory.CreateDirectory(derivedDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                        CreatePrivateDirectory(derivedDirectory);
                         File.Move(outputPath, derivedPath, overwrite: true);
                         return Receipt(verdict.Result!, request, source, verdict.Facts!, attempt + 1);
                     }
@@ -213,6 +213,14 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
             // Never the foreground stop-the-run path an agent command's uncertain settlement takes.
             throw Refuse($"the compression job failed ({TextBounds.BoundDiagnostic(exception.Message, 200)})", source.Kind);
         }
+    }
+
+    // The server and the sidecar run as one UID, and no agent command can reach beside the workspaces.
+    private static void CreatePrivateDirectory(string directory)
+    {
+        Directory.CreateDirectory(directory);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     private void Progress(MediaAdmissionRequest request, int attempt)

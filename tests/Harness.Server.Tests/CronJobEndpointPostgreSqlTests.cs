@@ -46,6 +46,91 @@ public sealed class CronJobEndpointPostgreSqlTests
         }
     }
 
+    // A job is bound to its node, and only this route changes it: cron_edit has no node field.
+    [PostgreSqlFact]
+    public async Task AJobsNodeDefaultsToHarnessPreservesWhenOmittedAndRefusesARemovedDevice()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"cron-node-{Guid.NewGuid():N}", "Cron Node User");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            var handler = new ModelCatalogHandler();
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, configureServices: services =>
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => handler));
+            using var client = factory.CreateClient();
+            using var agentResponse = await client.PostAsJsonAsync("/api/agents", new { name = "Scheduled agent", systemPrompt = "Work carefully." }, token);
+            var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>(token))!;
+            var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
+            var device = Guid.NewGuid();
+            var revoked = Guid.NewGuid();
+            await using (var connection = new Npgsql.NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var insert = new Npgsql.NpgsqlCommand("""
+                    INSERT INTO companion_devices (id, owner_user_id, state, hostname, public_key_spki, spki_sha256, registered_at, revoked_at) VALUES
+                      (@device, @owner, 'active', 'dev-01', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(), NULL),
+                      (@revoked, @owner, 'revoked', 'old-pc', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(), clock_timestamp());
+                    """, connection);
+                insert.Parameters.AddWithValue("device", device);
+                insert.Parameters.AddWithValue("revoked", revoked);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                await insert.ExecuteNonQueryAsync(token);
+            }
+            Dictionary<string, object?> Body(long? revision = null)
+            {
+                var body = new Dictionary<string, object?>
+                {
+                    ["prompt"] = "Inspect the workspace.",
+                    ["intervalSeconds"] = 3_600,
+                    ["maxRunDurationSeconds"] = 600,
+                    ["isolated"] = false,
+                    ["oneShot"] = false,
+                    ["providerId"] = provider.Id,
+                    ["model"] = provider.Model,
+                    ["reasoningEffort"] = null
+                };
+                if (revision is { } value) body["expectedRevision"] = value;
+                return body;
+            }
+            using var create = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/cron-jobs", Body(), token);
+            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+            var job = await create.Content.ReadFromJsonAsync<JsonElement>(token);
+            var jobId = job.GetProperty("id").GetGuid();
+            Assert.Equal(JsonValueKind.Null, job.GetProperty("nodeId").ValueKind);
+            Assert.Equal("harness", job.GetProperty("node").GetProperty("kind").GetString());
+            Assert.Equal("Inspect the workspace.", job.GetProperty("prompt").GetString());
+
+            var set = Body(job.GetProperty("revision").GetInt64());
+            set["nodeId"] = device;
+            using var update = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}", set, token);
+            Assert.Equal(HttpStatusCode.OK, update.StatusCode);
+            job = await update.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal(device, job.GetProperty("nodeId").GetGuid());
+            Assert.Equal("dev-01", job.GetProperty("node").GetProperty("label").GetString());
+
+            // Omitted keeps it, and that is all cron_edit can do: its input has no node at all.
+            using var keep = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}", Body(job.GetProperty("revision").GetInt64()), token);
+            job = await keep.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal(device, job.GetProperty("nodeId").GetGuid());
+            Assert.Null(typeof(CronTools.EditArguments).GetProperty("NodeId"));
+
+            var removed = Body(job.GetProperty("revision").GetInt64());
+            removed["nodeId"] = revoked;
+            using var refused = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}", removed, token);
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            Assert.Equal("node_removed", (await refused.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("code").GetString());
+
+            var listed = (await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent.Id}/cron-jobs", token))!.Single();
+            Assert.Equal(device, listed.GetProperty("nodeId").GetGuid());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task CrudIsOwnerScopedValidatedAndDoesNotExposeHiddenSchedulePhase()
     {

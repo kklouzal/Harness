@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const maximum = 25 * 1024 * 1024 + 64 * 1024;
+const maximum = 256 * 1024 * 1024 + 64 * 1024;
 const source = await readFile(path.join(repository, 'deploy/nginx.conf'), 'utf8');
 assert.equal(Number(source.match(/client_max_body_size\s+(\d+)\s*;/)?.[1]), maximum);
 const temporary = await mkdtemp(path.join(tmpdir(), 'harness-upload-proxy-'));
@@ -119,12 +119,15 @@ try {
     });
   }
 
-  for (const bytes of [11 * 1024 * 1024 + 1, 25 * 1024 * 1024, maximum]) {
+  for (const bytes of [11 * 1024 * 1024 + 1, 25 * 1024 * 1024 + 64 * 1024 + 1, maximum]) {
     const before = admitted;
     const response = await send(bytes);
     assert.equal(response.status, 200);
     assert.equal(JSON.parse(response.text).bytes, bytes);
     assert.equal(admitted, before + 1);
+    // Streamed, not spooled: the web Pod's body cache is a 32 MiB emptyDir (specification 16.3).
+    const spooled = (await readdir(path.join(temporary, 'body'), { recursive: true }).catch(() => [])).length;
+    assert.equal(spooled, 0, 'NGINX spooled the request body');
   }
   for (const chunked of [false, true]) {
     const before = admitted;

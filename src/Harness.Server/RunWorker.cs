@@ -3065,8 +3065,8 @@ internal sealed class RunWorker(
             NodeRoute? nodeRoute = null;
             if (call.Node is { } nodeArguments)
             {
-                var routed = NodeRunSession.Route(context.Nodes, context.Claim, call.Call.Name, call.Call.ArgumentsJson, nodeArguments, call.Interactive?.SessionId);
-                nodeRoute = await routed;
+                nodeRoute = await NodeRunSession.Route(context.Nodes, context.Claim, call.Call.Name, call.Call.ArgumentsJson, nodeArguments,
+                    call.Interactive?.SessionId, cancellationToken);
                 if (nodeRoute.Failure is { } nodeFailure)
                 {
                     var receipt = nodeFailure.Content();
@@ -3097,12 +3097,15 @@ internal sealed class RunWorker(
 
             if (nodeRoute?.RunsOnDevice == true)
             {
+                var settings = context.RuntimeSettingsAccessor is null ? null : await context.RuntimeSettingsAccessor.GetAsync(cancellationToken);
                 var noded = await context.Nodes!.ExecuteAsync(nodeRoute, new(call.Call.Name, call.Call.ArgumentsJson, call.ExecutionId,
                     call.Command, call.Background, call.TimeoutSeconds, call.SteerOnComplete, call.Interactive,
                     call.ReadFile, call.EditFile, call.CreateFile, call.FileList, call.FileSearch,
                     context.AgentId, context.Workspace, context.Root.ProjectId is null ? null : context.Root.Descriptor,
                     context.SupportsImageToolResults, context.SupportsVideoToolResults, context.SupportsAudioToolResults,
-                    context.MediaLimits, hiddenPath), cancellationToken);
+                    context.MediaLimits, hiddenPath,
+                    settings?.ForegroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
+                    settings?.BackgroundExecTimeoutSeconds ?? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds), cancellationToken);
                 if (noded.Result.Image is not null || noded.Result.Video is not null || noded.Result.Audio is not null)
                     noded = noded with { Result = await AdmitMediaResultAsync(context, call, noded.Result, retainCapture: true, cancellationToken) };
                 EnsureProviderToolResultBound(noded.Result.Content);

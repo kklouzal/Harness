@@ -8,6 +8,67 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
+    // Bindings stay bound to their node, and only this route changes it (companion specification 17.2).
+    [PostgreSqlFact]
+    public async Task ABindingsNodeDefaultsToHarnessPreservesWhenOmittedAndRefusesARemovedDevice()
+    {
+        await WithVoiceNameFixtureAsync(async fixture =>
+        {
+            var body = fixture.Binding("node-binding");
+            body["channelMode"] = "text";
+            using var create = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", body);
+            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+            var binding = await Json(create);
+            Assert.Equal(JsonValueKind.Null, binding.GetProperty("nodeId").ValueKind);
+            Assert.Equal("harness", binding.GetProperty("node").GetProperty("kind").GetString());
+
+            var device = Guid.NewGuid();
+            var revoked = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO companion_devices (id, owner_user_id, state, hostname, public_key_spki, spki_sha256, registered_at, revoked_at)
+                    SELECT item.id, b.owner_user_id, item.state, item.hostname, '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(),
+                           CASE WHEN item.state='revoked' THEN clock_timestamp() END
+                    FROM channel_bindings b CROSS JOIN (VALUES (@device, 'active', 'dev-01'), (@revoked, 'revoked', 'old-pc')) AS item(id, state, hostname)
+                    WHERE b.id=@binding;
+                    """, connection);
+                insert.Parameters.AddWithValue("device", device);
+                insert.Parameters.AddWithValue("revoked", revoked);
+                insert.Parameters.AddWithValue("binding", binding.GetProperty("id").GetGuid());
+                await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+
+            body["nodeId"] = device;
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.Equal(device, binding.GetProperty("nodeId").GetGuid());
+            Assert.Equal("dev-01", binding.GetProperty("node").GetProperty("label").GetString());
+
+            // Omitted keeps it, so an older page cannot silently move a binding to Harness.
+            body.Remove("nodeId");
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.Equal(device, binding.GetProperty("nodeId").GetGuid());
+
+            // A device that is gone cannot be newly selected.
+            body["nodeId"] = revoked;
+            body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
+            using (var refused = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+                Assert.Equal("node_removed", (await Json(refused)).GetProperty("code").GetString());
+            }
+            body["nodeId"] = Guid.NewGuid();
+            using (var unknown = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body))
+                Assert.Equal("node_unknown", (await Json(unknown)).GetProperty("code").GetString());
+
+            // Explicit null is Harness.
+            body["nodeId"] = null;
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.Equal(JsonValueKind.Null, binding.GetProperty("nodeId").ValueKind);
+        });
+    }
+
     [PostgreSqlFact]
     public async Task MultiUserOptionDefaultsPreservesClearsAndIsGroupOnly()
     {

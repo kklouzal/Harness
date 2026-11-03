@@ -19,8 +19,10 @@ public sealed class AttachmentLimitsTests
     {
         Assert.Equal(6, AttachmentLimits.MaxFilesPerTurn);
         Assert.Equal(25L * 1024 * 1024, AttachmentLimits.MaxFileBytes);
-        Assert.Equal(150L * 1024 * 1024, AttachmentLimits.MaxTurnBytes);
-        Assert.Equal(AttachmentLimits.MaxFileBytes + 64L * 1024,
+        Assert.Equal(256L * 1024 * 1024, AttachmentLimits.MediaCeilingBytes);
+        // A turn must be able to carry a file at the ceiling (spec 16.3); it was below it at 150 MiB.
+        Assert.Equal(512L * 1024 * 1024, AttachmentLimits.MaxTurnBytes);
+        Assert.Equal(AttachmentLimits.MediaCeilingBytes + 64L * 1024,
             AttachmentLimits.MaxMultipartBytes);
     }
 }

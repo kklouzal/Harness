@@ -50,7 +50,7 @@ public sealed class ManagedAttachmentRetirementHashTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ManagedAttachmentRetirements.MatchesSavedBytesAsync(
             stream, 0, SHA256.HashData(Array.Empty<byte>()), cancellation.Token));
         await Assert.ThrowsAsync<ArgumentException>(() => ManagedAttachmentRetirements.MatchesSavedBytesAsync(
-            stream, AttachmentLimits.MaxFileBytes + 1, SHA256.HashData(Array.Empty<byte>()), CancellationToken.None));
+            stream, AttachmentLimits.MediaCeilingBytes + 1, SHA256.HashData(Array.Empty<byte>()), CancellationToken.None));
         Assert.Equal(0, stream.Reads);
         Assert.True(stream.CanRead);
     }

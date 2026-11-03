@@ -99,6 +99,7 @@ internal sealed class DeviceJobSupervisor(
         try
         {
             await readiness.WaitAsync(stoppingToken);
+            await SettleCrashWindowAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
                 foreach (var job in await ReadRunningAsync(stoppingToken))
@@ -115,6 +116,26 @@ internal sealed class DeviceJobSupervisor(
             // Rows stay running: the next start follows them again. The device owns the processes.
             await Task.WhenAll(_following.Values.Select(task => task.ContinueWith(static _ => { }, TaskScheduler.Default)));
         }
+    }
+
+    // What a previous server lifetime left: no call in flight has a sender now, and a row whose start
+    // never got its handle cannot be followed. Both become unknown, and neither is ever repeated. The
+    // connection that carried them is gone too, and a device cancels owned jobs when that happens (12.3).
+    internal async Task SettleCrashWindowAsync(CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using (var calls = new NpgsqlCommand(
+            "UPDATE companion_device_calls SET state='unknown', completed_at=clock_timestamp() WHERE state='started';", connection))
+            await calls.ExecuteNonQueryAsync(token);
+        var orphans = new List<(Guid Id, Guid Owner, Guid Conversation)>();
+        await using (var read = new NpgsqlCommand(
+            "SELECT id, owner_user_id, conversation_id FROM exec_jobs WHERE device_id IS NOT NULL AND status='running' AND device_job_id IS NULL;", connection))
+        await using (var reader = await read.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token)) orphans.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
+        foreach (var (id, owner, conversation) in orphans)
+            await CompleteAsync(id, owner, conversation, "", "interrupted", null,
+                "The server restarted while this command was being started; it may or may not have run. Inspect the device before repeating it. No command was replayed.", 0, 0, token);
     }
 
     private async Task<IReadOnlyList<DeviceJob>> ReadRunningAsync(CancellationToken token)
@@ -141,13 +162,21 @@ internal sealed class DeviceJobSupervisor(
         {
             if (logger.IsEnabled(LogLevel.Error))
                 logger.LogError(exception, "Following device job {JobId} failed", job.Id);
+            // Reported, not left running forever; the device keeps its own limits on the process.
+            await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, "execution_failed", null,
+                "Harness could not follow this command on the device; its outcome is unknown. Inspect the device before repeating it. No command was replayed.", 0, 0, CancellationToken.None);
         }
     }
 
     private async Task FollowAsync(DeviceJob job, CancellationToken hostToken)
     {
         using var jobCancellation = cancellationCoordinator.Register(job.Id, hostToken);
-        var token = jobCancellation.Token;
+        try { await FollowRegisteredAsync(job, jobCancellation.Token, hostToken); }
+        finally { cancellationCoordinator.Complete(job.Id); }
+    }
+
+    private async Task FollowRegisteredAsync(DeviceJob job, CancellationToken token, CancellationToken hostToken)
+    {
         var workspace = (await executionRoots.ResolveAsync(job.AgentId, job.ConversationId, hostToken)).ServerPath;
         ExecJobStore.EnsureJobDirectory(workspace, job.ConversationId, job.Id);
         var stdoutRelative = ExecJobStore.JobOutputPath(job.ConversationId, job.Id, "stdout.log");
@@ -177,14 +206,7 @@ internal sealed class DeviceJobSupervisor(
         else if (terminal.Outcome == DeviceJobEnd.TimedOut) await SendCancelAsync(job, hostToken);
         await stdout.FlushAsync(hostToken);
         await stderr.FlushAsync(hostToken);
-        try
-        {
-            await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
-        }
-        finally
-        {
-            cancellationCoordinator.Complete(job.Id);
-        }
+        await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
     }
 
     private async Task<DeviceJobTerminal> StopAsync(DeviceJob job, DeviceJobPoll poll, FileStream stdout, FileStream stderr, CancellationToken hostToken)

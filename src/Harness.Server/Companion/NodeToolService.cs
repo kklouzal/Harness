@@ -44,7 +44,10 @@ internal sealed record NodeToolRequest(
     bool SupportsVideos,
     bool SupportsAudio,
     EffectiveMediaLimits Limits,
-    Func<string, bool>? HiddenPath);
+    Func<string, bool>? HiddenPath,
+    // The owner's runtime settings, for a call that names no timeout.
+    int DefaultForegroundSeconds = RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds,
+    int DefaultBackgroundSeconds = RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds);
 
 internal sealed record NodeToolOutcome(HarnessToolResult Result, string? Error)
 {
@@ -91,7 +94,9 @@ internal sealed class NodeToolService(
     internal string NewScratchDirectory()
     {
         var directory = Path.Combine(workspaces.RootPath, MediaStorage.RootDirectory, "transfers", Guid.NewGuid().ToString("D"));
-        Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Directory.CreateDirectory(directory);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         return directory;
     }
 
@@ -116,7 +121,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     /// so an ordinary tool call costs what it always did.
     /// </summary>
     internal static async Task<NodeRoute> Route(NodeRunSession? session, RunWorker.RunClaim claim, string toolName, string argumentsJson,
-        NodeArguments arguments, Guid? interactiveSessionId)
+        NodeArguments arguments, Guid? interactiveSessionId, CancellationToken cancellationToken)
     {
         if (session is not null && interactiveSessionId is { } terminal && session._terminals.TryGetValue(terminal, out var open))
             return new(open.Target, null, arguments);
@@ -132,7 +137,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
                 : NodeReceipts.Required(toolName, [NodeTarget.HarnessName]);
             return arguments.Node is not null && refusal.Code == NodeErrors.NodeRequired ? HarnessRoute(arguments) : NodeRoute.Refused(refusal, arguments);
         }
-        var book = await session.Service.Books.ReadAsync(CancellationToken.None);
+        var book = await session.Service.Books.ReadAsync(cancellationToken);
         if (toolName == NodeTools.CopyName) return session.RouteCopy(argumentsJson, book);
         var requested = arguments.Node;
         if (deviceOnly)

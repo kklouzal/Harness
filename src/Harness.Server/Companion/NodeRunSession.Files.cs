@@ -26,10 +26,7 @@ internal sealed partial class NodeRunSession
     // later write a compare-and-swap against the version that was read.
     private async Task<(string? Sha256, NodeReceipt? Failure)> FetchAsync(NodeTarget target, string devicePath, long size, string localPath, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
-        await using var output = new FileStream(localPath, new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite, Options = FileOptions.Asynchronous
-        });
+        await using var output = new FileStream(localPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81_920, useAsync: true);
         if (size <= DirectReadBytes)
         {
             var read = await CallAsync(target, CompanionProtocol.Methods.FileRead, new CompanionReadParams(devicePath, 0, DirectReadBytes), Guid.Empty, null, cancellationToken);

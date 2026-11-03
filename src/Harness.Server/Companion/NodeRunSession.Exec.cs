@@ -48,14 +48,16 @@ internal sealed partial class NodeRunSession
                 Available(book)), null);
         string? cwd = null;
         if (arguments.Cwd is { } requested) cwd = await DevicePathAsync(target, requested, cancellationToken);
-        var start = new CompanionStartParams(shell.Path, args, cwd ?? await WorkingDirectoryAsync(target, cancellationToken) ?? presence.Home, null,
+        var directory = cwd ?? await WorkingDirectoryAsync(target, cancellationToken) ?? presence.Home;
+        var start = new CompanionStartParams(shell.Path, args, directory.Length == 0 ? null : directory, null,
             runtimeMs, CompanionProtocol.OutputRetainedDefaultBytes, rows, columns);
         return (start, null, cwd);
     }
 
     private async Task<NodeToolOutcome> ExecForegroundAsync(NodeTarget target, NodeArguments arguments, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
-        var seconds = request.TimeoutSeconds ?? RuntimeSettingsDefaults.DefaultForegroundExecTimeoutSeconds;
+        // A setting above the device's maximum is a default, not the model's request: it applies up to that maximum.
+        var seconds = request.TimeoutSeconds ?? (int)Math.Min(request.DefaultForegroundSeconds, MaxDeviceJobSeconds);
         if (seconds > MaxDeviceJobSeconds)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,
                 $"A command on a device runs for at most {MaxDeviceJobSeconds} seconds; nothing was run. Use a shorter timeout_seconds.", Available(book)));
@@ -133,7 +135,7 @@ internal sealed partial class NodeRunSession
     private async Task<NodeToolOutcome> ExecBackgroundAsync(NodeTarget target, NodeArguments arguments, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
         var supervisor = Service.Jobs ?? throw new InvalidOperationException("Background device jobs are unavailable.");
-        var seconds = request.TimeoutSeconds ?? (int)MaxDeviceJobSeconds;
+        var seconds = request.TimeoutSeconds ?? (int)Math.Min(request.DefaultBackgroundSeconds, MaxDeviceJobSeconds);
         if (seconds == -1 || seconds > MaxDeviceJobSeconds)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,
                 $"A background job on a device runs for at most {MaxDeviceJobSeconds} seconds, and unlimited is not available there; nothing was run.", Available(book)));

@@ -224,9 +224,18 @@ internal static class CompanionSchema
             ON companion_device_outputs (created_at) WHERE expired_at IS NULL;
 
         -- Copies of an uploaded file can reach the deployment ceiling now (16.3).
-        ALTER TABLE managed_attachment_retirements DROP CONSTRAINT IF EXISTS managed_attachment_retirements_byte_length_check;
-        ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_byte_length_check
-            CHECK (byte_length BETWEEN 0 AND 268435456);
+        DO $companion_retirement_bound$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'managed_attachment_retirements'::regclass
+                  AND conname = 'managed_attachment_retirements_byte_length_check'
+                  AND pg_get_constraintdef(oid) LIKE '%268435456%') THEN
+                ALTER TABLE managed_attachment_retirements DROP CONSTRAINT IF EXISTS managed_attachment_retirements_byte_length_check;
+                ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_byte_length_check
+                    CHECK (byte_length BETWEEN 0 AND 268435456);
+            END IF;
+        END
+        $companion_retirement_bound$;
 
         -- A run's default node and what it may name (specification 17.2), resolved once at claim.
         -- The first matching row of the table wins. plpgsql so the tables it reads may be created by

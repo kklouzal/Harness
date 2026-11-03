@@ -377,7 +377,7 @@ public sealed class TensorFoldProviderAdapterTests
         Assert.False(catalog.TryResolveCapability<IProviderEmbeddingCapability>(ProviderTypes.TensorFold, out _));
         Assert.False(catalog.TryResolveCapability<IProviderNativeContinuationCapability>(ProviderTypes.TensorFold, out _));
         Assert.True(catalog.TryResolveCapability<IProviderFunctionSubmissionCapability>(ProviderTypes.TensorFold, out _));
-        Assert.Equal(new[] { "baseUrl", "thinkingKeyword", "thinkingOnValue", "thinkingOffValue", "thinkingTopLevel" },
+        Assert.Equal(new[] { "baseUrl", "thinkingKeyword", "thinkingOnValue", "thinkingOffValue", "thinkingTopLevel", "mediaLimitBytes" },
             adapter.Descriptor.ConfigurationFields.Select(field => field.Key));
     }
 }

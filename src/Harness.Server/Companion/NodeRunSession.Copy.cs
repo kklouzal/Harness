@@ -24,10 +24,7 @@ internal sealed partial class NodeRunSession
                 var artifact = created.ResultAs<CompanionArtifactInfo>() ?? throw new ProviderProtocolException("The device returned no artifact.");
                 try
                 {
-                    await using var output = new FileStream(local, new FileStreamOptions
-                    {
-                        Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite, Options = FileOptions.Asynchronous
-                    });
+                    await using var output = new FileStream(local, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81_920, useAsync: true);
                     var download = await Router.DownloadArtifactAsync(plan.From.DeviceId!.Value, artifact.ArtifactId, output, cancellationToken);
                     if (!download.Outcome.IsOk) return NodeToolOutcome.Failed(ToReceipt(plan.From, download.Outcome, book, "node_copy"));
                 }
@@ -38,10 +35,7 @@ internal sealed partial class NodeRunSession
             else
             {
                 await using var input = WorkspaceFileSystem.OpenFileForRead(WorkspacePathNormalization.Normalize(plan.FromPath, request.Workspace, out _), request.Workspace);
-                await using var output = new FileStream(local, new FileStreamOptions
-                {
-                    Mode = FileMode.CreateNew, Access = FileAccess.Write, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite, Options = FileOptions.Asynchronous
-                });
+                await using var output = new FileStream(local, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81_920, useAsync: true);
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
                 var buffer = new byte[256 * 1024];
                 size = 0;

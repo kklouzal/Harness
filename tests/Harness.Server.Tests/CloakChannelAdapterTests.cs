@@ -110,12 +110,12 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Theory]
-    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true,\"observedByteLength\":26214401}", true)]
-    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true,\"observedByteLength\":26214400}", false)]
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true,\"observedByteLength\":268435457}", true)]
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true,\"observedByteLength\":268435456}", false)]
     [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true}", false)]
-    [InlineData("{\"succeeded\":false,\"retryable\":true,\"tooLarge\":true,\"observedByteLength\":26214401}", false)]
-    [InlineData("{\"succeeded\":true,\"retryable\":false,\"byteLength\":3,\"tooLarge\":true,\"observedByteLength\":26214401}", false)]
-    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":\"yes\",\"observedByteLength\":26214401}", false)]
+    [InlineData("{\"succeeded\":false,\"retryable\":true,\"tooLarge\":true,\"observedByteLength\":268435457}", false)]
+    [InlineData("{\"succeeded\":true,\"retryable\":false,\"byteLength\":3,\"tooLarge\":true,\"observedByteLength\":268435457}", false)]
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":\"yes\",\"observedByteLength\":268435457}", false)]
     [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":false}", true)]
     public void TooLargeDownloadsAreAPermanentFailureWithTheirObservedSize(string fields, bool valid)
     {
@@ -123,7 +123,7 @@ public sealed class CloakChannelAdapterTests
         Assert.Equal(valid, CloakBridgeProcess.TryReadAttachmentResult(document.RootElement, out _, out var result));
         if (!valid) return;
         Assert.Equal(fields.Contains("\"tooLarge\":true"), result!.TooLarge);
-        Assert.Equal(result.TooLarge ? 26214401 : null, result.ByteLength);
+        Assert.Equal(result.TooLarge ? 268435457 : null, result.ByteLength);
     }
 
     [Fact]

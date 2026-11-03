@@ -82,11 +82,14 @@ internal static class NodeTools
         remaining = argumentsJson;
         node = NodeArguments.None;
         error = null;
-        JsonNode? parsed;
-        try { parsed = JsonNode.Parse(argumentsJson); }
-        catch (JsonException) { return true; } // The tool's own parser reports malformed JSON the way it always has.
-        if (parsed is not JsonObject root) return true;
-        if (!root.ContainsKey(NodeProperty) && !root.ContainsKey(ShellProperty) && !root.ContainsKey(CwdProperty)) return true;
+        JsonObject? root;
+        try
+        {
+            root = JsonNode.Parse(argumentsJson) as JsonObject;
+            if (root is null || !root.ContainsKey(NodeProperty) && !root.ContainsKey(ShellProperty) && !root.ContainsKey(CwdProperty)) return true;
+        }
+        // The tool's own parser reports malformed JSON and duplicate properties the way it always has.
+        catch (Exception exception) when (exception is JsonException or ArgumentException) { return true; }
         if (!TryTake(root, NodeProperty, MaxNodeNameLength, out var name, out error)) return false;
         string? shell = null, cwd = null;
         if (allowsShell)

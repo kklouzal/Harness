@@ -112,7 +112,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
     // Runs one native turn that makes these tool calls in order, returning each result.
     private static async Task<IReadOnlyList<HarnessToolResult>> NodeTurnAsync(NodeRig rig, RunWorker.RunClaim claim, IEnumerable<(string Tool, object Arguments)> calls,
-        ToolCallPolicyChain? policy = null, Action<HarnessTurnRequest>? observe = null, IExecRuntime? runtime = null, ExecJobStore? jobs = null, bool images = true, bool videos = true)
+        ToolCallPolicyChain? policy = null, Action<HarnessTurnRequest>? observe = null, IExecRuntime? runtime = null, ExecJobStore? jobs = null, bool images = true, bool videos = true, IRuntimeSettingsAccessor? settings = null)
     {
         var results = new List<HarnessToolResult>();
         var executor = new DelegateTurnExecutor(async (_, request, token) =>
@@ -126,7 +126,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim,
             providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
             nodeTools: rig.Service, toolPolicy: policy, execRuntime: runtime ?? new RecordingExecRuntime(rig.Workspaces), execJobStore: jobs,
-            runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            runtimeSettingsAccessor: settings ?? new StaticRuntimeSettingsAccessor(100));
         return results;
     }
 
@@ -331,6 +331,26 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal("/srv/app", starts[0].GetProperty("cwd").GetString());
         Assert.Equal("/srv/app", starts[1].GetProperty("cwd").GetString());
         Assert.Equal("/srv/app", await rig.ScalarAsync<string>("SELECT working_directory FROM conversation_node_state WHERE conversation_id=@conversation"));
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(120, 120_000)]
+    [InlineData(7_200, 3_600_000)] // A default above the device maximum applies up to it; only a model's own request is refused.
+    public async Task AForegroundCommandWithNoTimeoutFollowsTheOwnersSetting(int setting, long expectedMs)
+    {
+        await using var rig = await NodeRigAsync();
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+            CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call,
+                new CompanionInspectResult("exited", 0, null, null, Stream(""), Stream(""), "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        await NodeTurnAsync(rig, claim, [(ExecTool.Name, new { command = "pwd", node = "dev-01" })],
+            settings: new StaticRuntimeSettingsAccessor(100, foregroundExecTimeoutSeconds: setting));
+        var start = JsonSerializer.SerializeToElement(rig.Router.Calls.Single(call => call.Method == CompanionProtocol.Methods.ProcessStart).Params);
+        Assert.Equal(expectedMs, start.GetProperty("runtime_timeout_ms").GetInt64());
     }
 
     private static CompanionStreamChunk Stream(string text, long offset = 0) =>
@@ -897,6 +917,34 @@ public sealed partial class RunWorkerPostgreSqlTests
             new DatabaseInitializationReadiness(), new AssistantDeltaBroadcaster(), new RecordingExecRuntime(rig.Workspaces), NullLogger<ExecJobWorker>.Instance);
         await worker.InterruptRunningAsync(rig.Token);
         Assert.Equal("running", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE id=@id", ("id", tool)));
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+    }
+
+    [PostgreSqlFact]
+    public async Task ACrashBetweenReservationAndHandleBecomesUnknownAndIsNeverRepeated()
+    {
+        await using var rig = await NodeRigAsync();
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var orphanTool = Guid.NewGuid();
+        var followedTool = Guid.NewGuid();
+        var call = Guid.NewGuid();
+        await rig.SqlAsync("""
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,tool_name,status,started_at,completed_at,duration_ms)
+            SELECT tool.id,@owner,@agent,@conversation,@run,tool.seq,tool.seq,'bg'||tool.seq,gen_random_uuid(),'exec','{}','exec','succeeded',clock_timestamp(),clock_timestamp(),0
+            FROM (VALUES (@orphan::uuid,1),(@followed::uuid,2)) AS tool(id,seq);
+            INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,status,started_at,process_settled_at,device_id,device_job_id)
+            VALUES(@orphan,@owner,@agent,@conversation,@run,@orphan,'make','running',clock_timestamp(),clock_timestamp(),@device,NULL),
+                  (@followed,@owner,@agent,@conversation,@run,@followed,'make','running',clock_timestamp(),clock_timestamp(),@device,'job-1');
+            INSERT INTO companion_device_calls(call_id,owner_user_id,device_id,run_id,tool_execution_id,method,request_sha256,state,admission_expires_at)
+            VALUES(@call,@owner,@device,@run,@orphan,'process.start',decode(repeat('00',32),'hex'),'started',clock_timestamp()+interval '1 minute');
+            """, ("orphan", orphanTool), ("followed", followedTool), ("run", claim.Id), ("call", call));
+        var (supervisor, _, _) = JobRig(rig);
+        await supervisor.SettleCrashWindowAsync(rig.Token);
+        Assert.Equal("interrupted", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE id=@id", ("id", orphanTool)));
+        Assert.Contains("No command was replayed", await rig.ScalarAsync<string>("SELECT error FROM exec_jobs WHERE id=@id", ("id", orphanTool)));
+        Assert.Equal("running", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE id=@id", ("id", followedTool)));
+        Assert.Equal("unknown", await rig.ScalarAsync<string>("SELECT state FROM companion_device_calls WHERE call_id=@call", ("call", call)));
+        Assert.DoesNotContain(rig.Router.Calls, sent => sent.Method == CompanionProtocol.Methods.ProcessStart);
         await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
     }
 
