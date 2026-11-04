@@ -273,33 +273,39 @@ impl Input for WindowsInput {
     }
 
     fn paste_text(&mut self, text: &str) -> Result<Option<String>, DesktopError> {
+        self.paste_measured(text).map(|(_, note)| note)
+    }
+}
+
+impl WindowsInput {
+    /// The paste, and how its wait ended, which the self-test needs for its measurements.
+    pub(super) fn paste_measured(&mut self, text: &str) -> Result<(clipboard::Read, Option<String>), DesktopError> {
         self.check()?;
         let previous = clipboard::read()?;
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let ours = clipboard::write(Some(&units))?;
+        let mut offer = clipboard::Offer::publish(text.encode_utf16().collect())?;
+        offer.chord_sent();
         let chord = self.with_literal_state("the paste chord", |_| {
             send(&[keyboard_input(VK_CONTROL, 0, KEYBD_EVENT_FLAGS(0)), keyboard_input(VK_V, 0, KEYBD_EVENT_FLAGS(0)), keyboard_input(VK_V, 0, KEYEVENTF_KEYUP), keyboard_input(VK_CONTROL, 0, KEYEVENTF_KEYUP)])
         });
-        if chord.is_ok() {
-            std::thread::sleep(clipboard::READ_WAIT);
-        }
-        let note = if clipboard::sequence() != ours {
-            Some("something else used the clipboard during the paste, so it was not restored".to_owned())
-        } else {
-            match previous {
-                Previous::Empty => {
-                    clipboard::write(None)?;
-                    None
-                }
-                Previous::Text { units, lost_formats } => {
-                    clipboard::write(Some(&units))?;
-                    (!lost_formats.is_empty()).then(|| format!("the clipboard was restored as text only; these formats were lost: {}", lost_formats.join(", ")))
-                }
-                Previous::Unrestorable(reason) => Some(reason),
+        // Input that never went out is the failure to report, and the clipboard is put back all the same.
+        // Everything after a sent chord is a note: the paste may have happened, so failing here would
+        // tell the model nothing ran, and it would repeat the text (spec 15.3, "reporting if it could not").
+        let read = if chord.is_ok() { offer.wait_for_read() } else { clipboard::Read::BySomeoneElse(std::time::Duration::ZERO, None) };
+        let note = match read {
+            clipboard::Read::Replaced => Some("something else used the clipboard during the paste, so it was not restored".to_owned()),
+            clipboard::Read::Unread => Some(format!("the foreground window did not read the clipboard within {} s, so the text may not have been pasted; the clipboard still holds it and was not restored", clipboard::TARGET_READ_DEADLINE.as_secs())),
+            clipboard::Read::ByTarget(_) | clipboard::Read::BySomeoneElse(..) => {
+                let restored = match previous {
+                    Previous::Empty => clipboard::write(None).map(|()| None),
+                    Previous::Text { units, lost_formats } => clipboard::write(Some(&units)).map(|()| (!lost_formats.is_empty()).then(|| format!("the clipboard was restored as text only; these formats were lost: {}", lost_formats.join(", ")))),
+                    Previous::Unrestorable(reason) => Ok(Some(reason)),
+                };
+                restored.unwrap_or_else(|error| Some(format!("the clipboard was not restored: {error}")))
             }
         };
+        drop(offer);
         chord?;
-        Ok(note)
+        Ok((read, note))
     }
 }
 

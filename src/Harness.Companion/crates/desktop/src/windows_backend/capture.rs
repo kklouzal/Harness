@@ -5,7 +5,8 @@ use super::pixels::{bgra_rows_to_rgba, crop_rgba, rotate_to_display};
 use crate::{CaptureRegion, DesktopError, DisplayInfo, Layout, RawFrame, crop_rect, select_display};
 use harness_companion_protocol::errors;
 use std::collections::HashMap;
-use windows::Win32::Foundation::{HMODULE, LPARAM, RECT, TRUE};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -22,10 +23,15 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, HICON, ICONINFO, MONITORINFOF_PRIMARY};
 use windows::core::{Interface, PCWSTR};
 
-/// Longest a capture waits for the first image of a new duplication before using GDI for that call.
-const FIRST_FRAME_WAIT_MS: u32 = 500;
+/// Longest one new duplication waits for a first image. An idle desktop presents nothing, however long
+/// this is, and GDI serves those calls just as correctly, so it stays short.
+const FIRST_FRAME_WAIT_MS: u32 = 50;
 /// Pointer images are at most this large in practice; a larger one is left out of the frame.
 const CURSOR_AREA: i32 = 128;
+/// How long GDI serves an output after duplication was refused for a reason other than the secure
+/// desktop, before trying again. Microsoft's reference says `DXGI_ERROR_UNSUPPORTED` may clear after a
+/// desktop switch or mode change, so a refusal is not for the rest of the run.
+const DUPLICATION_RETRY: Duration = Duration::from_secs(5);
 
 fn unavailable(reason: impl std::fmt::Display) -> DesktopError {
     DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: format!("capture failed: {reason}") }
@@ -37,7 +43,10 @@ struct Duplication {
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
     rotation: u32,
+    /// The staging copy holds a presented image.
     has_image: bool,
+    /// The one wait for a first image is spent.
+    waited: bool,
 }
 
 // SAFETY: D3D11 devices are free-threaded, and the immediate context and duplication are only used by
@@ -46,8 +55,8 @@ unsafe impl Send for Duplication {}
 
 enum OutputState {
     Duplicating(Box<Duplication>),
-    /// Duplication was refused for a reason that will not pass; GDI serves this output.
-    GdiOnly,
+    /// Duplication was refused; GDI serves this output until it is worth asking again.
+    Gdi { since: Instant },
 }
 
 #[derive(Default)]
@@ -107,14 +116,15 @@ impl CaptureState {
 
     /// The whole display upright, or `None` when GDI must serve this call.
     fn duplicate_display(&mut self, display: &DisplayInfo) -> Result<Option<(Vec<u8>, usize, usize)>, DesktopError> {
+        if matches!(self.outputs.get(&display.id), Some(OutputState::Gdi { since }) if since.elapsed() >= DUPLICATION_RETRY) {
+            self.outputs.remove(&display.id);
+        }
         if !self.outputs.contains_key(&display.id) {
             let state = match create_duplication(&display.id) {
                 Ok(Some(duplication)) => OutputState::Duplicating(Box::new(duplication)),
-                Ok(None) => OutputState::GdiOnly,
-                Err(error) if error.code() == DXGI_ERROR_ACCESS_DENIED => {
-                    return Err(DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: "Desktop Duplication was denied: the secure desktop is showing.".into() });
-                }
-                Err(_) => OutputState::GdiOnly,
+                Ok(None) => OutputState::Gdi { since: Instant::now() },
+                Err(error) if secure_desktop(&error) => return Err(secure_desktop_failure()),
+                Err(_) => OutputState::Gdi { since: Instant::now() },
             };
             self.outputs.insert(display.id.clone(), state);
         }
@@ -126,10 +136,22 @@ impl CaptureState {
                 self.outputs.remove(&display.id);
                 Ok(None)
             }
-            Err(error) if error.code() == DXGI_ERROR_ACCESS_DENIED => Err(DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: "Desktop Duplication was denied: the secure desktop is showing.".into() }),
+            Err(error) if secure_desktop(&error) => {
+                self.outputs.remove(&display.id);
+                Err(secure_desktop_failure())
+            }
             Err(error) => Err(unavailable(error)),
         }
     }
+}
+
+/// `DuplicateOutput` reports the secure desktop as `E_ACCESSDENIED`, and frame calls as `DXGI_ERROR_ACCESS_DENIED`.
+fn secure_desktop(error: &windows::core::Error) -> bool {
+    error.code() == E_ACCESSDENIED || error.code() == DXGI_ERROR_ACCESS_DENIED
+}
+
+fn secure_desktop_failure() -> DesktopError {
+    DesktopError::Failed { code: errors::NO_INTERACTIVE_DESKTOP, message: "Desktop Duplication was denied: the secure desktop is showing.".into() }
 }
 
 fn degrees_of(rotation: DXGI_MODE_ROTATION) -> u32 {
@@ -173,34 +195,53 @@ fn create_duplication(device_name: &str) -> windows::core::Result<Option<Duplica
                 let (device, context) = (device.expect("created"), context.expect("created"));
                 let duplication = output.cast::<IDXGIOutput1>()?.DuplicateOutput(&device)?;
                 let rotation = degrees_of(duplication.GetDesc().Rotation);
-                return Ok(Some(Duplication { device, context, duplication, staging: None, rotation, has_image: false }));
+                return Ok(Some(Duplication { device, context, duplication, staging: None, rotation, has_image: false, waited: false }));
             }
         }
     }
 }
 
 impl Duplication {
-    /// The current desktop image. A timeout means nothing changed since the staging copy.
-    fn read_image(&mut self) -> windows::core::Result<Option<(Vec<u8>, usize, usize)>> {
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource: Option<IDXGIResource> = None;
-        let wait = if self.has_image { 0 } else { FIRST_FRAME_WAIT_MS };
-        // SAFETY: valid out pointers; a successful acquire is paired with ReleaseFrame below.
-        match unsafe { self.duplication.AcquireNextFrame(wait, &raw mut info, &raw mut resource) } {
-            Ok(()) => {
-                let copied = self.copy_to_staging(resource.as_ref().expect("acquired"));
-                // SAFETY: a frame is held.
-                let released = unsafe { self.duplication.ReleaseFrame() };
-                copied?;
-                released?;
-                self.has_image = true;
-            }
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                if !self.has_image {
-                    return Ok(None);
+    /// Takes whatever frames are waiting into the staging copy. A frame with no present time is a pointer
+    /// update with no image: on a new duplication its texture is black, and an idle desktop offers nothing else.
+    fn drain_frames(&mut self) -> windows::core::Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_millis(u64::from(FIRST_FRAME_WAIT_MS));
+        loop {
+            let wait = if self.has_image || self.waited { 0 } else { deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as u32 };
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            // SAFETY: valid out pointers; a successful acquire is paired with ReleaseFrame below.
+            match unsafe { self.duplication.AcquireNextFrame(wait, &raw mut info, &raw mut resource) } {
+                Ok(()) => {
+                    let copied = if info.LastPresentTime != 0 { self.copy_to_staging(resource.as_ref().expect("acquired")) } else { Ok(()) };
+                    // SAFETY: a frame is held.
+                    let released = unsafe { self.duplication.ReleaseFrame() };
+                    copied?;
+                    released?;
+                    if info.LastPresentTime != 0 {
+                        self.has_image = true;
+                        return Ok(());
+                    }
+                    if !self.has_image && std::time::Instant::now() >= deadline {
+                        self.waited = true;
+                        return Ok(());
+                    }
                 }
+                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    self.waited = true;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
+        }
+    }
+
+    /// The current desktop image, or `None` while nothing has been presented to this duplication. A timeout
+    /// with an image means nothing changed since the staging copy.
+    fn read_image(&mut self) -> windows::core::Result<Option<(Vec<u8>, usize, usize)>> {
+        self.drain_frames()?;
+        if !self.has_image {
+            return Ok(None);
         }
         let staging = self.staging.as_ref().expect("an image was copied");
         let mut description = D3D11_TEXTURE2D_DESC::default();

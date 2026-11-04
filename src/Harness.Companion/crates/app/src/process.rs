@@ -395,13 +395,21 @@ mod platform {
         })
     }
 
-    pub fn adopt_pty_child(child: Box<dyn portable_pty::Child + Send + Sync>) -> Result<Box<dyn OwnedChild>, CallError> {
-        let job = new_job()?;
-        // ConPTY spawns the child directly, so a brief window exists before it joins the job.
-        if let Some(handle) = child.as_raw_handle() {
-            assign(&job, handle as HANDLE)?;
+    pub fn adopt_pty_child(mut child: Box<dyn portable_pty::Child + Send + Sync>) -> Result<Box<dyn OwnedChild>, CallError> {
+        // A child outside its job could not be ended as a tree, so it does not run at all. ConPTY spawns
+        // the child directly, so a brief window exists before it joins the job.
+        let joined = new_job().and_then(|job| {
+            // Always present in the pinned portable-pty; a version without it must not lose ownership quietly.
+            let handle = child.as_raw_handle().ok_or_else(|| CallError::new(codes::CAPABILITY_MISSING, "The terminal gave no process handle to own."))?;
+            assign(&job, handle as HANDLE).map(|()| job)
+        });
+        match joined {
+            Ok(job) => Ok(Box::new(PtyChild { child, job, exited: false })),
+            Err(error) => {
+                let _ = child.kill();
+                Err(error)
+            }
         }
-        Ok(Box::new(PtyChild { child, job, exited: false }))
     }
 
     /// CTRL_BREAK needs a shared console; attach to the child's for just this signal.

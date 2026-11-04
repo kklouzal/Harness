@@ -18,7 +18,9 @@ input (acts on the focused window):
   type TEXT | type-file FILE [RATE]   RATE overrides characters per second, for measuring
   paste TEXT | paste-file FILE
 windows only:
-  windows-input                full round trip against a window it creates";
+  windows-input                full round trip against a window it creates
+  pointer-sweep                moves to every pixel of each axis and reads the pointer back
+  capture-compare COUNT DIR    fresh duplications against GDI; a frame that differs is saved in DIR";
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -37,6 +39,15 @@ fn run(command: &str, arguments: &[String]) -> Result<(), String> {
     #[cfg(windows)]
     if command == "windows-input" {
         return windows_input::run();
+    }
+    #[cfg(windows)]
+    if command == "pointer-sweep" {
+        return windows_input::pointer_sweep();
+    }
+    #[cfg(windows)]
+    if command == "capture-compare" {
+        let count = arguments.first().ok_or("missing count")?.parse().map_err(|error: std::num::ParseIntError| error.to_string())?;
+        return windows_input::capture_compare(count, arguments.get(1).ok_or("missing directory")?);
     }
     let backend = open_backend().map_err(|error| error.to_string())?;
     let text = |error: harness_companion_desktop::DesktopError| error.to_string();
@@ -158,8 +169,16 @@ fn run(command: &str, arguments: &[String]) -> Result<(), String> {
                 std::fs::read_to_string(arguments.first().ok_or("missing file")?).map_err(|error| error.to_string())?
             };
             let started = Instant::now();
-            let note = backend.input().map_err(text)?.paste_text(&content).map_err(text)?;
-            println!("pasted {} bytes in {:?}; note: {note:?}", content.len(), started.elapsed());
+            #[cfg(windows)]
+            {
+                let (read, note) = harness_companion_desktop::windows_backend::WindowsBackend::open().paste_measured(&content).map_err(text)?;
+                println!("pasted {} bytes in {:?}; read: {read}; note: {note:?}", content.len(), started.elapsed());
+            }
+            #[cfg(not(windows))]
+            {
+                let note = backend.input().map_err(text)?.paste_text(&content).map_err(text)?;
+                println!("pasted {} bytes in {:?}; note: {note:?}", content.len(), started.elapsed());
+            }
             Ok(())
         }
         other => Err(format!("unknown command {other:?}\n{HELP}")),
@@ -349,6 +368,82 @@ mod windows_input {
         }
     }
 
+    fn save_ppm(path: &str, frame: &harness_companion_desktop::RawFrame) -> Result<(), String> {
+        let mut out = format!("P6\n{} {}\n255\n", frame.width, frame.height).into_bytes();
+        out.extend(frame.rgba.chunks_exact(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]));
+        std::fs::write(path, out).map_err(|error| error.to_string())
+    }
+
+    /// Whether Desktop Duplication ever returns another picture than the screen shows: each round uses a new
+    /// backend, so a first frame, and the screen is left still in between, with the pointer moving on odd rounds.
+    pub fn capture_compare(count: u32, directory: &str) -> Result<(), String> {
+        let mean = |frame: &harness_companion_desktop::RawFrame| frame.rgba.chunks_exact(4).step_by(97).map(|p| f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])).sum::<f64>() / 3.0 / (frame.rgba.len() as f64 / 4.0 / 97.0);
+        let mut differing = 0;
+        for round in 0..count {
+            let backend = WindowsBackend::open();
+            if round % 2 == 1 {
+                let mut input = backend.input().map_err(|error| error.to_string())?;
+                input.move_pointer(200 + round as i32, 200).map_err(|error| error.to_string())?;
+            }
+            let region = CaptureRegion::default();
+            let started = Instant::now();
+            let frame = backend.capture(&region).map_err(|error| error.to_string())?;
+            let elapsed = started.elapsed();
+            let duplicated = backend.last_capture_used_duplication();
+            let gdi = backend.capture_gdi(&region).map_err(|error| error.to_string())?;
+            let difference = frame.rgba.iter().zip(&gdi.rgba).step_by(97).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / (frame.rgba.len() / 97) as f64;
+            let flag = if difference > 16.0 { differing += 1; "DIFFERS" } else { "same" };
+            println!("round {round}: {flag} difference {difference:.1}, duplication {duplicated} in {elapsed:?}, mean brightness duplicate {:.1}, gdi {:.1}", mean(&frame), mean(&gdi));
+            if difference > 16.0 && differing <= 3 {
+                save_ppm(&format!("{directory}\\round{round}-duplicate.ppm"), &frame)?;
+                save_ppm(&format!("{directory}\\round{round}-gdi.ppm"), &gdi)?;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        println!("{differing} of {count} rounds differed");
+        Ok(())
+    }
+
+    /// Where a move really lands, read back from the system, across the whole virtual desktop.
+    pub fn pointer_sweep() -> Result<(), String> {
+        let backend = WindowsBackend::open();
+        let mut input = backend.input().map_err(|error| error.to_string())?;
+        // SAFETY: take values only.
+        let (left, top, width, height) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
+        println!("virtual desktop origin {left},{top} size {width}x{height}");
+        let mut read = |x: i32, y: i32| -> Result<(i32, i32), String> {
+            input.move_pointer(x, y).map_err(|error| error.to_string())?;
+            let mut point = windows::Win32::Foundation::POINT::default();
+            // SAFETY: a valid out pointer.
+            unsafe { GetCursorPos(&raw mut point) }.map_err(|error| error.to_string())?;
+            Ok((point.x, point.y))
+        };
+        let mut misses = 0u32;
+        for x in left..left + width {
+            let at = read(x, top + height / 2)?;
+            if at.0 != x {
+                misses += 1;
+                if misses <= 20 {
+                    println!("x {x} landed at {}", at.0);
+                }
+            }
+        }
+        for y in top..top + height {
+            let at = read(left + width / 2, y)?;
+            if at.1 != y {
+                misses += 1;
+                if misses <= 20 {
+                    println!("y {y} landed at {}", at.1);
+                }
+            }
+        }
+        println!("{misses} of {} positions landed elsewhere", width + height);
+        if misses > 0 {
+            return Err(format!("{misses} positions missed"));
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), String> {
         let backend = WindowsBackend::open();
         let mut report = Report { failures: 0 };
@@ -447,14 +542,18 @@ mod windows_input {
         window.pump(Duration::from_millis(500));
         report.check(&format!("paste of {} bytes in {:?}, note {note:?}", pasted.len(), started.elapsed()), window.text() == pasted, format!("{} of {} characters", window.text().chars().count(), pasted.chars().count()));
 
-        input.key("CTRL", true).map_err(|error| error.to_string())?;
-        input.key("A", true).map_err(|error| error.to_string())?;
-        input.key("A", false).map_err(|error| error.to_string())?;
-        input.key("CTRL", false).map_err(|error| error.to_string())?;
+        // Shift+Home, because a classic EDIT control has no Ctrl+A; real Notepad honors Ctrl+A from these same keys.
+        window.clear();
+        input.type_text("select me").map_err(|error| error.to_string())?;
+        window.pump(Duration::from_millis(200));
+        input.key("SHIFT", true).map_err(|error| error.to_string())?;
+        input.key("HOME", true).map_err(|error| error.to_string())?;
+        input.key("HOME", false).map_err(|error| error.to_string())?;
+        input.key("SHIFT", false).map_err(|error| error.to_string())?;
         input.key("DELETE", true).map_err(|error| error.to_string())?;
         input.key("DELETE", false).map_err(|error| error.to_string())?;
         window.pump(Duration::from_millis(300));
-        report.check("Ctrl+A then Delete empties the edit control", window.text().is_empty(), "");
+        report.check("Shift+Home then Delete empties the edit control", window.text().is_empty(), window.text());
 
         if report.failures > 0 {
             return Err(format!("{} checks failed", report.failures));

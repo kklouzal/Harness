@@ -58,6 +58,33 @@ pub fn executable_filesystem(dir: &Path) -> Result<bool, Failure> {
     }
 }
 
+/// One argument as `CommandLineToArgvW` reads it back: backslashes double only before a quote, which
+/// includes the closing one. Kept outside the Windows module so its test runs everywhere.
+#[cfg_attr(unix, allow(dead_code))]
+pub(crate) fn quote_windows_argument(argument: &str) -> String {
+    let mut out = String::with_capacity(argument.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for character in argument.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(other);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
 /// Tells the person running setup or a second launch something.
 #[cfg(unix)]
 pub fn notify_user(_title: &str, text: &str) {
@@ -239,7 +266,7 @@ mod windows {
 
     pub fn run_elevated(program: &Path, args: &[&str]) -> Result<bool, Failure> {
         let file: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
-        let quoted: Vec<String> = args.iter().map(|a| format!("\"{}\"", a.replace('"', "\\\""))).collect();
+        let quoted: Vec<String> = args.iter().map(|a| quote_windows_argument(a)).collect();
         let parameters = wide(&quoted.join(" "));
         let verb = wide("runas");
         // SAFETY: the structure is plain data and all strings outlive the call.
@@ -387,3 +414,17 @@ pub fn register_uninstall(_launcher: &Path, _version: &str) -> Result<(), Failur
 
 #[cfg(unix)]
 pub fn remove_uninstall() {}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_windows_argument as quote;
+
+    #[test]
+    fn windows_arguments_survive_their_own_closing_quote() {
+        assert_eq!(quote("plain"), r#""plain""#);
+        assert_eq!(quote(r"C:\Program Files\a.json"), r#""C:\Program Files\a.json""#);
+        assert_eq!(quote(r"C:\dir\"), r#""C:\dir\\""#, "a trailing backslash must not swallow the closing quote");
+        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote(r#"back\"quote"#), r#""back\\\"quote""#);
+    }
+}

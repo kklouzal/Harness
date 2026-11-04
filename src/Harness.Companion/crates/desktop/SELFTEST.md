@@ -4,7 +4,7 @@ Automated tests cover what can run headless (see below). These cover what needs 
 
 ## Windows workstation
 
-Everything for Windows has only been compiled. Build on Linux and copy the file over:
+Build on Linux and copy the file over:
 
     cargo build --release --target x86_64-pc-windows-gnu -p harness-companion-desktop --example desktop_selftest
 
@@ -12,14 +12,16 @@ Then, in a normal unelevated session:
 
     desktop_selftest.exe describe
     desktop_selftest.exe windows-input
+    desktop_selftest.exe pointer-sweep
+    desktop_selftest.exe capture-compare 12 %TEMP%
     desktop_selftest.exe record out.mp4 10 15
 
 `windows-input` opens its own window, moves it to every display, and checks: capture size on each; Desktop
 Duplication against GDI on each, which catches a wrong rotation; that a click lands on the exact pixel on each,
 including displays with negative origins and mixed DPI; the right button; wheel direction; literal and Unicode
-text; paste; and Ctrl+A then Delete. It then prints a table of typing rates: put the highest rate that says
-`exact` into `INPUT-RATES.md`, halve it, and set `TYPING_RATE` in `src/windows_backend/mod.rs`. Leave the
-mouse and keyboard alone while it runs; a person's input would land in the test window too.
+text; paste; and Shift+Home then Delete. It then prints a table of typing rates. Leave the mouse and keyboard alone
+while it runs; a person's input would land in the test window too. `pointer-sweep` moves to every pixel of each axis
+and reads the pointer back. `capture-compare` makes a new duplication each round and compares it with GDI.
 
 To check by hand, because no program can arrange them:
 
@@ -29,6 +31,24 @@ To check by hand, because no program can arrange them:
 3. A monitor set to portrait: rerun `windows-input`.
 4. A Remote Desktop session: capture should fall back to GDI, and `windows-input` still pass.
 5. `ffprobe out.mp4`: one H.264 stream with a duration.
+
+### Results in a VM, to compare with
+
+Measured, not on real hardware: Windows 11 Enterprise Evaluation 26H2, build 26300.9457, under KVM, one 1280x800 output on
+the Microsoft Basic Display Adapter. Logs: `review/companion-20261102/windows-vm/logs/`. Paste and typing in full:
+`INPUT-RATES.md`.
+
+| Check | Result in the VM | What to compare on a real machine |
+| --- | --- | --- |
+| `windows-input` | All passed, on the fixed build | The same, on every display |
+| `pointer-sweep` | 0 of 2080 positions missed; 896 before the fix | 0, on the whole virtual desktop |
+| `capture-compare` | 0 of 12 differ; before the fix 30 of 30 first frames were black on an idle screen | 0, and brightness close to GDI's |
+| Paste into a target that reads at once | About 20 ms, read in 2 to 19 ms, clipboard restored | Same order |
+| Paste into a target that reads after 2.5 s | Right text, restored, tool takes 2.5 s | The same |
+| Paste into a target that reads after 6 s | Right text. The tool returns at 5 s with a note that the window did not read the clipboard within 5 s; the clipboard still holds the text and is not restored | The same |
+| Typing | No loss at any rate to 1600/s; real Notepad falls behind above about 200/s | Whether a real GPU's Notepad keeps up at 200/s |
+
+A VM cannot show a real GPU's Desktop Duplication, a second monitor, a rotated monitor or a real monitor's scaling.
 
 ## Plasma Wayland on Dev-01
 

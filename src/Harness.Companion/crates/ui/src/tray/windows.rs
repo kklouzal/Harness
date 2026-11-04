@@ -5,7 +5,7 @@ use crate::render_icon;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, FindWindowW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage};
 
 const ICON_SIZE: u32 = 32;
 
@@ -85,8 +85,10 @@ impl Tray for Win32Tray {
     }
 
     fn is_hosted(&self) -> bool {
-        // Windows always has a notification area in an interactive session.
-        true
+        // The notification area is Explorer's. With no shell running there is nowhere to click, so the
+        // window takes over (spec 3.3), and it gives way again when a restarted Explorer asks for icons.
+        // SAFETY: the class name is a NUL-terminated static string; a null title matches any.
+        !unsafe { FindWindowW(windows_sys::w!("Shell_TrayWnd"), std::ptr::null()) }.is_null()
     }
 
     fn wait(&mut self, timeout: Duration) {

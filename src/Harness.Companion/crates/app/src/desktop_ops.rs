@@ -19,9 +19,8 @@ const MAX_FRAMES: usize = 64;
 const MAX_RECORDINGS: usize = 16;
 /// Smallest longest side the capture path will shrink to chasing a byte limit.
 const CAPTURE_MIN_SIDE: u32 = 256;
-/// Allowance per action and per paste when prevalidating a batch's duration.
+/// Allowance per action when prevalidating a batch's duration.
 const ACTION_ALLOWANCE_MS: u64 = 10;
-const PASTE_ALLOWANCE_MS: u64 = 1000;
 const TEXT_CHUNK_CHARS: usize = 64;
 
 // ---- Coordinate mapping ----------------------------------------------------------------------
@@ -179,6 +178,7 @@ pub struct BatchCaps<'a> {
     pub key_names: &'a [&'a str],
     pub scroll_units: &'a [ScrollUnit],
     pub typing_rate_per_second: u32,
+    pub paste_allowance_ms: u64,
 }
 
 fn check_keys(keys: &[String], caps: &BatchCaps<'_>) -> Result<(), CallError> {
@@ -302,7 +302,7 @@ pub fn validate_batch(actions: &[Action], frame: Option<&FrameMap>, caps: &Batch
                 }
                 match action.method.as_deref().unwrap_or("auto") {
                     "paste" => {
-                        total_ms += PASTE_ALLOWANCE_MS;
+                        total_ms += caps.paste_allowance_ms;
                         Step::PasteText(text)
                     }
                     "type" => {
@@ -310,7 +310,7 @@ pub fn validate_batch(actions: &[Action], frame: Option<&FrameMap>, caps: &Batch
                         Step::TypeText(text)
                     }
                     "auto" if text.len() as i64 > TEXT_TYPE_THRESHOLD_BYTES => {
-                        total_ms += PASTE_ALLOWANCE_MS;
+                        total_ms += caps.paste_allowance_ms;
                         Step::PasteText(text)
                     }
                     "auto" => {
@@ -644,7 +644,7 @@ impl DesktopManager {
         if let Some(error) = self.readiness_error(backend) {
             return Err(error);
         }
-        let caps = BatchCaps { key_names: backend.key_names(), scroll_units: backend.scroll_units(), typing_rate_per_second: backend.typing_rate_per_second() };
+        let caps = BatchCaps { key_names: backend.key_names(), scroll_units: backend.scroll_units(), typing_rate_per_second: backend.typing_rate_per_second(), paste_allowance_ms: backend.paste_allowance_ms() };
         let steps = validate_batch(&params.actions, frame.as_ref(), &caps, available)?;
         if let Some(frame) = &frame {
             check_generation(backend, frame, 0)?;
@@ -1230,7 +1230,7 @@ mod tests {
     }
 
     fn caps() -> BatchCaps<'static> {
-        BatchCaps { key_names: &["ENTER", "CTRL", "A"], scroll_units: &[ScrollUnit::WheelTicks], typing_rate_per_second: 100 }
+        BatchCaps { key_names: &["ENTER", "CTRL", "A"], scroll_units: &[ScrollUnit::WheelTicks], typing_rate_per_second: 100, paste_allowance_ms: 1000 }
     }
 
     fn fifteen() -> Duration {
@@ -1266,6 +1266,16 @@ mod tests {
         assert_eq!(validate_batch(&many, None, &caps(), fifteen()).unwrap_err().code, codes::INVALID_PARAMS);
     }
 
+    /// A backend whose paste can wait longer must not let a batch of them outlast the call.
+    #[test]
+    fn a_batch_of_pastes_is_measured_by_what_a_paste_can_take_on_this_backend() {
+        let paste = Action { text: Some("x".into()), method: Some("paste".into()), ..action("text") };
+        let actions = vec![paste; 10];
+        let slow = BatchCaps { key_names: &["ENTER"], scroll_units: &[ScrollUnit::WheelTicks], typing_rate_per_second: 100, paste_allowance_ms: 6000 };
+        assert!(validate_batch(&actions, None, &slow, Duration::from_secs(120)).is_ok());
+        assert!(validate_batch(&actions, None, &slow, Duration::from_secs(30)).is_err());
+        assert!(validate_batch(&actions, None, &caps(), Duration::from_secs(30)).is_ok(), "ten seconds at one second each");
+    }
     #[test]
     fn a70_total_duration_and_text_limits_are_prevalidated() {
         let wait = Action { duration_ms: Some(10_000), ..action("wait") };

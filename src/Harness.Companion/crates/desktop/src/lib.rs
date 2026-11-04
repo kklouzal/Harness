@@ -111,6 +111,10 @@ pub trait DesktopBackend: Send + Sync {
     fn scroll_units(&self) -> &'static [ScrollUnit];
     /// Keystrokes per second to assume when prevalidating a typed-text duration.
     fn typing_rate_per_second(&self) -> u32;
+    /// The longest one paste can take, for prevalidating a batch (spec 14.3).
+    fn paste_allowance_ms(&self) -> u64 {
+        1000
+    }
     /// Starts a bounded recording. Frames are acquired and encoded off the caller's thread.
     fn start_recording(&self, request: RecordingRequest) -> Result<Box<dyn RecordingSession>, DesktopError>;
     /// Asks the desktop for access now, for a person's explicit action in Settings. Only backends

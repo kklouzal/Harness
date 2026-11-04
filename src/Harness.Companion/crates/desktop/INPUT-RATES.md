@@ -33,13 +33,13 @@ Plasma session has not been measured.
 | --- | --- | --- |
 | X11 | 400/s | Half of the highest rate exact on every X11 server and toolkit tried with ASCII, and the highest tried with remapping |
 | Wayland | 200/s | Half of the highest rate exact with mixed text on the GPU session, and achieved in full there |
-| Windows | 100/s | **Not measured.** A cautious value, until `desktop_selftest windows-input` reports the real one |
+| Windows | 200/s | Measured in a VM (below): the highest rate at which real Notepad kept up. Nothing was lost at any rate tried |
 
 ## Paste threshold
 
-The specification's 4 KiB stays. At these rates 4,096 characters take 10 s on X11, 20 s on Wayland and 41 s on
+The specification's 4 KiB stays. At these rates 4,096 characters take 10 s on X11 and 20 s on Wayland and
 Windows, well inside the 120-second RPC, and no measurement suggested typing gets less reliable at that size.
-At the 61,440-byte limit typing would take 154 s on X11 and over 5 minutes on Wayland, so a large `method:
+At the 61,440-byte limit typing would take 154 s on X11 and over 5 minutes on Wayland and Windows, so a large `method:
 type` is correctly refused by prevalidation and needs `paste`.
 
 ## Characters, keys and clipboards
@@ -52,11 +52,63 @@ type` is correctly refused by prevalidation and needs `paste`.
   unit, and positive went down in both units.
 - **Wayland:** the portal takes keysyms. KWin 6.6 produced every character tried: `é € 日本語 😀 Ω`. The portal
   cannot say in advance which characters a compositor can produce; other compositors are not advertised.
-- **Windows:** `KEYEVENTF_UNICODE`, with surrogate pairs sent in one call. Not run.
+- **Windows:** `KEYEVENTF_UNICODE`, with surrogate pairs sent in one call. Letters, accents, CJK and emoji arrived exactly in an edit control and in real Notepad.
 - **Paste chord:** Ctrl+V on every backend, so terminals, whose paste is Ctrl+Shift+V, do not paste. That is
   the case `method: type` exists for, and the model verifies with a screenshot.
 - **Clipboard restore** covers text. Other formats are named in the returned note. On Wayland the restored
   text is served by the portal session, and KDE's portal clears the selection when that session closes.
+  Windows: see below.
 - **Wayland paste size:** 58,000 bytes arrived exactly. 84,000 bytes, over the 61,440-byte batch limit, did not
   arrive on either kind of compositing, and the portal reported no error. The batch limit keeps this out of reach; 61,440 itself has not been
   tried, only 58,000.
+
+## Windows, measured in a VM
+
+Windows 11 Enterprise Evaluation 26H2, build 26300.9457, under KVM with 8 vCPUs and the Microsoft Basic Display
+Adapter at 1280x800. Host load was 2 to 5 of 16 threads. A VM has no real GPU, so the owner's workstation should
+confirm these. Logs: `review/companion-20261102/windows-vm/logs/`.
+
+### Typing
+
+1,200 characters into real Notepad, in its own process, read back through UI Automation once the text stopped
+changing (`typing_real.log`).
+
+| Requested per second | Achieved | ASCII | Mixed | Time for the text to settle |
+| --- | --- | --- | --- | --- |
+| 100 | 100 | exact | exact | 9 s, the cost of the reading loop |
+| 200 | 200 | exact | exact | 9 s, so no backlog |
+| 400 | 400 | exact | exact | 12 to 13 s |
+| 800 | 798 | exact | exact | 15 s |
+| 1600 | 1596 | exact | exact | 15 to 18 s |
+
+An earlier read 1.5 s after the tool returned looked like loss, 982 of 1200 at 400/s. It was Notepad still working
+through its queue. So the limit here is not loss but backlog: above about 200/s the tool returns while the text is
+still appearing, and a screenshot then shows part of it. The self-test's own edit control stayed exact up to the
+highest rate it reached, about 665/s at host load 4 (`st_input_base.log`).
+
+### Paste and the clipboard restore
+
+The text is offered by delayed rendering, and the restore follows the reader. Three builds against a target of known
+speed, 2 trials per delay and mode, where `read` reads late and `busy` stalls its UI thread first (`paste_base.log`,
+`paste_timed.log`, `paste_signal.log`):
+
+| Target reads after | The code before this | The same with its bug fixed, fixed 750 ms | Selected: delayed rendering |
+| --- | --- | --- | --- |
+| 0 to 700 ms | right text, never restored | right text, restored | right text, restored as soon as read |
+| 800 ms to 2.5 s | right text, never restored | **the previous clipboard pasted, no error** | right text, restored as soon as read |
+| 6 s | right text, never restored | not run | right text, not restored, and the note says so |
+
+- The code before this compared the sequence number from before `CloseClipboard`, which changes it, so every paste
+  reported that something else had used the clipboard, and none restored.
+- Real applications, Clipboard History off and on: Notepad read in 2 ms and the terminal in 10 to 40 ms, and the whole
+  paste took 20 to 60 ms. Edge read in 10 to 14 ms with no window named, which cannot be told from a clipboard manager, so
+  it gets the timed wait: about 770 ms, right text, restored (`paste_real_off.log`, `paste_real_on.log`).
+- A foreground window that never reads is reported, not hidden. A first-run tip in Notepad held the focus and took
+  no paste, and the note said the text may not have been pasted (seen on the way to the runs above).
+- Clipboard History, on, read back through the WinRT API (`clipboard_history.log`). The fixed-wait build put the agent's
+  text into it, and the restored text again. The selected build left both out, with the documented
+  `ExcludeClipboardContentFromMonitorProcessing`, and the read was still credited to Notepad. So the history service did not
+  spend the signal, against what was expected when delayed rendering was first set aside.
+
+What remains: a third-party clipboard manager that ignores those formats and reads with no window spends the signal,
+and a target slower than 750 ms after that would paste the restored text. Not observed; none was installed.

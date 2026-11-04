@@ -46,12 +46,13 @@ pub(crate) fn crop_rgba(rgba: &[u8], image_width: usize, x: usize, y: usize, wid
     out
 }
 
-/// `SendInput` absolute coordinates: 0..=65535 across the virtual desktop. Rounds to the normalized
-/// value that the system's own conversion maps back to the same pixel, negative origins included.
+/// `SendInput` absolute coordinates: 0..=65535 across the virtual desktop. Windows maps a value back as
+/// `value * size / 65536`, truncating, so only the rounded-up value lands on the pixel asked for: rounding
+/// to nearest missed 43% of a 1280x800 desktop by one pixel, measured with `desktop_selftest pointer-sweep`.
 pub(crate) fn normalize_to_virtual_desktop(position: i32, origin: i32, size: i32) -> i32 {
     let offset = i64::from(position) - i64::from(origin);
     let size = i64::from(size.max(1));
-    (((offset * 65536) + size / 2) / size).clamp(0, 65535) as i32
+    ((offset * 65536 + size - 1) / size).clamp(0, 65535) as i32
 }
 
 #[cfg(test)]
@@ -96,14 +97,15 @@ mod tests {
 
     #[test]
     fn normalized_coordinates_cover_a_virtual_desktop_with_a_negative_origin() {
-        // Windows maps a normalized value back with `value * size / 65536`, truncating.
+        // Windows maps a normalized value back with `value * size / 65536`, truncating. Every pixel of every
+        // size must come back exactly, including negative origins and the far edge.
         let map_back = |value: i32, origin: i32, size: i32| origin + ((i64::from(value) * i64::from(size)) / 65536) as i32;
-        let (origin, size) = (-1920, 1920 + 2560);
-        for position in [-1920, -1919, -1, 0, 1, 1279, 2559] {
-            let normalized = normalize_to_virtual_desktop(position, origin, size);
-            assert!((0..=65535).contains(&normalized));
-            let back = map_back(normalized, origin, size);
-            assert!((back - position).abs() <= 1, "{position} maps to {normalized} and back to {back}");
+        for (origin, size) in [(0, 1280), (0, 800), (0, 1920), (-1920, 1920 + 2560), (-3840, 7680), (-1200, 1200 + 1440), (0, 65535), (0, 1)] {
+            for position in origin..origin + size {
+                let normalized = normalize_to_virtual_desktop(position, origin, size);
+                assert!((0..=65535).contains(&normalized));
+                assert_eq!(map_back(normalized, origin, size), position, "{position} in {size} from {origin} maps to {normalized}");
+            }
         }
     }
 }

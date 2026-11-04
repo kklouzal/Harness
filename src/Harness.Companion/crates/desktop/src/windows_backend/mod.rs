@@ -2,7 +2,7 @@
 //! clipboard, all in the interactive session. The process is per-monitor DPI aware, so OS units are
 //! physical pixels on every monitor and mixed-DPI layouts need no scaling here.
 //!
-//! This code compiles for `x86_64-pc-windows-gnu`; it runs only on the owner's workstation. See
+//! Built for `x86_64-pc-windows-gnu`, and run in a Windows 11 VM and on the owner's workstation. See
 //! `crates/desktop/SELFTEST.md`.
 #[cfg(windows)]
 mod capture;
@@ -19,7 +19,7 @@ pub(crate) use imp::open_backend;
 
 #[cfg(windows)]
 mod imp {
-    use super::{capture, input};
+    use super::{capture, clipboard, input};
     use crate::recording::{self, FrameSource};
     use crate::{CaptureRegion, DesktopBackend, DesktopError, Input, Layout, RawFrame, Readiness, RecordingRequest, RecordingSession, ScrollUnit};
     use harness_companion_protocol::errors;
@@ -31,9 +31,9 @@ mod imp {
     use windows::core::PWSTR;
 
     const BACKEND: &str = "windows";
-    /// Not measured yet: a cautious value below every rate measured on the Linux backends, used until
-    /// the owner's `windows-input` self-test reports the real limit. See `crates/desktop/INPUT-RATES.md`.
-    pub(crate) const TYPING_RATE: u32 = 100;
+    /// The highest rate real Notepad keeps up with, so the tool returns when the text has appeared and a
+    /// following screenshot shows it. Nothing was lost at any rate tried. See `crates/desktop/INPUT-RATES.md`.
+    pub(crate) const TYPING_RATE: u32 = 200;
     const WTS_SESSIONSTATE_LOCK: i32 = 0;
 
     pub struct WindowsBackend {
@@ -60,6 +60,13 @@ mod imp {
         /// A capture through GDI, for comparing with Desktop Duplication in the self-test.
         pub fn capture_gdi(&self, region: &CaptureRegion) -> Result<RawFrame, DesktopError> {
             self.shared.capture.lock().unwrap().capture_gdi(region)
+        }
+
+        /// A paste, and a description of how its wait for the target ended, for the self-test.
+        pub fn paste_measured(&self, text: &str) -> Result<(String, Option<String>), DesktopError> {
+            check()?;
+            let (read, note) = input::WindowsInput::new(TYPING_RATE).paste_measured(text)?;
+            Ok((format!("{read:?}"), note))
         }
 
         /// Whether the last capture of any display used Desktop Duplication.
@@ -172,6 +179,11 @@ mod imp {
 
         fn typing_rate_per_second(&self) -> u32 {
             TYPING_RATE
+        }
+
+        fn paste_allowance_ms(&self) -> u64 {
+            // A target that never reads holds the paste for the whole deadline, and the restore's own retries follow.
+            clipboard::TARGET_READ_DEADLINE.as_millis() as u64 + 1000
         }
 
         fn start_recording(&self, request: RecordingRequest) -> Result<Box<dyn RecordingSession>, DesktopError> {
