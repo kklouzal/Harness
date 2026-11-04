@@ -35,7 +35,6 @@ internal sealed class DeviceJobSupervisor(
     private readonly NodeToolOptions _options = options ?? new();
     private readonly ConcurrentDictionary<Guid, Task> _following = new();
     private readonly ConcurrentDictionary<Guid, byte> _endedWithRun = new();
-    private readonly ConcurrentDictionary<Guid, byte> _closing = new();
     private readonly SemaphoreSlim _attached = new(0);
 
     private sealed record DeviceJob(Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command, Guid DeviceId, string? DeviceJobId, Guid ToolExecutionId, int TimeoutSeconds,
@@ -91,9 +90,6 @@ internal sealed class DeviceJobSupervisor(
     /// A session is left to the dropped connection (12.3), and the next start reports it interrupted, with a wake.
     /// </summary>
     internal bool HostStopping => lifetime?.ApplicationStopping.IsCancellationRequested == true;
-
-    /// <summary>Harness is about to end this session, so the device's answer of cancelled on that request means what was asked, not a lost device.</summary>
-    internal void NoteClosing(Guid sessionId) => _closing.TryAdd(sessionId, 0);
 
     internal async Task ResizeTerminalAsync(Guid ownerId, Guid sessionId, int rows, int columns, CancellationToken token)
     {
@@ -279,16 +275,15 @@ internal sealed class DeviceJobSupervisor(
         }
         var (status, exitCode, error) = terminal.Describe();
         if (cancelled) (status, exitCode, error) = ("cancelled", null, "Background command was cancelled.");
-        // By the device's own account: one that had already ended it on losing its connection, which a run ended by a
-        // restart finds, reports a lost device whatever Harness has since asked for.
-        else if ((endedWithRun || _closing.ContainsKey(job.Id)) && terminal.State is { State: "cancelled", Reason: CompanionProtocol.JobCancelRequestedReason })
-            (status, exitCode, error) = ("cancelled", null, "This session was closed.");
         else if (limitReached) (status, exitCode, error) = (OutputLimitStatus, null, OutputLimitMessage);
+        // By the device's own account, which outlasts a restart: only process.cancel gives this reason, and a session is sent that
+        // only by its model, its run or this class. One the device had already ended on losing its connection reports a lost device.
+        else if (job.Interactive && terminal.State is { State: "cancelled", Reason: CompanionProtocol.JobCancelRequestedReason })
+            (status, exitCode, error) = ("cancelled", null, "This session was closed.");
         else if (terminal.Outcome == DeviceJobEnd.TimedOut) await SendCancelAsync(job, hostToken);
         await stdout.FlushAsync(hostToken);
         await stderr.FlushAsync(hostToken);
         await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
-        _closing.TryRemove(job.Id, out _);
     }
 
     private static async ValueTask WriteChunkAsync(FileStream log, ReadOnlyMemory<byte> chunk, CancellationToken cancellation)

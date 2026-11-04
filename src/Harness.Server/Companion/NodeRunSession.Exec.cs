@@ -280,7 +280,6 @@ internal sealed partial class NodeRunSession
                     : "No such interactive session in this run on this node.", Available(book)));
         if (interactive.Action == "close")
         {
-            Service.Jobs?.NoteClosing(open.Id);
             await CallAsync(target, CompanionProtocol.Methods.ProcessCancel, new CompanionJobParams(open.JobId), request.ExecutionId, null, cancellationToken);
             // Cancelling signals the process and gives it its grace; the receipt reports how it ended.
             var closed = await ReadTerminalAsync(open, (int)CompanionProtocol.ShutdownDeadlineSeconds, book, cancellationToken, untilEnded: true);
@@ -366,8 +365,8 @@ internal sealed record DeviceJobTerminal(DeviceJobEnd Outcome, CompanionInspectR
             "exited" => ("failed", State.ExitCode ?? (State.Signal is { } signal ? 128 + signal : 1),
                 State.Signal is { } killed ? $"Terminated by signal {killed}.{reason}{truncation}" : truncation.Length == 0 && reason.Length == 0 ? null : (reason + truncation).Trim()),
             "timed_out" => ("timed_out", null, "The command reached its timeout on the device." + reason + truncation),
-            // Harness asked for neither of the paths that reach here with this state, and a caller that did says so itself. The
-            // device ended it: it lost its connection (12.3), which a server or proxy replacement causes, or it is stopping or exiting.
+            // The device ended it, and any request from Harness came too late to be why: it lost its connection (12.3), which a server
+            // or proxy replacement causes, or it is stopping or exiting. A caller whose own request ended it says so itself.
             "cancelled" => ("interrupted", null, "The device ended this command before it finished." + reason + " Its partial output is kept. No command was replayed." + truncation),
             "unknown" => ("interrupted", null, "The companion restarted while this command was executing; its outcome is unknown. Inspect the device before repeating it. No command was replayed." + reason + truncation),
             _ => ("execution_failed", null, "The device could not run or observe this command." + reason + truncation)

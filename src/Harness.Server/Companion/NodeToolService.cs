@@ -421,7 +421,6 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         // Not while the server stops: that would report as closed what was interrupted (12.3 ends it either way).
         foreach (var terminal in Service.Jobs?.HostStopping == true ? Enumerable.Empty<InteractiveDeviceSession>() : _terminals.Values)
         {
-            Service.Jobs?.NoteClosing(terminal.Id);
             try
             {
                 await Router.CallAsync(terminal.Target.DeviceId!.Value, new CompanionCall(CompanionProtocol.Methods.ProcessCancel,

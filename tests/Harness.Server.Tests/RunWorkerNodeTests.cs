@@ -1201,8 +1201,37 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    // While the server stops, the worker has already marked its run failed and the run's own cleanup is running. Neither
-    // may end a session as closed: the socket is about to do it, and the next start reports it interrupted.
+    // The close reached the device, then the server was killed before reading the answer, so nothing in memory remembers
+    // asking and the first scan can still find the run running. The device's reason says it was closed.
+    [PostgreSqlFact]
+    public async Task ASessionClosedJustBeforeAServerCrashIsStillReportedClosed()
+    {
+        await using var rig = await NodeRigAsync();
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var session = await InsertSessionAsync(rig, claim.Id, "pty-crash");
+        var (supervisor, store, _) = JobRig(rig);
+        rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.ProcessInspect
+            ? FakeDeviceRouter.Ok(call, Terminal("cancelled"))
+            : FakeDeviceRouter.Ok(call, new { });
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, rig.Token),
+                read => read.ObservedTerminal, "terminal session");
+            Assert.Equal("cancelled", finished.Status);
+            Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversation_wakes WHERE kind='exec_job' AND source_id=@id", ("id", session)));
+        }
+        finally
+        {
+            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    // While the server stops, a run's own cleanup runs, and then the worker marks it failed. Neither may end a session
+    // as closed: the socket is about to do it, and the next start reports it interrupted.
     [PostgreSqlFact]
     public async Task WhileTheServerStopsNothingEndsASessionAsClosed()
     {
@@ -1230,7 +1259,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var executor = new DelegateTurnExecutor(async (_, request, token) =>
             {
                 results.Add(await request.OrderedToolCallback!(new(new("pty", ExecInteractiveTool.Name, JsonSerializer.Serialize(new { action = "start", command = "bash", node = "dev-01", wait_seconds = 0 })), []), token));
-                stopping.Stop();
+                stopping.StopApplication();
                 return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
             });
             await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,
@@ -1256,7 +1285,6 @@ public sealed partial class RunWorkerPostgreSqlTests
         public CancellationToken ApplicationStopping => _stopping.Token;
         public CancellationToken ApplicationStopped => CancellationToken.None;
         public void StopApplication() => _stopping.Cancel();
-        internal void Stop() => _stopping.Cancel();
     }
 
     // A device that never answers again cancelled its own work on losing the connection; Harness says it does not know, once.
