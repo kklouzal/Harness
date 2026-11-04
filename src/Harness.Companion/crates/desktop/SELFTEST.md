@@ -48,7 +48,8 @@ the Microsoft Basic Display Adapter. Logs: `review/companion-20261102/windows-vm
 | Paste into a target that reads after 6 s | Right text. The tool returns at 5 s with a note that the window did not read the clipboard within 5 s; the clipboard still holds the text and is not restored | The same |
 | Typing | No loss at any rate to 1600/s; real Notepad falls behind above about 200/s | Whether a real GPU's Notepad keeps up at 200/s |
 
-A VM cannot show a real GPU's Desktop Duplication, a second monitor, a rotated monitor or a real monitor's scaling.
+The VM ran one monitor at 100% and 150% and rotated by 90 degrees. It cannot show a real GPU's Desktop Duplication, a second
+monitor, mixed scales, a monitor left of the main one, or a real monitor's scaling.
 
 ## Plasma Wayland on Dev-01
 

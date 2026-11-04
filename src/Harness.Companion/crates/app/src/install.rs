@@ -15,7 +15,7 @@ use crate::tls::TrustSource;
 use crate::update::{UpdateRecord, make_runnable};
 use harness_companion_protocol::TRUST_HELPER_CONTRACT;
 use harness_companion_trust::ledger::Ledger;
-use harness_companion_trust::store::SystemStore;
+use harness_companion_trust::store::{MachineStore, SystemStore};
 use harness_companion_trust::{MachinePaths, apply};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -205,7 +205,12 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
     let up_to_date = ledger.as_ref().is_some_and(|l| {
         l.helper_contract == TRUST_HELPER_CONTRACT && l.instance(&registration.instance_id).is_some_and(|i| roots.iter().all(|r| i.roots.iter().any(|e| e.fingerprint_sha256 == r.fingerprint && !e.pending)))
     });
-    if up_to_date && machine.helper.exists() {
+    // The ledger says what was installed, not what is there now: someone may have removed it from the store.
+    let in_store = || {
+        let store = SystemStore::new();
+        roots.iter().all(|r| store.contains(&r.der).unwrap_or(false))
+    };
+    if up_to_date && machine.helper.exists() && in_store() {
         return Ok("The Harness root is already installed.".to_string());
     }
     if options.no_trust_prompt {

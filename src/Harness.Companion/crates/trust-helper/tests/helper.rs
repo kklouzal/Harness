@@ -418,6 +418,23 @@ fn expiry_removes_only_owned_roots_and_never_the_last() {
 }
 
 #[test]
+fn trust_apply_puts_back_a_root_the_store_lost_and_keeps_its_generation() {
+    let dir = tempdir("trustapplylost");
+    let paths = temp_paths(&dir);
+    let r1 = root("Root 1");
+    let mut store = MemStore::default();
+    let request = apply::TrustApply { instance_id: INSTANCE, roots_der: &[r1.der()], generation: 5 };
+    apply::trust_apply(&paths, &mut store, &request, now_unix()).unwrap();
+    store.certs.remove(&r1.der());
+    apply::trust_apply(&paths, &mut store, &request, now_unix()).unwrap();
+    assert!(store.certs.contains_key(&r1.der()));
+    let ledger = Ledger::load(&paths.ledger).unwrap().unwrap();
+    let roots = &ledger.instance(INSTANCE).unwrap().roots;
+    assert_eq!(roots.len(), 1, "no second entry");
+    assert!(roots[0].owned && !roots[0].pending && roots[0].generation == 5);
+}
+
+#[test]
 fn trust_apply_installs_only_the_given_root_and_rejects_rollback() {
     let dir = tempdir("trustapply");
     let paths = temp_paths(&dir);

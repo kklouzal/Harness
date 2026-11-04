@@ -200,6 +200,14 @@ pub fn trust_apply(paths: &MachinePaths, store: &mut dyn MachineStore, request: 
         let generation = request.generation - (count - 1 - index as i64);
         let known = ledger.instance(request.instance_id).is_some_and(|i| i.roots.iter().any(|r| r.fingerprint_sha256 == root.fingerprint));
         if known {
+            // Someone removed it from the store since, and a person running setup asks for it back.
+            if !store.contains(&root.der)? {
+                let instance = ledger.instance_mut(request.instance_id).ok_or("instance missing")?;
+                if let Some(entry) = instance.roots.iter_mut().find(|r| r.fingerprint_sha256 == root.fingerprint) {
+                    entry.pending = true;
+                    entry.owned = true;
+                }
+            }
             continue;
         }
         let predated = store.contains(&root.der)?;

@@ -188,7 +188,7 @@ mod windows {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::Cryptography::{
-        CERT_FIND_EXISTING, CERT_STORE_ADD_NEW, CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_LOCAL_MACHINE, CertAddEncodedCertificateToStore,
+        CERT_FIND_EXISTING, CERT_STORE_ADD_NEW, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE, CertAddEncodedCertificateToStore,
         CertCloseStore, CertCreateCertificateContext, CertDeleteCertificateFromStore, CertFindCertificateInStore, CertFreeCertificateContext,
         CertOpenStore, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
@@ -204,10 +204,12 @@ mod windows {
             Self
         }
 
-        fn open(&self) -> Result<StoreHandle, String> {
+        /// `read_only` is what an unelevated process may open; a read needs nothing more.
+        fn open(&self, read_only: bool) -> Result<StoreHandle, String> {
             let name: Vec<u16> = std::ffi::OsStr::new("ROOT").encode_wide().chain(Some(0)).collect();
+            let flags = CERT_SYSTEM_STORE_LOCAL_MACHINE | if read_only { CERT_STORE_READONLY_FLAG } else { 0 };
             // SAFETY: `name` is NUL-terminated and outlives the call; CERT_STORE_PROV_SYSTEM_W takes a wide name.
-            let handle = unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, name.as_ptr().cast()) };
+            let handle = unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, flags, name.as_ptr().cast()) };
             if handle.is_null() {
                 return Err(format!("open machine root store: {}", std::io::Error::last_os_error()));
             }
@@ -244,7 +246,7 @@ mod windows {
 
     impl MachineStore for SystemStore {
         fn contains(&self, der: &[u8]) -> Result<bool, String> {
-            let store = self.open()?;
+            let store = self.open(true)?;
             Ok(match self.find(&store, der)? {
                 Some(context) => {
                     // SAFETY: the context came from CertFindCertificateInStore.
@@ -256,7 +258,7 @@ mod windows {
         }
 
         fn add(&mut self, der: &[u8], fingerprint: &str) -> Result<String, String> {
-            let store = self.open()?;
+            let store = self.open(false)?;
             // SAFETY: the store is open and `der` is valid for the call.
             let ok = unsafe { CertAddEncodedCertificateToStore(store.0, ENCODING, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_NEW, std::ptr::null_mut()) };
             if ok == 0 {
@@ -270,7 +272,7 @@ mod windows {
         }
 
         fn remove(&mut self, der: &[u8], _fingerprint: &str, _entry: &str) -> Result<(), String> {
-            let store = self.open()?;
+            let store = self.open(false)?;
             if let Some(context) = self.find(&store, der)? {
                 // SAFETY: CertDeleteCertificateFromStore consumes the context, even on failure.
                 if unsafe { CertDeleteCertificateFromStore(context) } == 0 {
