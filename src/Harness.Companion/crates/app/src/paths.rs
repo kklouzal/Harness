@@ -15,6 +15,8 @@ pub struct Paths {
     pub runtime: PathBuf,
     /// XDG autostart directory on Linux.
     pub autostart: PathBuf,
+    /// XDG applications directory on Linux, for the menu entry. Windows asks the shell for its folder.
+    pub menu: PathBuf,
 }
 
 impl Paths {
@@ -26,18 +28,18 @@ impl Paths {
         let install_root = data_home.join("harness-companion");
         // Not a shared temporary directory, where another user could create this name first.
         let runtime = xdg("XDG_RUNTIME_DIR", install_root.join("run")).join("harness-companion");
-        Ok(Self { data: install_root.join("state"), install_root, runtime, autostart: xdg("XDG_CONFIG_HOME", home.join(".config")).join("autostart") })
+        Ok(Self { data: install_root.join("state"), install_root, runtime, autostart: xdg("XDG_CONFIG_HOME", home.join(".config")).join("autostart"), menu: data_home.join("applications") })
     }
 
     #[cfg(windows)]
     pub fn for_user() -> Result<Self, Failure> {
         let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or_else(|| Failure::new(crate::failure::codes::FILE_IO_ERROR, "LOCALAPPDATA is not set"))?;
         let data = local.join("Harness Companion");
-        Ok(Self { install_root: local.join("Programs").join("Harness Companion"), runtime: data.join("run"), autostart: PathBuf::new(), data })
+        Ok(Self { install_root: local.join("Programs").join("Harness Companion"), runtime: data.join("run"), autostart: PathBuf::new(), menu: PathBuf::new(), data })
     }
 
     pub fn under(root: &Path) -> Self {
-        Self { install_root: root.join("install"), data: root.join("install/state"), runtime: root.join("run"), autostart: root.join("autostart") }
+        Self { install_root: root.join("install"), data: root.join("install/state"), runtime: root.join("run"), autostart: root.join("autostart"), menu: root.join("applications") }
     }
 
     pub fn launcher(&self) -> PathBuf {

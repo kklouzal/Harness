@@ -133,6 +133,53 @@ pub fn pick_registration_file() -> Option<std::path::PathBuf> {
     (!trimmed.is_empty()).then(|| trimmed.into())
 }
 
+/// The tray's idle icon, for the menu entry. Drawn in code like the tray's, so nothing is shipped.
+fn menu_icon_png() -> Result<Vec<u8>, Failure> {
+    const SIZE: u32 = 256;
+    let rgba = harness_companion_ui::render_icon(harness_companion_ui::TrayState::Idle, SIZE);
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, SIZE, SIZE);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let failed = |e: png::EncodingError| Failure::io("menu icon", e);
+    let mut writer = encoder.write_header().map_err(failed)?;
+    writer.write_image_data(&rgba).map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+const DESKTOP_FILE: &str = "harness-companion.desktop";
+
+/// A desktop entry that runs the launcher. `extra` is whole lines for what differs between its uses.
+#[cfg(unix)]
+fn desktop_entry(launcher: &Path, extra: &str) -> String {
+    // The Exec field quotes per the Desktop Entry specification.
+    let exec = launcher.display().to_string().replace('\\', "\\\\\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$");
+    format!("[Desktop Entry]\nType=Application\nName=Harness Companion\nComment=Connects this computer to Harness\nExec=\"{exec}\" launcher\nTerminal=false\n{extra}Categories=Utility;\n")
+}
+
+/// The application menu's entry, the way to start the companion again after Exit (spec 12.4). A launch
+/// while it runs opens Settings. The icon lives in the install root, so it goes with the uninstall.
+#[cfg(unix)]
+pub fn add_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
+    std::fs::create_dir_all(&paths.menu).map_err(|e| Failure::io("applications directory", e))?;
+    let icon = paths.install_root.join("harness-companion.png");
+    harness_companion_trust::write_atomic(&icon, &menu_icon_png()?, 0o644).map_err(|e| Failure::io("menu icon", e))?;
+    // A string value's own escape: Icon is not Exec.
+    let extra = format!("Icon={}\nStartupNotify=false\n", icon.display().to_string().replace('\\', "\\\\"));
+    harness_companion_trust::write_atomic(&paths.menu.join(DESKTOP_FILE), desktop_entry(&paths.launcher(), &extra).as_bytes(), 0o644).map_err(|e| Failure::io("menu entry", e))
+}
+
+#[cfg(unix)]
+pub fn remove_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
+    match std::fs::remove_file(paths.menu.join(DESKTOP_FILE)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Failure::io("menu entry", e)),
+    }
+}
+
 #[cfg(unix)]
 pub struct XdgAutostart {
     pub dir: std::path::PathBuf,
@@ -141,7 +188,7 @@ pub struct XdgAutostart {
 #[cfg(unix)]
 impl XdgAutostart {
     fn file(&self) -> std::path::PathBuf {
-        self.dir.join("harness-companion.desktop")
+        self.dir.join(DESKTOP_FILE)
     }
 }
 
@@ -149,12 +196,7 @@ impl XdgAutostart {
 impl Startup for XdgAutostart {
     fn enable(&self, launcher: &Path) -> Result<(), Failure> {
         std::fs::create_dir_all(&self.dir).map_err(|e| Failure::io("autostart directory", e))?;
-        // The Exec field quotes per the Desktop Entry specification.
-        let exec = launcher.display().to_string().replace('\\', "\\\\\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$");
-        let body = format!(
-            "[Desktop Entry]\nType=Application\nName=Harness Companion\nComment=Connects this computer to Harness\nExec=\"{exec}\" launcher\nTerminal=false\nX-GNOME-Autostart-enabled=true\nCategories=Utility;\n"
-        );
-        harness_companion_trust::write_atomic(&self.file(), body.as_bytes(), 0o644).map_err(|e| Failure::io("autostart entry", e))
+        harness_companion_trust::write_atomic(&self.file(), desktop_entry(launcher, "X-GNOME-Autostart-enabled=true\n").as_bytes(), 0o644).map_err(|e| Failure::io("autostart entry", e))
     }
 
     fn disable(&self) -> Result<(), Failure> {
@@ -395,6 +437,80 @@ mod windows {
         let subkey = wide(UNINSTALL_KEY);
         // SAFETY: the string is NUL-terminated; a missing key is simply nothing to do.
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, subkey.as_ptr()) };
+    }
+
+    const SHORTCUT_FILE: &str = "Harness Companion.lnk";
+
+    /// The per-user Start menu folder, from the shell because a person or policy can move it.
+    fn programs_folder() -> Result<std::path::PathBuf, Failure> {
+        use ::windows::Win32::System::Com::CoTaskMemFree;
+        use ::windows::Win32::UI::Shell::{FOLDERID_Programs, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+        // SAFETY: the returned string is NUL-terminated, read once, and freed once as the call requires.
+        unsafe {
+            let path = SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None).map_err(|e| Failure::io("Start menu folder", e))?;
+            let text = path.to_string();
+            CoTaskMemFree(Some(path.as_ptr().cast()));
+            Ok(std::path::PathBuf::from(text.map_err(|e| Failure::io("Start menu folder", e))?))
+        }
+    }
+
+    /// An icon file holding one PNG, a form Windows has read since Vista.
+    fn ico_from_png(png: &[u8]) -> Vec<u8> {
+        let mut ico = Vec::with_capacity(22 + png.len());
+        ico.extend_from_slice(&[0, 0, 1, 0, 1, 0]); // Reserved, type icon, one image.
+        ico.extend_from_slice(&[0, 0, 0, 0, 1, 0, 32, 0]); // 0 means 256 wide and high; no palette; one plane; 32 bits.
+        ico.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes()); // The image follows this header.
+        ico.extend_from_slice(png);
+        ico
+    }
+
+    fn write_shortcut(shortcut: &Path, launcher: &Path, icon: &Path, working: &Path) -> ::windows::core::Result<()> {
+        use ::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile};
+        use ::windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+        use ::windows::core::{Interface, PCWSTR};
+        let text = |value: &std::ffi::OsStr| -> Vec<u16> { value.encode_wide().chain(Some(0)).collect() };
+        let (target, directory, icon_path, file) = (text(launcher.as_os_str()), text(working.as_os_str()), text(icon.as_os_str()), text(shortcut.as_os_str()));
+        let arguments = text(std::ffi::OsStr::new("launcher"));
+        let description = text(std::ffi::OsStr::new("Connects this computer to Harness"));
+        // SAFETY: this thread is ours and has no apartment yet (the caller made it), the interfaces drop before
+        // CoUninitialize, and every string is NUL-terminated and outlives its call.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let result = (|| {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                link.SetPath(PCWSTR(target.as_ptr()))?;
+                link.SetArguments(PCWSTR(arguments.as_ptr()))?;
+                link.SetWorkingDirectory(PCWSTR(directory.as_ptr()))?;
+                link.SetDescription(PCWSTR(description.as_ptr()))?;
+                link.SetIconLocation(PCWSTR(icon_path.as_ptr()), 0)?;
+                link.cast::<IPersistFile>()?.Save(PCWSTR(file.as_ptr()), true)
+            })();
+            CoUninitialize();
+            result
+        }
+    }
+
+    /// The Start menu entry, the way to start the companion again after Exit (spec 12.4). A launch while it
+    /// runs opens Settings. The icon lives in the install root, so it goes with the uninstall.
+    pub fn add_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
+        let shortcut = programs_folder()?.join(SHORTCUT_FILE);
+        let icon = paths.install_root.join("harness-companion.ico");
+        harness_companion_trust::write_atomic(&icon, &ico_from_png(&menu_icon_png()?), 0o644).map_err(|e| Failure::io("menu icon", e))?;
+        let (launcher, working) = (paths.launcher(), paths.install_root.clone());
+        // Its own thread, because COM's apartment belongs to a thread and setup's other work is not to inherit one.
+        std::thread::spawn(move || write_shortcut(&shortcut, &launcher, &icon, &working))
+            .join()
+            .map_err(|_| Failure::io("Start menu entry", "the shortcut's thread ended abnormally"))?
+            .map_err(|e| Failure::io("Start menu entry", e))
+    }
+
+    pub fn remove_menu_entry(_paths: &crate::paths::Paths) -> Result<(), Failure> {
+        match std::fs::remove_file(programs_folder()?.join(SHORTCUT_FILE)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Failure::io("Start menu entry", e)),
+        }
     }
 
     /// Deletes a file at the next sign-in, for what a running executable cannot delete now.

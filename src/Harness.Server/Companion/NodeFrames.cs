@@ -39,12 +39,13 @@ internal static class NodeFrames
         if (!hasNodeTools) return null;
         var builder = new StringBuilder(BlockOpen).Append('\n');
         builder.Append(defaultLabel is null ? "Tools run on harness by default." : $"Tools run on {defaultLabel} by default.");
-        builder.Append(defaultRemoved
-            ? " That device was removed, so its tools fail until the owner changes the selection in the web UI. Nothing runs anywhere else.\n"
-            : "\n");
-        builder.Append(scope == NodeScopes.Fixed
+        var isFixed = scope == NodeScopes.Fixed;
+        builder.Append(!defaultRemoved ? "\n"
+            : isFixed ? " That device was removed, so its tools fail until the owner changes the selection in the web UI. Nothing runs anywhere else.\n"
+            : " That device was removed, so a call without node fails until the owner changes the selection in the web UI.\n");
+        builder.Append(isFixed
             ? "This conversation is fixed to that node, set in the web UI: tools cannot be sent anywhere else, and node_copy moves files only between it and harness.\n"
-            : "Pass node to run a call somewhere else. Nothing falls back between nodes.\n");
+            : "Pass node to run a call somewhere else. Nothing falls back between nodes: if you choose another node because the default is unavailable, tell the user.\n");
         if (nodes.Count > 0) builder.Append("Nodes when this run started:\n");
         foreach (var node in nodes.Take(MaximumNodes))
         {

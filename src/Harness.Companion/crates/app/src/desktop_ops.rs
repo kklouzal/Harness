@@ -549,6 +549,11 @@ impl DesktopManager {
     pub fn release(&self, desktop_session_id: &str, binding: Binding<'_>) -> Result<(), CallError> {
         {
             let mut inner = self.inner.lock().expect("desktop lock");
+            // What it asks for is already so: Stop Agent, a lost connection or the lease got there first. Another's
+            // ownership still refuses below.
+            if inner.owner.is_none() {
+                return Ok(());
+            }
             Self::check_owner(&mut inner, desktop_session_id, binding)?;
         }
         self.end_ownership("Released.", false);

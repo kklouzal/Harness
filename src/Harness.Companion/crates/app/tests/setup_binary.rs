@@ -119,6 +119,13 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
     let autostart = std::fs::read_to_string(env.root.join("config/autostart/harness-companion.desktop")).unwrap();
     assert!(autostart.contains("launcher"));
     assert!(autostart.contains(launcher.to_str().unwrap()));
+    // The way to start it again after Exit: it runs the launcher, shows in the menu, and its icon is a real file.
+    let menu = std::fs::read_to_string(env.root.join("data/applications/harness-companion.desktop")).unwrap();
+    assert!(menu.contains(&format!("Exec=\"{}\" launcher\n", launcher.to_str().unwrap())), "{menu}");
+    assert!(!menu.contains("NoDisplay") && !menu.contains("Hidden") && !menu.contains("Autostart"), "{menu}");
+    let icon = menu.lines().find_map(|line| line.strip_prefix("Icon=")).expect("an icon");
+    assert_eq!(&std::fs::read(icon).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(Path::new(icon).starts_with(env.install_root()), "the icon goes with the install tree");
 
     // Downloading again replaces the secret on Harness, so an unbound enrollment takes the new one.
     let mut redownload = harness.registration(now() + 3600);
@@ -217,6 +224,7 @@ async fn a48_uninstall_works_offline_and_preserves_user_files() {
     let env = Env::new();
     let setup = env.setup_file("setup", &serde_json::to_vec(&harness.registration(now() + 3600)).unwrap());
     assert!(env.run_setup(&setup, &[]).status.success());
+    assert!(env.root.join("data/applications/harness-companion.desktop").exists());
     let project = env.root.join("home/project.txt");
     std::fs::write(&project, b"mine").unwrap();
     let launcher = env.install_root().join("harness-companion");
@@ -224,6 +232,7 @@ async fn a48_uninstall_works_offline_and_preserves_user_files() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(!env.install_root().exists());
     assert!(!env.root.join("config/autostart/harness-companion.desktop").exists());
+    assert!(!env.root.join("data/applications/harness-companion.desktop").exists());
     assert_eq!(std::fs::read(&project).unwrap(), b"mine");
 }
 
@@ -235,6 +244,7 @@ async fn a46_a_second_launch_opens_the_running_instances_settings() {
         data: env.install_root().join("state"),
         runtime: env.root.join("run/harness-companion"),
         autostart: env.root.join("config/autostart"),
+        menu: env.root.join("data/applications"),
     };
     let _instance = harness_companion::ipc::try_acquire(&paths).unwrap().expect("the instance lock");
     let (seen, verbs) = std::sync::mpsc::channel();
@@ -275,6 +285,7 @@ async fn a46_with_no_way_to_show_a_window_the_app_exits_rather_than_run_invisibl
         data: env.install_root().join("state"),
         runtime: env.root.join("run/harness-companion"),
         autostart: env.root.join("config/autostart"),
+        menu: env.root.join("data/applications"),
     };
     assert!(!harness_companion::ipc::instance_running(&paths));
 }

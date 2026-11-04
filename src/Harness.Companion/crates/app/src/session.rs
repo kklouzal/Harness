@@ -157,6 +157,9 @@ pub async fn run(established: Established, channels: SessionChannels, dispatcher
                     },
                     None => return SessionEnd::Reconnect,
                 },
+                // After control, so what is already queued goes first, each frame flushed before the next: a planned
+                // reconnect must not lose a result. Each send is still bounded by WRITE_TIMEOUT.
+                () = planned.notified() => return SessionEnd::Reconnect,
                 _ = ticker.tick() => {
                     seq += 1;
                     match serde_json::to_string(&Frame::Heartbeat(HeartbeatFrame { seq })) {
@@ -219,7 +222,6 @@ pub async fn run(established: Established, channels: SessionChannels, dispatcher
     let end = tokio::select! {
         biased;
         _ = shutdown.notified() => SessionEnd::Shutdown,
-        _ = planned.notified() => SessionEnd::Reconnect,
         _ = link.end_connection.notified() => SessionEnd::Failure(Failure::retryable(codes::SERVER_UNREACHABLE, "A transfer exceeded its deadline with unacknowledged data.")),
         _ = violated.notified() => violation("Harness violated the artifact protocol."),
         end = reader => end,

@@ -662,6 +662,8 @@ async fn a27_ownership_spans_reasoning_and_excludes_others_immediately() {
     let frame = session.call_ok("desktop.capture", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
     session.call_ok("desktop.perform", serde_json::json!({ "desktop_session_id": owner, "actions": [{ "op": "key_down", "keys": ["SHIFT"] }] }), Some("run-1")).await;
     session.call_ok("desktop.release", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+    // Asking again is not an error: Stop Agent ends ownership before the run's own release arrives.
+    session.call_ok("desktop.release", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
     assert!(fake.0.lock().unwrap().recording_stopped);
     assert!(fake.0.lock().unwrap().events.contains(&InputEvent::Key("SHIFT".into(), false)), "held input released");
     let finished = session.call_ok("recording.inspect", serde_json::json!({ "recording_id": recording_id }), None).await;

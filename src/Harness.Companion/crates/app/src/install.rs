@@ -103,11 +103,13 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
         platform::startup_for(&paths).enable(&paths.launcher())?;
     }
     platform::register_uninstall(&paths.launcher(), crate::VERSION)?;
+    // The companion works without it, so a failure is said rather than stopping an install that is done.
+    let menu_note = platform::add_menu_entry(&paths).err().map_or_else(String::new, |failure| format!(" The menu entry could not be added, so after Exit start it by signing in again: {}.", failure.message));
     if !options.no_launch {
         spawn_launcher(&paths)?;
     }
     let verb = if repair { "repaired" } else { "installed" };
-    Ok(format!("Harness Companion {verb}. {trust_note}"))
+    Ok(format!("Harness Companion {verb}. {trust_note}{menu_note}"))
 }
 
 /// The registration, and the file it came from when this binary has no trailer.
@@ -311,6 +313,7 @@ pub async fn run_uninstall(options: &UninstallOptions) -> Result<String, Failure
     let store = ConfigStore::load(&paths)?;
     attempt_remote_revocation(&store, keys.as_ref()).await;
     platform::startup_for(&paths).disable()?;
+    platform::remove_menu_entry(&paths)?;
     platform::remove_uninstall();
     keys.delete()?;
 

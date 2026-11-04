@@ -124,7 +124,118 @@ fn spawn_pty(request: &SpawnRequest<'_>, (rows, cols): (u16, u16)) -> Result<Spa
         writer.write_all(b"\x1b[1;1R").map_err(|e| CallError::new(codes::CAPABILITY_MISSING, format!("The terminal could not be started: {e}")))?;
         writer
     };
+    // That question is answered, so whoever reads the output must not see it and try to answer it too.
+    #[cfg(windows)]
+    let reader: Box<dyn Read + Send> = Box::new(WithoutCursorQuery::new(reader));
     Ok(Spawned { child: platform::adopt_pty_child(child)?, stdout: reader, stderr: None, stdin: Some(writer), pty: Some(pair.master) })
+}
+
+/// Passes a stream through without its first cursor-position query, which conhost sends before anything else
+/// of its own. A later one is the program's, and stays. Bytes that may start the query wait for the next read.
+#[cfg(any(windows, test))]
+struct WithoutCursorQuery<R> {
+    inner: R,
+    /// Read but not yet handed on.
+    pending: Vec<u8>,
+    /// The next byte of `pending` to hand on.
+    offset: usize,
+    removed: bool,
+}
+
+#[cfg(any(windows, test))]
+impl<R: Read> WithoutCursorQuery<R> {
+    const QUERY: &'static [u8] = b"\x1b[6n";
+
+    fn new(inner: R) -> Self {
+        Self { inner, pending: Vec::new(), offset: 0, removed: false }
+    }
+
+    /// How many leading bytes of `pending` are safe to hand on while the query has not been seen.
+    fn settled(&self) -> usize {
+        let held = (1..Self::QUERY.len()).rev().find(|&n| self.pending.ends_with(&Self::QUERY[..n])).unwrap_or(0);
+        self.pending.len() - held
+    }
+}
+
+#[cfg(any(windows, test))]
+impl<R: Read> Read for WithoutCursorQuery<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            let ready = if self.removed { self.pending.len() } else { self.settled() };
+            if self.offset < ready {
+                let count = out.len().min(ready - self.offset);
+                out[..count].copy_from_slice(&self.pending[self.offset..self.offset + count]);
+                self.offset += count;
+                if self.offset == self.pending.len() {
+                    self.pending.clear();
+                    self.offset = 0;
+                }
+                return Ok(count);
+            }
+            let mut chunk = [0u8; 4096];
+            let read = self.inner.read(&mut chunk)?;
+            if read == 0 {
+                // The stream ended on bytes that only looked like the start of the query.
+                self.removed = true;
+                if self.offset == self.pending.len() {
+                    return Ok(0);
+                }
+                continue;
+            }
+            self.pending.drain(..self.offset);
+            self.offset = 0;
+            self.pending.extend_from_slice(&chunk[..read]);
+            if !self.removed
+                && let Some(at) = self.pending.windows(Self::QUERY.len()).position(|w| w == Self::QUERY)
+            {
+                self.pending.drain(at..at + Self::QUERY.len());
+                self.removed = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cursor_query_tests {
+    use super::WithoutCursorQuery;
+    use std::io::Read;
+
+    /// Hands out exactly these chunks, as a pipe would.
+    struct Chunks(std::collections::VecDeque<Vec<u8>>);
+
+    impl Read for Chunks {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let Some(mut chunk) = self.0.pop_front() else { return Ok(0) };
+            let count = out.len().min(chunk.len());
+            out[..count].copy_from_slice(&chunk[..count]);
+            let rest = chunk.split_off(count);
+            if !rest.is_empty() {
+                self.0.push_front(rest);
+            }
+            Ok(count)
+        }
+    }
+
+    fn filtered(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut output = Vec::new();
+        WithoutCursorQuery::new(Chunks(chunks.iter().map(|c| c.to_vec()).collect())).read_to_end(&mut output).unwrap();
+        output
+    }
+
+    #[test]
+    fn only_the_first_query_goes_wherever_the_reads_split_it() {
+        assert_eq!(filtered(&[b"\x1b[6n\x1b[?9001hhello"]), b"\x1b[?9001hhello");
+        assert_eq!(filtered(&[b"\x1b", b"[", b"6", b"n", b"hello"]), b"hello");
+        assert_eq!(filtered(&[b"ab\x1b[", b"6nhello"]), b"abhello");
+        assert_eq!(filtered(&[b"\x1b[6n", b"a", b"\x1b[6n"]), b"a\x1b[6n", "a later one is the program's");
+    }
+
+    #[test]
+    fn what_only_looks_like_the_query_is_kept() {
+        assert_eq!(filtered(&[b"a\x1b[", b"7mb"]), b"a\x1b[7mb");
+        assert_eq!(filtered(&[b"end\x1b["]), b"end\x1b[", "a stream ending on a partial match keeps it");
+        assert_eq!(filtered(&[b""]), b"");
+    }
 }
 
 /// Identity of a process that survives PID reuse, for reconciling after a restart.

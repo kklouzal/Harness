@@ -334,6 +334,12 @@ public sealed class NodeRoutingTests
         Assert.DoesNotContain("win-01", fixedOne);
         var removed = NodeFrames.Content(true, "old-pc", true, NodeScopes.Fixed, [], true, true)!;
         Assert.Contains("was removed", removed);
+        Assert.Contains("Nothing runs anywhere else", removed);
+        // With any device in scope the model can still send a call elsewhere, so the frame must not say otherwise.
+        var removedDefault = NodeFrames.Content(true, "old-pc", true, NodeScopes.AnyDevice, lines, true, true)!;
+        Assert.Contains("a call without node fails", removedDefault);
+        Assert.DoesNotContain("Nothing runs anywhere else", removedDefault);
+        Assert.Contains("tell the user", removedDefault);
         Assert.Contains("cannot see images", NodeFrames.Content(true, null, false, NodeScopes.AnyDevice, lines, false, false)!);
         Assert.Contains("cannot see video", NodeFrames.Content(true, null, false, NodeScopes.AnyDevice, lines, true, false)!);
         // The key is the content, so an unchanged list adds no frame.

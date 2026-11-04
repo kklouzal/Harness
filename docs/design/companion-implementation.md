@@ -72,7 +72,7 @@ Implement:
 | Code signing | None is available, and signing with the Harness root was evaluated and not adopted (section 6.3). Packages are labeled unsigned and first-install authenticity rests on the trusted LAN, stated plainly (section 6.2). |
 | Execution default | Tools run on Harness unless a node is explicitly selected. No silent fallback exists in either direction. Every node failure is reported to the model, which decides what to do (section 17.4). |
 | Hostnames | The browser and companion DNS names are both configured in Settings → HTTPS. Neither is hard-coded. |
-| Exit | Stop control and owned work, preserve enrollment and trust, remain stopped until launch/sign-in. |
+| Exit | Stop control and owned work, preserve enrollment and trust, remain stopped until launch/sign-in. The Start menu or application menu entry is how a person launches it. |
 | Stop Agent | Stop all agent work on this device immediately and refuse new work until the user chooses **Resume Agent**, while staying connected (section 3.3). |
 | Root replacement | Fully automatic, including when to start, through a tightly locked-down in-cluster job (section 10.3). |
 
@@ -935,7 +935,7 @@ Document the actual credential-store guarantees of each platform. Do not claim O
 
 - Install the root in **Local Machine → Trusted Root Certification Authorities** through native APIs, in the elevated step. The trust helper is a scheduled task running as SYSTEM.
 - Run the tray, capture, input, and process tools in the interactive user session.
-- Register per-user startup using the supported mechanism (`HKCU\...\Run`), and an uninstall entry under `HKCU`. Neither needs elevation.
+- Register per-user startup using the supported mechanism (`HKCU\...\Run`), an uninstall entry under `HKCU`, and a shortcut in the user's Start menu folder that runs the launcher, so the companion can be started again after Exit. None needs elevation. If the shortcut cannot be made, setup finishes and says so.
 - Use Job Objects to track and cancel owned process trees, and ConPTY for `exec_interactive`.
 - A non-elevated process cannot drive elevated windows or the UAC secure desktop; report that as a capability limit.
 - Do not claim an ordinary service provides access to the user's interactive desktop. [R12]
@@ -943,7 +943,7 @@ Document the actual credential-store guarantees of each platform. Do not claim O
 ### 11.3 Linux
 
 - Use the distribution's system CA mechanism (`/usr/local/share/ca-certificates` and `update-ca-certificates` on Ubuntu), elevated through `pkexec`. The trust helper is a systemd timer and one-shot service with strict sandboxing, as section 10.3 limits it.
-- Use XDG autostart for user-session startup.
+- Use XDG autostart for user-session startup, and an entry in the user's XDG applications directory that runs the launcher, so the companion can be started again after Exit. If the entry cannot be made, setup finishes and says so.
 - **X11 is supported** on Plasma. Capture through XShm and inject through XTEST, and verify both on `xorgxrdp` specifically, since that is one test session.
 - **Wayland is supported** on Plasma through `xdg-desktop-portal`: the ScreenCast portal with PipeWire for capture, and the RemoteDesktop portal for input and clipboard. Wayland has no way around the portal, so the first desktop use on each machine shows the desktop's permission dialog; a person must approve it. The state is `permission_required` until then, and the restore token persists the grant. Handle portal permission restoration only when granted; do not treat a restore token as universally valid forever. Select the backend from the session at runtime.
 - Chrome on Dev-01 reads its roots from enterprise policy or the user's NSS database. Milestone 0 selects the mechanism that needs no manual step on Chrome 156, preferring the machine-wide `CACertificates` policy, which the trust step and helper can maintain.
@@ -1552,7 +1552,7 @@ Remote removal does not uninstall the application or automatically remove browse
 ### 18.3 Uninstall
 
 - Stop the companion and owned work.
-- Remove startup, all version slots, the launcher, and app-owned data. The trust helper belongs to the machine and goes only with `trust-remove`.
+- Remove startup, the menu entry, all version slots, the launcher, and app-owned data. The trust helper belongs to the machine and goes only with `trust-remove`.
 - Remove the uninstalling user's device identity and app-owned temporary data.
 - Preserve user projects and files created or modified during agent tasks.
 - Attempt remote revocation when possible, but local uninstall must not depend on server availability.
@@ -1769,6 +1769,8 @@ Use real OS integration tests for capture/input, key stores, installers, and bro
 | A79 | Capture, input, text and paste on both X11 and Wayland, including portal denial and restore after restart | Same tool behavior; `permission_required` until approved; a granted token avoids a repeat prompt |
 | A74 | Cutover whose new certificate cannot be issued | Blocked, reported, old chain still serving, no trust removed |
 | A75 | Leaked-root procedure | Fresh installer in repair mode, fingerprint shown in the elevated step, identity preserved |
+| A80 | One web conversation on Harness asked to do something on each of the owner's computers, with one of them online and then offline; the same request in a cron or binding conversation | The model reaches each device by its own `node` choice, in its own shell, with no node named in the prompt and the default unchanged; offline gives `device_offline`, the rest is done and the person is told; a bound or cron conversation reaches only its fixed node |
+| A81 | Exit, then start the companion from the Start menu or the application menu | The entry is there after setup and repair, shows the icon, starts the companion, opens Settings while it runs, and is gone after uninstall |
 
 Exercise timing/race cases with deterministic fault injection around commits, writes, socket replacement, and process completion. Broaden tests only to resolve a concrete failure or validate an advertised platform.
 

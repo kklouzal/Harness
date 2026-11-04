@@ -217,8 +217,10 @@ impl Dispatcher {
         tokio::spawn(async move {
             let call_id = call.call_id.clone();
             let outcome = this.run_call(call, &link, token, received).await;
+            // Queued first: a call counts as work until its result is on the way, or an idle reconnect could end the
+            // session between the two and lose it.
+            this.send_result(call_id.clone(), outcome, &link).await;
             this.inflight.lock().expect("inflight lock").remove(&call_id);
-            this.send_result(call_id, outcome, &link).await;
             drop(permit);
         });
     }

@@ -1546,6 +1546,7 @@ dependencies = [
  "tokio-tungstenite",
  "uuid",
  "walkdir",
+ "windows",
  "windows-sys 0.61.2",
  "x509-parser",
 ]
