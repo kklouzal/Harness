@@ -50,6 +50,7 @@ internal static class CompanionProtocol
     internal const long RecordingBytesMax = 268435456;
     internal const long CancelGraceSeconds = 3;
     internal const long ShutdownDeadlineSeconds = 5;
+    internal const string JobCancelRequestedReason = "Cancelled.";
     internal const long LeafRenewBeforeDays = 30;
     internal const long UpdateCheckSeconds = 21600;
     internal const long UpdateHealthSeconds = 120;

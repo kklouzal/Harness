@@ -418,7 +418,8 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             }
             catch (OperationCanceledException) { break; }
         }
-        foreach (var terminal in _terminals.Values)
+        // Not while the server stops: that would report as closed what was interrupted (12.3 ends it either way).
+        foreach (var terminal in Service.Jobs?.HostStopping == true ? Enumerable.Empty<InteractiveDeviceSession>() : _terminals.Values)
         {
             Service.Jobs?.NoteClosing(terminal.Id);
             try

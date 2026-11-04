@@ -23,7 +23,8 @@ internal sealed class DeviceJobSupervisor(
     ILogger<DeviceJobSupervisor> logger,
     ConversationWakeStore? conversationWakeStore = null,
     ConversationWakeSignal? conversationWakeSignal = null,
-    NodeToolOptions? options = null) : BackgroundService
+    NodeToolOptions? options = null,
+    IHostApplicationLifetime? lifetime = null) : BackgroundService
 {
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan TerminalBytesInterval = TimeSpan.FromSeconds(2);
@@ -85,7 +86,13 @@ internal sealed class DeviceJobSupervisor(
         _attached.Release();
     }
 
-    /// <summary>Harness is about to end this session, so the device's answer of cancelled means what was asked, not a lost device.</summary>
+    /// <summary>
+    /// The server is stopping, so nothing here is closing a session for its own reasons: the run has been stopped, not finished.
+    /// A session is left to the dropped connection (12.3), and the next start reports it interrupted, with a wake.
+    /// </summary>
+    internal bool HostStopping => lifetime?.ApplicationStopping.IsCancellationRequested == true;
+
+    /// <summary>Harness is about to end this session, so the device's answer of cancelled on that request means what was asked, not a lost device.</summary>
     internal void NoteClosing(Guid sessionId) => _closing.TryAdd(sessionId, 0);
 
     internal async Task ResizeTerminalAsync(Guid ownerId, Guid sessionId, int rows, int columns, CancellationToken token)
@@ -137,7 +144,7 @@ internal sealed class DeviceJobSupervisor(
                         // What keeps a session from outliving what could reach it: the run closes its own
                         // sessions, within a bounded time, and a run that could not, or a previous server
                         // lifetime's, leaves them here. An unreachable device cancels its own on disconnect.
-                        if (job is { Interactive: true, RunActive: false } && _following.TryGetValue(job.Id, out var following)
+                        if (job is { Interactive: true, RunActive: false } && !HostStopping && _following.TryGetValue(job.Id, out var following)
                             && !following.IsCompleted && _endedWithRun.TryAdd(job.Id, 0))
                             cancellationCoordinator.Cancel(job.Id);
                     }
@@ -272,7 +279,9 @@ internal sealed class DeviceJobSupervisor(
         }
         var (status, exitCode, error) = terminal.Describe();
         if (cancelled) (status, exitCode, error) = ("cancelled", null, "Background command was cancelled.");
-        else if ((endedWithRun || _closing.ContainsKey(job.Id)) && terminal.State?.State == "cancelled")
+        // By the device's own account: one that had already ended it on losing its connection, which a run ended by a
+        // restart finds, reports a lost device whatever Harness has since asked for.
+        else if ((endedWithRun || _closing.ContainsKey(job.Id)) && terminal.State is { State: "cancelled", Reason: CompanionProtocol.JobCancelRequestedReason })
             (status, exitCode, error) = ("cancelled", null, "This session was closed.");
         else if (limitReached) (status, exitCode, error) = (OutputLimitStatus, null, OutputLimitMessage);
         else if (terminal.Outcome == DeviceJobEnd.TimedOut) await SendCancelAsync(job, hostToken);

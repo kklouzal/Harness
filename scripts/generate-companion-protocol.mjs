@@ -45,7 +45,7 @@ const rsStruct = (name, fields) => '#[derive(Debug, Clone, PartialEq, Serialize,
   }).join('') + '}\n';
 
 const header = '// Generated from src/Harness.Companion/protocol/protocol.json by scripts/generate-companion-protocol.mjs; do not edit.\n';
-const constantsCs = Object.entries(spec.constants).map(([k, v]) => `    internal const long ${pascal(k.toLowerCase())} = ${v};`).join('\n');
+const constantsCs = Object.entries(spec.constants).map(([k, v]) => `    internal const ${typeof v === 'string' ? 'string' : 'long'} ${pascal(k.toLowerCase())} = ${JSON.stringify(v)};`).join('\n');
 const cs = header + '#nullable enable\nusing System.Text.Json.Serialization;\n\ninternal static class CompanionProtocol\n{\n'
   + `    internal const int Revision = ${spec.revision};\n    internal const int MinimumRevision = ${spec.minimum_revision};\n${constantsCs}\n\n`
   + '    internal static class Errors\n    {\n' + spec.errors.map(e => `        internal const string ${pascal(e)} = "${e}";`).join('\n') + '\n    }\n\n'
@@ -56,7 +56,7 @@ const cs = header + '#nullable enable\nusing System.Text.Json.Serialization;\n\n
   + Object.entries(spec.frames).map(([n, f]) => csRecord(`Companion${pascal(n)}Frame`, f)).join('\n');
 const rs = header + 'use serde::{Deserialize, Serialize};\n\n'
   + `pub const REVISION: i32 = ${spec.revision};\npub const MINIMUM_REVISION: i32 = ${spec.minimum_revision};\n`
-  + Object.entries(spec.constants).map(([k, v]) => `pub const ${k}: i64 = ${v};`).join('\n') + '\n\n'
+  + Object.entries(spec.constants).map(([k, v]) => `pub const ${k}: ${typeof v === 'string' ? '&str' : 'i64'} = ${JSON.stringify(v)};`).join('\n') + '\n\n'
   + 'pub mod errors {\n' + spec.errors.map(e => `    pub const ${e.toUpperCase()}: &str = "${e}";`).join('\n') + '\n}\n\n'
   + 'pub mod methods {\n' + Object.keys(spec.methods).map(m => `    pub const ${m.replace('.', '_').toUpperCase()}: &str = "${m}";`).join('\n') + '\n}\n\n'
   + 'pub const EFFECTFUL_METHODS: &[&str] = &[' + Object.entries(spec.methods).filter(([, m]) => m.effectful).map(([n]) => `"${n}"`).join(', ') + '];\n\n'

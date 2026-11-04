@@ -12,7 +12,7 @@ use crate::registration::format_time;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use harness_companion_protocol::{
-    ACTIVITY_OUTPUT_BYTES, ARTIFACT_RETENTION_SECONDS, CANCEL_GRACE_SECONDS, InspectParams, InspectResult, JOB_RUNTIME_MAX_MS, JobStateFrame, MANAGED_JOBS, OUTPUT_RETAINED_MAX_BYTES,
+    ACTIVITY_OUTPUT_BYTES, ARTIFACT_RETENTION_SECONDS, CANCEL_GRACE_SECONDS, InspectParams, InspectResult, JOB_CANCEL_REQUESTED_REASON, JOB_RUNTIME_MAX_MS, JobStateFrame, MANAGED_JOBS, OUTPUT_RETAINED_MAX_BYTES,
     PROCESS_CHUNK_BYTES, PROCESS_SPAWN_ARGS_BYTES, ResizeParams, StartParams, StdinParams, StreamChunk,
 };
 use serde::{Deserialize, Serialize};
@@ -382,7 +382,7 @@ impl JobManager {
     /// Requests the job's end. Its state is reported through inspection and `job_state`.
     pub fn cancel(&self, job_id: &str) -> Result<(), CallError> {
         let job = self.job(job_id)?;
-        request_end(&job, Instant::now() + Duration::from_secs(CANCEL_GRACE_SECONDS as u64), JobState::Cancelled, "Cancelled.");
+        request_end(&job, Instant::now() + Duration::from_secs(CANCEL_GRACE_SECONDS as u64), JobState::Cancelled, JOB_CANCEL_REQUESTED_REASON);
         Ok(())
     }
 
