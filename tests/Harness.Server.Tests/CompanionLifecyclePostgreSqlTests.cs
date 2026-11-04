@@ -206,9 +206,12 @@ public sealed class CompanionLifecyclePostgreSqlTests
             insert.Parameters.AddWithValue("owner", fixture.Owner.Id);
             await insert.ExecuteNonQueryAsync(Token);
         }
-        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("third.example.test"), Token);
         await using var read = new NpgsqlCommand("SELECT companion_url_error FROM companion_devices WHERE id = @id", connection);
         read.Parameters.AddWithValue("id", deviceId);
+        // Only the old name going, the moment a device still on it most needs its warning kept.
+        await fixture.Instances.SetCompanionHostnameAsync("first.example.test", null, null, Token);
+        Assert.NotEqual(DBNull.Value, await read.ExecuteScalarAsync(Token));
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("third.example.test"), Token);
         Assert.Equal(DBNull.Value, await read.ExecuteScalarAsync(Token));
     }
 

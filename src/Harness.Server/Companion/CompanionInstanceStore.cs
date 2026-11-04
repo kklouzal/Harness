@@ -121,6 +121,23 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
 
     public async Task SetCompanionHostnameAsync(string? hostname, string? previous, DateTimeOffset? changedAt, CancellationToken cancellationToken)
     {
+        // An error about the name being left behind says nothing about a new one, and a device reports again if it still
+        // applies. Dropping only the old name is the opposite: that is when a device still on it needs its warning kept.
+        // First, so a failure here changes nothing; a failure after it costs one report until the device's next retry.
+        await using (var connection = new NpgsqlConnection(RequireConnectionString()))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var clear = new NpgsqlCommand(
+                """
+                UPDATE companion_devices SET companion_url_error = NULL
+                WHERE owner_user_id = @owner AND companion_url_error IS NOT NULL
+                  AND EXISTS (SELECT 1 FROM companion_instances
+                              WHERE owner_user_id = @owner AND companion_hostname IS DISTINCT FROM CAST(@hostname AS text));
+                """, connection);
+            clear.Parameters.AddWithValue("owner", identity.User.Id);
+            clear.Parameters.AddWithValue("hostname", (object?)hostname ?? DBNull.Value);
+            await clear.ExecuteNonQueryAsync(cancellationToken);
+        }
         await UpdateAsync(
             "companion_hostname = @hostname, companion_previous_hostname = @previous, companion_hostname_changed_at = @changed",
             command =>
@@ -130,13 +147,6 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
                 command.Parameters.AddWithValue("changed", (object?)changedAt ?? DBNull.Value);
             },
             cancellationToken);
-        // An error about the name being left behind says nothing about this one. A device reports again if it still applies.
-        await using var connection = new NpgsqlConnection(RequireConnectionString());
-        await connection.OpenAsync(cancellationToken);
-        await using var clear = new NpgsqlCommand(
-            "UPDATE companion_devices SET companion_url_error = NULL WHERE owner_user_id = @owner AND companion_url_error IS NOT NULL;", connection);
-        clear.Parameters.AddWithValue("owner", identity.User.Id);
-        await clear.ExecuteNonQueryAsync(cancellationToken);
     }
 
     // Section 10.2's only proxy evidence: online devices reporting an older certificate than the
