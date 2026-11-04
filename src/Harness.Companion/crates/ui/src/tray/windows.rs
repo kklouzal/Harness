@@ -5,9 +5,19 @@ use crate::render_icon;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, FindWindowW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, FindWindowW, MB_ICONINFORMATION, MB_OK, MessageBoxW, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage};
 
 const ICON_SIZE: u32 = 32;
+
+/// A message for the person, on its own thread: a program with no console has no other way to say that
+/// a window it was asked for did not open, and the tray must keep answering meanwhile.
+pub(crate) fn notice(text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+    let _ = std::thread::Builder::new().name("ui-notice".into()).spawn(move || {
+        // SAFETY: the text is NUL-terminated and lives for the call; null owner and caption are permitted.
+        unsafe { MessageBoxW(std::ptr::null_mut(), wide.as_ptr(), windows_sys::w!("Harness Companion"), MB_OK | MB_ICONINFORMATION) };
+    });
+}
 
 pub(crate) struct Win32Tray {
     icon: TrayIcon,

@@ -144,6 +144,8 @@ pub(crate) fn run(host: Arc<dyn UiHost>) -> Result<(), UiError> {
             // one; without one the process would be uncontrollable, and the host must hear that.
             Err(error) if shell.tray.as_ref().is_some_and(|tray| tray.is_hosted()) => {
                 eprintln!("harness-companion: a window could not open: {error}");
+                #[cfg(windows)]
+                tray::notice(&format!("A Harness Companion window could not open: {error}"));
                 shell.open = OpenWindows::default();
             }
             Err(error) => return Err(UiError::Unavailable(error)),

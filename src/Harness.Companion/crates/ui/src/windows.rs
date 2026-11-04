@@ -75,8 +75,16 @@ fn root_of(shell: &Shell) -> Option<Kind> {
 /// Opens the wanted windows and returns when the root closes or the UI should end.
 pub(crate) fn run_windows(shell: &mut Shell) -> Result<(), String> {
     let Some(root) = root_of(shell) else { return Ok(()) };
-    let options = eframe::NativeOptions { viewport: root.builder(), run_and_return: true, centered: true, ..Default::default() };
-    eframe::run_native(root.title(), options, Box::new(|_| Ok(Box::new(WindowApp { shell, root }) as Box<dyn eframe::App + '_>))).map_err(|error| error.to_string())
+    let run = |shell: &mut Shell, renderer: eframe::Renderer| {
+        let options = eframe::NativeOptions { viewport: root.builder(), run_and_return: true, centered: true, renderer, ..Default::default() };
+        eframe::run_native(root.title(), options, Box::new(|_| Ok(Box::new(WindowApp { shell, root }) as Box<dyn eframe::App + '_>))).map_err(|error| error.to_string())
+    };
+    let opengl = run(shell, eframe::Renderer::Glow);
+    #[cfg(windows)]
+    if let Err(unavailable) = opengl {
+        return run(shell, eframe::Renderer::Wgpu).map_err(|error| format!("{unavailable}; and Direct3D: {error}"));
+    }
+    opengl
 }
 
 struct WindowApp<'a> {

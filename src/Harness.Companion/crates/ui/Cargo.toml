@@ -14,6 +14,10 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 
 [target.'cfg(windows)'.dependencies]
+# A second renderer for where OpenGL 2 is missing: a machine with no GL driver, and perhaps Remote Desktop.
+# Direct3D 12 has Microsoft's software adapter to fall back on.
+eframe = { version = "0.37", default-features = false, features = ["wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl"] }
 tray-icon = { version = "0.26", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 

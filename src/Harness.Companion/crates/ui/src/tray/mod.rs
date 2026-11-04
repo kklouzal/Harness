@@ -49,6 +49,9 @@ pub(crate) fn start(view: &TrayView) -> Option<Box<dyn Tray>> {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use windows::notice;
+
 /// The menu text of the agent action.
 pub(crate) fn agent_action_label(agent_stopped: bool) -> &'static str {
     if agent_stopped { "Resume Agent" } else { "Stop Agent" }

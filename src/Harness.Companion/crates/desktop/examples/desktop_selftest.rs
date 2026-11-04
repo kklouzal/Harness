@@ -13,7 +13,7 @@ read-only:
   bench-capture COUNT          capture timing of the primary display
   record FILE.mp4 SECONDS FPS  bounded recording; stops at 256 MiB
 input (acts on the focused window):
-  move X Y | click X Y | scroll DX DY [pixels]
+  move X Y | click X Y | right-click X Y | scroll DX DY [pixels]
   key NAME | chord NAME...     named keys
   type TEXT | type-file FILE [RATE]   RATE overrides characters per second, for measuring
   paste TEXT | paste-file FILE
@@ -129,6 +129,13 @@ fn run(command: &str, arguments: &[String]) -> Result<(), String> {
             input.move_pointer(number(0)?, number(1)?).map_err(text)?;
             input.button(Button::Left, true).map_err(text)?;
             input.button(Button::Left, false).map_err(text)?;
+            Ok(())
+        }
+        "right-click" => {
+            let mut input = backend.input().map_err(text)?;
+            input.move_pointer(number(0)?, number(1)?).map_err(text)?;
+            input.button(Button::Right, true).map_err(text)?;
+            input.button(Button::Right, false).map_err(text)?;
             Ok(())
         }
         "scroll" => {
