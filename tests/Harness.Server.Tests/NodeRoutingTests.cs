@@ -522,7 +522,9 @@ public sealed class NodeRoutingTests
     [InlineData("exited", 7, null, "failed", 7)]
     [InlineData("exited", null, 9, "failed", 137)]
     [InlineData("timed_out", null, null, "timed_out", null)]
-    [InlineData("cancelled", null, null, "cancelled", null)]
+    // A device reporting cancelled ended the job itself, since a cancel Harness asked for says so at its caller: exec_cancel and a
+    // run's close, in RunWorkerNodeTests.
+    [InlineData("cancelled", null, null, "interrupted", null)]
     [InlineData("failed", null, null, "execution_failed", null)]
     [InlineData("unknown", null, null, "interrupted", null)]
     public void DeviceJobStatesKeepTheExecVocabulary(string state, int? exit, int? signal, string status, int? code)
