@@ -205,6 +205,7 @@ export function RuntimeInspectorBody({
           value('Terminal', `${index + 1} of ${interactiveSessions.length}`),
           value('Session ID', createElement('code', null, session.sessionId)),
           value('Run ID', createElement('code', null, session.runId)),
+          session.nodeLabel ? value('Node', session.nodeLabel) : null,
           value('Started', createElement('time', { dateTime: session.startedAt }, new Date(session.startedAt).toLocaleString())),
           value('Terminal output', `${compactByteCount(session.outputBytes)} / 1.0 MiB retained`),
           session.completedAt

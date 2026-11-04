@@ -443,6 +443,8 @@ export type InteractiveSession = {
   startedAt: string
   completedAt: string | null
   error: string | null
+  /** The device this session runs on; absent on Harness. */
+  nodeLabel?: string | null
 }
 
 export type ConversationCompaction = {
