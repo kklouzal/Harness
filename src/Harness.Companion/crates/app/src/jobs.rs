@@ -3,6 +3,7 @@
 //! Each job has one supervising thread plus one reader per output stream. Readers never stop draining,
 //! so a child cannot block on a full pipe. Everything returned over the wire is offset-based.
 use crate::artifacts::{ArtifactStore, Reservation};
+use crate::cancel::CancelToken;
 use crate::failure::{CallError, codes, invalid};
 use crate::output::{OutputLog, enforce_limit, segment_size_for};
 use crate::paths::{ensure_private_dir, write_private};
@@ -176,7 +177,12 @@ impl JobManager {
 
     /// Starts a job and returns once it is running. `on_spawned` commits the call-to-job association
     /// durably before the handle can reach Harness; if it fails, the job is ended and the call fails.
-    pub fn start(&self, params: &StartParams, on_spawned: impl FnOnce(&str) -> Result<(), CallError>) -> Result<(String, Option<u32>), CallError> {
+    ///
+    /// `cancel` is checked under the jobs lock, and a job is listed before that lock is released. Stop
+    /// and Exit cancel every call's token first and then take this lock in `cancel_all`, so a call
+    /// already past the gate either sees its token here or leaves a job that `cancel_all` finds. Without
+    /// this, a command could start after Stop Agent had finished, and nothing would end it.
+    pub fn start(&self, params: &StartParams, cancel: &CancelToken, on_spawned: impl FnOnce(&str) -> Result<(), CallError>) -> Result<(String, Option<u32>), CallError> {
         if params.runtime_timeout_ms < 1 || params.runtime_timeout_ms > JOB_RUNTIME_MAX_MS {
             return Err(invalid(format!("runtime_timeout_ms must be 1 to {JOB_RUNTIME_MAX_MS}.")));
         }
@@ -201,6 +207,9 @@ impl JobManager {
         let limit = params.output_limit_bytes as u64;
 
         let mut jobs = self.jobs.lock().expect("jobs lock");
+        if cancel.is_cancelled() {
+            return Err(CallError::new(codes::CANCELLED, "Cancelled before it started; nothing ran."));
+        }
         let running = jobs.values().filter(|j| j.shared.lock().expect("job lock").active).count();
         if running >= MANAGED_JOBS as usize {
             return Err(CallError::temporary(codes::JOB_LIMIT, format!("This device already runs {MANAGED_JOBS} managed jobs.")));
@@ -694,7 +703,7 @@ mod tests {
         let (root, artifacts) = store(2 * limit as u64);
         let manager = JobManager::open(&root.join("jobs"), artifacts.clone(), Arc::new(|_| {}), 0).unwrap();
         for _ in 0..8 {
-            let (id, _) = manager.start(&params(limit), |_| Ok(())).unwrap();
+            let (id, _) = manager.start(&params(limit), &CancelToken::default(), |_| Ok(())).unwrap();
             let job = manager.job(&id).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             while job.shared.lock().unwrap().active {
@@ -703,6 +712,26 @@ mod tests {
             }
         }
         assert!(artifacts.used_bytes() < 1024, "eight finished jobs still hold {} bytes", artifacts.used_bytes());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Stop Agent ran between a call's gate and its spawn: nothing starts, and nothing is left to end.
+    #[test]
+    fn a_cancelled_call_starts_no_job() {
+        let (root, artifacts) = store(1 << 30);
+        let manager = JobManager::open(&root.join("jobs"), artifacts, Arc::new(|_| {}), 0).unwrap();
+        let marker = root.join("ran");
+        let mut request = params(1024);
+        request.args = vec!["-c".into(), format!("touch {}", marker.display())];
+        let cancelled = CancelToken::default();
+        cancelled.cancel();
+        let error = manager.start(&request, &cancelled, |_| panic!("nothing spawned")).unwrap_err();
+        assert_eq!(error.code, codes::CANCELLED);
+        assert!(!error.body().may_have_executed);
+        assert_eq!(manager.active_count(), 0);
+        assert!(manager.cancel_all(Instant::now(), Instant::now(), "stop").is_empty());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!marker.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

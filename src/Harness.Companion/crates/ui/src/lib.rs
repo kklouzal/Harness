@@ -50,15 +50,23 @@ pub struct SettingsSnapshot {
     pub desktop_readiness: String,
     pub version: String,
     pub update_state: String,
-    pub agent_stopped: bool,
-    pub tooltip: String,
     /// The desktop waits for a permission a person can give, so Settings offers to ask for it.
     pub desktop_permission_required: bool,
 }
 
-/// What the UI asks of the app. All calls return quickly; the app does the work elsewhere.
+/// What the tray shows beside its state. Read on every tick, with or without a window, so it is cheap.
+#[derive(Debug, Clone, Default)]
+pub struct TrayDetail {
+    pub agent_stopped: bool,
+    /// Why a disconnected companion is disconnected.
+    pub reason: String,
+}
+
+/// What the UI asks of the app. All calls return quickly and the app does the work elsewhere, except
+/// `import_registration`, which the UI runs on its own thread.
 pub trait UiHost: Send + Sync {
     fn tray_state(&self) -> TrayState;
+    fn tray_detail(&self) -> TrayDetail;
     fn activity(&self) -> ActivitySnapshot;
     fn settings(&self) -> SettingsSnapshot;
     fn stop_agent(&self);
@@ -66,7 +74,8 @@ pub trait UiHost: Send + Sync {
     fn exit(&self);
     fn retry_connection(&self);
     fn set_start_at_sign_in(&self, enabled: bool);
-    /// Validates and applies a registration file; the result text is shown to the user.
+    /// Validates and applies a registration file; the result text is shown to the user. May wait on
+    /// the network, to prove a new address before moving to it.
     fn import_registration(&self, path: &std::path::Path) -> Result<String, String>;
     /// Secret-free diagnostics text.
     fn diagnostics(&self) -> String;

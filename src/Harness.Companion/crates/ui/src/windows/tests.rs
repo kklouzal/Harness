@@ -1,12 +1,18 @@
 //! The windows' contents, drawn headless by egui itself.
 use super::*;
-use crate::shell::SettingsForm;
+use crate::shell::{SettingsForm, Shell, TICK};
+use crate::tray::{Tray, TrayView};
 use crate::ActivityEvent;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct FakeHost {
     calls: Mutex<Vec<String>>,
+    settings_reads: AtomicUsize,
+    /// When set, an import waits here, as one proving an unreachable address does.
+    import_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl FakeHost {
@@ -19,10 +25,14 @@ impl UiHost for FakeHost {
     fn tray_state(&self) -> TrayState {
         TrayState::Idle
     }
+    fn tray_detail(&self) -> TrayDetail {
+        TrayDetail::default()
+    }
     fn activity(&self) -> ActivitySnapshot {
         ActivitySnapshot::default()
     }
     fn settings(&self) -> SettingsSnapshot {
+        self.settings_reads.fetch_add(1, Ordering::SeqCst);
         SettingsSnapshot::default()
     }
     fn stop_agent(&self) {
@@ -41,6 +51,9 @@ impl UiHost for FakeHost {
         self.record(&format!("sign-in {enabled}"));
     }
     fn import_registration(&self, path: &std::path::Path) -> Result<String, String> {
+        if let Some(gate) = self.import_gate.lock().unwrap().take() {
+            let _ = gate.recv();
+        }
         self.record(&format!("import {}", path.display()));
         Err("that file is not a registration".into())
     }
@@ -137,11 +150,9 @@ fn settings_shows_every_field_the_specification_lists() {
         desktop_readiness: "permission needed".into(),
         version: "1.2.3".into(),
         update_state: "idle".into(),
-        agent_stopped: false,
-        tooltip: String::new(),
         desktop_permission_required: true,
     };
-    let host = FakeHost::default();
+    let host: Arc<dyn UiHost> = Arc::new(FakeHost::default());
     let mut form = SettingsForm::default();
     let context = egui::Context::default();
     let (interactive, text) = inspect(&context, |ui| draw_settings(ui, &settings, &host, &mut form));
@@ -159,11 +170,12 @@ fn settings_shows_every_field_the_specification_lists() {
 #[test]
 fn the_fallback_window_offers_all_four_actions_and_the_status() {
     for (stopped, action) in [(false, "Stop Agent"), (true, "Resume Agent")] {
-        let settings = SettingsSnapshot { agent_stopped: stopped, connection: "Connected".into(), computer_name: "dev-01".into(), ..Default::default() };
+        let settings = SettingsSnapshot { connection: "Connected".into(), computer_name: "dev-01".into(), ..Default::default() };
+        let detail = TrayDetail { agent_stopped: stopped, reason: String::new() };
         let context = egui::Context::default();
         let state = if stopped { TrayState::Stopped } else { TrayState::Idle };
         let (interactive, text) = inspect(&context, |ui| {
-            draw_fallback(ui, state, &settings);
+            draw_fallback(ui, state, &detail, &settings);
         });
         assert_eq!(interactive.len(), 4, "{text}");
         for expected in ["Activity", "Settings", action, "Exit", "Connected", "dev-01", state_label(state)] {
@@ -174,9 +186,9 @@ fn the_fallback_window_offers_all_four_actions_and_the_status() {
 
 #[test]
 fn the_tooltip_gives_the_reason_only_when_disconnected() {
-    let settings = SettingsSnapshot { tooltip: "server_unreachable".into(), ..Default::default() };
-    assert_eq!(tooltip_text(TrayState::Disconnected, &settings), "Disconnected: server_unreachable");
-    assert_eq!(tooltip_text(TrayState::Idle, &settings), state_label(TrayState::Idle));
+    let detail = TrayDetail { reason: "server_unreachable".into(), ..Default::default() };
+    assert_eq!(tooltip_text(TrayState::Disconnected, &detail), "Disconnected: server_unreachable");
+    assert_eq!(tooltip_text(TrayState::Idle, &detail), state_label(TrayState::Idle));
 }
 
 #[test]
@@ -184,12 +196,81 @@ fn tray_commands_reach_the_host() {
     let host = std::sync::Arc::new(FakeHost::default());
     let mut shell = Shell::new(host.clone(), None);
     assert!(shell.open.fallback, "no tray means the always-visible window");
-    shell.apply(TrayCommand::Activity, false);
+    shell.apply(TrayCommand::Activity);
     assert!(shell.open.activity);
-    shell.apply(TrayCommand::Settings, false);
+    shell.apply(TrayCommand::Settings);
     assert!(shell.open.settings);
-    shell.apply(TrayCommand::ToggleAgent, false);
-    shell.apply(TrayCommand::ToggleAgent, true);
-    shell.apply(TrayCommand::Exit, false);
+    shell.apply(TrayCommand::StopAgent);
+    shell.apply(TrayCommand::ResumeAgent);
+    shell.apply(TrayCommand::Exit);
     assert_eq!(*host.calls.lock().unwrap(), ["stop", "resume", "exit"]);
+}
+
+/// A tray that hands over a click on Stop Agent, drawn before the state changed.
+#[derive(Default)]
+struct ClickedTray {
+    clicks: Vec<TrayCommand>,
+    shown: Option<TrayView>,
+}
+
+impl Tray for ClickedTray {
+    fn update(&mut self, view: &TrayView) {
+        self.shown = Some(view.clone());
+    }
+    fn take_commands(&mut self) -> Vec<TrayCommand> {
+        std::mem::take(&mut self.clicks)
+    }
+    fn is_hosted(&self) -> bool {
+        true
+    }
+    fn wait(&mut self, _: Duration) {}
+}
+
+#[test]
+fn a_second_click_on_a_stale_stop_item_never_resumes() {
+    let host = Arc::new(FakeHost::default());
+    let tray = ClickedTray { clicks: vec![TrayCommand::StopAgent, TrayCommand::StopAgent], shown: None };
+    let mut shell = Shell::new(host.clone(), Some(Box::new(tray)));
+    assert!(!shell.tick());
+    assert_eq!(*host.calls.lock().unwrap(), ["stop", "stop"]);
+}
+
+/// The tray runs for as long as the companion does, and Settings reads files and asks the desktop.
+#[test]
+fn keeping_the_tray_current_reads_no_settings() {
+    let host = Arc::new(FakeHost::default());
+    let mut shell = Shell::new(host.clone(), Some(Box::new(ClickedTray::default())));
+    for _ in 0..8 {
+        assert!(!shell.tick());
+    }
+    assert_eq!(host.settings_reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_import_waiting_on_the_network_leaves_the_window_running() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let fake = Arc::new(FakeHost::default());
+    *fake.import_gate.lock().unwrap() = Some(gate);
+    let host: Arc<dyn UiHost> = fake.clone();
+    let mut form = SettingsForm { import_path: "/tmp/registration.json".into(), ..Default::default() };
+
+    let started = Instant::now();
+    start_import(&mut form, &host);
+    collect_import(&mut form);
+    assert!(started.elapsed() < TICK, "the window waited for the import");
+    assert!(form.import_pending.is_some());
+    assert!(form.import_result.is_none());
+    let context = egui::Context::default();
+    let (_, text) = inspect(&context, |ui| draw_settings(ui, &SettingsSnapshot::default(), &host, &mut form));
+    assert!(text.contains("Checking the file"), "{text}");
+
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while form.import_pending.is_some() {
+        assert!(Instant::now() < deadline);
+        collect_import(&mut form);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(form.import_result, Some(Err("that file is not a registration".to_string())));
+    assert_eq!(*fake.calls.lock().unwrap(), ["import /tmp/registration.json"]);
 }

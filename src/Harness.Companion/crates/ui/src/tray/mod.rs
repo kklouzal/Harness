@@ -11,7 +11,10 @@ use std::time::Duration;
 pub(crate) enum TrayCommand {
     Activity,
     Settings,
-    ToggleAgent,
+    /// A person chose the action the menu showed, so a menu still drawn from a moment ago cannot do the
+    /// opposite of what it said.
+    StopAgent,
+    ResumeAgent,
     Exit,
 }
 
@@ -49,4 +52,9 @@ pub(crate) fn start(view: &TrayView) -> Option<Box<dyn Tray>> {
 /// The menu text of the agent action.
 pub(crate) fn agent_action_label(agent_stopped: bool) -> &'static str {
     if agent_stopped { "Resume Agent" } else { "Stop Agent" }
+}
+
+/// The command behind that text.
+pub(crate) fn agent_action(agent_stopped: bool) -> TrayCommand {
+    if agent_stopped { TrayCommand::ResumeAgent } else { TrayCommand::StopAgent }
 }

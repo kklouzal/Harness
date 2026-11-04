@@ -1,6 +1,6 @@
 //! StatusNotifierItem through `ksni`, on X11 and Wayland alike. A missing or vanished watcher is
 //! reported, so the always-visible window can take over; the icon comes back with the watcher.
-use super::{Tray, TrayCommand, TrayView, agent_action_label};
+use super::{Tray, TrayCommand, TrayView, agent_action, agent_action_label};
 use crate::{TrayState, render_icon};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
@@ -73,7 +73,7 @@ impl ksni::Tray for SniItem {
         vec![
             menu_entry("Activity".into(), TrayCommand::Activity),
             menu_entry("Settings".into(), TrayCommand::Settings),
-            menu_entry(agent_action_label(self.view.agent_stopped).into(), TrayCommand::ToggleAgent),
+            menu_entry(agent_action_label(self.view.agent_stopped).into(), agent_action(self.view.agent_stopped)),
             menu_entry("Exit".into(), TrayCommand::Exit),
         ]
     }

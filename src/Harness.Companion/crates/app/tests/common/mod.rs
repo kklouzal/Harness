@@ -599,6 +599,8 @@ where
     let _ = shared.sessions.send(Session { hello, session_id, to_device: to_device.clone(), from_device });
     loop {
         tokio::select! {
+            // A test dropping its Session ends the connection at once, not at the device's next frame.
+            () = incoming.closed() => return,
             message = outgoing.recv() => {
                 match message {
                     Some(message) => {

@@ -1,6 +1,6 @@
 //! Runs the real UI against a fake host, for looking at it: `ui_preview SECONDS [settings] [activity]`.
 //! Touches nothing else, and exits after SECONDS. The tray state cycles through all five.
-use harness_companion_ui::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayState, UiHost, run};
+use harness_companion_ui::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost, run};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
@@ -26,6 +26,9 @@ impl UiHost for Preview {
             _ => TrayState::Disconnected,
         }
     }
+    fn tray_detail(&self) -> TrayDetail {
+        TrayDetail { agent_stopped: self.stopped.load(Ordering::SeqCst), reason: "server_unreachable".into() }
+    }
     fn activity(&self) -> ActivitySnapshot {
         let event = |at: &str, summary: &str, status: &str| ActivityEvent { at: at.into(), agent: Some("Claudia".into()), conversation: Some("Refactor the parser".into()), summary: summary.into(), status: status.into() };
         ActivitySnapshot {
@@ -48,8 +51,6 @@ impl UiHost for Preview {
             desktop_readiness: "Desktop access needs approval: the first desktop use shows the system's permission dialog.".into(),
             version: "0.1.0".into(),
             update_state: "up to date".into(),
-            agent_stopped: self.stopped.load(Ordering::SeqCst),
-            tooltip: "server_unreachable".into(),
             desktop_permission_required: true,
         }
     }

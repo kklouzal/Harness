@@ -2,7 +2,7 @@
 //! window open nothing is rendered and no GPU context exists, so an idle companion costs almost nothing.
 use crate::tray::{self, Tray, TrayCommand, TrayView};
 use crate::windows::{self, Picked};
-use crate::{SettingsSnapshot, TrayState, UiError, UiHost};
+use crate::{TrayDetail, TrayState, UiError, UiHost};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,11 +26,19 @@ pub(crate) fn state_label(state: TrayState) -> &'static str {
 }
 
 /// The tooltip: the state's meaning, and for a disconnected companion the host's reason.
-pub(crate) fn tooltip_text(state: TrayState, settings: &SettingsSnapshot) -> String {
+pub(crate) fn tooltip_text(state: TrayState, detail: &TrayDetail) -> String {
     match state {
-        TrayState::Disconnected if !settings.tooltip.is_empty() => format!("Disconnected: {}", settings.tooltip),
+        TrayState::Disconnected if !detail.reason.is_empty() => format!("Disconnected: {}", detail.reason),
         state => state_label(state).to_owned(),
     }
+}
+
+/// Reads only what the tray needs. This runs four times a second for as long as the companion does, so
+/// it must not reach what `UiHost::settings` reads: files, the registry and the desktop's own checks.
+fn tray_view(host: &dyn UiHost) -> TrayView {
+    let detail = host.tray_detail();
+    let state = host.tray_state();
+    TrayView { state, tooltip: tooltip_text(state, &detail), agent_stopped: detail.agent_stopped }
 }
 
 /// Which windows a person has open. `fallback` is the always-visible one for a desktop with no tray.
@@ -46,6 +54,8 @@ pub(crate) struct OpenWindows {
 pub(crate) struct SettingsForm {
     pub import_path: String,
     pub import_result: Option<Result<String, String>>,
+    /// An import in progress. It can wait on the network, and Stop Agent must not wait with it.
+    pub import_pending: Option<Receiver<Result<String, String>>>,
     pub notice: Option<String>,
     pub picker: Option<(Picked, Receiver<Option<PathBuf>>)>,
 }
@@ -66,12 +76,6 @@ impl Shell {
         Self { host, tray, open, form: SettingsForm::default(), focus_activity: false, focus_settings: false }
     }
 
-    fn view(&self) -> TrayView {
-        let settings = self.host.settings();
-        let state = self.host.tray_state();
-        TrayView { state, tooltip: tooltip_text(state, &settings), agent_stopped: settings.agent_stopped }
-    }
-
     /// One pass over everything that can change. Returns true once the UI should end.
     pub fn tick(&mut self) -> bool {
         if self.host.should_exit() {
@@ -81,21 +85,21 @@ impl Shell {
             self.open.settings = true;
             self.focus_settings = true;
         }
-        let view = self.view();
-        let mut commands = Vec::new();
+        // Commands first: reading the state can wait on a lock a desktop call holds, and Stop must not.
+        let commands = self.tray.as_mut().map(|tray| tray.take_commands()).unwrap_or_default();
+        for command in commands {
+            self.apply(command);
+        }
+        let view = tray_view(&*self.host);
         if let Some(tray) = &mut self.tray {
             tray.update(&view);
-            commands = tray.take_commands();
             // Without a host the icon reaches no one, so the window takes over until one returns.
             self.open.fallback = !tray.is_hosted();
-        }
-        for command in commands {
-            self.apply(command, view.agent_stopped);
         }
         false
     }
 
-    pub fn apply(&mut self, command: TrayCommand, agent_stopped: bool) {
+    pub fn apply(&mut self, command: TrayCommand) {
         match command {
             TrayCommand::Activity => {
                 self.open.activity = true;
@@ -105,8 +109,8 @@ impl Shell {
                 self.open.settings = true;
                 self.focus_settings = true;
             }
-            TrayCommand::ToggleAgent if agent_stopped => self.host.resume_agent(),
-            TrayCommand::ToggleAgent => self.host.stop_agent(),
+            TrayCommand::StopAgent => self.host.stop_agent(),
+            TrayCommand::ResumeAgent => self.host.resume_agent(),
             TrayCommand::Exit => self.host.exit(),
         }
     }
@@ -124,10 +128,7 @@ impl Shell {
 }
 
 pub(crate) fn run(host: Arc<dyn UiHost>) -> Result<(), UiError> {
-    let settings = host.settings();
-    let state = host.tray_state();
-    let view = TrayView { state, tooltip: tooltip_text(state, &settings), agent_stopped: settings.agent_stopped };
-    let mut shell = Shell::new(host.clone(), tray::start(&view));
+    let mut shell = Shell::new(host.clone(), tray::start(&tray_view(&*host)));
     let _watchdog = ExitWatchdog::start(host);
     loop {
         if shell.tick() {

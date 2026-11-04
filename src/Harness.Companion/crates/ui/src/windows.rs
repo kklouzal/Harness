@@ -3,10 +3,11 @@
 //! while another stays open, the shell starts a new loop with that one as root.
 use crate::icons::render_icon;
 use crate::shell::{SettingsForm, Shell, TICK, state_label, tooltip_text};
-use crate::tray::{TrayCommand, agent_action_label};
-use crate::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayState, UiHost};
+use crate::tray::{TrayCommand, agent_action, agent_action_label};
+use crate::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost};
 use eframe::egui;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::channel;
 
 const ACTIVITY_TITLE: &str = "Harness Companion Activity";
@@ -91,6 +92,7 @@ impl eframe::App for WindowApp<'_> {
             return;
         }
         collect_picker(&mut self.shell.form);
+        collect_import(&mut self.shell.form);
         // A tray's return closes the window that stood in for it, and a loss opens it. The root is
         // fixed for this loop, so a change of root ends the loop and the shell starts the next.
         if root_of(self.shell) != Some(self.root) {
@@ -177,13 +179,14 @@ fn draw(ui: &mut egui::Ui, kind: Kind, shell: &mut Shell) {
         Kind::Settings => {
             let settings = shell.host.settings();
             let host = shell.host.clone();
-            draw_settings(ui, &settings, &*host, &mut shell.form);
+            draw_settings(ui, &settings, &host, &mut shell.form);
         }
         Kind::Fallback => {
             let state = shell.host.tray_state();
+            let detail = shell.host.tray_detail();
             let settings = shell.host.settings();
-            if let Some(command) = draw_fallback(ui, state, &settings) {
-                shell.apply(command, settings.agent_stopped);
+            if let Some(command) = draw_fallback(ui, state, &detail, &settings) {
+                shell.apply(command);
             }
         }
     });
@@ -252,7 +255,7 @@ fn row(ui: &mut egui::Ui, name: &str, value: &str) {
     ui.end_row();
 }
 
-pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host: &dyn UiHost, form: &mut SettingsForm) {
+pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host: &Arc<dyn UiHost>, form: &mut SettingsForm) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         egui::Grid::new("settings-values").num_columns(2).striped(true).min_col_width(150.0).show(ui, |ui| {
             row(ui, "Computer name", &settings.computer_name);
@@ -288,10 +291,13 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
             if ui.add_enabled(form.picker.is_none(), egui::Button::new("Browse")).clicked() {
                 open_file_dialog(form, Picked::Import);
             }
-            if ui.add_enabled(!form.import_path.trim().is_empty(), egui::Button::new("Import")).clicked() {
-                form.import_result = Some(host.import_registration(std::path::Path::new(form.import_path.trim())));
+            if ui.add_enabled(!form.import_path.trim().is_empty() && form.import_pending.is_none(), egui::Button::new("Import")).clicked() {
+                start_import(form, host);
             }
         });
+        if form.import_pending.is_some() {
+            ui.label("Checking the file. A new address is verified before anything changes.");
+        }
         match &form.import_result {
             Some(Ok(message)) => {
                 ui.colored_label(egui::Color32::from_rgb(46, 160, 67), message);
@@ -321,9 +327,9 @@ pub(crate) fn draw_settings(ui: &mut egui::Ui, settings: &SettingsSnapshot, host
 }
 
 /// The four tray actions and the status, for a desktop with no tray host. Returns the action chosen.
-pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, settings: &SettingsSnapshot) -> Option<TrayCommand> {
+pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, detail: &TrayDetail, settings: &SettingsSnapshot) -> Option<TrayCommand> {
     ui.style_mut().interaction.selectable_labels = false;
-    ui.heading(tooltip_text(state, settings));
+    ui.heading(tooltip_text(state, detail));
     ui.label(format!("{} ({})", settings.connection, settings.computer_name));
     ui.weak("This desktop has no system tray, so this window stays open. Use Exit to quit.");
     ui.add_space(8.0);
@@ -332,7 +338,7 @@ pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, settings: &Sett
         for (label, command) in [
             ("Activity", TrayCommand::Activity),
             ("Settings", TrayCommand::Settings),
-            (agent_action_label(settings.agent_stopped), TrayCommand::ToggleAgent),
+            (agent_action_label(detail.agent_stopped), agent_action(detail.agent_stopped)),
             ("Exit", TrayCommand::Exit),
         ] {
             if ui.button(label).clicked() {
@@ -341,6 +347,37 @@ pub(crate) fn draw_fallback(ui: &mut egui::Ui, state: TrayState, settings: &Sett
         }
     });
     chosen
+}
+
+/// Starts the import on its own thread: proving a new address can take as long as a connection attempt,
+/// and the window and tray, with Stop Agent, keep running meanwhile.
+pub(crate) fn start_import(form: &mut SettingsForm, host: &Arc<dyn UiHost>) {
+    let path = PathBuf::from(form.import_path.trim());
+    let host = host.clone();
+    let (sender, receiver) = channel();
+    form.import_result = None;
+    let spawned = std::thread::Builder::new().name("import-registration".into()).spawn(move || {
+        let _ = sender.send(host.import_registration(&path));
+    });
+    match spawned {
+        Ok(_) => form.import_pending = Some(receiver),
+        Err(error) => form.import_result = Some(Err(format!("The import could not start: {error}"))),
+    }
+}
+
+pub(crate) fn collect_import(form: &mut SettingsForm) {
+    let Some(receiver) = &form.import_pending else { return };
+    match receiver.try_recv() {
+        Ok(result) => {
+            form.import_result = Some(result);
+            form.import_pending = None;
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            form.import_result = Some(Err("The import ended without an answer.".into()));
+            form.import_pending = None;
+        }
+    }
 }
 
 /// Runs the native dialog on its own thread: it blocks, and the window and tray must keep running.

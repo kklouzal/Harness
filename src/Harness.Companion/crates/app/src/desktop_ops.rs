@@ -3,13 +3,14 @@
 use crate::artifacts::{ArtifactKind, ArtifactStore, Reservation};
 use crate::cancel::CancelToken;
 use crate::failure::{CallError, codes, invalid};
-use crate::registration::format_time;
-use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, Input, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
+use crate::registration::{format_time, now_rfc3339};
+use harness_companion_desktop::{Button, CaptureRegion, DesktopBackend, Input, Readiness, RecordingOutcome, RecordingRequest, RecordingSession, ScrollUnit};
 use harness_companion_protocol::{
     Action, CANCEL_GRACE_SECONDS, CLICK_COUNT_MAX, CaptureParams, CaptureResult, DESKTOP_BATCH_ACTIONS, DESKTOP_LEASE_SECONDS, DESKTOP_TEXT_BYTES, SCROLL_PIXELS_MAX, SCROLL_TICKS_MAX, DRAG_DURATION_MS_MAX, DRAG_POINTS_MAX, DescribeResult,
-    DesktopLostFrame, DesktopReadiness, Display, ErrorBody, HOLD_MS_MAX, PerformParams, PerformResult, RECORDING_BYTES_MAX, RECORDING_FPS_MAX, RECORDING_HEIGHT_MAX, RECORDING_SECONDS_MAX,
+    DesktopLostFrame, DesktopReadiness, Display, ErrorBody, HOLD_MS_MAX, Origin, PerformParams, PerformResult, RECORDING_BYTES_MAX, RECORDING_FPS_MAX, RECORDING_HEIGHT_MAX, RECORDING_SECONDS_MAX,
     RECORDING_WIDTH_MAX, RecordingResult, RecordingStartParams, TEXT_TYPE_THRESHOLD_BYTES, WAIT_MS_MAX,
 };
+use harness_companion_ui::ActivityEvent;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -348,7 +349,9 @@ struct Owner {
     id: String,
     run_id: Option<String>,
     session_id: String,
+    agent: Option<String>,
     conversation: Option<String>,
+    acquired_at: String,
     lease_until: Instant,
     frames: VecDeque<FrameMap>,
     input: Arc<Mutex<Box<dyn Input>>>,
@@ -361,6 +364,7 @@ struct Owner {
 struct ActiveRecording {
     id: String,
     owner_id: String,
+    started_at: String,
     session: Option<Box<dyn RecordingSession>>,
     output: std::path::PathBuf,
     /// Held until the file is an artifact or removed.
@@ -387,6 +391,8 @@ pub struct DesktopManager {
     /// Serializes desktop work within an ownership (spec 14.1).
     work: Mutex<()>,
     lost: LostSink,
+    /// What the last periodic check found, for readers that must not wait on the backend.
+    known: Mutex<Option<Readiness>>,
 }
 
 /// What a caller's association with its ownership must match.
@@ -402,7 +408,7 @@ impl DesktopManager {
             Ok(backend) => (Some(backend), String::new()),
             Err(error) => (None, error),
         };
-        Self { backend, backend_error, artifacts, inner: Mutex::new(Inner::default()), work: Mutex::new(()), lost }
+        Self { backend, backend_error, artifacts, inner: Mutex::new(Inner::default()), work: Mutex::new(()), lost, known: Mutex::new(None) }
     }
 
     fn backend(&self) -> Result<&Arc<dyn DesktopBackend>, CallError> {
@@ -419,9 +425,21 @@ impl DesktopManager {
         }
     }
 
-    /// Whether the desktop is waiting for a permission a person can give.
+    /// What `tick` last found. The UI reads this: a backend's check can hold its capture lock through
+    /// round trips to the display server, and the window's thread is what runs Stop Agent.
+    pub fn last_readiness(&self) -> DesktopReadiness {
+        if self.backend.is_none() {
+            return self.readiness();
+        }
+        match self.known.lock().expect("readiness lock").as_ref() {
+            Some(known) => DesktopReadiness { ready: known.ready, backend: Some(known.backend.to_string()), reason: known.reason.clone() },
+            None => DesktopReadiness { ready: false, backend: None, reason: Some("Checking the desktop.".into()) },
+        }
+    }
+
+    /// Whether the desktop is waiting for a permission a person can give, as `tick` last found.
     pub fn permission_required(&self) -> bool {
-        self.backend.as_ref().is_some_and(|backend| backend.readiness().code == Some(codes::PERMISSION_REQUIRED))
+        self.known.lock().expect("readiness lock").as_ref().is_some_and(|known| known.code == Some(codes::PERMISSION_REQUIRED))
     }
 
     /// A person's explicit request, from Settings, to be asked for desktop access now.
@@ -472,12 +490,18 @@ impl DesktopManager {
         Some(CallError::new(code, readiness.reason.unwrap_or_else(|| "The desktop is not available.".into())))
     }
 
-    pub fn acquire(&self, binding: Binding<'_>, conversation: Option<&str>) -> Result<(String, i32), CallError> {
+    /// `cancel` is checked under the lock an owner is set under. Stop and Exit cancel every call's token
+    /// before `end_ownership` takes that lock, so a call past the gate either stops here or leaves an
+    /// owner that is then ended, and no conversation is left holding the desktop after Stop Agent.
+    pub fn acquire(&self, binding: Binding<'_>, origin: Option<&Origin>, cancel: &CancelToken) -> Result<(String, i32), CallError> {
         let backend = self.backend()?;
         if let Some(error) = self.readiness_error(backend) {
             return Err(error);
         }
         let mut inner = self.inner.lock().expect("desktop lock");
+        if cancel.is_cancelled() {
+            return Err(CallError::new(codes::CANCELLED, "Cancelled before it started; nothing ran."));
+        }
         if let Some(owner) = &inner.owner {
             if owner.session_id == binding.session_id && owner.run_id.as_deref() == binding.run_id {
                 let id = owner.id.clone();
@@ -496,7 +520,9 @@ impl DesktopManager {
             id: id.clone(),
             run_id: binding.run_id.map(str::to_string),
             session_id: binding.session_id.to_string(),
-            conversation: conversation.map(str::to_string),
+            agent: origin.and_then(|o| o.agent.clone()),
+            conversation: origin.and_then(|o| o.conversation.clone()),
+            acquired_at: now_rfc3339(),
             lease_until: lease_deadline(),
             frames: VecDeque::new(),
             input: Arc::new(Mutex::new(input)),
@@ -848,6 +874,19 @@ impl DesktopManager {
         }
     }
 
+    /// Who holds the desktop and whether it is being recorded, for the Activity window. Both outlast the
+    /// calls that began them, so they would otherwise show nowhere while they matter most.
+    pub fn activity_events(&self) -> Vec<ActivityEvent> {
+        let inner = self.inner.lock().expect("desktop lock");
+        let Some(owner) = &inner.owner else { return Vec::new() };
+        let event = |at: &str, summary: &str| ActivityEvent { at: at.to_string(), agent: owner.agent.clone(), conversation: owner.conversation.clone(), summary: summary.to_string(), status: "running".into() };
+        let mut events = vec![event(&owner.acquired_at, "Controlling the desktop")];
+        if let Some(recording) = inner.recording.as_ref().filter(|r| r.owner_id == owner.id) {
+            events.push(event(&recording.started_at, "Recording the screen"));
+        }
+        events
+    }
+
     /// (an owner exists, a recording runs), for the tray state.
     pub fn owner_summary(&self) -> (bool, bool) {
         let inner = self.inner.lock().expect("desktop lock");
@@ -886,6 +925,7 @@ impl DesktopManager {
         }
         let backend = self.backend.as_ref()?;
         let readiness = backend.readiness();
+        *self.known.lock().expect("readiness lock") = Some(readiness.clone());
         let mut inner = self.inner.lock().expect("desktop lock");
         let changed = inner.last_ready != Some(readiness.ready);
         inner.last_ready = Some(readiness.ready);
@@ -935,7 +975,7 @@ impl DesktopManager {
                 CallError { code: if error.code == codes::CAPABILITY_MISSING || error.code == codes::PERMISSION_REQUIRED { error.code } else { codes::RECORDING_FAILED }, ..error }
             })?;
         let id = uuid::Uuid::new_v4().to_string();
-        inner.recording = Some(ActiveRecording { id: id.clone(), owner_id, session: Some(session), output, reservation: Some(reservation) });
+        inner.recording = Some(ActiveRecording { id: id.clone(), owner_id, started_at: now_rfc3339(), session: Some(session), output, reservation: Some(reservation) });
         Ok(id)
     }
 
@@ -1133,7 +1173,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("harness-desktop-{}", uuid::Uuid::new_v4()));
         let backend = Arc::new(AwaitingPermission(std::sync::atomic::AtomicUsize::new(0)));
         let manager = DesktopManager::new(Ok(backend.clone()), ArtifactStore::open(&dir).unwrap(), Arc::new(|_| {}));
-        let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None).expect_err("no desktop until permission");
+        let refused = manager.acquire(Binding { session_id: "s", run_id: Some("r") }, None, &CancelToken::default()).expect_err("no desktop until permission");
         assert_eq!(refused.code, codes::PERMISSION_REQUIRED);
         assert_eq!(backend.0.load(std::sync::atomic::Ordering::SeqCst), 1, "reading the layout is what raises the dialog");
         let _ = std::fs::remove_dir_all(&dir);

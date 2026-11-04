@@ -741,6 +741,68 @@ async fn a12_a_lost_connection_cancels_owned_work_and_a_new_session_reconciles()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a78_activity_names_the_work_in_progress_after_its_call_has_returned() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let summaries = |app: &harness_companion::app::App| app.activity_snapshot().current.iter().map(|event| event.summary.clone()).collect::<Vec<_>>();
+    assert!(summaries(&app).is_empty());
+
+    let result = session.call_ok("process.start", sh("sleep 300"), None).await;
+    let job = result["job_id"].as_str().unwrap().to_string();
+    let running = summaries(&app);
+    assert_eq!(running.len(), 1, "{running:?}");
+    assert!(running[0].contains("sleep 300"), "{running:?}");
+
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    assert!(summaries(&app).iter().any(|summary| summary == "Controlling the desktop"), "{:?}", summaries(&app));
+    let recording = session.call_ok("recording.start", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"], "seconds": 30, "fps": 5, "byte_cap": 1_048_576 }), Some("run-1")).await;
+    assert!(summaries(&app).iter().any(|summary| summary == "Recording the screen"), "{:?}", summaries(&app));
+    session.call_ok("recording.stop", serde_json::json!({ "recording_id": recording["recording_id"] }), Some("run-1")).await;
+    assert!(!summaries(&app).iter().any(|summary| summary == "Recording the screen"));
+    session.call_ok("desktop.release", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"] }), Some("run-1")).await;
+    assert!(!summaries(&app).iter().any(|summary| summary == "Controlling the desktop"));
+
+    session.call_ok("process.cancel", serde_json::json!({ "job_id": job }), None).await;
+    job_finished(&mut session, &job).await;
+    wait_for("the job to leave Activity", || summaries(&app).is_empty()).await;
+    let recent = app.activity_snapshot().recent;
+    let finished = recent.iter().find(|event| event.summary.contains("sleep 300")).expect("the job's line");
+    assert_eq!(finished.status, "cancelled");
+    app.begin_exit();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a77_a_stop_the_disk_refused_is_said_plainly_and_saved_when_it_can_be() {
+    use std::os::unix::fs::PermissionsExt;
+    let harness = FakeHarness::start().await;
+    let (bed, fake, app, session) = connected(&harness).await;
+    let directory = bed.paths.data.clone();
+    let writable = std::fs::metadata(&directory).unwrap().permissions();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    app.stop_agent();
+    assert_eq!(app.tray_state(), harness_companion_ui::TrayState::Stopped, "stopped now, whatever the disk says");
+    let recent = app.activity_snapshot().recent;
+    let line = recent.last().unwrap();
+    assert_eq!(line.status, "error");
+    assert!(line.summary.contains("restart would resume"), "{}", line.summary);
+    assert!(app.last_error().is_some());
+
+    std::fs::set_permissions(&directory, writable).unwrap();
+    wait_for("the state to be saved", || std::fs::read_to_string(bed.paths.config()).is_ok_and(|text| text.contains("\"agent_stopped\": true"))).await;
+    app.begin_exit();
+    wait_for("exit", || app.exit_finished()).await;
+    drop(session);
+
+    let app = bed.app(harness.trust(), &fake);
+    app.start();
+    let session = harness.next_session().await;
+    assert!(session.hello.agent_stopped, "a restart does not hand control back");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a77_stop_agent_ends_work_refuses_new_work_survives_restart_and_only_resume_ends_it() {
     let harness = FakeHarness::start().await;
     let (bed, fake, app, mut session) = connected(&harness).await;

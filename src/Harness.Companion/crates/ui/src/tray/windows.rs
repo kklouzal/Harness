@@ -1,6 +1,6 @@
 //! The Win32 notification area through `tray-icon`. Its hidden window needs this thread's messages
 //! pumped: `wait` does that with no window open, and `winit` does it otherwise.
-use super::{Tray, TrayCommand, TrayView, agent_action_label};
+use super::{Tray, TrayCommand, TrayView, agent_action, agent_action_label};
 use crate::render_icon;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -71,7 +71,7 @@ impl Tray for Win32Tray {
             } else if event.id == self.settings_id {
                 commands.push(TrayCommand::Settings);
             } else if event.id == self.agent_id {
-                commands.push(TrayCommand::ToggleAgent);
+                commands.push(agent_action(self.shown.agent_stopped));
             } else if event.id == self.exit_id {
                 commands.push(TrayCommand::Exit);
             }

@@ -1,7 +1,7 @@
 //! What the Activity window shows (spec 3.3). In memory only: this is never written to disk or
 //! included in a diagnostics export. Typed text is cut to its first 80 characters here.
 use crate::registration::now_rfc3339;
-use harness_companion_protocol::{ACTIVITY_EVENTS, ACTIVITY_TEXT_CHARS, CallFrame};
+use harness_companion_protocol::{ACTIVITY_EVENTS, ACTIVITY_TEXT_CHARS, CallFrame, JobStateFrame};
 use harness_companion_ui::ActivityEvent;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -12,6 +12,8 @@ const SUMMARY_CHARS: usize = 400;
 #[derive(Default)]
 struct Inner {
     current: HashMap<String, ActivityEvent>,
+    /// Job to the call that started it. That call stays in progress until the job ends.
+    jobs: HashMap<String, String>,
     recent: VecDeque<ActivityEvent>,
     last_work: Option<Instant>,
 }
@@ -19,6 +21,18 @@ struct Inner {
 #[derive(Default)]
 pub struct Activity {
     inner: Mutex<Inner>,
+}
+
+impl Inner {
+    fn finish(&mut self, call_id: &str, status: &str) {
+        if let Some(mut event) = self.current.remove(call_id) {
+            event.status = status.to_string();
+            self.recent.push_back(event);
+            if self.recent.len() > ACTIVITY_EVENTS as usize {
+                self.recent.pop_front();
+            }
+        }
+    }
 }
 
 impl Activity {
@@ -34,15 +48,34 @@ impl Activity {
         });
     }
 
+    /// A `process.start` returns at once, and what a person wants to see is the command still running.
+    /// Called before the job can end or its supervisor exist, so `job_ended` always finds this.
+    pub fn attach_job(&self, call_id: &str, job_id: &str) {
+        self.inner.lock().expect("activity lock").jobs.insert(job_id.to_string(), call_id.to_string());
+    }
+
     pub fn end(&self, call_id: &str, status: &str) {
         let mut inner = self.inner.lock().expect("activity lock");
         inner.last_work = Some(Instant::now());
-        if let Some(mut event) = inner.current.remove(call_id) {
-            event.status = status.to_string();
-            inner.recent.push_back(event);
-            if inner.recent.len() > ACTIVITY_EVENTS as usize {
-                inner.recent.pop_front();
-            }
+        if status == "ok" && inner.jobs.values().any(|call| call == call_id) {
+            return;
+        }
+        inner.jobs.retain(|_, call| call != call_id);
+        inner.finish(call_id, status);
+    }
+
+    /// A job's terminal state, with the result a person can read at a glance.
+    pub fn job_ended(&self, frame: &JobStateFrame) {
+        let status = match frame.state.as_str() {
+            "exited" if frame.exit_code == Some(0) => "ok",
+            "cancelled" => "cancelled",
+            "unknown" => "unknown",
+            _ => "error",
+        };
+        let mut inner = self.inner.lock().expect("activity lock");
+        inner.last_work = Some(Instant::now());
+        if let Some(call) = inner.jobs.remove(&frame.job_id) {
+            inner.finish(&call, status);
         }
     }
 
@@ -131,6 +164,66 @@ mod tests {
         let summary = summarize("desktop.perform", &serde_json::json!({"actions": [{"op": "text", "text": long}]}));
         assert!(summary.contains(&"é".repeat(80)));
         assert!(!summary.contains(&"é".repeat(81)));
+    }
+
+    fn call(id: &str) -> CallFrame {
+        serde_json::from_value(serde_json::json!({
+            "protocol": 1, "session_id": "s", "call_id": id, "method": "process.start", "timeout_ms": 1000,
+            "expires_at": "2026-11-04T00:00:00Z", "params": { "executable": "/bin/sleep", "args": ["300"], "cwd": "/srv" },
+            "origin": { "agent": "Claudia", "conversation": "Build" },
+        }))
+        .unwrap()
+    }
+
+    fn ended(job: &str, state: &str, code: Option<i32>) -> JobStateFrame {
+        JobStateFrame { job_id: job.into(), state: state.into(), exit_code: code, signal: None, reason: None }
+    }
+
+    /// The spec's "the work in progress: command with its working directory". The call that started a
+    /// job finishes at once, and the window said "Nothing is running" over the job's own live output.
+    #[test]
+    fn a_running_job_stays_in_progress_with_who_asked_until_it_ends() {
+        let activity = Activity::default();
+        activity.begin(&call("c1"));
+        activity.attach_job("c1", "j1");
+        activity.end("c1", "ok");
+        let (current, recent) = activity.snapshot();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].status, "running");
+        assert_eq!(current[0].summary, "Running /bin/sleep 300 in /srv");
+        assert_eq!(current[0].conversation.as_deref(), Some("Build"));
+        assert!(recent.is_empty());
+        assert_eq!(activity.current_count(), 1);
+
+        activity.job_ended(&ended("j1", "exited", Some(3)));
+        let (current, recent) = activity.snapshot();
+        assert!(current.is_empty());
+        assert_eq!(recent[0].status, "error", "a command that failed reads as failed");
+    }
+
+    #[test]
+    fn a_job_ending_before_its_call_returns_is_not_left_running() {
+        let activity = Activity::default();
+        activity.begin(&call("c1"));
+        activity.attach_job("c1", "j1");
+        activity.job_ended(&ended("j1", "exited", Some(0)));
+        activity.end("c1", "ok");
+        let (current, recent) = activity.snapshot();
+        assert!(current.is_empty());
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].status, "ok");
+    }
+
+    #[test]
+    fn a_start_that_fails_after_spawning_ends_at_once() {
+        let activity = Activity::default();
+        activity.begin(&call("c1"));
+        activity.attach_job("c1", "j1");
+        activity.end("c1", "error");
+        assert_eq!(activity.current_count(), 0);
+        // No job is left for a later terminal event to find.
+        activity.job_ended(&ended("j1", "failed", None));
+        assert_eq!(activity.snapshot().1.len(), 1);
     }
 
     #[test]

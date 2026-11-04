@@ -13,7 +13,7 @@ fn main() {
 mod linux {
     use harness_companion_desktop::DesktopBackend;
     use harness_companion_desktop::linux::x11::X11Backend;
-    use harness_companion_ui::{ActivitySnapshot, SettingsSnapshot, TrayState, UiHost, run};
+    use harness_companion_ui::{ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost, run};
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -39,13 +39,14 @@ mod linux {
             }
             self.state.lock().unwrap().unwrap_or(TrayState::Idle)
         }
+        fn tray_detail(&self) -> TrayDetail {
+            TrayDetail { agent_stopped: self.stopped.load(Ordering::SeqCst), reason: "server_unreachable".into() }
+        }
         fn activity(&self) -> ActivitySnapshot {
             ActivitySnapshot::default()
         }
         fn settings(&self) -> SettingsSnapshot {
             SettingsSnapshot {
-                agent_stopped: self.stopped.load(Ordering::SeqCst),
-                tooltip: "server_unreachable".into(),
                 connection: "Connected".into(),
                 computer_name: "test".into(),
                 ..Default::default()

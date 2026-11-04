@@ -368,8 +368,8 @@ impl Dispatcher {
             }
             methods::DESKTOP_ACQUIRE => {
                 let desktop = services.desktop.clone();
-                let conversation = origin.and_then(|o| o.conversation);
-                let (id, lease) = blocking(move || desktop.acquire(Binding { session_id: &session_id, run_id: run_id.as_deref() }, conversation.as_deref())).await?;
+                let token = cancel.clone();
+                let (id, lease) = blocking(move || desktop.acquire(Binding { session_id: &session_id, run_id: run_id.as_deref() }, origin.as_ref(), &token)).await?;
                 json(wire::AcquireResult { desktop_session_id: id, lease_seconds: lease })
             }
             methods::DESKTOP_KEEPALIVE => {
@@ -415,7 +415,16 @@ impl Dispatcher {
                 let p: wire::StartParams = params(raw)?;
                 let jobs = services.jobs.clone();
                 let journal = services.journal.clone();
-                let (job_id, pid) = blocking(move || jobs.start(&p, |job| journal.set_job(&call_id, job).map_err(journal_failure))).await?;
+                let activity = services.activity.clone();
+                let token = cancel.clone();
+                let (job_id, pid) = blocking(move || {
+                    jobs.start(&p, &token, |job| {
+                        journal.set_job(&call_id, job).map_err(journal_failure)?;
+                        activity.attach_job(&call_id, job);
+                        Ok(())
+                    })
+                })
+                .await?;
                 json(wire::StartResult { job_id, pid: pid.map(i64::from) })
             }
             methods::PROCESS_INSPECT => {

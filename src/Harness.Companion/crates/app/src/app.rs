@@ -22,7 +22,7 @@ use harness_companion_desktop::DesktopBackend;
 use harness_companion_protocol as wire;
 use harness_companion_protocol::{DesktopReadiness, DeviceStateFrame, Frame, HelloFrame, ServerCertSeen, TrustState, UpdateState};
 use harness_companion_trust::MachinePaths;
-use harness_companion_ui::{ActivitySnapshot, SettingsSnapshot, TrayState, UiHost};
+use harness_companion_ui::{ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -157,9 +157,11 @@ impl App {
 
         let job_link = link.clone();
         let job_journal = journal.clone();
+        let job_activity = activity.clone();
         let job_events: Arc<dyn Fn(wire::JobStateFrame) + Send + Sync> = Arc::new(move |frame| {
             if frame.state != "running" {
                 job_journal.job_finished(&frame.job_id);
+                job_activity.job_ended(&frame);
             }
             if let Some(sender) = job_link.lock().expect("link lock").as_ref() {
                 // Advisory: a lost event is reconciled by inspection.
@@ -963,10 +965,15 @@ impl App {
     pub fn stop_agent(self: &Arc<Self>) {
         // Durable first, so a restart cannot quietly hand control back.
         self.gate.stopped.store(true, Ordering::SeqCst);
-        if let Err(failure) = self.config.update(|c| c.agent_stopped = true) {
-            self.record_error("stop agent", &failure);
+        match self.config.update(|c| c.agent_stopped = true) {
+            Ok(()) => self.activity.note("Agent stopped by the user", "ok"),
+            // Stopped all the same. Said plainly, because a restart before the retry in `ticks`
+            // succeeds would resume: nothing else can keep that promise with a disk that refuses it.
+            Err(failure) => {
+                self.record_error("stop agent", &failure);
+                self.activity.note("Agent stopped by the user, but this could not be saved yet, so a restart would resume it", "error");
+            }
         }
-        self.activity.note("Agent stopped by the user", "ok");
         self.cancel_owned_work("A person stopped the agent on this computer.");
         let mut state = Self::empty_state();
         state.agent_stopped = Some(true);
@@ -1017,8 +1024,12 @@ impl App {
         while !self.exit_done.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(250));
             count += 1;
-            if let Some(readiness) = self.desktop.tick(count.is_multiple_of(8)) {
+            // Every two seconds, starting with the first pass, since Settings shows what this finds.
+            if let Some(readiness) = self.desktop.tick(count % 8 == 1) {
                 self.report_desktop(readiness);
+            }
+            if count % 8 == 1 {
+                self.retry_saving_stop();
             }
             if count.is_multiple_of(240) {
                 let time = now();
@@ -1026,6 +1037,17 @@ impl App {
                 self.jobs.sweep(time);
                 let _ = self.journal.maintain(time);
             }
+        }
+    }
+
+    /// A Stop Agent the disk refused keeps trying, so the promise that a restart cannot resume is kept
+    /// as soon as the disk allows it.
+    fn retry_saving_stop(&self) {
+        if !self.gate.stopped.load(Ordering::SeqCst) || self.config.get().agent_stopped {
+            return;
+        }
+        if self.config.update(|c| c.agent_stopped = true).is_ok() {
+            self.activity.note("The stopped state was saved", "ok");
         }
     }
 
@@ -1055,18 +1077,21 @@ impl App {
     }
 
     pub fn activity_snapshot(&self) -> ActivitySnapshot {
-        let (current, recent) = self.activity.snapshot();
+        let (mut current, recent) = self.activity.snapshot();
+        // Long after the calls that began them: control of the desktop, and a recording.
+        current.extend(self.desktop.activity_events());
+        current.sort_by(|a, b| a.at.cmp(&b.at));
         ActivitySnapshot { current, recent, outputs: self.jobs.activity_outputs() }
     }
 
-    fn tooltip(&self) -> String {
+    pub fn tray_detail(&self) -> TrayDetail {
         let status = self.status.lock().expect("status lock");
-        let stopped = self.gate.stopped.load(Ordering::SeqCst);
-        let base = if stopped { "Stopped: you stopped the agent on this computer" } else { status.connection.label() };
-        match (&status.last_error, status.connection) {
+        let base = status.connection.label();
+        let reason = match (&status.last_error, status.connection) {
             (Some(error), connection) if connection != Connection::Connected => format!("{base}: {}", error.message),
             _ => base.to_string(),
-        }
+        };
+        TrayDetail { agent_stopped: self.gate.stopped.load(Ordering::SeqCst), reason }
     }
 
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
@@ -1075,7 +1100,9 @@ impl App {
         let last_error = status.last_error.as_ref().map(|e| format!("{} ({})", e.message, e.code)).or_else(|| status.url_error.clone());
         let connection = status.connection.label().to_string();
         drop(status);
-        let readiness = self.desktop.readiness();
+        // What the last check found, not a fresh one: on X11 that holds the capture lock through round
+        // trips to the server, and this runs on the window's thread.
+        let readiness = self.desktop.last_readiness();
         let update = self.update_state.lock().expect("update lock").clone();
         SettingsSnapshot {
             computer_name: self.hostname.lock().expect("hostname lock").0.clone(),
@@ -1100,8 +1127,6 @@ impl App {
                     None => update.state,
                 },
             },
-            agent_stopped: self.gate.stopped.load(Ordering::SeqCst),
-            tooltip: self.tooltip(),
         }
     }
 
@@ -1315,12 +1340,15 @@ fn initial_update_state(record: &UpdateRecord, version: &str) -> UpdateState {
     }
 }
 
-/// The UI's handle on the app. All calls return quickly.
+/// The UI's handle on the app. All calls return quickly, except the import the UI runs on its own thread.
 pub struct UiBridge(pub Arc<App>);
 
 impl UiHost for UiBridge {
     fn tray_state(&self) -> TrayState {
         self.0.tray_state()
+    }
+    fn tray_detail(&self) -> TrayDetail {
+        self.0.tray_detail()
     }
     fn activity(&self) -> ActivitySnapshot {
         self.0.activity_snapshot()
