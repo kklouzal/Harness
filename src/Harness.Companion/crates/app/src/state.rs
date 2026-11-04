@@ -57,6 +57,9 @@ pub struct Config {
     /// A verified-only candidate name announced by Harness (spec 8.2 step 2).
     #[serde(default)]
     pub companion_url_ack_pending: Option<String>,
+    /// When that name was verified, which starts the limit on how long running work can hold the move.
+    #[serde(default)]
+    pub companion_url_moved_at: i64,
     pub trust_generation: i64,
     pub root_fingerprints: Vec<String>,
     /// Key-store backend that holds this device's key.

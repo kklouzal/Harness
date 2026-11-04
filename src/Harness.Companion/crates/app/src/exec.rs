@@ -263,7 +263,7 @@ impl Dispatcher {
             return Outcome::from_error(CallError::new(codes::DEVICE_STOPPED_BY_USER, "A person stopped the agent on this computer. Tell them; only they can resume it, on this computer."));
         }
         if gate.draining.load(Ordering::SeqCst) && !allowed_while_draining(&call.method) {
-            return Outcome::from_error(CallError::temporary(codes::DEVICE_UPDATING, "This device is finishing current work before an update."));
+            return Outcome::from_error(CallError::temporary(codes::DEVICE_UPDATING, "This device is finishing current work before it updates or moves to a new address."));
         }
         if !wire::EFFECTFUL_METHODS.contains(&call.method.as_str()) {
             return self.observe(call, link, cancel, admitted).await;

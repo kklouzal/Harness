@@ -513,7 +513,9 @@ fn trust_document(shared: &Shared) -> Reply {
     if let Some(document) = shared.script.lock().unwrap().trust_document.clone() {
         return json_reply(200, document);
     }
-    let url = shared.self_url.lock().unwrap().clone();
+    // The real route publishes the name `welcome` announces.
+    let announced = shared.script.lock().unwrap().announce_url.clone();
+    let url = announced.unwrap_or_else(|| shared.self_url.lock().unwrap().clone());
     json_reply(200, serde_json::json!({
         "schema": 1, "instance_id": INSTANCE, "trust_generation": 1, "companion_url": url, "phase": "stable",
         "roots": [{ "certificate_pem": shared.root.cert.pem(), "fingerprint_sha256": shared.root.fingerprint() }],

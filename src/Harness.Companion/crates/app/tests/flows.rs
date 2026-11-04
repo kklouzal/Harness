@@ -1031,18 +1031,166 @@ async fn a57a_a_new_address_is_used_only_after_it_verifies() {
     assert_eq!(app.config.get().companion_url, original);
     assert!(app.settings_snapshot().last_error.unwrap().contains(&dead));
 
-    // With a working address: verified, persisted, reconnected through it and acknowledged.
+    // With a working address: verified from the trust route before connecting, persisted, connected through it and acknowledged.
     harness.script(|s| s.announce_url = Some(moved.clone()));
     drop(session);
-    let _old_address_session = harness.next_session().await;
-    wait_for("the move", || app.config.get().companion_url == moved).await;
     let mut through_new = harness.next_session().await;
+    assert_eq!(app.config.get().companion_url, moved);
     assert_eq!(through_new.hello.companion_url, moved);
     let port = moved.rsplit(':').next().unwrap();
     assert!(app.config.get().control_url.contains(port));
     let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;
     assert_eq!(ack.companion_url_ack.as_deref(), Some(moved.as_str()));
     app.begin_exit();
+}
+
+fn published_address(harness: &FakeHarness, url: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schema": 1, "instance_id": INSTANCE, "trust_generation": 1, "companion_url": url, "phase": "stable",
+        "roots": [{ "certificate_pem": harness.root_ca().cert.pem(), "fingerprint_sha256": harness.root_ca().fingerprint() }],
+        "steps": [], "retirements": [], "transition": null,
+        "device_ca": { "active_generation": 1, "staged_generation": null }, "roots_to_retire": []
+    })
+}
+
+async fn start_long_job(session: &mut Session) -> String {
+    let started = session.call_ok("process.start", sh("sleep 300"), None).await;
+    started["job_id"].as_str().unwrap().to_string()
+}
+
+/// A session can live for weeks, and `welcome` comes only at its start: the trust document is what reaches it. The move waits for a
+/// running job, and says so, and the job is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_a_connected_device_learns_a_new_address_and_moves_when_its_work_ends() {
+    let harness = FakeHarness::start().await;
+    let moved = harness.second_listener().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let job = start_long_job(&mut session).await;
+    let document = published_address(&harness, &moved);
+    harness.script(|s| s.trust_document = Some(document));
+
+    app.refresh_trust().await;
+    assert_eq!(app.config.get().companion_url, moved, "verified and saved, so no end of this session can strand it");
+    let waiting = session.device_state(|s| s.companion_url_error.is_some()).await.companion_url_error.unwrap();
+    assert!(waiting.contains("moves to it when its running work ends"), "{waiting}");
+    assert!(app.settings_snapshot().last_error.unwrap().contains("running work ends"));
+    app.maintenance_pass().await;
+    assert_eq!(app.connection(), Connection::Connected, "a running job holds the reconnect");
+    let inspect = session.call_ok("process.inspect", serde_json::json!({ "job_id": job }), None).await;
+    assert_eq!(inspect["state"], "running");
+
+    session.call_ok("process.cancel", serde_json::json!({ "job_id": job }), None).await;
+    let mut through_new = {
+        let waiter = tokio::spawn({
+            let app = app.clone();
+            async move {
+                loop {
+                    app.maintenance_pass().await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        });
+        let next = harness.next_session().await;
+        waiter.abort();
+        next
+    };
+    assert_eq!(through_new.hello.companion_url, moved);
+    let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;
+    assert_eq!(ack.companion_url_ack.as_deref(), Some(moved.as_str()));
+    assert_eq!(app.settings_snapshot().last_error, None);
+    app.begin_exit();
+}
+
+/// Never idle: a job cannot hold the old name for good. New work is refused first, as retryable, and at the limit the move ends the
+/// job, which the device reports the way any lost connection is: cancelled, with the connection named, and its output kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_a_device_that_is_never_idle_still_moves_by_the_limit() {
+    let harness = FakeHarness::start().await;
+    let moved = harness.second_listener().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let job = start_long_job(&mut session).await;
+    let document = published_address(&harness, &moved);
+    harness.script(|s| s.trust_document = Some(document));
+    app.refresh_trust().await;
+    let day = 86_400;
+
+    app.config.update(|c| c.companion_url_moved_at -= 7 * day).unwrap();
+    // A pass already under way, from the session's own timer, takes this one's place: the state it sends is what to wait for.
+    let passes = tokio::spawn({
+        let app = app.clone();
+        async move {
+            loop {
+                app.maintenance_pass().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+    let draining = session.device_state(|s| s.companion_url_error.as_deref().is_some_and(|t| t.contains("refusing new work"))).await.companion_url_error.unwrap();
+    assert!(draining.contains("moves anyway"), "{draining}");
+    assert_eq!(app.connection(), Connection::Connected, "not yet");
+    let refused = session.call_err("process.start", sh("true"), None).await.error.unwrap();
+    assert_eq!(refused.code, codes::DEVICE_UPDATING);
+    assert!(refused.retryable, "the model can wait this out");
+
+    app.config.update(|c| c.companion_url_moved_at -= 2 * 3600).unwrap();
+    let mut through_new = harness.next_session().await;
+    passes.abort();
+    assert_eq!(through_new.hello.companion_url, moved);
+    let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;
+    assert_eq!(ack.companion_url_ack.as_deref(), Some(moved.as_str()));
+    let ended = through_new.call_ok("process.inspect", serde_json::json!({ "job_id": job }), None).await;
+    assert_eq!(ended["state"], "cancelled");
+    assert!(ended["reason"].as_str().unwrap().contains("connection to Harness was lost"), "{ended}");
+    through_new.call_ok("process.start", sh("true"), None).await;
+    app.begin_exit();
+}
+
+/// The owner changed the name back before this device could reach the other: the warning and its retries end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_an_address_changed_back_ends_the_warning_about_it() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let original = app.config.get().companion_url;
+    let dead = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("https://localhost:{port}")
+    };
+    let document = published_address(&harness, &dead);
+    harness.script(|s| s.trust_document = Some(document));
+    app.refresh_trust().await;
+    session.device_state(|s| s.companion_url_error.is_some()).await;
+    assert_eq!(app.config.get().companion_url, original, "not verified, so not saved");
+    assert!(app.settings_snapshot().last_error.unwrap().contains(&dead));
+
+    let document = published_address(&harness, &original);
+    harness.script(|s| s.trust_document = Some(document));
+    // The session's own first pass may still be checking the old answer, and a later check clears what it leaves.
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        app.refresh_trust().await;
+        if app.settings_snapshot().last_error.is_none() || Instant::now() > until {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(app.settings_snapshot().last_error, None);
+    let cleared = session.device_state(|s| s.companion_url_ack.is_some()).await;
+    assert_eq!(cleared.companion_url_ack.as_deref(), Some(original.as_str()));
+    app.begin_exit();
+}
+
+#[test]
+fn a57a_the_limit_on_a_move_is_well_inside_the_overlap() {
+    use harness_companion::app::{AddressMove, plan_address_move};
+    let day = 86_400;
+    assert_eq!(plan_address_move(false, 0), AddressMove::Reconnect, "idle: at once");
+    assert_eq!(plan_address_move(true, 0), AddressMove::Wait);
+    assert_eq!(plan_address_move(true, 7 * day - 1), AddressMove::Wait);
+    assert_eq!(plan_address_move(true, 7 * day), AddressMove::Drain);
+    assert_eq!(plan_address_move(false, 7 * day), AddressMove::Reconnect, "draining finishes as soon as work does");
+    assert_eq!(plan_address_move(true, 8 * day), AddressMove::Reconnect, "and not long after, whatever is running");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

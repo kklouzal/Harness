@@ -35,7 +35,30 @@ const TRUST_REFRESH_SECONDS: i64 = 3600;
 const RENEWAL_CHECK_SECONDS: i64 = 3600;
 const HOSTNAME_REFRESH_SECONDS: i64 = 600;
 const URL_RETRY_SECONDS: i64 = 600;
+/// Running work can hold a verified move this long, well inside the 30 days the old name is kept, and then new work is refused…
+const ADDRESS_MOVE_DRAIN_AFTER_SECONDS: i64 = 7 * 86_400;
+/// …until this, when the move happens whatever is running.
+const ADDRESS_MOVE_LIMIT_SECONDS: i64 = ADDRESS_MOVE_DRAIN_AFTER_SECONDS + DRAIN_BEFORE_EXPIRY_SECONDS;
 const MAINTENANCE_TICK: Duration = Duration::from_secs(15);
+
+#[derive(PartialEq, Eq, Debug)]
+pub enum AddressMove {
+    Wait,
+    Drain,
+    Reconnect,
+}
+
+/// When a verified new address is taken up. Idle, at once. A job is not ended for this until the limit, and then it is:
+/// running work could otherwise hold the old name to the end of its overlap and past it.
+pub fn plan_address_move(busy: bool, waited_seconds: i64) -> AddressMove {
+    if !busy || waited_seconds >= ADDRESS_MOVE_LIMIT_SECONDS {
+        AddressMove::Reconnect
+    } else if waited_seconds >= ADDRESS_MOVE_DRAIN_AFTER_SECONDS {
+        AddressMove::Drain
+    } else {
+        AddressMove::Wait
+    }
+}
 /// A required validity deadline outranks draining: stop admitting this long before it…
 const DRAIN_BEFORE_EXPIRY_SECONDS: i64 = 4200;
 /// …and reconnect regardless, cancelling what remains, this long before it (spec 8.6).
@@ -80,6 +103,8 @@ struct Status {
     session_id: Option<String>,
     server_cert: Option<PresentedCert>,
     url_error: Option<String>,
+    /// A verified new address waiting for running work, as Settings and the Devices page show it.
+    address_move: Option<String>,
     session_leaf_not_after: i64,
     session_serial: String,
 }
@@ -194,7 +219,7 @@ impl App {
             journal,
             activity,
             link,
-            status: Mutex::new(Status { connection: Connection::Unconfigured, last_error: None, session_id: None, server_cert: None, url_error: None, session_leaf_not_after: 0, session_serial: String::new() }),
+            status: Mutex::new(Status { connection: Connection::Unconfigured, last_error: None, session_id: None, server_cert: None, url_error: None, address_move: None, session_leaf_not_after: 0, session_serial: String::new() }),
             wake: Notify::new(),
             shutdown: Arc::new(Notify::new()),
             planned_reconnect: Arc::new(Notify::new()),
@@ -531,6 +556,7 @@ impl App {
             state.companion_url_ack = Some(config.companion_url.clone());
             self.send_state(state);
             let _ = self.config.update(|c| c.companion_url_ack_pending = None);
+            self.status.lock().expect("status lock").address_move = None;
         }
         if welcome.companion_url != config.companion_url {
             *self.url_retry_at.lock().expect("url lock") = 0;
@@ -557,10 +583,14 @@ impl App {
                 return Err(Failure::new(codes::WRONG_INSTANCE, "The new address answers for another Harness."));
             }
             let control = control_url_for(&origin);
+            // A second check that finished later must not restart the limit on the first's move.
             self.config.update(|c| {
-                c.companion_url = url.to_string();
-                c.control_url = control;
-                c.companion_url_ack_pending = Some(url.to_string());
+                if c.companion_url != url {
+                    c.companion_url = url.to_string();
+                    c.control_url = control;
+                    c.companion_url_ack_pending = Some(url.to_string());
+                    c.companion_url_moved_at = now();
+                }
             })?;
             Ok(())
         }
@@ -569,7 +599,7 @@ impl App {
             Ok(()) => {
                 self.status.lock().expect("status lock").url_error = None;
                 self.diag("hostname", format!("moved to {url}"));
-                self.planned_reconnect.notify_one();
+                self.plan_address_move();
             }
             Err(failure) => {
                 *self.url_retry_at.lock().expect("url lock") = now() + URL_RETRY_SECONDS;
@@ -584,7 +614,7 @@ impl App {
     }
 
     /// Fetches the trust document, spools it for the helper and works out what to acknowledge.
-    pub async fn refresh_trust(&self) {
+    pub async fn refresh_trust(self: &Arc<Self>) {
         let config = self.config.get();
         match machine_trust::fetch(&self.http(), &config.companion_url, &config.instance_id, config.trust_generation).await {
             Ok((document, bytes)) => {
@@ -613,12 +643,33 @@ impl App {
                         c.renew_for_device_ca = move_credential;
                     }
                 });
+                let published = document.companion_url.clone();
                 *self.trust_document.lock().expect("trust lock") = Some(document);
                 let mut state = Self::empty_state();
                 state.trust = Some(self.trust_state());
                 self.send_state(state);
+                self.follow_published_address(&published).await;
             }
             Err(failure) => self.diag("trust", format!("{}: {}", failure.code, failure.message)),
+        }
+    }
+
+    /// A session can outlive a hostname change by weeks, and `welcome` comes only at its start, so the trust document is how a
+    /// connected device learns one (spec 8.2 steps 1 and 2).
+    async fn follow_published_address(self: &Arc<Self>, published: &str) {
+        if published.is_empty() {
+            return;
+        }
+        let current = self.config.get().companion_url;
+        if published != current {
+            self.verify_companion_url(published).await;
+            return;
+        }
+        // The name was changed back before this device could reach the other: nothing is left to retry or to warn about.
+        if self.status.lock().expect("status lock").url_error.take().is_some() {
+            let mut state = Self::empty_state();
+            state.companion_url_ack = Some(current);
+            self.send_state(state);
         }
     }
 
@@ -656,6 +707,7 @@ impl App {
             self.renew_if_due().await;
         }
         self.plan_credential_reconnect();
+        self.plan_address_move();
         self.refresh_hostname(time);
         self.retry_url(time).await;
         let interval = *self.update_interval.lock().expect("update lock");
@@ -710,6 +762,41 @@ impl App {
         }
     }
 
+    /// Saved and verified already, so this session's end cannot strand the device on the old name: only the reconnect, through
+    /// which it acknowledges (spec 8.2 step 2), waits for the work running on this session.
+    fn plan_address_move(&self) {
+        let config = self.config.get();
+        if self.connection() != Connection::Connected || config.companion_url_ack_pending.as_deref() != Some(config.companion_url.as_str()) {
+            return;
+        }
+        let plan = plan_address_move(self.is_busy(), now() - config.companion_url_moved_at);
+        match plan {
+            AddressMove::Reconnect => {
+                self.planned_reconnect.notify_one();
+                return;
+            }
+            AddressMove::Drain => self.gate.draining.store(true, Ordering::SeqCst),
+            AddressMove::Wait => {}
+        }
+        let limit = format_time(config.companion_url_moved_at + ADDRESS_MOVE_LIMIT_SECONDS);
+        let url = &config.companion_url;
+        let message = if plan == AddressMove::Drain {
+            format!("{url}: verified. This computer is refusing new work so its running work can finish, and by {limit} it moves anyway, ending whatever still runs.")
+        } else {
+            format!("{url}: verified. This computer moves to it when its running work ends, and by {limit} whatever still runs.")
+        };
+        let mut status = self.status.lock().expect("status lock");
+        if status.address_move.as_ref() == Some(&message) {
+            return;
+        }
+        status.address_move = Some(message.clone());
+        drop(status);
+        self.diag("hostname", message.clone());
+        let mut state = Self::empty_state();
+        state.companion_url_error = Some(message);
+        self.send_state(state);
+    }
+
     fn refresh_hostname(&self, time: i64) {
         let changed = {
             let mut slot = self.hostname.lock().expect("hostname lock");
@@ -732,11 +819,19 @@ impl App {
     async fn retry_url(self: &Arc<Self>, time: i64) {
         let pending = self.status.lock().expect("status lock").url_error.clone();
         let at = *self.url_retry_at.lock().expect("url lock");
-        if let Some(text) = pending
-            && time >= at
-            && let Some((url, _)) = text.split_once(": ")
-        {
-            self.verify_companion_url(url).await;
+        let Some(text) = pending else { return };
+        if time < at {
+            return;
+        }
+        // What is published now, since the name that failed may have been changed since.
+        let published = self.trust_document.lock().expect("trust lock").as_ref().map(|d| d.companion_url.clone());
+        match published {
+            Some(url) => self.follow_published_address(&url).await,
+            None => {
+                if let Some((url, _)) = text.split_once(": ") {
+                    self.verify_companion_url(url).await;
+                }
+            }
         }
     }
 
@@ -1111,7 +1206,7 @@ impl App {
     pub fn settings_snapshot(&self) -> SettingsSnapshot {
         let config = self.config.get();
         let status = self.status.lock().expect("status lock");
-        let last_error = status.last_error.as_ref().map(|e| format!("{} ({})", e.message, e.code)).or_else(|| status.url_error.clone());
+        let last_error = status.last_error.as_ref().map(|e| format!("{} ({})", e.message, e.code)).or_else(|| status.url_error.clone()).or_else(|| status.address_move.clone());
         let connection = status.connection.label().to_string();
         drop(status);
         // What the last check found, not a fresh one: on X11 that holds the capture lock through round
