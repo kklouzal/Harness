@@ -144,6 +144,9 @@ fn run_app() -> Result<(), Failure> {
         version: VERSION.to_string(),
     };
     let app = App::new(options, runtime.handle().clone())?;
+    // An update does not pass through setup, and Apps & features should name what is running. Cosmetic: a
+    // failure to write it changes nothing the app does.
+    let _ = platform::register_uninstall(&paths.launcher(), VERSION);
     let ipc_app = app.clone();
     ipc::serve(
         &paths,

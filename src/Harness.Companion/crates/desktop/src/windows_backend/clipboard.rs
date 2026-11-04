@@ -21,6 +21,9 @@ use windows::core::w;
 
 const OPEN_RETRIES: u32 = 50;
 const OPEN_RETRY_WAIT: Duration = Duration::from_millis(10);
+/// How long a restore waits behind a reader that still has the clipboard open. An edit control holds it
+/// while it inserts what it read, measured past 500 ms for 60 KB in a .NET text box.
+pub(super) const RESTORE_WAIT: Duration = Duration::from_secs(3);
 /// After someone other than the foreground application rendered the text there is no signal left, so
 /// the target gets this long from the chord.
 pub(super) const READ_WAIT: Duration = Duration::from_millis(750);
@@ -42,7 +45,11 @@ impl Opened {
     }
 
     fn owned_by(owner: Option<HWND>) -> Result<Self, DesktopError> {
-        for _ in 0..OPEN_RETRIES {
+        Self::within(owner, OPEN_RETRIES)
+    }
+
+    fn within(owner: Option<HWND>, retries: u32) -> Result<Self, DesktopError> {
+        for _ in 0..retries {
             // SAFETY: no pointers; the clipboard is closed in `Drop`.
             if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Ok(Self);
@@ -172,9 +179,9 @@ fn history_markers() -> [u32; 3] {
     unsafe { [RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")), RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")), RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"))] }
 }
 
-/// Replaces the contents with `units`, or empties it for `None`.
-pub(super) fn write(units: Option<&[u16]>) -> Result<(), DesktopError> {
-    let _open = Opened::new()?;
+/// Puts the previous contents back: `units`, or empty for `None`. The reader may still hold the clipboard.
+pub(super) fn restore(units: Option<&[u16]>) -> Result<(), DesktopError> {
+    let _open = Opened::within(None, (RESTORE_WAIT.as_millis() / OPEN_RETRY_WAIT.as_millis()) as u32)?;
     // SAFETY: the clipboard is open on this thread.
     unsafe { EmptyClipboard() }.map_err(|_| busy())?;
     if let Some(units) = units {

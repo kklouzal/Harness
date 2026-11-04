@@ -182,8 +182,8 @@ mod imp {
         }
 
         fn paste_allowance_ms(&self) -> u64 {
-            // A target that never reads holds the paste for the whole deadline, and the restore's own retries follow.
-            clipboard::TARGET_READ_DEADLINE.as_millis() as u64 + 1000
+            // A read at the deadline, then a reader that keeps the clipboard through all of the restore's wait.
+            (clipboard::TARGET_READ_DEADLINE + clipboard::RESTORE_WAIT).as_millis() as u64 + 1000
         }
 
         fn start_recording(&self, request: RecordingRequest) -> Result<Box<dyn RecordingSession>, DesktopError> {

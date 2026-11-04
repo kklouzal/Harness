@@ -103,6 +103,8 @@ speed, 2 trials per delay and mode, where `read` reads late and `busy` stalls it
 - Real applications, Clipboard History off and on: Notepad read in 2 ms and the terminal in 10 to 40 ms, and the whole
   paste took 20 to 60 ms. Edge read in 10 to 14 ms with no window named, which cannot be told from a clipboard manager, so
   it gets the timed wait: about 770 ms, right text, restored (`paste_real_off.log`, `paste_real_on.log`).
+- A reader that keeps the clipboard open delays the restore, which waits up to 3 s behind it and then notes that it could
+  not restore (`finding1_hold.log`). 60 KB into a .NET text box held it past the first 500 ms this waited.
 - A foreground window that never reads is reported, not hidden. A first-run tip in Notepad held the focus and took
   no paste, and the note said the text may not have been pasted (seen on the way to the runs above).
 - Clipboard History, on, read back through the WinRT API (`clipboard_history.log`). The fixed-wait build put the agent's

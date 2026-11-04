@@ -20,7 +20,8 @@ input (acts on the focused window):
 windows only:
   windows-input                full round trip against a window it creates
   pointer-sweep                moves to every pixel of each axis and reads the pointer back
-  capture-compare COUNT DIR    fresh duplications against GDI; a frame that differs is saved in DIR";
+  capture-compare COUNT DIR    fresh duplications against GDI; a frame that differs is saved in DIR
+  capture-watch SECONDS        captures in a loop and prints when the path or result changes, for a UAC prompt or a lock";
 
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -43,6 +44,10 @@ fn run(command: &str, arguments: &[String]) -> Result<(), String> {
     #[cfg(windows)]
     if command == "pointer-sweep" {
         return windows_input::pointer_sweep();
+    }
+    #[cfg(windows)]
+    if command == "capture-watch" {
+        return windows_input::capture_watch(arguments.first().ok_or("missing seconds")?.parse().map_err(|error: std::num::ParseIntError| error.to_string())?);
     }
     #[cfg(windows)]
     if command == "capture-compare" {
@@ -408,6 +413,30 @@ mod windows_input {
             std::thread::sleep(Duration::from_millis(150));
         }
         println!("{differing} of {count} rounds differed");
+        Ok(())
+    }
+
+    /// What a run of captures does while a prompt or a lock comes and goes. One backend throughout, as
+    /// the app and a recording have.
+    pub fn capture_watch(seconds: u64) -> Result<(), String> {
+        let backend = WindowsBackend::open();
+        let started = Instant::now();
+        let mut last = String::new();
+        while started.elapsed() < Duration::from_secs(seconds) {
+            let state = match backend.capture(&CaptureRegion::default()) {
+                Ok(frame) => {
+                    let bright = frame.rgba.chunks_exact(4).step_by(97).map(|p| u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2])).sum::<u64>() / (frame.rgba.len() as u64 / 4 / 97) / 3;
+                    format!("ok duplication={} black={}", backend.last_capture_used_duplication(), bright < 3)
+                }
+                Err(error) => format!("refused {error}"),
+            };
+            if state != last {
+                println!("{:7.1}s {state}", started.elapsed().as_secs_f64());
+                last = state;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        println!("end: {last}");
         Ok(())
     }
 

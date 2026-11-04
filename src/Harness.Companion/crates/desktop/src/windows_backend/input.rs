@@ -296,8 +296,8 @@ impl WindowsInput {
             clipboard::Read::Unread => Some(format!("the foreground window did not read the clipboard within {} s, so the text may not have been pasted; the clipboard still holds it and was not restored", clipboard::TARGET_READ_DEADLINE.as_secs())),
             clipboard::Read::ByTarget(_) | clipboard::Read::BySomeoneElse(..) => {
                 let restored = match previous {
-                    Previous::Empty => clipboard::write(None).map(|()| None),
-                    Previous::Text { units, lost_formats } => clipboard::write(Some(&units)).map(|()| (!lost_formats.is_empty()).then(|| format!("the clipboard was restored as text only; these formats were lost: {}", lost_formats.join(", ")))),
+                    Previous::Empty => clipboard::restore(None).map(|()| None),
+                    Previous::Text { units, lost_formats } => clipboard::restore(Some(&units)).map(|()| (!lost_formats.is_empty()).then(|| format!("the clipboard was restored as text only; these formats were lost: {}", lost_formats.join(", ")))),
                     Previous::Unrestorable(reason) => Ok(Some(reason)),
                 };
                 restored.unwrap_or_else(|error| Some(format!("the clipboard was not restored: {error}")))
