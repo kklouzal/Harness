@@ -425,14 +425,17 @@ fn a_full_disk_finishes_as_partial_with_the_last_commit_intact() {
         }
         let mut source = FakeSource::new(1280, 720);
         source.noisy = true;
-        // A rate whose one-second fragments fit well under the limit, so at least one always commits.
-        let mut session = start_with_bitrate(Arc::new(source), request(&path, 30.0, 30, 64 << 20), Some(4_000_000)).unwrap();
+        // A rate whose one-second fragments fit well under the limit, so at least one always commits. What ends this must be
+        // the limit, not the duration, however slowly a loaded machine encodes: about 7 s when idle, and a duration of 30 s
+        // was once too short, finishing "complete" with the limit never reached.
+        const SECONDS: u64 = 600;
+        let mut session = start_with_bitrate(Arc::new(source), request(&path, SECONDS as f64, 30, 64 << 20), Some(4_000_000)).unwrap();
         let started = Instant::now();
         let outcome = loop {
             if let Some(outcome) = session.poll() {
                 break outcome;
             }
-            assert!(started.elapsed() < Duration::from_secs(60));
+            assert!(started.elapsed() < Duration::from_secs(SECONDS + 60));
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(outcome.state, "partial", "{outcome:?}");
