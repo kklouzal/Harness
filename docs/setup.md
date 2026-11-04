@@ -107,7 +107,7 @@ Reviewed generic skills can survive routine cleanup of their original conversati
 
 Native companions need this deployment, because cert-manager issues their certificates. **Web UI access means command execution on every enrolled computer, as the enrolling user**, and a command running on a device can reach the owner API over the LAN; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. `harness-web` serves browser HTTPS on its own TLS listener; the [runbook](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress) records the move off the Ingress and how to undo it.
 
-The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs, ingress and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
+The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
 
 Attachment uploads send one file per HTTP request. The web proxy allows the deployment ceiling of **256 MiB + 64 KiB multipart**
 (268,500,992 bytes), for model media; anything else stops at 25 MiB in the server. The separate per-turn allowance is six files / 512 MiB.

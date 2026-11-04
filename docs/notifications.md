@@ -12,7 +12,7 @@ One reminder becomes due **900 seconds** after a question is saved. The worker p
 
 Configure the full stable VAPID tuple: a URL-safe base64 uncompressed 65-byte P-256 public point, matching 32-byte private scalar, and absolute `https:` or `mailto:` contact URI. The private key belongs in the server’s secret store, not the web bundle or documentation. Replacing the pair invalidates old subscriptions; re-enable on affected browsers.
 
-Use a trustworthy origin: `http://localhost` for local development, otherwise correctly trusted HTTPS. A plain LAN-IP HTTP site or a clicked-through certificate warning is not equivalent. The [Kubernetes runbook](../deploy/kubernetes/README.md#https-and-browser-notifications) covers its private-CA/ingress setup.
+Use a trustworthy origin: `http://localhost` for local development, otherwise correctly trusted HTTPS. A plain LAN-IP HTTP site or a clicked-through certificate warning is not equivalent. The [Kubernetes runbook](../deploy/kubernetes/README.md#https-and-browser-notifications) covers its private-CA setup.
 
 The **Enable desktop notifications** button requests permission through explicit user action. Registration waits for that specific service worker to have an active worker before subscribing; it does not wait indefinitely for an unrelated worker. Native browser/OS notification settings remain independent of Harness’s preference.
 

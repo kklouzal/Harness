@@ -429,7 +429,7 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
             <span className={`status-chip ${httpsAutomation.state === 'ready' ? 'reachable' : httpsAutomation.state === 'provisioning' ? 'checking' : 'unavailable'}`}>{httpsAutomation.state}</span>
           </div>
           <p>Set one DNS hostname to create an 825-day server certificate. cert-manager renews it with a new leaf key when 95 days remain; the stable Harness private CA keeps that renewal transparent to trusted clients.</p>
-          {httpsAutomation.externalAddress && <p className="muted">Point the hostname’s DNS record to the ingress address <strong>{httpsAutomation.externalAddress}</strong>.</p>}
+          {httpsAutomation.externalAddress && <p className="muted">Point the hostname’s DNS record to <strong>{httpsAutomation.externalAddress}</strong>.</p>}
           <label htmlFor="settings-https-hostname">Hostname</label>
           <input autoCapitalize="none" autoComplete="off" disabled={!httpsAutomation.supported || httpsSaving} id="settings-https-hostname" maxLength={253} placeholder="harness.example.internal" spellCheck={false} type="text" value={httpsHostname} onChange={(event) => { invalidateHttpsRead(); setHttpsHostname(event.target.value); setHttpsNotice(null) }} />
           <label htmlFor="settings-https-companion-hostname">Companion hostname</label>

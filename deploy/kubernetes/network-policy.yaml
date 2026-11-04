@@ -1,7 +1,7 @@
 # Agent commands run in the server Pod's network namespace, so the Pod's egress is theirs
 # too. The web and companion proxies add the server's API keys to every request they forward, so
-# nothing in this Pod may connect to them: not to their Pods, not to the ingress controller in front
-# of the web proxy, and not through any of their Services' LoadBalancer addresses or NodePorts
+# nothing in this Pod may connect to them: not to their Pods, not to the ingress controller that
+# routed to the web proxy until 2026-11-04 and could again on a rollback, and not through any of their Services' LoadBalancer addresses or NodePorts
 # (docs/architecture.md#trust-boundaries). This is a deny-only policy: enableDefaultDeny is
 # off, so every other connection the server or a command makes is unaffected.
 #
