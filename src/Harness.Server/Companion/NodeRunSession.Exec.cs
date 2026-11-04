@@ -280,6 +280,7 @@ internal sealed partial class NodeRunSession
                     : "No such interactive session in this run on this node.", Available(book)));
         if (interactive.Action == "close")
         {
+            Service.Jobs?.NoteClosing(open.Id);
             await CallAsync(target, CompanionProtocol.Methods.ProcessCancel, new CompanionJobParams(open.JobId), request.ExecutionId, null, cancellationToken);
             // Cancelling signals the process and gives it its grace; the receipt reports how it ended.
             var closed = await ReadTerminalAsync(open, (int)CompanionProtocol.ShutdownDeadlineSeconds, book, cancellationToken, untilEnded: true);

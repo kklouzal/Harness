@@ -34,6 +34,7 @@ internal sealed class DeviceJobSupervisor(
     private readonly NodeToolOptions _options = options ?? new();
     private readonly ConcurrentDictionary<Guid, Task> _following = new();
     private readonly ConcurrentDictionary<Guid, byte> _endedWithRun = new();
+    private readonly ConcurrentDictionary<Guid, byte> _closing = new();
     private readonly SemaphoreSlim _attached = new(0);
 
     private sealed record DeviceJob(Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command, Guid DeviceId, string? DeviceJobId, Guid ToolExecutionId, int TimeoutSeconds,
@@ -83,6 +84,9 @@ internal sealed class DeviceJobSupervisor(
         await update.ExecuteNonQueryAsync(token);
         _attached.Release();
     }
+
+    /// <summary>Harness is about to end this session, so the device's answer of cancelled means what was asked, not a lost device.</summary>
+    internal void NoteClosing(Guid sessionId) => _closing.TryAdd(sessionId, 0);
 
     internal async Task ResizeTerminalAsync(Guid ownerId, Guid sessionId, int rows, int columns, CancellationToken token)
     {
@@ -268,12 +272,14 @@ internal sealed class DeviceJobSupervisor(
         }
         var (status, exitCode, error) = terminal.Describe();
         if (cancelled) (status, exitCode, error) = ("cancelled", null, "Background command was cancelled.");
-        else if (endedWithRun && terminal.State?.State == "cancelled") (status, exitCode, error) = ("cancelled", null, "This session ended with its run.");
+        else if ((endedWithRun || _closing.ContainsKey(job.Id)) && terminal.State?.State == "cancelled")
+            (status, exitCode, error) = ("cancelled", null, "This session was closed.");
         else if (limitReached) (status, exitCode, error) = (OutputLimitStatus, null, OutputLimitMessage);
         else if (terminal.Outcome == DeviceJobEnd.TimedOut) await SendCancelAsync(job, hostToken);
         await stdout.FlushAsync(hostToken);
         await stderr.FlushAsync(hostToken);
         await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
+        _closing.TryRemove(job.Id, out _);
     }
 
     private static async ValueTask WriteChunkAsync(FileStream log, ReadOnlyMemory<byte> chunk, CancellationToken cancellation)

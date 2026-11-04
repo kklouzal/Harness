@@ -93,13 +93,9 @@ internal static class DeviceTerminals
                     stream.ReadExactly(bytes);
                 }
             }
-            catch (FileNotFoundException)
+            catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception))
             {
                 // The supervisor has not written anything yet.
-            }
-            catch (DirectoryNotFoundException)
-            {
-                // Nor made the directory.
             }
         }
         var ended = session.Status != "running";

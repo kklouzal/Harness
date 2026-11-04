@@ -420,6 +420,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         }
         foreach (var terminal in _terminals.Values)
         {
+            Service.Jobs?.NoteClosing(terminal.Id);
             try
             {
                 await Router.CallAsync(terminal.Target.DeviceId!.Value, new CompanionCall(CompanionProtocol.Methods.ProcessCancel,

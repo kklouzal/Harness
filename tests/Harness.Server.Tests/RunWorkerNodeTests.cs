@@ -949,6 +949,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     public async Task AfterAServerRestartADeviceJobIsReadFromTheDeviceAndReportedInterrupted()
     {
         await using var rig = await NodeRigAsync();
+        _ = rig.WorkspaceOf;
         var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         var tool = Guid.NewGuid();
         await rig.SqlAsync("""
@@ -1071,7 +1072,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
             var results = new List<HarnessToolResult>();
-            var agent = await rig.ScalarAsync<Guid>("SELECT agent_id FROM runs WHERE id=@run", ("run", claim.Id));
+            var agent = rig.Fixture.AgentId;
             IReadOnlyList<InteractiveSessionSummary> listed = [];
             object? status = null;
             var executor = new DelegateTurnExecutor(async (_, request, token) =>
@@ -1116,6 +1117,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
     private static async Task<Guid> InsertSessionAsync(NodeRig rig, Guid run, string deviceJob)
     {
+        _ = rig.WorkspaceOf;
         var tool = Guid.NewGuid();
         await rig.SqlAsync("""
             INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
@@ -1185,7 +1187,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("partial", JsonSerializer.SerializeToNode(finished.Payload)!["stdout_tail"]!.GetValue<string>());
             Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversation_wakes WHERE kind='exec_job' AND source_id=@id", ("id", session)));
             var listed = Assert.Single(await DeviceTerminals.ListAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId,
-                await rig.ScalarAsync<Guid>("SELECT agent_id FROM runs WHERE id=@run", ("run", claim.Id)), claim.Id, rig.Token));
+                rig.Fixture.AgentId, claim.Id, rig.Token));
             Assert.Equal("execution_failed", listed.Status);
         }
         finally
@@ -1226,7 +1228,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(DeviceJobSupervisor.OutputLimitStatus, finished.Status);
             Assert.Equal((long)ExecInteractiveTool.MaxSessionOutputBytes, await rig.ScalarAsync<long>("SELECT stdout_bytes FROM exec_jobs WHERE id=@id", ("id", session)));
             var listed = Assert.Single(await DeviceTerminals.ListAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId,
-                await rig.ScalarAsync<Guid>("SELECT agent_id FROM runs WHERE id=@run", ("run", claim.Id)), claim.Id, rig.Token));
+                rig.Fixture.AgentId, claim.Id, rig.Token));
             Assert.Equal("output_limit_exceeded", listed.Status);
         }
         finally
