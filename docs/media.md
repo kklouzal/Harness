@@ -155,7 +155,7 @@ The stored file does not change. The copy lives in `Workspaces:RootPath/.harness
 
 ### Saved previews
 
-A file above 25 MiB is viewed normally, but its receipt says no preview was saved (`preview_saved: false`) and the UI offers the file itself, because that table's 25 MiB check stays.
+A file above 25 MiB is viewed normally, but its receipt says no preview was saved (`preview_saved: false`) and the UI says none is available while the file stays reachable through the workspace, because that table's 25 MiB check stays.
 
 A successful call atomically saves a bounded `tool_media_previews` snapshot with its result. Expansion lazily loads owner-scoped metadata and original bytes, with range/download support, no-store responses and checked MIME. The snapshot is not an assistant attachment, channel delivery, summary input or another source of model pixels. Calls predating snapshot storage show unavailable rather than the current file. Database storage grows with retained snapshots; conversation/tool deletion follows its existing ownership rules.
 
