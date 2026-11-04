@@ -15,6 +15,10 @@ import { attentionPage } from './attention-test-fixture.mjs'
 import { COMPOSER_SESSION_KEY, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
 
+// The whole heading, exactly. Once the conversation's runs have loaded it also holds the last turn's timer, so an exact name
+// matched only if the wait saw the heading before they arrived, which left a load-dependent race in these two waits.
+const conversationTitle = (name) => new RegExp(`^${name}( (Current|Last) turn elapsed time: [\\d:]+)?$`)
+
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
 const { build, preview } = await import(require.resolve('vite'))
@@ -976,7 +980,7 @@ try {
       assert.equal(await page.locator('.context-injection').count(), 0)
       state.contextInjectionsFail = false
       await page.locator('.workspace-list').getByRole('button', { name: /Alpha conversation/ }).click()
-      await page.getByRole('heading', { name: 'Alpha conversation', exact: true }).waitFor()
+      await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
       await placed.locator('.context-injection').first().waitFor()
       await toggle.uncheck()
       await page.waitForFunction(() => !document.querySelector('.context-injection'))
@@ -2608,7 +2612,7 @@ try {
     const { context, page, state, requested } = await open({ agents: threeAgents })
     state.wikiPages = wikiPages
     const viewButton = (name) => page.getByRole('banner').getByRole('button', { name, exact: true })
-    const chatTitle = (name) => page.getByRole('heading', { name, exact: true })
+    const chatTitle = (name) => page.getByRole('heading', { name: conversationTitle(name) })
     const article = (name) => page.locator('#wiki-page-title').filter({ hasText: name })
     const openWikiPage = (name) => page.locator('.wiki-topic-page').getByRole('button', { name }).click()
     await page.goto(origin)
