@@ -479,6 +479,8 @@ impl App {
         let connected_at = Instant::now();
         let end = session::run(established, channels, self.dispatcher.clone(), self.shutdown.clone(), self.planned_reconnect.clone()).await;
         maintenance.abort();
+        // A request this session ended before reaching is met by its end, and must not end the next one too.
+        let _ = futures_util::FutureExt::now_or_never(self.planned_reconnect.notified());
         *self.link.lock().expect("link lock") = None;
         self.status.lock().expect("status lock").session_id = None;
         self.gate.draining.store(false, Ordering::SeqCst);

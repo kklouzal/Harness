@@ -17,6 +17,9 @@ use tokio_tungstenite::tungstenite::protocol::{Message, WebSocketConfig};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(20);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a planned reconnect spends sending what is already queued. Well inside the margins of the reconnects
+/// that are forced, and enough for a queue of ordinary results on any link that is working.
+const PLANNED_DRAIN: Duration = Duration::from_secs(5);
 const CONTROL_QUEUE: usize = 256;
 /// Chunks waiting for disk. A peer inside its 4 MiB credit cannot fill this, so a full queue means
 /// a protocol violation and ends the connection rather than stalling the network loop.
@@ -129,6 +132,21 @@ pub fn channels(session_id: &str) -> SessionChannels {
     SessionChannels { link, control_rx, binary_rx }
 }
 
+/// Sends what is already queued, each frame flushed before the next, so a planned reconnect does not lose the
+/// last call's result. Only for `limit`: a reconnect forced by a certificate's expiry must not wait on a slow link,
+/// and a result that misses it is reported as a lost connection, like any other.
+async fn drain_control<S: futures_util::Sink<Message> + Unpin>(sink: &mut S, control_rx: &mut mpsc::Receiver<Frame>, limit: Duration) {
+    let drain = async {
+        while let Ok(frame) = control_rx.try_recv() {
+            let Ok(text) = serde_json::to_string(&frame) else { continue };
+            if sink.send(Message::text(text)).await.is_err() {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(limit, drain).await;
+}
+
 /// Runs the established session until it ends. `shutdown` ends it for Exit, and `planned` for a
 /// scheduled reconnect. Reader and writer share this task, but neither can block the other.
 pub async fn run(established: Established, channels: SessionChannels, dispatcher: Arc<Dispatcher>, shutdown: Arc<Notify>, planned: Arc<Notify>) -> SessionEnd {
@@ -150,6 +168,10 @@ pub async fn run(established: Established, channels: SessionChannels, dispatcher
             // Control first, and between every chunk (spec 13.4, 16.2).
             let message = tokio::select! {
                 biased;
+                () = planned.notified() => {
+                    drain_control(&mut sink, &mut control_rx, PLANNED_DRAIN).await;
+                    return SessionEnd::Reconnect;
+                }
                 frame = control_rx.recv() => match frame {
                     Some(frame) => match serde_json::to_string(&frame) {
                         Ok(text) => Message::text(text),
@@ -157,9 +179,6 @@ pub async fn run(established: Established, channels: SessionChannels, dispatcher
                     },
                     None => return SessionEnd::Reconnect,
                 },
-                // After control, so what is already queued goes first, each frame flushed before the next: a planned
-                // reconnect must not lose a result. Each send is still bounded by WRITE_TIMEOUT.
-                () = planned.notified() => return SessionEnd::Reconnect,
                 _ = ticker.tick() => {
                     seq += 1;
                     match serde_json::to_string(&Frame::Heartbeat(HeartbeatFrame { seq })) {
@@ -341,6 +360,41 @@ pub fn policy_for(code: &str, retryable: bool) -> RetryPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    fn queue(seqs: std::ops::Range<i64>) -> mpsc::Receiver<Frame> {
+        let (tx, rx) = mpsc::channel(CONTROL_QUEUE);
+        for seq in seqs {
+            tx.try_send(Frame::HeartbeatAck(HeartbeatAckFrame { seq })).unwrap();
+        }
+        rx
+    }
+
+    #[tokio::test]
+    async fn a_planned_reconnect_sends_what_is_queued_first_and_in_order() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let sink = futures_util::sink::unfold((), move |(), message: Message| {
+            record.lock().unwrap().push(message.into_text().unwrap().to_string());
+            async { Ok::<(), std::convert::Infallible>(()) }
+        });
+        let mut sink = std::pin::pin!(sink);
+        drain_control(&mut sink, &mut queue(0..3), PLANNED_DRAIN).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for (seq, text) in seen.iter().enumerate() {
+            assert!(text.contains(&format!("\"seq\":{seq}")), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_planned_reconnect_does_not_wait_on_a_stalled_link() {
+        let sink = futures_util::sink::unfold((), |(), _: Message| std::future::pending::<Result<(), std::convert::Infallible>>());
+        let mut sink = std::pin::pin!(sink);
+        let started = Instant::now();
+        drain_control(&mut sink, &mut queue(0..3), Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded by its limit, not by the link");
+    }
 
     #[test]
     fn backoff_grows_with_jitter_inside_the_bounds_and_resets() {

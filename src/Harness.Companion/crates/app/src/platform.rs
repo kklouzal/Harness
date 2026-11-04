@@ -154,9 +154,22 @@ const DESKTOP_FILE: &str = "harness-companion.desktop";
 /// A desktop entry that runs the launcher. `extra` is whole lines for what differs between its uses.
 #[cfg(unix)]
 fn desktop_entry(launcher: &Path, extra: &str) -> String {
-    // The Exec field quotes per the Desktop Entry specification.
-    let exec = launcher.display().to_string().replace('\\', "\\\\\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$");
-    format!("[Desktop Entry]\nType=Application\nName=Harness Companion\nComment=Connects this computer to Harness\nExec=\"{exec}\" launcher\nTerminal=false\n{extra}Categories=Utility;\n")
+    let exec = exec_argument(&launcher.display().to_string());
+    format!("[Desktop Entry]\nType=Application\nName=Harness Companion\nComment=Connects this computer to Harness\nExec={exec} launcher\nTerminal=false\n{extra}Categories=Utility;\n")
+}
+
+/// One quoted Exec argument, in the Desktop Entry specification's two layers: the quoting rule's backslashes first,
+/// then the string escape every value gets, which doubles them. A literal `%` would otherwise read as a field code.
+#[cfg(unix)]
+fn exec_argument(value: &str) -> String {
+    let quoted = value.replace('\\', "\\\\").replace('"', "\\\"").replace('`', "\\`").replace('$', "\\$");
+    format!("\"{}\"", string_value(&quoted).replace('%', "%%"))
+}
+
+/// A Desktop Entry string value's escape.
+#[cfg(unix)]
+fn string_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\n', "\\n")
 }
 
 /// The application menu's entry, the way to start the companion again after Exit (spec 12.4). A launch
@@ -166,8 +179,7 @@ pub fn add_menu_entry(paths: &crate::paths::Paths) -> Result<(), Failure> {
     std::fs::create_dir_all(&paths.menu).map_err(|e| Failure::io("applications directory", e))?;
     let icon = paths.install_root.join("harness-companion.png");
     harness_companion_trust::write_atomic(&icon, &menu_icon_png()?, 0o644).map_err(|e| Failure::io("menu icon", e))?;
-    // A string value's own escape: Icon is not Exec.
-    let extra = format!("Icon={}\nStartupNotify=false\n", icon.display().to_string().replace('\\', "\\\\"));
+    let extra = format!("Icon={}\nStartupNotify=false\n", string_value(&icon.display().to_string()));
     harness_companion_trust::write_atomic(&paths.menu.join(DESKTOP_FILE), desktop_entry(&paths.launcher(), &extra).as_bytes(), 0o644).map_err(|e| Failure::io("menu entry", e))
 }
 
@@ -465,7 +477,7 @@ mod windows {
         ico
     }
 
-    fn write_shortcut(shortcut: &Path, launcher: &Path, icon: &Path, working: &Path) -> ::windows::core::Result<()> {
+    fn write_shortcut(shortcut: &Path, launcher: &Path, icon: &Path, working: &Path) -> Result<(), String> {
         use ::windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile};
         use ::windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
         use ::windows::core::{Interface, PCWSTR};
@@ -473,11 +485,11 @@ mod windows {
         let (target, directory, icon_path, file) = (text(launcher.as_os_str()), text(working.as_os_str()), text(icon.as_os_str()), text(shortcut.as_os_str()));
         let arguments = text(std::ffi::OsStr::new("launcher"));
         let description = text(std::ffi::OsStr::new("Connects this computer to Harness"));
-        // SAFETY: this thread is ours and has no apartment yet (the caller made it), the interfaces drop before
-        // CoUninitialize, and every string is NUL-terminated and outlives its call.
+        // SAFETY: this thread is ours and has no apartment yet (the caller made it). The interfaces drop, and an error,
+        // which can hold a COM pointer, becomes text, before CoUninitialize. Every string is NUL-terminated and outlives its call.
         unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-            let result = (|| {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.to_string())?;
+            let result = (|| -> ::windows::core::Result<()> {
                 let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
                 link.SetPath(PCWSTR(target.as_ptr()))?;
                 link.SetArguments(PCWSTR(arguments.as_ptr()))?;
@@ -485,7 +497,8 @@ mod windows {
                 link.SetDescription(PCWSTR(description.as_ptr()))?;
                 link.SetIconLocation(PCWSTR(icon_path.as_ptr()), 0)?;
                 link.cast::<IPersistFile>()?.Save(PCWSTR(file.as_ptr()), true)
-            })();
+            })()
+            .map_err(|e| e.to_string());
             CoUninitialize();
             result
         }
@@ -534,6 +547,20 @@ pub fn remove_uninstall() {}
 #[cfg(test)]
 mod tests {
     use super::quote_windows_argument as quote;
+
+    /// Checked against GLib's own parser; see the ledger for the command.
+    #[cfg(unix)]
+    #[test]
+    fn a_desktop_entry_escapes_both_layers_of_an_exec_path() {
+        use super::exec_argument;
+        assert_eq!(exec_argument("/home/a b/c"), r#""/home/a b/c""#);
+        assert_eq!(exec_argument("/h/$x"), r#""/h/\\$x""#);
+        assert_eq!(exec_argument(r#"/h/"x"#), r#""/h/\\"x""#);
+        assert_eq!(exec_argument("/h/`x"), r#""/h/\\`x""#);
+        assert_eq!(exec_argument(r"/h/\x"), r#""/h/\\\\x""#);
+        assert_eq!(exec_argument("/h/a%fb"), r#""/h/a%%fb""#, "not a field code");
+        assert_eq!(exec_argument("/h/a\nb"), r#""/h/a\nb""#);
+    }
 
     #[test]
     fn windows_arguments_survive_their_own_closing_quote() {

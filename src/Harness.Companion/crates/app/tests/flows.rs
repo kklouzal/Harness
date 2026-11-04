@@ -650,6 +650,8 @@ async fn a27_ownership_spans_reasoning_and_excludes_others_immediately() {
     assert_eq!(wrong.code, codes::DESKTOP_SESSION_INVALID);
     let wrong = session.call_err("desktop.keepalive", serde_json::json!({ "desktop_session_id": owner }), Some("run-2")).await.error.unwrap();
     assert_eq!(wrong.code, codes::DESKTOP_SESSION_INVALID);
+    let wrong = session.call_err("desktop.release", serde_json::json!({ "desktop_session_id": owner }), Some("run-2")).await.error.unwrap();
+    assert_eq!(wrong.code, codes::DESKTOP_SESSION_INVALID);
     session.call_ok("desktop.keepalive", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
 
     // Recording stops before anyone else can own the desktop; its artifact stays readable.

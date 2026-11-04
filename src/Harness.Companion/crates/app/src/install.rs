@@ -104,7 +104,7 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
     }
     platform::register_uninstall(&paths.launcher(), crate::VERSION)?;
     // The companion works without it, so a failure is said rather than stopping an install that is done.
-    let menu_note = platform::add_menu_entry(&paths).err().map_or_else(String::new, |failure| format!(" The menu entry could not be added, so after Exit start it by signing in again: {}.", failure.message));
+    let menu_note = platform::add_menu_entry(&paths).err().map_or_else(String::new, |failure| format!(" The menu entry could not be added, so after Exit start it by running {}: {}.", paths.launcher().display(), failure.message));
     if !options.no_launch {
         spawn_launcher(&paths)?;
     }
@@ -313,12 +313,16 @@ pub async fn run_uninstall(options: &UninstallOptions) -> Result<String, Failure
     let store = ConfigStore::load(&paths)?;
     attempt_remote_revocation(&store, keys.as_ref()).await;
     platform::startup_for(&paths).disable()?;
-    platform::remove_menu_entry(&paths)?;
+    // Said, not fatal, as in setup: the device is already revoked, and an entry must not leave the rest behind.
+    let menu_failure = platform::remove_menu_entry(&paths).err();
     platform::remove_uninstall();
     keys.delete()?;
 
     let machine = MachinePaths::system();
     let mut report = String::from("Harness Companion was removed for this user. Your projects and files were not touched.");
+    if let Some(failure) = menu_failure {
+        report.push_str(&format!(" Its menu entry could not be removed, so delete it by hand: {}.", failure.message));
+    }
     let remove = options.remove_trust.unwrap_or_else(|| {
         Ledger::load(&machine.ledger).ok().flatten().is_some()
             && platform::confirm(
