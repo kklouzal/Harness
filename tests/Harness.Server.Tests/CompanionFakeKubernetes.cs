@@ -17,6 +17,8 @@ internal sealed class CompanionFakeKubernetes : HttpMessageHandler
     internal readonly Dictionary<string, ECDsa> IssuerKeys = new(StringComparer.Ordinal);
     internal readonly Dictionary<string, X509Certificate2> IssuerCertificates = new(StringComparer.Ordinal);
     internal Func<string, string, bool>? FailWhen { get; set; }
+    // The request takes effect and its answer never arrives, as when a Job is killed at that moment.
+    internal Func<string, string, bool>? LoseAnswerWhen { get; set; }
     // When false, Certificates never become Ready, as with a broken issuer.
     internal bool LeafIssuanceWorks { get; set; } = true;
     private long _resourceVersion = 100;
@@ -43,6 +45,14 @@ internal sealed class CompanionFakeKubernetes : HttpMessageHandler
         lock (Requests) Requests.Add($"{method} {path}");
         if (FailWhen?.Invoke(method, path) == true)
             return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") };
+        var answer = Handle(request, method, path, body);
+        return LoseAnswerWhen?.Invoke(method, path) == true
+            ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") }
+            : answer;
+    }
+
+    private HttpResponseMessage Handle(HttpRequestMessage request, string method, string path, string? body)
+    {
         lock (Objects)
         {
             switch (method)
@@ -57,6 +67,8 @@ internal sealed class CompanionFakeKubernetes : HttpMessageHandler
                         var resource = JsonNode.Parse(body!)!.AsObject();
                         var target = $"{path}/{resource["metadata"]!["name"]!.GetValue<string>()}";
                         if (Objects.ContainsKey(target)) return new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("{}") };
+                        // A dry run answers as the real create would, and keeps nothing.
+                        if (request.RequestUri!.Query.Contains("dryRun=All", StringComparison.Ordinal)) return Json(resource);
                         Store(target, resource);
                         return Json(resource);
                     }
@@ -96,6 +108,17 @@ internal sealed class CompanionFakeKubernetes : HttpMessageHandler
         var kind = resource["kind"]?.GetValue<string>();
         if (kind == "Certificate" && !sameSpec) ReconcileCertificate(resource, previousRevision);
         if (kind == "CertificateRequest") SignRequest(resource);
+        if (kind == "Secret" && resource["type"]?.GetValue<string>() == "kubernetes.io/tls") LoadKeyPair(resource);
+    }
+
+    // cert-manager's CA Issuer reads these two keys of whatever Secret it names.
+    private void LoadKeyPair(JsonObject secret)
+    {
+        var data = secret["data"]!;
+        var key = ECDsa.Create();
+        key.ImportFromPem(Encoding.ASCII.GetString(Convert.FromBase64String(data["tls.key"]!.GetValue<string>())));
+        IssuerKeysBySecret[secret["metadata"]!["name"]!.GetValue<string>()] = (key,
+            X509Certificate2.CreateFromPem(Encoding.ASCII.GetString(Convert.FromBase64String(data["tls.crt"]!.GetValue<string>()))));
     }
 
     private void ReconcileCertificate(JsonObject resource, long? previousRevision)
@@ -105,6 +128,8 @@ internal sealed class CompanionFakeKubernetes : HttpMessageHandler
         var issuerName = spec["issuerRef"]!["name"]!.GetValue<string>();
         var isCa = spec["isCA"]?.GetValue<bool>() == true;
         var secret = spec["secretName"]!.GetValue<string>();
+        foreach (var issuerPath in Objects.Keys.Where(item => item.Contains("/issuers/", StringComparison.Ordinal)).ToArray())
+            RegisterIssuer(Objects[issuerPath]);
         if (!isCa)
         {
             if (!LeafIssuanceWorks || !IssuerKeys.ContainsKey(issuerName))
@@ -192,6 +217,8 @@ internal sealed class CompanionFakeKubernetes : HttpMessageHandler
             pem, HashAlgorithmName.SHA256, CertificateRequestLoadOptions.UnsafeLoadCertificateExtensions);
         var request = new System.Security.Cryptography.X509Certificates.CertificateRequest(loaded.SubjectName, loaded.PublicKey, HashAlgorithmName.SHA256);
         foreach (var extension in loaded.CertificateExtensions) request.CertificateExtensions.Add(extension);
+        // As cert-manager: its own choice of identifier, which is not the one .NET's default would give.
+        request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(loaded.PublicKey, X509SubjectKeyIdentifierHashAlgorithm.ShortSha1, false));
         var from = DateTimeOffset.UtcNow.AddMinutes(-1);
         using var signed = request.Create(issuer.SubjectName, X509SignatureGenerator.CreateForECDsa(key), from, from.AddYears(5), RandomNumberGenerator.GetBytes(16));
         resource["status"] = new JsonObject

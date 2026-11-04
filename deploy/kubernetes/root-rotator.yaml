@@ -24,23 +24,15 @@ metadata:
     app.kubernetes.io/component: root-rotator
     app.kubernetes.io/part-of: harness
 rules:
-  # Roots after the first. This Role is static, so after a cutover the name of the active root is in
-  # this list too: only generation 1's key is out of reach for good. See docs/companion.md#root-rotator.
+  # No get on any Secret: this account generates a new root's key in memory and stores it, and reads no
+  # key, ever. Kubernetes cannot scope create by name; the policies below admit exactly the next root's
+  # Secret in its exact form. Create answers AlreadyExists, which is all a run needs to learn on resume.
   - apiGroups:
       - ""
     resources:
       - secrets
-    resourceNames:
-      - harness-local-ca-g2
-      - harness-local-ca-g3
-      - harness-local-ca-g4
-      - harness-local-ca-g5
-      - harness-local-ca-g6
-      - harness-local-ca-g7
-      - harness-local-ca-g8
-      - harness-local-ca-g9
     verbs:
-      - get
+      - create
   # A retired generation's keys, which cleanup removes after that generation's Certificates. The
   # policy harness-root-rotator-secrets below admits only a generation older than the root the
   # server's certificate was issued from: this list alone would also reach the active root.
@@ -83,14 +75,6 @@ rules:
     resourceNames:
       - harness-local-ca
       - harness-device-ca
-      - harness-local-ca-g2
-      - harness-local-ca-g3
-      - harness-local-ca-g4
-      - harness-local-ca-g5
-      - harness-local-ca-g6
-      - harness-local-ca-g7
-      - harness-local-ca-g8
-      - harness-local-ca-g9
       - harness-device-ca-g2
       - harness-device-ca-g3
       - harness-device-ca-g4
@@ -228,6 +212,14 @@ spec:
           - UPDATE
         resources:
           - configmaps
+      - apiGroups:
+          - ""
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+        resources:
+          - secrets
   matchConditions:
     - name: harness-root-rotator-only
       expression: request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'
@@ -251,16 +243,11 @@ spec:
   validations:
     - expression: >-
         variables.kind != 'certificates' || (
-        variables.name.matches('^harness-local-ca-g[2-9]$') && variables.caProfile
-        && object.spec.commonName == 'Harness Local CA G' + string(variables.generation)
-        && duration(object.spec.duration) <= duration('175200h')
-        && variables.localIssuerRef && object.spec.issuerRef.name == 'harness-selfsigned-bootstrap')
-        || (
         variables.name.matches('^harness-device-ca-g[2-9]$') && variables.caProfile
         && object.spec.commonName == 'Harness Device CA G' + string(variables.generation)
         && duration(object.spec.duration) == duration('8760h') && duration(object.spec.renewBefore) == duration('2160h')
         && variables.localIssuerRef && object.spec.issuerRef.name == 'harness-local-ca-g' + string(variables.generation))
-      message: This account may create only a future generation's root and device CA, each in its exact form.
+      message: This account may create only a future generation's device CA, in its exact form.
     - expression: >-
         variables.kind != 'issuers' || (
         (variables.name.matches('^harness-local-ca-g[2-9]$') && has(object.spec.ca) && object.spec.ca.secretName == variables.name)
@@ -280,11 +267,17 @@ spec:
         && (!has(object.spec.isCA) || object.spec.isCA == false)
         && object.spec.issuerRef.name.matches('^harness-local-ca-g[2-9]$')
         && object.spec.usages.size() == 1 && object.spec.usages[0] == 'digital signature'
-        && duration(object.spec.duration) <= duration('8760h'))
+        && duration(object.spec.duration) <= duration('175200h'))
       message: This account may request only a generation's cross-certificate and a signed retirement, each in its exact form.
     - expression: >-
         variables.kind != 'configmaps' || (request.operation == 'UPDATE' && variables.name == 'harness-trust-bundle')
       message: The only ConfigMap this account may change is the existing harness-trust-bundle.
+    - expression: >-
+        variables.kind != 'secrets' || (
+        variables.name.matches('^harness-local-ca-g[2-9]$') && object.type == 'kubernetes.io/tls'
+        && object.data.size() == 2 && 'tls.crt' in object.data && 'tls.key' in object.data
+        && !has(object.metadata.ownerReferences))
+      message: The only Secret this account may create is a future root's, of type kubernetes.io/tls with exactly tls.crt and tls.key.
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -303,13 +296,109 @@ spec:
       matchLabels:
         kubernetes.io/metadata.name: harness
 ---
+# What this account may start is exactly one generation past the root the companion's server certificate
+# was issued from, which only the server can move. So no generation can be created ahead of time, none can
+# be skipped, and a cross-certificate can be asked of no root but that one. Same parameter and reasons as the
+# delete policy below; the name lists keep a missing parameter from touching anything else.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: harness-root-rotator-next-generation
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: cert-manager.io/v1
+    kind: Certificate
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: harness
+    resourceRules:
+      - apiGroups:
+          - ""
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+        resources:
+          - secrets
+        resourceNames:
+          - harness-local-ca-g2
+          - harness-local-ca-g3
+          - harness-local-ca-g4
+          - harness-local-ca-g5
+          - harness-local-ca-g6
+          - harness-local-ca-g7
+          - harness-local-ca-g8
+          - harness-local-ca-g9
+      - apiGroups:
+          - cert-manager.io
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+        resources:
+          - certificaterequests
+        resourceNames:
+          - harness-cross-g2
+          - harness-cross-g3
+          - harness-cross-g4
+          - harness-cross-g5
+          - harness-cross-g6
+          - harness-cross-g7
+          - harness-cross-g8
+          - harness-cross-g9
+  matchConditions:
+    - name: harness-root-rotator-only
+      expression: request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'
+  variables:
+    - name: generation
+      expression: int(object.metadata.name.substring(object.metadata.name.size() - 1))
+    - name: leafGeneration
+      expression: >-
+        params.spec.issuerRef.name == 'harness-local-ca' ? 1
+        : params.spec.issuerRef.name.matches('^harness-local-ca-g[2-9]$') ? int(params.spec.issuerRef.name.substring(params.spec.issuerRef.name.size() - 1)) : 0
+    - name: leafIssued
+      expression: >-
+        has(params.status) && has(params.status.conditions)
+        && params.status.conditions.exists(c, c.type == 'Ready' && c.status == 'True'
+        && has(c.observedGeneration) && c.observedGeneration == params.metadata.generation)
+  validations:
+    - expression: variables.leafIssued && variables.leafGeneration > 0 && variables.generation == variables.leafGeneration + 1
+      message: This account may start only the generation after the root the companion's server certificate was issued from.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: harness-root-rotator-next-generation
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+spec:
+  policyName: harness-root-rotator-next-generation
+  validationActions:
+    - Deny
+  paramRef:
+    name: harness-companion-tls
+    namespace: harness
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: harness
+---
 # Separation of duties for deleting a CA key or its generation's objects: the rotator holds the right
 # to delete, and only the server can move the companion's server certificate to a newer root. A
 # compromised rotator alone can delete only what is older than the root that certificate was actually
 # issued from, and a compromised server cannot delete anything. Limits the rotator's own refusal
 # (RootRotator) does not replace. Not a defense against everything a stolen rotator token can do: it can
-# read a staged or, after a cutover, active root's key (below) and rewrite the bundle's schedule, which the
-# server's reconciler obeys, so it can bring a cutover forward and then delete the old generation.
+# rewrite the bundle's schedule, which the server's reconciler obeys, so it can bring a cutover forward and
+# then delete the old generation. docs/companion.md#root-rotator has the whole list.
 #
 # Fails closed, and only on these exact names. The name list is on the policy because the API server
 # looks up the parameter before it evaluates matchConditions, so a missing parameter refuses everyone,
@@ -486,13 +575,36 @@ spec:
           nodeSelector:
             kubernetes.io/hostname: k8s-cp-01
           serviceAccountName: harness-root-rotator
-          # The token exists only in this short-lived Pod. Agent commands never see it.
-          automountServiceAccountToken: true
+          # The token exists only in this short-lived Pod, and agent commands never see it. Its own
+          # projection, because Kubernetes extends a default mount's token to a year: this one dies with
+          # the Job's deadline even if it leaves the Pod. The kubelet refreshes it, and each request rereads it.
+          automountServiceAccountToken: false
           enableServiceLinks: false
+          volumes:
+            - name: api-access
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 900
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items:
+                        - key: ca.crt
+                          path: ca.crt
+                  - downwardAPI:
+                      items:
+                        - path: namespace
+                          fieldRef:
+                            fieldPath: metadata.namespace
           containers:
             - name: rotator
               image: harness-server:65bcd87dc6dc
               imagePullPolicy: IfNotPresent
+              volumeMounts:
+                - name: api-access
+                  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                  readOnly: true
               args:
                 - --harness-root-rotator
               env:

@@ -200,8 +200,10 @@ internal sealed class KubernetesHttpsAutomation(
             var instance = await state.GetInstanceAsync(cancellationToken);
             using var certificate = await api.GetAsync(
                 CertificatePath(HttpsAutomationSettings.CertificateName), cancellationToken);
-            using var rootCertificate = await api.GetAsync(
-                CertificatePath(ActiveRootCertificateName(instance.TrustGeneration)), cancellationToken);
+            // Generation 1 is a Certificate. A later root is its Secret and its bundle entry.
+            using var rootCertificate = instance.TrustGeneration == 1
+                ? await api.GetAsync(CertificatePath(HttpsAutomationSettings.CertificateAuthorityName), cancellationToken)
+                : null;
             var companion = await ReadCompanionStatusAsync(instance, cancellationToken);
             var trustStatus = ReadTrustStatus(instance, rootCertificate?.RootElement);
             if (certificate is null)
@@ -232,12 +234,13 @@ internal sealed class KubernetesHttpsAutomation(
         EnsureEnabled();
         var normalizedHostname = NormalizeHostname(hostname);
         var normalizedCompanion = companion.Hostname is null ? companion : CompanionHostnameUpdate.Set(NormalizeHostname(companion.Hostname));
-        if (normalizedCompanion.Hostname == normalizedHostname)
-            throw new ArgumentException("The companion hostname must differ from the browser hostname: only the proxy behind its address has a client-certificate listener.", nameof(companion));
         await _mutationGate.WaitAsync(cancellationToken);
         try
         {
             var instance = await state.GetInstanceAsync(cancellationToken);
+            // Against the name it will have, so saving only the browser hostname cannot collide either.
+            if ((normalizedCompanion.Specified ? normalizedCompanion.Hostname : instance.CompanionHostname) == normalizedHostname)
+                throw new ArgumentException("The companion hostname must differ from the browser hostname: only the proxy behind its address has a client-certificate listener.", nameof(companion));
             var generation = instance.TrustGeneration;
             // Generation 1 is the only one the server may create. After a cutover a PUT must not
             // recreate a superseded root, and the admission policy would refuse any later one.
@@ -441,8 +444,6 @@ internal sealed class KubernetesHttpsAutomation(
         }
     }
 
-    private static string ActiveRootCertificateName(int generation) => CompanionTrustView.RootIssuerName(generation);
-
     private async Task<HttpsCompanionStatus> ReadCompanionStatusAsync(CompanionInstance instance, CancellationToken cancellationToken)
     {
         using var deviceCa = await api.GetAsync(CertificatePath(
@@ -465,10 +466,25 @@ internal sealed class KubernetesHttpsAutomation(
             ready ? "ready" : "provisioning", message, externalAddress, notAfter, deviceCaReady, deviceCaNotAfter, stale);
     }
 
+    private DateTimeOffset? RootNotAfter(JsonElement? rootCertificate)
+    {
+        if (trust.Document is { } document)
+        {
+            using var root = X509Certificate2.CreateFromPem(document.Active.RootPem);
+            return new DateTimeOffset(root.NotAfter.ToUniversalTime());
+        }
+        return rootCertificate is JsonElement value ? ReadTimestamp(value, "status", "notAfter") : null;
+    }
+
+    // Once the bundle exists it is what the download route serves, for every generation.
+    private bool CaCertificateAvailable(JsonElement? rootCertificate) =>
+        trust.Document is not null
+        || (rootCertificate is JsonElement root && ReadReadyCondition(root, out _) && File.Exists(settings.PublicCaCertificatePath));
+
     private HttpsTrustStatus ReadTrustStatus(CompanionInstance instance, JsonElement? rootCertificate)
     {
         var document = trust.Document;
-        var rootNotAfter = rootCertificate is JsonElement root ? ReadTimestamp(root, "status", "notAfter") : null;
+        var rootNotAfter = RootNotAfter(rootCertificate);
         var phase = document?.Phase ?? instance.TransitionPhase;
         var warning = phase == "stable" && rootNotAfter is { } notAfter && notAfter - time.GetUtcNow() <= RootExpiryWarningWindow;
         return new HttpsTrustStatus(
@@ -728,7 +744,6 @@ internal sealed class KubernetesHttpsAutomation(
                 ? ReadMetadataString(dnsName)
                 : null;
         var ready = ReadReadyCondition(certificate, out var message);
-        var caReady = rootCertificate is JsonElement root && ReadReadyCondition(root, out _);
         var routeReady = hostname is not null
             && (!settings.ManageIngress
                 || (ingress is JsonElement ingressValue && IngressMatchesHostname(ingressValue, hostname)));
@@ -744,10 +759,8 @@ internal sealed class KubernetesHttpsAutomation(
             NotBefore: ReadTimestamp(certificate, "status", "notBefore"),
             NotAfter: ReadTimestamp(certificate, "status", "notAfter"),
             RenewAt: ReadTimestamp(certificate, "status", "renewalTime"),
-            CaCertificateAvailable: caReady && File.Exists(settings.PublicCaCertificatePath),
-            CaNotAfter: rootCertificate is JsonElement rootValue
-                ? ReadTimestamp(rootValue, "status", "notAfter")
-                : null,
+            CaCertificateAvailable: CaCertificateAvailable(rootCertificate),
+            CaNotAfter: RootNotAfter(rootCertificate),
             CertificateDurationDays: HttpsAutomationSettings.CertificateDurationDays,
             CertificateRenewBeforeDays: HttpsAutomationSettings.CertificateRenewBeforeDays);
     }
@@ -756,7 +769,6 @@ internal sealed class KubernetesHttpsAutomation(
         bool supported,
         JsonElement? rootCertificate = null)
     {
-        var caReady = rootCertificate is JsonElement root && ReadReadyCondition(root, out _);
         return new(
             supported,
             Configured: false,
@@ -770,10 +782,8 @@ internal sealed class KubernetesHttpsAutomation(
             NotBefore: null,
             NotAfter: null,
             RenewAt: null,
-            CaCertificateAvailable: caReady && File.Exists(settings.PublicCaCertificatePath),
-            CaNotAfter: rootCertificate is JsonElement rootValue
-                ? ReadTimestamp(rootValue, "status", "notAfter")
-                : null,
+            CaCertificateAvailable: CaCertificateAvailable(rootCertificate),
+            CaNotAfter: RootNotAfter(rootCertificate),
             CertificateDurationDays: HttpsAutomationSettings.CertificateDurationDays,
             CertificateRenewBeforeDays: HttpsAutomationSettings.CertificateRenewBeforeDays);
     }
@@ -957,6 +967,10 @@ internal static class HttpsAutomationEndpoints
         try
         {
             return Results.Ok(await automation.ConfigureAsync(hostname, companion, cancellationToken));
+        }
+        catch (ArgumentException exception)
+        {
+            return Results.BadRequest(new { error = exception.Message });
         }
         catch (HttpsAutomationUnavailableException exception)
         {

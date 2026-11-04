@@ -240,7 +240,7 @@ Integrate these fields into the existing database through `DatabaseInitializer` 
 - Trust generation, starting at 1 for the existing root.
 - Root-transition state: phase, generation, start and scheduled cutover, and failure reason.
 
-CA keys are not Harness records. cert-manager owns them in Kubernetes Secrets the server cannot read, so no new credential key is required.
+CA keys are not Harness records. They live in Kubernetes Secrets the server cannot read, so no new credential key is required. cert-manager owns generation 1's and every device CA's; the root rotator stores a later root's (section 10.3).
 
 **Device**
 
@@ -838,19 +838,36 @@ The live root is valid until 2046-09-01, but **the machinery ships in the first 
 **Root rotator.** Replacement starts itself. A daily Kubernetes CronJob, `harness-root-rotator`, runs a rotation mode of the server image, holding none of the server's configuration, secrets or volumes:
 
 - **Identity.** Its own ServiceAccount, separate from the server's. The server's Role cannot create Pods, Jobs or tokens, so it cannot become the rotator. Agent commands never see its token, since the token exists only in the rotator's short-lived Pod.
-- **Rights.** It can `get` only the Secrets of future roots (`harness-local-ca-g2` through `g9`), never a current root's key, and it does not need one: the current root signs through cert-manager. It can create and delete only its generation objects and its named CertificateRequests, and patch `harness-trust-bundle`. Its own admission policy pins each to its exact form. Network access is limited to the Kubernetes API.
-- **When.** It starts a transition 730 days before the active root expires, by reading that root's `notAfter`. It does nothing on other days, and every step is idempotent, so a failed run resumes on the next.
+- **Rights.** It reads no key, ever: its Role has no Secret `get`. The current root signs through cert-manager. It can create only the next root's Secret, of type `kubernetes.io/tls` with exactly `tls.crt` and `tls.key`, and only that generation's cross-certificate request, where "next" is one past the root `harness-companion-tls` has actually been issued from, which only the server can move. It can create and delete only its generation objects and its named CertificateRequests, and patch `harness-trust-bundle`. Its own admission policies pin each to its exact form. Network access is limited to the Kubernetes API, and its token is its own 15-minute projection, not the default mount that Kubernetes extends to a year.
+- **When.** It starts a transition 730 days before the active root expires, by reading that root's `notAfter`, or when asked (below). It does nothing on other days, and a failed run resumes on the next.
 - **Failure.** A failed Job is reported through the bundle's status and shown on the Settings page. The server warns from 730 days before expiry if no transition has begun.
-- **Out-of-schedule rotation.** After a suspected problem, an administrator can run `kubectl create job --from=cronjob/harness-root-rotator` with `HARNESS_ROTATE_NOW=true`. Settings has no such button, because the server must not be able to cause one.
+- **Out-of-schedule rotation.** After a suspected problem, an administrator can run `kubectl create job --from=cronjob/harness-root-rotator` with `HARNESS_ROTATE_NOW=true`. Settings has no such button, because the server must not be able to cause one. This does not wait for the old root's expiry. With the previous transition cut over, it brings that transition's cleanup forward and stages the next generation at once. With a stage running, it brings that stage's cutover forward to `HARNESS_ROTATOR_STAGE_SECONDS` from now, if that is sooner, and never later: one generation is staged at a time. A device that has not yet applied a root at cutover still validates through the cross-certificates and catches up.
+- **Generations.** The rotator's Role and policies name generations 2 to 9. At the end of that list a due or requested transition does not start: the active root stays in force, cleanup still runs on its date, and the run fails with a message Settings shows. A release must extend the list. On schedule that is more than a century away; each out-of-schedule rotation uses one generation.
 
 **A transition.** The rotator:
 
-1. Creates `harness-local-ca-g<n>`, self-signed, with `rotationPolicy: Never`, and its Issuer.
-2. Reads the new key in memory only, builds a CSR with it, including the URI SAN above, has the current root sign it through a CertificateRequest with `isCA: true`, and deletes the request. The result is the cross-certificate.
-3. Creates `harness-device-ca-g<n>` and `harness-device-issuer-g<n>`.
-4. Writes the new root and device-CA certificates, the cross-certificate and the schedule to `harness-trust-bundle`.
+1. Generates the new key in memory, builds a CSR with it, including the URI SAN above, has the current root sign it through a CertificateRequest with `isCA: true`, and deletes the request. The result is the cross-certificate. It self-signs the new root with the key and the cross-certificate's key identifier, since a leaf names its issuer's identifier and a client going through the cross-certificate compares them.
+2. Writes both public certificates to `harness-trust-bundle`'s `pending` record, which is not trust data: nothing serves it.
+3. Creates the Secret `harness-local-ca-g<n>` holding the key and the root. From here the key is out of the rotator's reach too.
+4. Creates that root's Issuer, `harness-device-ca-g<n>` and `harness-device-issuer-g<n>`, and checks the device CA's signature against the recorded root. Nothing else can sign under it, so this proves the unreadable Secret holds the right key.
+5. In one write, moves the record into the bundle's generations with the device CA and the schedule, and removes it.
 
 From there the server's reconciler runs staging and cutover. Settings shows progress and any failure.
+
+A later root is not a cert-manager Certificate. Nothing could carry a renewed root to a device, and the rotator starts a transition long before one expires, so cert-manager's renewal gave nothing; its Issuer needs only those two keys. The root's validity and its warning come from the bundle.
+
+**A killed Job.** It learns whether the Secret exists from a dry-run create, the one thing it can ask with no right to read. Nothing depends on a key until step 4 has seen it sign:
+
+| Killed after | Left behind | Next run |
+| --- | --- | --- |
+| Generating the key | Nothing | Starts over |
+| The cross-certificate request | A request naming a key that no longer exists | Deletes it, and starts over with a new key |
+| Writing the record, before the Secret | A record, no Secret. The key is gone. | No Secret: the record is void. Starts over, and replaces it |
+| Creating the Secret | Secret and record agree | Resumes at step 4 |
+| Step 4 | Those, and some objects with fixed names | Resumes at step 4; the objects answer `AlreadyExists` |
+| Publishing | The transition is staged | Reports the stage in progress |
+
+A record carrying the active root's signature means a transition began, so the next daily run finishes it, even when only a person's one-off Job asked. The server can write the bundle, but it cannot forge that signature, so a record is not its button: a record without one starts nothing. A Secret with no valid record, which only an administrator or a stolen token can leave, stops the transition with a message saying to delete that Secret; nothing is published.
 
 **`HttpsAutomation` follows the active generation.** Its builders today apply root objects and a constant `issuerRef` on every `PUT /api/https`, which after a cutover would move `harness-tls` back to the old root, and after cleanup would recreate a root nothing trusts. They MUST read the active generation from persisted state, and never apply a superseded root. `GetCaCertificateAsync` and `GetStatusAsync` read from the bundle for the same reason.
 
@@ -871,16 +888,18 @@ A device still pending must not lose its old-root connection or ordinary renewal
 - New issuance uses only the new generation, and old device-CA leaves stop being accepted. Removal/revocation checks stay independent of this.
 - If issuance fails, report the transition blocked, restore `issuerRef` and the active generation, and keep the current chain. Never delete old trust before a usable replacement is active.
 
-**Cleanup** also runs itself, 365 days after cutover or at the old root's expiry, whichever is first. The rotator issues the signed retirement from the new root, removes the old objects, and stops publishing that step's document only when the old root has expired. The helper and app then remove their exact owned entries. On the default schedule, the old root expires at about that time anyway.
+**Cleanup** also runs itself, 365 days after cutover or at the old root's expiry, whichever is first, or as soon as the next transition starts. That is safe from cutover on: old-generation device leaves stopped working then, leaves moved to the new root, and a client trusting only the old root keeps validating through a cross-certificate that needs no key. The rotator issues the signed retirement from the new root, valid as long as cert-manager allows under it, removes the old objects, and stops publishing that step's document only when the old root has expired. The helper and app then remove their exact owned entries. On the default schedule, the old root expires at about that time anyway.
 
-**Offline devices need no reinstall.** A device returning after cutover still trusts the old root, so it validates the server through the cross-certificate. It can recover its credential with the proof protocol, whose route needs no client certificate. It then fetches the trust document, and the helper applies the new root. This works as long as its step is still published and the old root has not expired. After that, it needs section 10.4.
+**Offline devices need no reinstall.** A device returning after cutover still trusts the old root, so it validates the server through the cross-certificate, or a chain of them when it missed several generations. It can recover its credential with the proof protocol, whose route needs no client certificate. It then fetches the trust document, and the helper applies each new root in order. This works as long as its step is still published and the old root has not expired. After that, it needs section 10.4.
+
+**What a stolen rotator token can still do.** Read no key. It can ask the root the server's certificate is on for a CA certificate with a key of its own, under the next generation's cross-certificate name, because the design needs exactly that request and cert-manager's approver cannot tell it from the real one. That certificate signs anything a device or browser with that root will trust, so while the token lasts it is nearly as strong as the root key. It can also store the next root's Secret, which stops the next real transition until an administrator deletes it; rewrite the bundle's schedule, which the server's reconciler obeys; and delete what is older than the root that certificate is on. It cannot read, replace or delete an active key, move a leaf, create a Pod or Job, or touch another Secret. The token lives at most 15 minutes, in a Pod with no ingress that exists for seconds a day. Closing the rest needs a second party on every CA request, which means a CertificateRequest approver in cert-manager, a cluster-wide change, and a person or another identity on a process that is meant to need neither.
 
 **Limits to state plainly:**
 
 - A root change caused by a **leaked root key** is not protected by this. Whoever holds the key can sign cross-certificates too. Then every computer needs section 10.4's installer.
 - Browsers and phones without a companion cannot be reached. With milestone G they get the cross-certificate on the browser path, so nothing breaks at cutover, and they need the new root by the time the old one expires. The web UI's banner and download make that one small manual step for those devices only.
-- The rotator is the one automated process that can obtain a new root's key. That is why it runs separately, never receives input from the server, and has a pinned policy.
-- `harness-local-ca` has `rotationPolicy: Never` and a renewal time of 2046-05-29, and the transition MUST finish before then. Root-expiration treatment differs across trust implementations; do not rely on a platform ignoring or universally rejecting an expired trust anchor. [R3–R4]
+- The rotator is the one automated process that ever holds a new root's key, in memory until the Secret holds it. That is why it runs separately, accepts nothing from the server without the active root's signature, and has pinned policies.
+- `harness-local-ca` has `rotationPolicy: Never` and a renewal time of 2046-05-29, and its transition MUST finish before then. A later root has no renewal at all, and its transition MUST finish before it expires; the rotator starts 730 days ahead, and Settings warns from then. Root-expiration treatment differs across trust implementations; do not rely on a platform ignoring or universally rejecting an expired trust anchor. [R3–R4]
 
 ### 10.4 Trust repair
 
@@ -1739,8 +1758,8 @@ Use real OS integration tests for capture/input, key stores, installers, and bro
 | A72 | Device offline through the whole transition, returning after cutover | Validates through the cross-certificate, recovers its credential, helper applies the new root, no reinstall |
 | A73 | Helper offered: no valid cross-certificate; a lower, equal or skipped generation; unsigned generation claims; a cross-certificate signed by the device CA rather than a root; unsigned retirement; a symlink or link swap in the spool; an oversized file. A compromised server trying to get a CA from cert-manager | All refused, with no store change and nothing deleted through the spool; the policy refuses the request |
 | A73a | Replaced version slot, or an agent command, trying to obtain elevation; `PUT /api/https` after cutover | No elevation path exists from a slot; the leaf stays on the new generation and no superseded root reappears |
-| A73b | Device that missed two generations | Applies both steps in order, with no reinstall |
-| A76 | Rotator: run on a day with nothing due; killed mid-transition; asked for a current root's key or an unpinned object; server ServiceAccount trying to create a Job or read a future root | No-op; resumes correctly; all refused |
+| A73b | Device that missed two generations | Applies both steps in order, with no reinstall. A second real transition starts without waiting for the first root's expiry |
+| A76 | Rotator: run on a day with nothing due; killed mid-transition at each step; asked for any root's key, a Secret beyond the next generation, or an unpinned object; server ServiceAccount trying to create a Job, read a root, or start a transition through the bundle | No-op; resumes correctly with the one key that exists, and nothing published depends on a lost one; all refused |
 | A77 | Stop Agent during a job, a recording and desktop control; then a new call; then restart; then Resume Agent | Work stops within the shutdown deadline, held input released, the model gets `device_stopped_by_user`, the state survives restart, Resume restores service |
 | A78 | Tray icon and Activity window across idle, command, desktop control, recording, stopped and disconnected states | Icon and live view accurate on all backends; Activity has no controls; nothing from it reaches disk or diagnostics |
 | A79 | Capture, input, text and paste on both X11 and Wayland, including portal denial and restore after restart | Same tool behavior; `permission_required` until approved; a granted token avoids a repeat prompt |

@@ -106,8 +106,13 @@ pub fn plan_document(bytes: &[u8], ledger: &Ledger, now: i64, installed: &dyn Fn
         let leaf = Cert::from_pem(pem)?;
         let (instance, old_fingerprint) = cert::retire_urn(&leaf)?;
         let entry = ledger.instance(&instance).ok_or_else(|| format!("instance {instance} is not in the ledger"))?;
-        if leaf.is_ca || !leaf.valid_at(now) {
-            return Err("retirement is not a currently valid leaf".into());
+        if leaf.is_ca {
+            return Err("retirement is not a leaf".into());
+        }
+        // Its step outlives it by years, and a later step in this document must not be held back by it.
+        if !leaf.valid_at(now) {
+            plan.notes.push("retirement is outside its validity and authorizes nothing".into());
+            continue;
         }
         let Some(old) = entry.roots.iter().find(|r| r.fingerprint_sha256 == old_fingerprint) else {
             plan.notes.push("retired root is not in the ledger".into());

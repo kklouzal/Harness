@@ -81,14 +81,6 @@ rules:
     resources:
       - certificates
     resourceNames:
-      - harness-local-ca-g2
-      - harness-local-ca-g3
-      - harness-local-ca-g4
-      - harness-local-ca-g5
-      - harness-local-ca-g6
-      - harness-local-ca-g7
-      - harness-local-ca-g8
-      - harness-local-ca-g9
       - harness-device-ca-g2
       - harness-device-ca-g3
       - harness-device-ca-g4

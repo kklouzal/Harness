@@ -237,6 +237,40 @@ fn a_spent_step_whose_root_was_retired_does_not_stop_a_later_step() {
     assert_eq!(plan.add.iter().map(|a| a.generation).collect::<Vec<_>>(), vec![4]);
 }
 
+// A retirement lasts a year at most in an older build, and its step stays published until its root expires.
+#[test]
+fn an_expired_retirement_authorizes_nothing_and_does_not_stop_a_later_step() {
+    let r1 = root("Root 1");
+    let r2 = root("Root 2");
+    let r3 = root("Root 3");
+    let ledger = ledger_with(vec![entry(&r1, 1, true), entry(&r2, 2, true)], 2);
+    let expired = {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = ca_params("retire", false);
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        params.subject_alt_names = vec![SanType::URI(format!("urn:harness:retire:{INSTANCE}:{}", r1.fingerprint()).try_into().unwrap())];
+        params.signed_by(&key, &r2.issuer()).unwrap().pem()
+    };
+    let plan = plan(&doc(vec![(r3.pem(), cross(&r3, &r2, urn(3), true))], vec![expired]), &ledger).unwrap();
+    assert_eq!(plan.add.iter().map(|a| a.generation).collect::<Vec<_>>(), vec![3]);
+    assert!(plan.retire.is_empty(), "an expired retirement must remove nothing");
+}
+
+// A device that missed everything: two steps and both retirements in one document, whatever order they arrive in.
+#[test]
+fn a73b_a_device_two_generations_behind_applies_both_steps_and_both_retirements() {
+    let r1 = root("Root 1");
+    let r2 = root("Root 2");
+    let r3 = root("Root 3");
+    let ledger = ledger_with(vec![entry(&r1, 1, true)], 1);
+    let steps = vec![(r2.pem(), cross(&r2, &r1, urn(2), true)), (r3.pem(), cross(&r3, &r2, urn(3), true))];
+    let retired_by_2 = retirement(&r2, &r1.fingerprint(), false);
+    let plan = plan(&doc(steps, vec![retired_by_2]), &ledger).unwrap();
+    assert_eq!(plan.add.iter().map(|a| a.generation).collect::<Vec<_>>(), vec![2, 3]);
+    assert_eq!(plan.retire.len(), 1);
+}
+
 fn retirement(signer: &Ca, old_fingerprint: &str, is_ca: bool) -> String {
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params = ca_params("retire", is_ca);

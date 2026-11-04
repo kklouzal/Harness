@@ -52,11 +52,12 @@ internal sealed class KubernetesApiClient : IDisposable
     }
 
     // True when this call created the object; false when it already existed. AlreadyExists is
-    // what makes deterministic names idempotent (section 5.2 of the companion specification).
-    internal async Task<bool> CreateAsync(string collectionPath, object resource, CancellationToken cancellationToken)
+    // what makes deterministic names idempotent (section 5.2 of the companion specification). A dry
+    // run gives the same answer through admission and writes nothing.
+    internal async Task<bool> CreateAsync(string collectionPath, object resource, CancellationToken cancellationToken, bool dryRun = false)
     {
         using var request = await CreateRequestAsync(
-            HttpMethod.Post, $"{collectionPath}?fieldManager={_fieldManager}", cancellationToken);
+            HttpMethod.Post, $"{collectionPath}?fieldManager={_fieldManager}{(dryRun ? "&dryRun=All" : "")}", cancellationToken);
         request.Content = JsonContent(resource, "application/json");
         using var response = await SendAsync(request, cancellationToken);
         if (response.StatusCode == HttpStatusCode.Conflict) return false;

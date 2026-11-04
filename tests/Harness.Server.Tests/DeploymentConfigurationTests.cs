@@ -608,11 +608,11 @@ public sealed class DeploymentConfigurationTests
     {
         var rotator = Deploy("kubernetes/root-rotator.yaml");
         var role = Kind(rotator, "Role", "harness-root-rotator");
-        var secrets = Regex.Match(role, @"(?s)resources:\s+- secrets\s+resourceNames:\s+(?<names>(?:- \S+\s+)+)verbs:\s+- get\s").Groups["names"].Value;
-        Assert.Equal(Enumerable.Range(2, 8).Select(generation => $"harness-local-ca-g{generation}").ToArray(),
-            Regex.Matches(secrets, @"- (\S+)").Select(match => match.Groups[1].Value).ToArray());
-        // Two rules touch Secrets: reading future roots' keys, and deleting retired generations' keys.
+        // Two rules touch Secrets: creating the next root's, which admission pins, and deleting retired generations' keys.
+        // It reads no key, of any generation, ever.
         Assert.Equal(2, Regex.Matches(role, @"- secrets\b").Count);
+        Assert.Matches(@"(?s)resources:\s+- secrets\s+verbs:\s+- create\s", role);
+        Assert.DoesNotMatch(@"(?s)- secrets\s+(resourceNames:\s+(- \S+\s+)+)?verbs:\s+(- \w+\s+)*- (get|list|watch)\s", role);
         var deletable = Regex.Match(role, @"(?s)resources:\s+- secrets\s+resourceNames:\s+(?<names>(?:- \S+\s+)+)verbs:\s+- delete\s").Groups["names"].Value;
         string[] expectedDeletable = ["harness-local-ca", .. Enumerable.Range(2, 7).Select(generation => $"harness-local-ca-g{generation}"),
             "harness-device-ca", .. Enumerable.Range(2, 7).Select(generation => $"harness-device-ca-g{generation}")];
@@ -649,11 +649,17 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("serviceAccountName: harness-root-rotator", cronJob, StringComparison.Ordinal);
         // Its API address is reachable only from that node, as the server's is.
         Assert.Contains("kubernetes.io/hostname: k8s-cp-01", cronJob, StringComparison.Ordinal);
+        // Its token dies with the Job's deadline, rather than the year Kubernetes gives a default mount.
+        Assert.Contains("automountServiceAccountToken: false", cronJob, StringComparison.Ordinal);
+        Assert.Contains("expirationSeconds: 900", cronJob, StringComparison.Ordinal);
+        Assert.Contains("activeDeadlineSeconds: 900", cronJob, StringComparison.Ordinal);
         Assert.Contains("value: https://172.16.0.10:6443/", cronJob, StringComparison.Ordinal);
         Assert.Contains("- --harness-root-rotator", cronJob, StringComparison.Ordinal);
         Assert.Contains("readOnlyRootFilesystem: true", cronJob, StringComparison.Ordinal);
         Assert.DoesNotContain("secretKeyRef", cronJob, StringComparison.Ordinal);
-        Assert.DoesNotContain("volumeMounts", cronJob, StringComparison.Ordinal);
+        Assert.Single(Regex.Matches(cronJob, @"mountPath:"));
+        Assert.Contains("mountPath: /var/run/secrets/kubernetes.io/serviceaccount", cronJob, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret:", cronJob, StringComparison.Ordinal);
         Assert.DoesNotContain("HARNESS_ROTATE_NOW", cronJob, StringComparison.Ordinal);
         Assert.DoesNotContain("ConnectionStrings", cronJob, StringComparison.Ordinal);
         Assert.DoesNotContain("ApiAccess", cronJob, StringComparison.Ordinal);
@@ -664,8 +670,23 @@ public sealed class DeploymentConfigurationTests
         var policy = Kind(rotator, "ValidatingAdmissionPolicy", "harness-root-rotator");
         Assert.Contains("request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'", policy, StringComparison.Ordinal);
         Assert.Contains("failurePolicy: Fail", policy, StringComparison.Ordinal);
-        foreach (var required in new[] { "^harness-local-ca-g[2-9]$", "^harness-device-ca-g[2-9]$", "^harness-cross-g[2-9]$", "^harness-retire-g[1-8]$", "harness-selfsigned-bootstrap" })
+        foreach (var required in new[] { "^harness-local-ca-g[2-9]$", "^harness-device-ca-g[2-9]$", "^harness-cross-g[2-9]$", "^harness-retire-g[1-8]$", "object.type == 'kubernetes.io/tls'" })
             Assert.Contains(required, policy, StringComparison.Ordinal);
+        // A later root is never a Certificate: nothing could carry a renewed root to a device.
+        Assert.DoesNotContain("harness-selfsigned-bootstrap", policy, StringComparison.Ordinal);
+
+        // What it can start is one generation past the root the server's certificate was issued from, and nothing else.
+        var next = Kind(rotator, "ValidatingAdmissionPolicy", "harness-root-rotator-next-generation");
+        Assert.Contains("failurePolicy: Fail", next, StringComparison.Ordinal);
+        Assert.Contains("variables.leafIssued && variables.leafGeneration > 0 && variables.generation == variables.leafGeneration + 1", next, StringComparison.Ordinal);
+        Assert.Matches(@"(?s)paramKind:\s+apiVersion: cert-manager\.io/v1\s+kind: Certificate", next);
+        var nextBinding = Kind(rotator, "ValidatingAdmissionPolicyBinding", "harness-root-rotator-next-generation");
+        Assert.Contains("name: harness-companion-tls", nextBinding, StringComparison.Ordinal);
+        Assert.Contains("parameterNotFoundAction: Deny", nextBinding, StringComparison.Ordinal);
+        Assert.Equal(Enumerable.Range(2, 8).Select(generation => $"harness-local-ca-g{generation}").ToArray(),
+            Regex.Matches(Regex.Match(next, @"(?s)- secrets\s+resourceNames:\s+(?<names>(?:- harness\S+\s+)+)").Groups["names"].Value, @"- (\S+)").Select(match => match.Groups[1].Value).ToArray());
+        Assert.Equal(Enumerable.Range(2, 8).Select(generation => $"harness-cross-g{generation}").ToArray(),
+            Regex.Matches(Regex.Match(next, @"(?s)- certificaterequests\s+resourceNames:\s+(?<names>(?:- harness\S+\s+)+)").Groups["names"].Value, @"- (\S+)").Select(match => match.Groups[1].Value).ToArray());
         Assert.Contains("request.operation == 'UPDATE' && variables.name == 'harness-trust-bundle'", policy, StringComparison.Ordinal);
 
         var network = Kind(rotator, "CiliumNetworkPolicy", "harness-root-rotator");

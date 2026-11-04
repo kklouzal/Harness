@@ -15,6 +15,14 @@ internal sealed record TrustBundleGeneration(
     [property: JsonPropertyName("cross_pem")] string? CrossPem,
     [property: JsonPropertyName("retirement_pem")] string? RetirementPem);
 
+// The public half of a root whose key the rotator is about to store, written before that Secret exists,
+// because the rotator can never read it back. Not trust data: nothing here is served, and the transition
+// that uses it is published as a generation only once that root has been seen signing.
+internal sealed record TrustBundlePending(
+    [property: JsonPropertyName("generation")] int Generation,
+    [property: JsonPropertyName("root_pem")] string RootPem,
+    [property: JsonPropertyName("cross_pem")] string CrossPem);
+
 internal sealed record TrustBundleRotatorStatus(
     [property: JsonPropertyName("last_run_at")] DateTimeOffset LastRunAt,
     [property: JsonPropertyName("result")] string Result,
@@ -31,7 +39,8 @@ internal sealed record TrustBundleDocument(
     [property: JsonPropertyName("cleanup_at")] DateTimeOffset? CleanupAt,
     [property: JsonPropertyName("failure")] string? Failure,
     [property: JsonPropertyName("generations")] IReadOnlyList<TrustBundleGeneration> Generations,
-    [property: JsonPropertyName("rotator")] TrustBundleRotatorStatus? Rotator = null)
+    [property: JsonPropertyName("rotator")] TrustBundleRotatorStatus? Rotator = null,
+    [property: JsonPropertyName("pending")] TrustBundlePending? Pending = null)
 {
     internal const int CurrentSchema = 1;
     internal const string ConfigMapName = "harness-trust-bundle";
@@ -71,6 +80,9 @@ internal sealed record TrustBundleDocument(
                 || generation.DeviceCaPem?.Contains("PRIVATE KEY", StringComparison.Ordinal) == true
                 || generation.CrossPem?.Contains("PRIVATE KEY", StringComparison.Ordinal) == true)
                 throw new InvalidDataException("The trust bundle must hold public data only.");
+        if (document.Pending is { } pending
+            && (pending.RootPem.Contains("PRIVATE KEY", StringComparison.Ordinal) || pending.CrossPem.Contains("PRIVATE KEY", StringComparison.Ordinal)))
+            throw new InvalidDataException("The trust bundle must hold public data only.");
         return document;
     }
 
