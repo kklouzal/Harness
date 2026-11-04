@@ -147,6 +147,8 @@ internal static class CompanionSchema
         -- referencing the device row when it is revoked. Node routing uses these columns.
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS default_node_id uuid;
         ALTER TABLE channel_bindings ADD COLUMN IF NOT EXISTS node_id uuid;
+        -- True keeps tools on node_id; false makes it only the default. Existing bindings stay restricted.
+        ALTER TABLE channel_bindings ADD COLUMN IF NOT EXISTS node_restricted boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS node_id uuid;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS default_node_id uuid;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS node_scope text CHECK (char_length(node_scope) <= 32);
@@ -254,6 +256,7 @@ internal static class CompanionSchema
         DECLARE
             selected uuid;
             selected_scope text;
+            restricted boolean;
         BEGIN
             SELECT parent.default_node_id, parent.node_scope INTO selected, selected_scope
             FROM subagent_tasks task JOIN runs parent ON parent.id = task.parent_run_id
@@ -270,16 +273,16 @@ internal static class CompanionSchema
                 RETURN NEXT;
                 RETURN;
             END IF;
-            SELECT b.node_id INTO selected FROM channel_bindings b
+            SELECT b.node_id, b.node_restricted INTO selected, restricted FROM channel_bindings b
             WHERE b.conversation_id = p_conversation AND b.owner_user_id = p_owner;
             IF NOT FOUND THEN
-                SELECT b.node_id INTO selected FROM channel_binding_subconversations sc
+                SELECT b.node_id, b.node_restricted INTO selected, restricted FROM channel_binding_subconversations sc
                 JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
                 WHERE sc.conversation_id = p_conversation AND sc.owner_user_id = p_owner;
             END IF;
             IF FOUND THEN
                 node_id := selected;
-                scope := 'fixed';
+                scope := CASE WHEN restricted THEN 'fixed' ELSE 'any_device' END;
                 RETURN NEXT;
                 RETURN;
             END IF;

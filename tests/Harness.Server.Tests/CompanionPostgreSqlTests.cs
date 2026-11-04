@@ -1122,7 +1122,7 @@ public sealed class CompanionPostgreSqlTests
         await using var fixture = await Fixture.CreateAsync();
         foreach (var (table, column) in new[]
         {
-            ("conversations", "default_node_id"), ("channel_bindings", "node_id"), ("cron_jobs", "node_id"),
+            ("conversations", "default_node_id"), ("channel_bindings", "node_id"), ("channel_bindings", "node_restricted"), ("cron_jobs", "node_id"),
             ("runs", "default_node_id"), ("runs", "node_scope"), ("exec_jobs", "device_id"), ("exec_jobs", "device_job_id"),
             ("conversation_node_state", "working_directory"), ("companion_devices", "owner_user_id"), ("companion_enrollments", "owner_user_id"),
             ("companion_issuances", "owner_user_id"), ("companion_renewal_challenges", "owner_user_id"), ("companion_instances", "owner_user_id")

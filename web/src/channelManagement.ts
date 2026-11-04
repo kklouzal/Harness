@@ -136,6 +136,8 @@ export type ChannelBinding = NodeAssignment & {
   // Voice turn coalescing: rapid utterances before the reply is heard become one combined turn.
   // Voice bindings only.
   voiceCoalescing: boolean
+  // True keeps tools on the binding's node; false makes it only the default.
+  nodeRestricted: boolean
   showThinking: boolean
   showTokenUsage: boolean
   // A coding binding: every conversation it creates codes in this project.
@@ -420,6 +422,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || typeof item.requireAgentName !== 'boolean'
         || typeof item.multiUser !== 'boolean' || item.multiUser && item.conversationKind !== 'group'
         || typeof item.voiceCoalescing !== 'boolean' || item.voiceCoalescing && item.channelMode !== 'voice'
+        || typeof item.nodeRestricted !== 'boolean'
         || typeof item.showThinking !== 'boolean'
         || typeof item.showTokenUsage !== 'boolean'
         || !nullableString(item.projectId, 100) || !nullableString(item.projectName, 100)
@@ -473,6 +476,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       channelMode: item.channelMode as ChannelBinding['channelMode'],
       requireAgentName: item.requireAgentName,
       multiUser: item.multiUser,
+      nodeRestricted: item.nodeRestricted,
       ...decodeNodeAssignment(item),
       voiceCoalescing: item.voiceCoalescing,
       showThinking: item.showThinking,

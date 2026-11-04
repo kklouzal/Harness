@@ -140,3 +140,17 @@ export function nodeWriteField(draft: string | null, saved: string | null): { no
 
 export const multiUserDeviceWarning = (label: string): string =>
   `Everyone allowed on this binding can then run commands on ${label}, as the user who installed its companion.`
+
+export const multiUserEveryDeviceWarning =
+  'Everyone allowed on this binding can then run commands on every device, as the user who installed each companion.'
+
+const NODE_CHANGE_NOTE = 'Changing it applies from the next run and starts one new model continuation.'
+
+/** The help under Tools run on. Cron forms and restricted bindings hold tools to the node; an unrestricted binding only defaults to it. */
+export const nodeFieldHelp = (restricted: boolean): string => restricted
+  ? `Commands and file tools always run on this node, and a model cannot pick another. ${NODE_CHANGE_NOTE}`
+  : `Commands and file tools run on this node unless the agent names another. ${NODE_CHANGE_NOTE}`
+
+export const nodeRestrictionHelp = (restricted: boolean): string => restricted
+  ? 'Turn off to let the agent send tools to Harness or any device when a conversation calls for it.'
+  : 'The agent can send tools to Harness or any device, and anyone who can talk to this binding can ask it to.'

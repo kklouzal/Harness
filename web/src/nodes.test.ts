@@ -5,6 +5,9 @@ import {
   decodeNodeList,
   decodeNodeSelection,
   multiUserDeviceWarning,
+  multiUserEveryDeviceWarning,
+  nodeFieldHelp,
+  nodeRestrictionHelp,
   nodeFieldOptions,
   nodeFieldValue,
   nodeIdFromField,
@@ -83,4 +86,12 @@ test('a binding or job with no node fields is on Harness; invalid ones are refus
 
 test('the multi-user warning names the computer and who can act on it', () => {
   assert.match(multiUserDeviceWarning('dev-01'), /Everyone allowed on this binding can then run commands on dev-01/)
+})
+
+test('the help says whether a model can pick another node', () => {
+  assert.match(nodeFieldHelp(true), /a model cannot pick another/)
+  assert.match(nodeFieldHelp(false), /unless the agent names another/)
+  assert.match(nodeRestrictionHelp(true), /Turn off to let the agent/)
+  assert.match(nodeRestrictionHelp(false), /anyone who can talk to this binding can ask it to/)
+  assert.match(multiUserEveryDeviceWarning, /run commands on every device/)
 })

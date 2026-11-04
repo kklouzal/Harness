@@ -973,6 +973,7 @@ internal static partial class ChannelManagementEndpoints
                     THEN COALESCE(@multi_user, multi_user)
                     ELSE FALSE END,
                 node_id = CASE WHEN @node_set THEN @node_id ELSE node_id END,
+                node_restricted = COALESCE(@node_restricted, node_restricted),
                 -- Omitted: kept on a voice binding, on for a binding that becomes voice.
                 voice_coalescing = CASE WHEN @channel_mode = 'voice'
                     THEN COALESCE(@voice_coalescing,
@@ -1347,7 +1348,7 @@ internal static partial class ChannelManagementEndpoints
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
                 request.ShowThinking, request.ShowTokenUsage,
                 request.RequireAgentName, users, request.ProjectId, request.AttachDiff, request.MultiUser,
-                request.VoiceCoalescing, request.NodeId);
+                request.VoiceCoalescing, request.NodeId, request.NodeRestricted);
             error = null;
             return true;
         }
@@ -1888,7 +1889,7 @@ internal static partial class ChannelManagementEndpoints
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, native_thread_id, routing_mode,
                 channel_mode, require_agent_name, show_thinking, show_token_usage,
-                project_id, attach_diff, multi_user, voice_coalescing, enabled, node_id)
+                project_id, attach_diff, multi_user, voice_coalescing, enabled, node_id, node_restricted)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
@@ -1898,7 +1899,7 @@ internal static partial class ChannelManagementEndpoints
                 COALESCE(@show_token_usage, TRUE), @project_id,
                 COALESCE(@attach_diff, FALSE), COALESCE(@multi_user, FALSE),
                 COALESCE(@voice_coalescing, @channel_mode = 'voice'), @enabled,
-                CASE WHEN @node_set THEN @node_id END);
+                CASE WHEN @node_set THEN @node_id END, COALESCE(@node_restricted, TRUE));
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -1945,6 +1946,7 @@ internal static partial class ChannelManagementEndpoints
         command.Parameters.AddWithValue("enabled", input.Enabled);
         command.Parameters.AddWithValue("node_set", input.Node.Set);
         command.Parameters.Add("node_id", NpgsqlDbType.Uuid).Value = (object?)input.Node.Id ?? DBNull.Value;
+        command.Parameters.Add("node_restricted", NpgsqlDbType.Boolean).Value = (object?)input.NodeRestricted ?? DBNull.Value;
     }
 
     private static async Task ReplaceAllowedUsersAsync(
@@ -2001,7 +2003,7 @@ internal static partial class ChannelManagementEndpoints
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    b.native_available, b.native_availability_reason,
                    b.native_observed_at, b.require_agent_name,
-                   b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id
+                   b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id, b.node_restricted
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -2052,7 +2054,7 @@ internal static partial class ChannelManagementEndpoints
                 reader.IsDBNull(28) ? null : reader.GetGuid(28),
                 reader.IsDBNull(29) ? null : reader.GetString(29),
                 reader.GetBoolean(30), reader.GetBoolean(31), reader.GetBoolean(32),
-                reader.IsDBNull(33) ? null : reader.GetGuid(33)));
+                reader.IsDBNull(33) ? null : reader.GetGuid(33), reader.GetBoolean(34)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -2078,7 +2080,7 @@ internal static partial class ChannelManagementEndpoints
             row.ProjectId, row.ProjectName, row.AttachDiff, row.MultiUser, row.VoiceCoalescing,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
-                : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId)).ToArray();
+                : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId, NodeRestricted: row.NodeRestricted)).ToArray();
     }
 
     private static ChannelAccountResponse ReadAccount(NpgsqlDataReader reader)
@@ -2310,7 +2312,8 @@ internal static partial class ChannelManagementEndpoints
         bool? AttachDiff = null,
         bool? MultiUser = null,
         bool? VoiceCoalescing = null,
-        NodeSelectionField NodeId = default);
+        NodeSelectionField NodeId = default,
+        bool? NodeRestricted = null);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -2332,7 +2335,8 @@ internal static partial class ChannelManagementEndpoints
         bool? AttachDiff,
         bool? MultiUser,
         bool? VoiceCoalescing,
-        NodeSelectionField Node);
+        NodeSelectionField Node,
+        bool? NodeRestricted);
 
     private sealed record NormalizedAllowedUser(
         string NativeUserId,
@@ -2403,7 +2407,8 @@ internal static partial class ChannelManagementEndpoints
         bool VoiceCoalescing,
         IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers,
         Guid? NodeId = null,
-        NodeSummary? Node = null);
+        NodeSummary? Node = null,
+        bool NodeRestricted = true);
 
     private static object RotationResponse(
         ChannelConversationRotation rotation,
@@ -2460,7 +2465,8 @@ internal static partial class ChannelManagementEndpoints
         bool AttachDiff,
         bool MultiUser,
         bool VoiceCoalescing,
-        Guid? NodeId);
+        Guid? NodeId,
+        bool NodeRestricted);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,

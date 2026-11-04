@@ -96,7 +96,7 @@ internal static class NodeEndpoints
         return Results.Ok(new { nodes = new[] { NodeDirectory.Harness }.Concat(active).Concat(extra).ToArray(), hasActiveDevice = active.Length > 0 });
     }
 
-    private sealed record SelectionFacts(string Source, Guid? NodeId, bool MultiUser);
+    private sealed record SelectionFacts(string Source, Guid? NodeId, string Scope, bool MultiUser);
 
     // The first matching row of the resolution table (specification 17.2).
     private static async Task<SelectionFacts?> ReadFactsAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid conversation, CancellationToken cancellationToken)
@@ -110,6 +110,7 @@ internal static class NodeEndpoints
                      WHEN EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id AND j.owner_user_id=c.owner_user_id) THEN 'cron'
                      ELSE 'web' END,
                    (SELECT node_id FROM harness_node_selection(c.owner_user_id, c.id)),
+                   (SELECT scope FROM harness_node_selection(c.owner_user_id, c.id)),
                    harness_multi_user_conversation(c.owner_user_id, c.id)
             FROM conversations c WHERE c.id=@conversation AND c.owner_user_id=@owner{(transaction is null ? "" : " FOR UPDATE OF c")};
             """, connection, transaction);
@@ -117,7 +118,7 @@ internal static class NodeEndpoints
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), !reader.IsDBNull(2) && reader.GetBoolean(2))
+            ? new(reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetGuid(1), reader.GetString(2), !reader.IsDBNull(3) && reader.GetBoolean(3))
             : null;
     }
 
@@ -143,7 +144,7 @@ internal static class NodeEndpoints
                 _ => null
             },
             hidden = active.Count == 0 && facts.NodeId is null,
-            scope = facts.Source is "binding" or "cron" ? NodeScopes.Fixed : NodeScopes.AnyDevice,
+            scope = facts.Scope,
             nodeId = facts.NodeId,
             node = selected,
             options

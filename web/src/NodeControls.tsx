@@ -6,10 +6,13 @@ import {
   decodeNodeList,
   decodeNodeSelection,
   multiUserDeviceWarning,
+  multiUserEveryDeviceWarning,
+  nodeFieldHelp,
   nodeFieldOptions,
   nodeFieldValue,
   nodeIdFromField,
   nodeOptionLabel,
+  nodeRestrictionHelp,
   selectedNodeNote,
   type NodeAssignment,
   type NodeSelection,
@@ -150,7 +153,7 @@ export function ConversationNodeNotes({ state }: { state: ConversationNodeState 
 }
 
 /** The Tools run on control of a binding or cron form. Only the web UI can change this node. */
-export function NodeSelectField({ id, assignment, value, onChange, disabled = false, multiUser = false, coding = false, request = api }: {
+export function NodeSelectField({ id, assignment, value, onChange, disabled = false, multiUser = false, coding = false, restricted = true, onRestrictedChange, request = api }: {
   id: string
   /** What the server last reported, so a saved node is shown even when the list cannot be read. */
   assignment: NodeAssignment
@@ -160,6 +163,9 @@ export function NodeSelectField({ id, assignment, value, onChange, disabled = fa
   multiUser?: boolean
   /** A coding binding's conversations stay on Harness (spec 17.2), whatever is selected here. */
   coding?: boolean
+  /** False lets the agent choose another node; only a binding offers this, through onRestrictedChange. */
+  restricted?: boolean
+  onRestrictedChange?: (restricted: boolean) => void
   request?: typeof api
 }) {
   const [nodes, setNodes] = useState<NodeSummary[] | null>(null)
@@ -183,10 +189,13 @@ export function NodeSelectField({ id, assignment, value, onChange, disabled = fa
     </select>
     <small className="muted" id={helpId}>{coding
       ? 'Coding conversations run on Harness in this release, because their worktree and git tools live there.'
-      : 'Commands and file tools always run on this node, and a model cannot pick another. Changing it applies from the next run and starts one new model continuation.'}</small>
+      : nodeFieldHelp(restricted)}</small>
+    {onRestrictedChange && !coding && <label className="checkbox-label"><input aria-describedby={`${id}-restricted-help`} aria-label="Restrict to this node only" checked={restricted} disabled={disabled} id={`${id}-restricted`} type="checkbox" onChange={(event) => onRestrictedChange(event.target.checked)} /><span>Restrict to this node only<small id={`${id}-restricted-help`}>{nodeRestrictionHelp(restricted)}</small></span></label>}
     {/* A read failure, not an invalid form: the saved node is kept and the form can still be saved. */}
     {error && <small className="node-select-note" role="alert">{error}</small>}
     {note && <small className="node-select-note" role="status">{note}</small>}
-    {multiUser && !coding && value !== null && <p className="node-select-warning" role="alert">{multiUserDeviceWarning(chosen?.label ?? 'that computer')}</p>}
+    {multiUser && !coding && (!restricted
+      ? <p className="node-select-warning" role="alert">{multiUserEveryDeviceWarning}</p>
+      : value !== null && <p className="node-select-warning" role="alert">{multiUserDeviceWarning(chosen?.label ?? 'that computer')}</p>)}
   </div>
 }

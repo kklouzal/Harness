@@ -78,6 +78,7 @@ type BindingDraft = {
   multiUser: boolean
   /** Tools run on this node; null is Harness. */
   nodeId: string | null
+  nodeRestricted: boolean
   voiceCoalescing: boolean
   agentId: string
   providerId: string
@@ -121,6 +122,7 @@ const emptyBinding = (
     requireAgentName: false,
     multiUser: false,
     nodeId: null,
+    nodeRestricted: true,
     // Saved only for a voice binding, where it is on by default.
     voiceCoalescing: true,
     agentId: agents[0]?.id ?? '',
@@ -796,6 +798,7 @@ export function ChannelSettings({
       requireAgentName: binding.requireAgentName,
       multiUser: binding.multiUser,
       nodeId: binding.nodeId,
+      nodeRestricted: binding.nodeRestricted,
       voiceCoalescing: binding.channelMode === 'voice' ? binding.voiceCoalescing : true,
       agentId: binding.agentId,
       providerId: binding.providerId,
@@ -934,6 +937,7 @@ export function ChannelSettings({
         ...(voiceUnverified ? {} : { requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName }),
         multiUser: bindingDraft.conversationKind === 'group' && bindingDraft.multiUser,
         ...nodeWriteField(bindingDraft.nodeId, editingBinding?.nodeId ?? null),
+        nodeRestricted: bindingDraft.nodeRestricted,
         // When the adapter discovers the format, a draft not known to be voice (its channel ID was typed, not
         // chosen from the directory) omits the option: the server then applies its default, on for a binding
         // that is or becomes voice, instead of an explicit false the user never saw.
@@ -1245,7 +1249,7 @@ export function ChannelSettings({
               {bindingDraft.channelMode === 'voice' && <label className="checkbox-label"><input aria-describedby="channel-binding-agent-name-help" aria-label="Only respond when agent name is spoken" checked={bindingDraft.requireAgentName} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, requireAgentName: event.target.checked })} /><span>Only respond when agent name is spoken<small id="channel-binding-agent-name-help">Authorized speech is still transcribed. The agent responds only when its configured name appears in the transcript, using a case-insensitive whole-name match.</small></span></label>}
               {bindingDraft.channelMode === 'voice' && <label className="checkbox-label"><input aria-describedby="channel-binding-voice-coalescing-help" aria-label="Combine rapid voice messages" checked={bindingDraft.voiceCoalescing} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, voiceCoalescing: event.target.checked })} /><span>Combine rapid voice messages<small id="channel-binding-voice-coalescing-help">When people speak to the agent in quick succession, before it starts answering, it stops and answers everything they said in one reply.</small></span></label>}
               {bindingDraft.conversationKind === 'group' && <label className="checkbox-label"><input aria-describedby="channel-binding-multi-user-help" aria-label="Multi-user channel" checked={bindingDraft.multiUser} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, multiUser: event.target.checked })} /><span>Multi-user channel<small id="channel-binding-multi-user-help">Several people share this channel: each message reaches the agent prefixed with its sender’s name, as “[user: NAME]: message”, and the agent is told how to read that prefix.</small></span></label>}
-              <NodeSelectField assignment={editingBinding ?? { nodeId: null, node: null }} coding={bindingDraft.channelMode === 'text' && Boolean(bindingDraft.projectId)} id="channel-binding-node" multiUser={bindingDraft.conversationKind === 'group' && bindingDraft.multiUser} onChange={(nodeId) => setBindingDraft({ ...bindingDraft, nodeId })} request={request} value={bindingDraft.nodeId} />
+              <NodeSelectField assignment={editingBinding ?? { nodeId: null, node: null }} coding={bindingDraft.channelMode === 'text' && Boolean(bindingDraft.projectId)} id="channel-binding-node" multiUser={bindingDraft.conversationKind === 'group' && bindingDraft.multiUser} onChange={(nodeId) => setBindingDraft({ ...bindingDraft, nodeId })} onRestrictedChange={(nodeRestricted) => setBindingDraft({ ...bindingDraft, nodeRestricted })} request={request} restricted={bindingDraft.nodeRestricted} value={bindingDraft.nodeId} />
               {bindingDraft.channelMode === 'text' && supportsRichResponses && <>
                 <label className="checkbox-label"><input aria-describedby="channel-binding-thinking-embed-help" aria-label="Thinking embed" checked={bindingDraft.showThinking} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showThinking: event.target.checked })} /><span>Thinking embed<small id="channel-binding-thinking-embed-help">Include the agent’s thinking excerpt in rich responses. Canonical reasoning remains stored when this is off.</small></span></label>
                 <label className="checkbox-label"><input aria-describedby="channel-binding-usage-embed-help" aria-label="Token usage embed" checked={bindingDraft.showTokenUsage} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showTokenUsage: event.target.checked })} /><span>Token usage embed<small id="channel-binding-usage-embed-help">Include context and token utilization at the bottom of rich responses.</small></span></label>

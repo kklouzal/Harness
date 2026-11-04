@@ -21,6 +21,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var binding = await Json(create);
             Assert.Equal(JsonValueKind.Null, binding.GetProperty("nodeId").ValueKind);
             Assert.Equal("harness", binding.GetProperty("node").GetProperty("kind").GetString());
+            Assert.True(binding.GetProperty("nodeRestricted").GetBoolean());
 
             var device = Guid.NewGuid();
             var revoked = Guid.NewGuid();
@@ -66,6 +67,35 @@ public sealed partial class ChannelManagementPostgreSqlTests
             body["nodeId"] = null;
             binding = await fixture.SaveAsync(binding, body);
             Assert.Equal(JsonValueKind.Null, binding.GetProperty("nodeId").ValueKind);
+
+            // The restriction is the owner's to lift, kept when omitted, and independent of the node.
+            body["nodeRestricted"] = false;
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.False(binding.GetProperty("nodeRestricted").GetBoolean());
+            var conversation = binding.GetProperty("conversationId").GetGuid();
+            using (var selection = await fixture.Client.GetAsync($"/api/conversations/{conversation}/node-selection"))
+            {
+                var view = await Json(selection);
+                Assert.Equal("any_device", view.GetProperty("scope").GetString());
+                Assert.Equal("binding", view.GetProperty("source").GetString());
+                Assert.False(view.GetProperty("editable").GetBoolean());
+            }
+            body.Remove("nodeRestricted");
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.False(binding.GetProperty("nodeRestricted").GetBoolean());
+            body["nodeRestricted"] = true;
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.True(binding.GetProperty("nodeRestricted").GetBoolean());
+            using (var selection = await fixture.Client.GetAsync($"/api/conversations/{conversation}/node-selection"))
+                Assert.Equal("fixed", (await Json(selection)).GetProperty("scope").GetString());
+
+            // Created unrestricted when asked; a new binding's default stays restricted above.
+            var open = fixture.Binding("open-binding");
+            open["channelMode"] = "text";
+            open["nodeRestricted"] = false;
+            using var openCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", open);
+            Assert.Equal(HttpStatusCode.Created, openCreate.StatusCode);
+            Assert.False((await Json(openCreate)).GetProperty("nodeRestricted").GetBoolean());
         });
     }
 

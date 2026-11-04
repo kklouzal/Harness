@@ -207,6 +207,71 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AnUnrestrictedBindingOnlyDefaultsToItsNode()
+    {
+        await using var rig = await NodeRigAsync();
+        var account = Guid.NewGuid();
+        var binding = Guid.NewGuid();
+        await rig.SqlAsync("""
+            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,node_restricted)
+            VALUES(@binding,@owner,@account,@agent,@conversation,'Room','group','server','room',FALSE);
+            """, ("account", account), ("binding", binding));
+        // Left at Harness, the agent is still told of the device and can name it.
+        var open = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal((null, NodeScopes.AnyDevice), (open.DefaultNodeId, open.NodeScope));
+        IReadOnlyList<HarnessToolDefinition>? tools = null;
+        var results = await NodeTurnAsync(rig, open, [(ExecTool.Name, new { command = "ls", node = "dev-01" })], observe: request => tools = request.Tools);
+        Assert.True(tools!.Single(tool => tool.Name == ExecTool.Name).InputSchema.GetProperty("properties").TryGetProperty("node", out _));
+        Assert.DoesNotContain(NodeErrors.NodeNotPermitted, results.Single().Content, StringComparison.Ordinal);
+
+        // A device as the default stays only the default.
+        await rig.SqlAsync("UPDATE channel_bindings SET node_id=@device WHERE id=@binding", ("binding", binding));
+        await InsertQueuedRunAsync(rig.Fixture, "Defaulted");
+        var defaulted = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal((rig.Device, NodeScopes.AnyDevice), (defaulted.DefaultNodeId, defaulted.NodeScope));
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, defaulted.Id, "Fixture run is not executed.");
+
+        // Restricting it again applies from the next run, and the same call is refused.
+        await rig.SqlAsync("UPDATE channel_bindings SET node_id=NULL, node_restricted=TRUE WHERE id=@binding", ("binding", binding));
+        await InsertQueuedRunAsync(rig.Fixture, "Restricted");
+        var restricted = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal((null, NodeScopes.Fixed), (restricted.DefaultNodeId, restricted.NodeScope));
+        var refused = await NodeTurnAsync(rig, restricted, [(ExecTool.Name, new { command = "ls", node = "dev-01" })]);
+        Assert.Contains(NodeErrors.NodeNotPermitted, refused.Single().Content, StringComparison.Ordinal);
+    }
+
+    [PostgreSqlFact]
+    public async Task ASubConversationFollowsItsBindingsRestriction()
+    {
+        await using var rig = await NodeRigAsync();
+        var account = Guid.NewGuid();
+        var binding = Guid.NewGuid();
+        var parent = Guid.NewGuid();
+        await rig.SqlAsync("""
+            INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@parent,@owner,@agent,'Room');
+            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,routing_mode,node_id,node_restricted)
+            VALUES(@binding,@owner,@account,@agent,@parent,'Room','group','server','room','subconversation',@device,FALSE);
+            INSERT INTO channel_native_child_facts(owner_user_id,binding_id,native_subconversation_id,native_available,native_observed_at)
+            VALUES(@owner,@binding,'thread',TRUE,clock_timestamp());
+            INSERT INTO channel_binding_subconversations(id,owner_user_id,binding_id,agent_id,native_subconversation_id,conversation_id)
+            VALUES(gen_random_uuid(),@owner,@binding,@agent,'thread',@conversation);
+            """, ("account", account), ("binding", binding), ("parent", parent));
+        var open = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal((rig.Device, NodeScopes.AnyDevice), (open.DefaultNodeId, open.NodeScope));
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, open.Id, "Fixture run is not executed.");
+
+        await rig.SqlAsync("UPDATE channel_bindings SET node_restricted=TRUE WHERE id=@binding", ("binding", binding));
+        await InsertQueuedRunAsync(rig.Fixture, "Restricted");
+        var restricted = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        Assert.Equal((rig.Device, NodeScopes.Fixed), (restricted.DefaultNodeId, restricted.NodeScope));
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, restricted.Id, "Fixture run is not executed.");
+    }
+
+    [PostgreSqlFact]
     public async Task TheCatalogHasNodeToolsWhenADeviceCanBeReachedAndNotForAHarnessFixedConversation()
     {
         await using var rig = await NodeRigAsync();

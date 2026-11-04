@@ -47,7 +47,7 @@ A **node** is where a tool executes: `harness`, the sidecar described below, or 
 | --- | --- | --- |
 | Subagent | Its parent run's default | As the parent |
 | Coding | Harness, in this release | Any device in Build; none in Plan |
-| Cloak-bound, including voice and sub-conversations | The binding's **Tools run on** | Fixed to that node: another value is refused, even `harness`, and `node_copy` moves files only between it and Harness |
+| Cloak-bound, including voice and sub-conversations | The binding's **Tools run on** | With **Restrict to this node only**, on by default, fixed to that node: another value is refused, even `harness`, and `node_copy` moves files only between it and Harness. Turned off, any device, and anyone who can talk to the binding can ask the agent to use one |
 | A cron job's conversation | The job's node | Fixed, as above |
 | Web | The conversation's **Node** dropdown | Any device |
 
