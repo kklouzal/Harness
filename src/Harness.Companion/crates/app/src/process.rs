@@ -116,6 +116,14 @@ fn spawn_pty(request: &SpawnRequest<'_>, (rows, cols): (u16, u16)) -> Result<Spa
     drop(pair.slave);
     let reader = pair.master.try_clone_reader().map_err(|e| CallError::new(codes::CAPABILITY_MISSING, e.to_string()))?;
     let writer = pair.master.take_writer().map_err(|e| CallError::new(codes::CAPABILITY_MISSING, e.to_string()))?;
+    // portable-pty opens the pseudo console with PSEUDOCONSOLE_INHERIT_CURSOR, so conhost asks where the cursor
+    // is and sends nothing until it is told. There is no terminal here to answer, and the session starts at home.
+    #[cfg(windows)]
+    let writer = {
+        let mut writer = writer;
+        writer.write_all(b"\x1b[1;1R").map_err(|e| CallError::new(codes::CAPABILITY_MISSING, format!("The terminal could not be started: {e}")))?;
+        writer
+    };
     Ok(Spawned { child: platform::adopt_pty_child(child)?, stdout: reader, stderr: None, stdin: Some(writer), pty: Some(pair.master) })
 }
 
@@ -479,6 +487,117 @@ mod platform {
         }
         fn pid(&self) -> Option<u32> {
             if self.exited { None } else { self.child.process_id() }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn request<'a>(executable: &'a Path, args: &'a [String], env: &'a BTreeMap<String, String>, cwd: &'a Path, pty: Option<(u16, u16)>) -> SpawnRequest<'a> {
+        SpawnRequest { executable, args, cwd, env, pty }
+    }
+
+    fn cmd() -> PathBuf {
+        resolve_executable("cmd").unwrap()
+    }
+
+    /// Reads on a thread, because a pseudo console's reader blocks until its console closes.
+    fn collect(mut reader: Box<dyn Read + Send>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while let Ok(read) = reader.read(&mut buffer) {
+                if read == 0 || sender.send(buffer[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        receiver
+    }
+
+    fn wait_for(receiver: &std::sync::mpsc::Receiver<Vec<u8>>, seen: &mut Vec<u8>, wanted: &str, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) {
+                seen.extend(bytes);
+            }
+            if String::from_utf8_lossy(seen).contains(wanted) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Without an answer to its cursor query, conhost sent nothing at all for the session's whole life.
+    #[test]
+    fn a_terminal_job_shows_output_while_it_runs() {
+        let env = BTreeMap::new();
+        let executable = cmd();
+        let args = vec!["/q".to_string()];
+        let cwd = std::env::temp_dir();
+        let mut spawned = spawn(&request(&executable, &args, &env, &cwd, Some((30, 100)))).unwrap();
+        let receiver = collect(spawned.stdout);
+        let mut stdin = spawned.stdin.take().unwrap();
+        stdin.write_all(b"echo conpty-%NUMBER_OF_PROCESSORS%-alive\r").unwrap();
+        stdin.flush().unwrap();
+        let mut seen = Vec::new();
+        let expected = format!("conpty-{}-alive", std::env::var("NUMBER_OF_PROCESSORS").unwrap());
+        let arrived = wait_for(&receiver, &mut seen, &expected, Duration::from_secs(20));
+        assert!(spawned.child.try_wait().unwrap().is_none(), "still running");
+        spawned.child.kill();
+        assert!(arrived, "no output while it ran: {:?}", String::from_utf8_lossy(&seen));
+    }
+
+    #[test]
+    fn a_resize_reaches_a_child_of_the_terminal() {
+        let env = BTreeMap::new();
+        let executable = cmd();
+        let args = vec!["/q".to_string()];
+        let cwd = std::env::temp_dir();
+        let mut spawned = spawn(&request(&executable, &args, &env, &cwd, Some((30, 100)))).unwrap();
+        let receiver = collect(spawned.stdout);
+        let mut stdin = spawned.stdin.take().unwrap();
+        spawned.pty.as_ref().unwrap().resize(portable_pty::PtySize { rows: 19, cols: 77, pixel_width: 0, pixel_height: 0 }).unwrap();
+        stdin.write_all(b"powershell -NoProfile -Command \"'size-' + $Host.UI.RawUI.WindowSize.Width + '-' + $Host.UI.RawUI.WindowSize.Height\"\r").unwrap();
+        stdin.flush().unwrap();
+        let mut seen = Vec::new();
+        let arrived = wait_for(&receiver, &mut seen, "size-77-19", Duration::from_secs(40));
+        spawned.child.kill();
+        assert!(arrived, "{:?}", String::from_utf8_lossy(&seen));
+    }
+
+    fn process_exists(pid: u32) -> bool {
+        let output = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).contains(&pid.to_string())
+    }
+
+    /// The tree goes with the job, including what a child started and left running.
+    #[test]
+    fn kill_ends_a_process_tree_with_its_grandchildren() {
+        for pty in [None, Some((30, 100))] {
+            let env = BTreeMap::new();
+            let executable = cmd();
+            let args = vec!["/c".to_string(), "ping -n 120 127.0.0.1 >NUL".to_string()];
+            let cwd = std::env::temp_dir();
+            let mut spawned = spawn(&request(&executable, &args, &env, &cwd, pty)).unwrap();
+            let root = spawned.child.pid().unwrap();
+            let until = Instant::now() + Duration::from_secs(20);
+            let child = loop {
+                let list = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &format!("(Get-CimInstance Win32_Process -Filter 'ParentProcessId={root}' | Where-Object Name -eq 'PING.EXE').ProcessId")]).output().unwrap();
+                if let Ok(pid) = String::from_utf8_lossy(&list.stdout).trim().parse::<u32>() {
+                    break pid;
+                }
+                assert!(Instant::now() < until, "the grandchild never appeared (pty {pty:?})");
+            };
+            spawned.child.kill();
+            let until = Instant::now() + Duration::from_secs(10);
+            while process_exists(child) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(!process_exists(child), "the grandchild outlived its job (pty {pty:?})");
         }
     }
 }
