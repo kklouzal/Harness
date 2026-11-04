@@ -128,8 +128,10 @@ spec:
               value: harness
             - name: HttpsAutomation__IngressClassName
               value: nginx
+            - name: HttpsAutomation__ManageIngress
+              value: "false"
             - name: HttpsAutomation__ExternalAddress
-              value: 172.16.8.17
+              value: 172.16.8.18
             - name: HttpsAutomation__CompanionExternalAddress
               value: 172.16.8.19
             # Owner routes refuse any other Host (docs/architecture.md#trust-boundaries). The plain-HTTP

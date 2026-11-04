@@ -1,5 +1,5 @@
-Milestone G's last step, as one reviewed change. Apply it only after the owner has moved the
-browser hostname's DNS record to 172.16.8.18 (deploy/kubernetes/README.md#moving-browser-https-off-the-ingress).
+Milestone G's last step, applied 2026-11-04 and kept so `git apply -R` undoes it
+(deploy/kubernetes/README.md#moving-browser-https-off-the-ingress).
 It stops Harness managing the Ingress, removes the Role and admission policy that existed only for it,
 reports the proxy's address, and makes the HTTPS rule read only NGINX's truthful $scheme.
 

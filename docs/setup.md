@@ -105,17 +105,13 @@ Reviewed generic skills can survive routine cleanup of their original conversati
 
 ## Kubernetes and HTTPS
 
-Native companions need this deployment, because cert-manager issues their certificates. **Web UI access means command execution on every enrolled computer, as the enrolling user**, and a command running on a device can reach the owner API over the LAN; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. Browser HTTPS is available both through the Ingress and on `harness-web`'s own TLS listener; the [runbook](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress) moves it.
+Native companions need this deployment, because cert-manager issues their certificates. **Web UI access means command execution on every enrolled computer, as the enrolling user**, and a command running on a device can reach the owner API over the LAN; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. `harness-web` serves browser HTTPS on its own TLS listener; the [runbook](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress) records the move off the Ingress and how to undo it.
 
 The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs, ingress and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
 
-Attachment uploads send one file per HTTP request. Both the web proxy and newly
-configured managed HTTPS ingress allow the deployment ceiling of **256 MiB + 64 KiB multipart**
+Attachment uploads send one file per HTTP request. The web proxy allows the deployment ceiling of **256 MiB + 64 KiB multipart**
 (268,500,992 bytes), for model media; anything else stops at 25 MiB in the server. The separate per-turn allowance is six files / 512 MiB.
-An older managed Ingress may retain the former 11 MiB proxy limit: a source/image
-upgrade alone does not change that existing resource. During an authorized upgrade,
-save its existing hostname again in Settings → HTTPS to reconcile the annotation,
-or have the operator align an externally managed proxy with this body limit.
+Have the operator align any externally managed proxy in front of it with this body limit.
 
 Managed HTTPS is opt-in and requires the documented Kubernetes permissions/controllers. Its public-CA download does not expose the CA private key. Trust the issuing CA through the operating system/browser policy rather than treating a certificate-warning bypass as a secure-context configuration. Browser push requires the appropriate trustworthy origin and separate permission.
 

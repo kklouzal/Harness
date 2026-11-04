@@ -1828,7 +1828,7 @@ The original R15 (OpenAI computer-use guide) is removed, because Harness keeps p
 
 | ID | Item | Status |
 | --- | --- | --- |
-| Q1 | Move `harness.ad.kklouzal.com` from 172.16.8.17 to 172.16.8.18 when milestone G's TLS listener is live | Needed to finish milestone G |
+| Q1 | Move `harness.ad.kklouzal.com` from 172.16.8.17 to 172.16.8.18 when milestone G's TLS listener is live | Done 2026-11-04 |
 | Q2 | Run the Windows acceptance items on the workstation, since it is not reachable from Dev-01 | Needed to verify Windows |
 | Q3 | Approve the Plasma Wayland portal dialog once, if milestone 0 cannot exercise it in a virtual session | Possibly needed |
 

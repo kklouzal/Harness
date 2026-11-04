@@ -1,5 +1,5 @@
-# Everything that exists only for the Harness-managed Ingress, kept together so its removal is one
-# reviewed change: deploy/kubernetes/remove-ingress.patch, after the owner has moved DNS
+# Everything that exists only for the Harness-managed Ingress. Not deployed since 2026-11-04: kept
+# for going back, with `git apply -R deploy/kubernetes/remove-ingress.patch`
 # (deploy/kubernetes/README.md#moving-browser-https-off-the-ingress).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

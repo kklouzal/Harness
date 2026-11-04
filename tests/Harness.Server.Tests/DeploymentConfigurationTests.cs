@@ -708,7 +708,7 @@ public sealed class DeploymentConfigurationTests
     public void TheKustomizationDeploysTheWholeBoundary()
     {
         var kustomization = Deploy("kubernetes/kustomization.yaml");
-        foreach (var resource in new[] { "admission-policy.yaml", "ingress-automation.yaml", "root-rotator.yaml", "companion-proxy.yaml", "tls-automation-rbac.yaml", "network-policy.yaml" })
+        foreach (var resource in new[] { "admission-policy.yaml", "root-rotator.yaml", "companion-proxy.yaml", "tls-automation-rbac.yaml", "network-policy.yaml" })
             Assert.Contains($"- {resource}", kustomization, StringComparison.Ordinal);
     }
 
@@ -792,16 +792,18 @@ public sealed class DeploymentConfigurationTests
     }
 
     [Fact]
-    public void TheIngressRemovalIsOneReviewedChange()
+    public void TheIngressIsGoneAndItsRemovalStillReverses()
     {
-        var patch = Deploy("kubernetes/remove-ingress.patch");
-        Assert.Contains("-  - ingress-automation.yaml", patch, StringComparison.Ordinal);
-        Assert.Contains("HttpsAutomation__ManageIngress", patch, StringComparison.Ordinal);
-        Assert.Contains("+              value: 172.16.8.18", patch, StringComparison.Ordinal);
+        var kustomization = Deploy("kubernetes/kustomization.yaml");
+        Assert.DoesNotContain("ingress-automation.yaml", kustomization, StringComparison.Ordinal);
+        var server = Deploy("kubernetes/server.yaml");
+        Assert.Matches(@"name: HttpsAutomation__ManageIngress\s+value: ""false""", server);
+        Assert.Matches(@"name: HttpsAutomation__ExternalAddress\s+value: 172\.16\.8\.18", server);
         var readme = Deploy("kubernetes/README.md");
-        Assert.Contains("remove-ingress.patch", readme, StringComparison.Ordinal);
+        Assert.Contains("git apply -R deploy/kubernetes/remove-ingress.patch", readme, StringComparison.Ordinal);
+        // The rollback is only real while the reversed patch still applies to these manifests.
         var check = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = RepositoryRoot };
-        foreach (var argument in new[] { "apply", "--check", "deploy/kubernetes/remove-ingress.patch" }) check.ArgumentList.Add(argument);
+        foreach (var argument in new[] { "apply", "-R", "--check", "deploy/kubernetes/remove-ingress.patch" }) check.ArgumentList.Add(argument);
         using var process = Process.Start(check)!;
         var error = process.StandardError.ReadToEnd();
         process.WaitForExit();

@@ -206,11 +206,11 @@ hostname, and save. Harness uses the installed cert-manager controller to:
 
 1. Bootstrap a private ECDSA Harness CA on first use.
 2. Issue an ECDSA server certificate containing only the configured DNS SAN.
-3. Create the ingress-nginx route backed by `harness-web`.
-4. Renew the 825-day server certificate when 95 days remain, rotating the leaf
+3. Renew the 825-day server certificate when 95 days remain, rotating the leaf
    key while keeping the private CA stable.
 
-Point the hostname to the ingress-nginx LoadBalancer at `172.16.8.17`. Download
+`harness-web` serves that certificate itself on port 443, reloading on renewal.
+Point the hostname to the `harness-web-lan` LoadBalancer at `172.16.8.18`. Download
 the public CA from Settings over the recovery HTTP address, install it as a
 trusted root on each client, then open the displayed HTTPS URL. A browser-warning
 bypass is not an equivalent trust configuration and may not enable secure-context
@@ -219,14 +219,13 @@ private key remains in the `harness-local-ca` Kubernetes Secret and is never
 returned by the API, mounted into either Harness container, or written to source
 control.
 
-Disabling managed HTTPS removes the Ingress and leaf Certificate but retains the
+Disabling managed HTTPS removes the leaf Certificate but retains the
 CA so a later hostname remains trusted. The fixed-name `harness-tls` Secret may
 remain inert until reconfiguration because cert-manager does not delete issued
-Secrets by default. The plain HTTP service at `172.16.8.18` remains available for
+Secrets by default. Port 80 at `172.16.8.18` remains available for
 recovery and CA download.
 
-The managed ingress keeps proxy buffering disabled and its read timeout above
-Harness's 15-second SSE heartbeat. After the CA is trusted and the HTTPS page is
+After the CA is trusted and the HTTPS page is
 open, grant notification permission explicitly in **Settings → Desktop
 notifications**. The server sends one notification-only reminder 900 seconds
 after an unanswered `ask_user`; it never wakes the LLM.
@@ -249,7 +248,7 @@ kubectl -n harness create secret generic harness-companion-proxy-key \
   --from-literal=proxy-key="$(openssl rand -hex 32)"
 ```
 
-Apply the additions in this order: the Secret, then the kustomization's `tls-automation-rbac.yaml`, `admission-policy.yaml`, `ingress-automation.yaml`, `root-rotator.yaml`, `network-policy.yaml`, then the server and web images, then `companion-proxy.yaml`. `companion-proxy.yaml` and `root-rotator.yaml` name the same image tags as `web.yaml` and `server.yaml`; a release that selects images must select them there too, because images older than this feature have neither the proxy's configuration nor the rotator mode. Everything is additive, and rolling server and web images back leaves it in place: companions see their routes unavailable and retry with backoff. Then:
+Apply the additions in this order: the Secret, then the kustomization's `tls-automation-rbac.yaml`, `admission-policy.yaml`, `root-rotator.yaml`, `network-policy.yaml`, then the server and web images, then `companion-proxy.yaml`. `companion-proxy.yaml` and `root-rotator.yaml` name the same image tags as `web.yaml` and `server.yaml`; a release that selects images must select them there too, because images older than this feature have neither the proxy's configuration nor the rotator mode. Everything is additive, and rolling server and web images back leaves it in place: companions see their routes unavailable and retry with backoff. Then:
 
 1. Create an A record for the companion hostname, here `harness-companion.ad.kklouzal.com`, pointing at `172.16.8.19`.
 2. Save it as **Companion hostname** in Settings → HTTPS, or `PUT /api/https` with `companionHostname`. Harness creates `harness-device-ca`, `harness-device-issuer` and `harness-companion-tls`. Within a minute or two the kubelet projects the device CA, the server creates `harness-trust-bundle`, and the proxy's watcher loads both.
@@ -294,18 +293,14 @@ A leaked root key is not protected by this: whoever holds it can sign cross-cert
 
 ## Moving browser HTTPS off the Ingress
 
-`harness-web` serves the `harness-tls` certificate itself on `harness-web-lan`'s port 443, reloading on renewal, with port 80 kept for LAN recovery. During a root transition it adds the cross-certificate to the chain. The Ingress keeps working meanwhile, and both paths serve the same certificate, because the owner must move DNS first and the browser path must never be without a route.
+`harness-web` serves the `harness-tls` certificate itself on `harness-web-lan`'s port 443, reloading on renewal, with port 80 kept for LAN recovery. During a root transition it adds the cross-certificate to the chain. `proxy-body-size` is NGINX's own setting. ingress-nginx itself stays for Matrix.
+
+This site made the move on 2026-11-04 (receipt in `review/companion-20261102/release/97c7ad051779/`), and the checked-in manifests are in the moved state. A deployment still on the Ingress moves in this order, because the browser path must never be without a route:
 
 1. Check `https://172.16.8.18` presents the certificate for the browser hostname: `openssl s_client -connect 172.16.8.18:443 -servername harness.ad.kklouzal.com </dev/null`.
-2. Move the DNS record of `harness.ad.kklouzal.com` from `172.16.8.17` to `172.16.8.18`, and wait out its TTL. **This is the owner's step.**
-3. Confirm a browser on the new address sees the same certificate. Rollback until here is restoring the DNS record.
-4. Apply the one reviewed change, which stops Harness managing the Ingress, removes its Role and admission policy from the kustomization, reports the proxy's address, and makes the HTTPS rule read only NGINX's truthful `$scheme`:
-
-   ```bash
-   git apply deploy/kubernetes/remove-ingress.patch
-   ```
-
-5. Roll the server, then remove what the kustomization no longer manages:
+2. Move the DNS record of the hostname to the `harness-web-lan` address, and wait out its TTL. Rollback until here is restoring the DNS record.
+3. Roll the server with the checked-in manifests, which stop Harness managing the Ingress, report the proxy's address, and make the HTTPS rule read only NGINX's truthful `$scheme`.
+4. Remove what the kustomization no longer manages:
 
    ```bash
    kubectl -n harness delete ingress harness
@@ -313,7 +308,16 @@ A leaked root key is not protected by this: whoever holds it can sign cross-cert
    kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy harness-server-ingress
    ```
 
-Rollback after step 5 is `git apply -R` of the same patch, the kustomization, a `PUT /api/https` to recreate the Ingress, and restoring DNS. `proxy-body-size` is NGINX's own setting after this. ingress-nginx itself stays for Matrix.
+To go back to the Ingress (tested here on 2026-11-04, with `curl --resolve` standing in for the DNS record):
+
+```bash
+git apply -R deploy/kubernetes/remove-ingress.patch
+kubectl apply -f deploy/kubernetes/ingress-automation.yaml
+kubectl apply -f deploy/kubernetes/server.yaml
+kubectl -n harness rollout status deployment/harness-server --timeout=10m
+```
+
+Then save the same hostname again, from Settings over HTTPS or with `PUT /api/https`, which recreates the Ingress, and restore the DNS record to `172.16.8.17`.
 
 ## Build, distribute, and deploy
 
