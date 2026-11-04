@@ -59,6 +59,10 @@ internal sealed partial class NodeRunSession
                 destination = await DevicePathAsync(plan.To, plan.ToPath, cancellationToken);
                 await using var input = File.OpenRead(local);
                 var uploaded = await Router.UploadArtifactAsync(plan.To.DeviceId!.Value, destination, input, size, digest, plan.ExpectedSha256, cancellationToken);
+                // A publish whose answer was lost with its connection: the device journals it, so this asks again once it is back
+                // (13.3). A transfer is never sent twice: it has one ID, and a new one finds the file and its precondition.
+                if (uploaded.Status == "unknown")
+                    uploaded = await Service.Calls.ReconcileAsync(plan.To.DeviceId!.Value, uploaded.CallId, uploaded, Service.Time.GetUtcNow() + Service.Options.ReconnectGrace, cancellationToken);
                 if (!uploaded.IsOk) return NodeToolOutcome.Failed(ToReceipt(plan.To, uploaded, book, "node_copy"));
             }
             else

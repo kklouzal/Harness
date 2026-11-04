@@ -306,13 +306,17 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             : new CompanionOrigin(null, null);
     }
 
-    private async Task<CompanionCallOutcome> CallAsync(NodeTarget target, string method, object? parameters, Guid executionId, TimeSpan? timeout,
+    private Task<CompanionCallOutcome> CallAsync(NodeTarget target, string method, object? parameters, Guid executionId, TimeSpan? timeout,
+        CancellationToken cancellationToken) =>
+        CallAtStepAsync(target, method, parameters, executionId, NextStep(executionId), timeout, cancellationToken);
+
+    private int NextStep(Guid executionId) => _steps.AddOrUpdate(executionId, 0, static (_, step) => step + 1);
+
+    private async Task<CompanionCallOutcome> CallAtStepAsync(NodeTarget target, string method, object? parameters, Guid executionId, int step, TimeSpan? timeout,
         CancellationToken cancellationToken)
     {
         var origin = await OriginAsync(cancellationToken);
-        return await Service.Calls.CallAsync(target.DeviceId!.Value,
-            new CompanionCall(method, parameters, timeout, claim.Id, origin), executionId,
-            _steps.AddOrUpdate(executionId, 0, static (_, step) => step + 1), cancellationToken);
+        return await Service.Calls.CallAsync(target.DeviceId!.Value, new CompanionCall(method, parameters, timeout, claim.Id, origin), executionId, step, cancellationToken);
     }
 
     // Harness never treats a transport hiccup as "did not run" for an effect: the router and the
@@ -398,7 +402,10 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             defaultEntry is { Removed: true } || claim.DefaultNodeId is not null && defaultEntry is null, claim.NodeScope, lines, modelSeesImages, modelSeesVideo);
     }
 
-    /// <summary>Ends desktop ownership, recordings and terminals with the run. Failures are the device's to clean up on disconnect.</summary>
+    /// <summary>
+    /// Ends desktop ownership, recordings and terminals with the run. A terminal this cannot reach in time is the
+    /// supervisor's, from its row, while the device is connected, and the device's own once it is not (12.3).
+    /// </summary>
     public async ValueTask DisposeAsync()
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(CompanionProtocol.ShutdownDeadlineSeconds));

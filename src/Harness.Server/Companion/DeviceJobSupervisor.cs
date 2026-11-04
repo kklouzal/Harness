@@ -7,7 +7,9 @@ using NpgsqlTypes;
 /// carrying <c>device_id</c> and <c>device_job_id</c>, so <c>exec_status</c>, <c>exec_history</c>, wakes and
 /// <c>steer_on_complete</c> read it as usual, with its output in the usual log files on Harness. It has no
 /// sidecar slot or Landlock domain: its row is settled from the start, which keeps it out of the sidecar's
-/// capacity accounting, and only the device's own 4-job limit applies.
+/// capacity accounting, and only the device's own 4-job limit applies. An interactive device session is
+/// the same row with its terminal size: it lists with its run's sessions, ends with its run as a Harness
+/// session does, wakes nobody unless its device was lost, and stops at the same retained-output limit.
 /// </summary>
 internal sealed class DeviceJobSupervisor(
     IConfiguration configuration,
@@ -24,26 +26,31 @@ internal sealed class DeviceJobSupervisor(
     NodeToolOptions? options = null) : BackgroundService
 {
     private static readonly TimeSpan ScanInterval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan TerminalBytesInterval = TimeSpan.FromSeconds(2);
+    internal const string OutputLimitStatus = "execution_failed";
+    internal const string OutputLimitMessage = "This session reached its 1 MiB output limit and was ended on the device.";
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
     private readonly NodeToolOptions _options = options ?? new();
     private readonly ConcurrentDictionary<Guid, Task> _following = new();
+    private readonly ConcurrentDictionary<Guid, byte> _endedWithRun = new();
     private readonly SemaphoreSlim _attached = new(0);
 
-    private sealed record DeviceJob(Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command, Guid DeviceId, string? DeviceJobId, Guid ToolExecutionId, int TimeoutSeconds);
+    private sealed record DeviceJob(Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command, Guid DeviceId, string? DeviceJobId, Guid ToolExecutionId, int TimeoutSeconds,
+        bool Interactive, bool RunActive);
 
     /// <summary>The durable row, committed before anything reaches the device, so a job can never run unrecorded.</summary>
     internal async Task<Guid> ReserveAsync(RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string command, Guid deviceId,
-        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, CancellationToken token)
+        string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, (int Rows, int Columns)? terminal, CancellationToken token)
     {
         var id = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var insert = new NpgsqlCommand("""
             INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command,
-                timeout_policy, timeout_seconds, steer_on_complete, status, started_at, process_settled_at, device_id, stdout_path, stderr_path)
+                timeout_policy, timeout_seconds, steer_on_complete, status, started_at, process_settled_at, device_id, stdout_path, stderr_path, pty_rows, pty_columns)
             VALUES (@id, @owner, @agent, @conversation, @run, @tool, @command, @policy, @timeout, @steer, 'running',
-                clock_timestamp(), clock_timestamp(), @device, @stdout, @stderr);
+                clock_timestamp(), clock_timestamp(), @device, @stdout, @stderr, @rows, @columns);
             """, connection);
         insert.Parameters.AddWithValue("id", id);
         insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
@@ -58,6 +65,8 @@ internal sealed class DeviceJobSupervisor(
         insert.Parameters.AddWithValue("device", deviceId);
         insert.Parameters.AddWithValue("stdout", ExecJobStore.JobOutputPath(claim.ConversationId, id, "stdout.log"));
         insert.Parameters.AddWithValue("stderr", ExecJobStore.JobOutputPath(claim.ConversationId, id, "stderr.log"));
+        insert.Parameters.Add("rows", NpgsqlDbType.Integer).Value = (object?)terminal?.Rows ?? DBNull.Value;
+        insert.Parameters.Add("columns", NpgsqlDbType.Integer).Value = (object?)terminal?.Columns ?? DBNull.Value;
         await insert.ExecuteNonQueryAsync(token);
         return id;
     }
@@ -73,6 +82,19 @@ internal sealed class DeviceJobSupervisor(
         update.Parameters.AddWithValue("owner", ownerId);
         await update.ExecuteNonQueryAsync(token);
         _attached.Release();
+    }
+
+    internal async Task ResizeTerminalAsync(Guid ownerId, Guid sessionId, int rows, int columns, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var update = new NpgsqlCommand(
+            "UPDATE exec_jobs SET pty_rows=@rows, pty_columns=@columns WHERE id=@id AND owner_user_id=@owner AND pty_rows IS NOT NULL;", connection);
+        update.Parameters.AddWithValue("rows", rows);
+        update.Parameters.AddWithValue("columns", columns);
+        update.Parameters.AddWithValue("id", sessionId);
+        update.Parameters.AddWithValue("owner", ownerId);
+        await update.ExecuteNonQueryAsync(token);
     }
 
     /// <summary>
@@ -105,8 +127,16 @@ internal sealed class DeviceJobSupervisor(
                 try
                 {
                     foreach (var job in await ReadRunningAsync(stoppingToken))
+                    {
                         if (_following.TryAdd(job.Id, Task.CompletedTask))
                             _following[job.Id] = FollowObservedAsync(job, stoppingToken);
+                        // What keeps a session from outliving what could reach it: the run closes its own
+                        // sessions, within a bounded time, and a run that could not, or a previous server
+                        // lifetime's, leaves them here. An unreachable device cancels its own on disconnect.
+                        if (job is { Interactive: true, RunActive: false } && _following.TryGetValue(job.Id, out var following)
+                            && !following.IsCompleted && _endedWithRun.TryAdd(job.Id, 0))
+                            cancellationCoordinator.Cancel(job.Id);
+                    }
                 }
                 catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException)
                 {
@@ -121,7 +151,8 @@ internal sealed class DeviceJobSupervisor(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally
         {
-            // Rows stay running: the next start follows them again. The device owns the processes.
+            // Rows stay running: the next start follows them, and reads how each ended. The connection this process
+            // held is gone, so the device has cancelled what it owned (12.3), and only an unreachable one goes unread.
             await Task.WhenAll(_following.Values.Select(task => task.ContinueWith(static _ => { }, TaskScheduler.Default)));
         }
     }
@@ -151,14 +182,15 @@ internal sealed class DeviceJobSupervisor(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
-            SELECT id, owner_user_id, agent_id, conversation_id, command, device_id, device_job_id, tool_execution_id, timeout_seconds
-            FROM exec_jobs WHERE device_id IS NOT NULL AND status='running' AND device_job_id IS NOT NULL;
+            SELECT job.id, job.owner_user_id, job.agent_id, job.conversation_id, job.command, job.device_id, job.device_job_id, job.tool_execution_id, job.timeout_seconds,
+                   job.pty_rows IS NOT NULL, EXISTS (SELECT 1 FROM runs run WHERE run.id=job.originating_run_id AND run.status='running')
+            FROM exec_jobs job WHERE job.device_id IS NOT NULL AND job.status='running' AND job.device_job_id IS NOT NULL;
             """, connection);
         var jobs = new List<DeviceJob>();
         await using var reader = await command.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))
             jobs.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3), reader.GetString(4), reader.GetGuid(5),
-                reader.GetString(6), reader.GetGuid(7), reader.GetInt32(8)));
+                reader.GetString(6), reader.GetGuid(7), reader.GetInt32(8), reader.GetBoolean(9), reader.GetBoolean(10)));
         return jobs;
     }
 
@@ -193,39 +225,91 @@ internal sealed class DeviceJobSupervisor(
         await using var stderr = OpenLog(workspace, stderrRelative);
         // Resuming after a server restart reads on from what the logs already hold.
         var poll = new DeviceJobPoll(router, job.DeviceId, job.DeviceJobId!, _options.PollInterval, time, stdout.Length, stderr.Length);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var limitReached = false;
+        var reported = time.GetUtcNow();
+        ValueTask WriteAsync(ReadOnlyMemory<byte> chunk, bool isError, CancellationToken cancellation)
+        {
+            // As a Harness session: the first 1 MiB, then it ends, so the browser's and the model's cursors lose nothing.
+            if (job.Interactive && !isError && stdout.Length + chunk.Length > ExecInteractiveTool.MaxSessionOutputBytes)
+            {
+                chunk = chunk[..(int)Math.Max(0, ExecInteractiveTool.MaxSessionOutputBytes - stdout.Length)];
+                limitReached = true;
+                limit.Cancel();
+            }
+            return WriteChunkAsync(isError ? stderr : stdout, chunk, cancellation);
+        }
         DeviceJobTerminal terminal;
         var cancelled = false;
+        var endedWithRun = false;
         try
         {
             terminal = await poll.RunAsync(async (chunk, isError, cancellation) =>
             {
-                await (isError ? stderr : stdout).WriteAsync(chunk, cancellation);
-                await (isError ? stderr : stdout).FlushAsync(cancellation);
-            }, TimeSpan.FromSeconds(job.TimeoutSeconds + 30), _options.BackgroundReconnectGrace, token);
+                await WriteAsync(chunk, isError, cancellation);
+                if (job.Interactive && time.GetUtcNow() - reported >= TerminalBytesInterval)
+                {
+                    reported = time.GetUtcNow();
+                    await ReportTerminalBytesAsync(job, stdout.Length, CancellationToken.None);
+                }
+            }, TimeSpan.FromSeconds(job.TimeoutSeconds + 30), _options.BackgroundReconnectGrace, limit.Token);
         }
         catch (OperationCanceledException) when (!hostToken.IsCancellationRequested)
         {
-            // exec_cancel already recorded the terminal state; this asks the device to stop and collects what is left.
-            cancelled = true;
-            terminal = await StopAsync(job, poll, stdout, stderr, hostToken);
+            // exec_cancel already recorded the terminal state, or the run ended, or the session reached its limit.
+            // This asks the device to stop and collects what is left.
+            endedWithRun = _endedWithRun.ContainsKey(job.Id);
+            cancelled = !limitReached && !endedWithRun;
+            terminal = await StopAsync(job, poll, WriteAsync, hostToken);
+        }
+        finally
+        {
+            _endedWithRun.TryRemove(job.Id, out _);
         }
         var (status, exitCode, error) = terminal.Describe();
         if (cancelled) (status, exitCode, error) = ("cancelled", null, "Background command was cancelled.");
+        else if (endedWithRun && terminal.State?.State == "cancelled") (status, exitCode, error) = ("cancelled", null, "This session ended with its run.");
+        else if (limitReached) (status, exitCode, error) = (OutputLimitStatus, null, OutputLimitMessage);
         else if (terminal.Outcome == DeviceJobEnd.TimedOut) await SendCancelAsync(job, hostToken);
         await stdout.FlushAsync(hostToken);
         await stderr.FlushAsync(hostToken);
         await CompleteAsync(job.Id, job.OwnerId, job.ConversationId, job.Command, status, exitCode, error, stdout.Length, stderr.Length, CancellationToken.None);
     }
 
-    private async Task<DeviceJobTerminal> StopAsync(DeviceJob job, DeviceJobPoll poll, FileStream stdout, FileStream stderr, CancellationToken hostToken)
+    private static async ValueTask WriteChunkAsync(FileStream log, ReadOnlyMemory<byte> chunk, CancellationToken cancellation)
+    {
+        await log.WriteAsync(chunk, cancellation);
+        await log.FlushAsync(cancellation);
+    }
+
+    // For the browser's "of 1 MiB" while a session runs; the terminal transition has the final count.
+    private async Task ReportTerminalBytesAsync(DeviceJob job, long bytes, CancellationToken token)
+    {
+        try
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync(token);
+            await using var update = new NpgsqlCommand("UPDATE exec_jobs SET stdout_bytes=@bytes WHERE id=@id AND owner_user_id=@owner AND status='running';", connection);
+            update.Parameters.AddWithValue("bytes", bytes);
+            update.Parameters.AddWithValue("id", job.Id);
+            update.Parameters.AddWithValue("owner", job.OwnerId);
+            await update.ExecuteNonQueryAsync(token);
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            // A display figure: a database outage must not end the session.
+            logger.LogDebug(exception, "Could not report a device session's output size");
+        }
+    }
+
+    private async Task<DeviceJobTerminal> StopAsync(DeviceJob job, DeviceJobPoll poll, Func<ReadOnlyMemory<byte>, bool, CancellationToken, ValueTask> write, CancellationToken hostToken)
     {
         await SendCancelAsync(job, hostToken);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(hostToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(CompanionProtocol.ShutdownDeadlineSeconds * 2));
         try
         {
-            return await poll.RunAsync(async (chunk, isError, cancellation) =>
-                await (isError ? stderr : stdout).WriteAsync(chunk, cancellation),
+            return await poll.RunAsync(write,
                 TimeSpan.FromSeconds(CompanionProtocol.ShutdownDeadlineSeconds), TimeSpan.FromSeconds(2), deadline.Token);
         }
         catch (OperationCanceledException) when (!hostToken.IsCancellationRequested)
@@ -268,7 +352,7 @@ internal sealed class DeviceJobSupervisor(
                 error=CASE WHEN status='cancelled' THEN error ELSE @error END,
                 stdout_bytes=@stdout_bytes, stderr_bytes=@stderr_bytes, output_drained=true
             WHERE id=@id AND owner_user_id=@owner AND device_id IS NOT NULL AND status IN ('running','cancelled')
-            RETURNING status, completed_at, exit_code, error, command;
+            RETURNING status, completed_at, exit_code, error, command, pty_rows IS NOT NULL;
             """, connection, transaction);
         command.Parameters.AddWithValue("id", jobId);
         command.Parameters.AddWithValue("owner", ownerId);
@@ -282,6 +366,7 @@ internal sealed class DeviceJobSupervisor(
         int? finalExit = null;
         string? finalError = null;
         string finalCommand = commandText;
+        var interactive = false;
         await using (var reader = await command.ExecuteReaderAsync(token))
         {
             if (await reader.ReadAsync(token))
@@ -291,10 +376,12 @@ internal sealed class DeviceJobSupervisor(
                 finalExit = reader.IsDBNull(2) ? null : reader.GetInt32(2);
                 finalError = reader.IsDBNull(3) ? null : reader.GetString(3);
                 finalCommand = reader.GetString(4);
+                interactive = reader.GetBoolean(5);
             }
         }
         // ExecJobStore.CancelAsync already enqueued the wake for a cancelled job, and the unique key keeps a repeat harmless.
-        if (finalStatus is not null && conversationWakeStore is not null)
+        // A session ends with its run or by the model's own action: only a lost device is news (17.4).
+        if (finalStatus is not null && conversationWakeStore is not null && (!interactive || finalStatus == "interrupted"))
             await conversationWakeStore.EnqueueExecCompletionAsync(connection, transaction, jobId, ownerId, conversationId, finalCommand, finalStatus,
                 completedAt, finalExit, finalError, stdoutBytes, stderrBytes, token);
         await transaction.CommitAsync(token);

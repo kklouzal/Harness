@@ -2489,6 +2489,9 @@ internal static class FeatureEndpoints
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at,
                    device_id AS node_id, (SELECT d.hostname FROM companion_devices d WHERE d.id=exec_jobs.device_id) AS node_label
             FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
+              -- A session of the running run lists with that run's sessions, as a Harness session does.
+              AND NOT (pty_rows IS NOT NULL AND EXISTS (SELECT 1 FROM runs session_run
+                  WHERE session_run.id = originating_run_id AND session_run.status = 'running'))
             ORDER BY created_at DESC, id DESC LIMIT 100;
             """;
         var rows = new List<ExecJobResponse>();

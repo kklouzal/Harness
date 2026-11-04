@@ -279,7 +279,7 @@ CA keys are not Harness records. They live in Kubernetes Secrets the server cann
 - `channel_bindings.node_id`: null means Harness.
 - `cron_jobs.node_id`: null means Harness.
 - `runs.default_node_id` and `runs.node_scope`: snapshots taken at run claim, as `runs.multi_user_channel` already is.
-- `exec_jobs.device_id`, null for Harness, plus the device job ID. Interactive sessions carry the same pair. Status, tails, history and wakes read these, and a device job has no sidecar slot or Landlock domain. Device jobs count against the device's 4-job limit only.
+- `exec_jobs.device_id`, null for Harness, plus the device job ID. Interactive sessions are rows too, carrying the same pair and their terminal size. Status, tails, history and wakes read these, and a device job has no sidecar slot or Landlock domain. Device jobs count against the device's 4-job limit only.
 - `conversation_node_state` (conversation, device, working directory): the per-conversation device `cwd` of section 15.4.
 
 These values reference the device row, and stay in place when a device is revoked (section 17.2). Revoked rows are tombstones and are never deleted while referenced.
@@ -1006,6 +1006,8 @@ For the initial implementation, a confirmed control-connection loss cancels acti
 
 Network cancellation does not undo previous effects. A process or application intentionally detached from management may continue; report the precise owned-work guarantee.
 
+A server or proxy replacement is such a loss, so it ends the device's jobs: the next server lifetime reads how each ended and reports it interrupted, with its partial output, and nothing is replayed (A43). An interactive session is run-scoped as on Harness and also ends with its run, closed by the run or, from its row, by the server once the run is over. Between those rules and a start with no answer being asked about by call, no terminal is left running where nothing can reach it.
+
 On reconnect, obtain a new session UUID, refresh observations, and query uncertain call/job status. Do not replay stale input or restart uncertain commands automatically.
 
 ### 12.4 Exit
@@ -1111,6 +1113,8 @@ Atomically reserve the call ID and commit its immutable request digest and admis
 After restart, cancel an `accepted` operation that never reached `started` without executing it. A `started` operation without a reliably recoverable outcome becomes `unknown`. Do not drain a persisted input/process queue automatically. A retry cannot extend the original admission expiry, and Harness never recycles a historical call ID as a new request.
 
 Define the digest over method, normalized JSON arguments, run/desktop ownership, and execution settings using a deterministic serializer. Session routing metadata is handled separately; this digest is for conflict detection, not a cryptographic authentication substitute.
+
+An artifact upload's `write_begin` and `write_end` are effectful, and the device journals them, but Harness keeps no row for them. A row exists to stop a retry becoming a second effect, and these cannot be retried into one: a transfer has one UUID, the device forgets it at `write_end`, and a repeat of the tool call starts a new transfer that a file already there refuses, or its expected digest does. An unanswered `write_end` is asked about by `call.inspect`, on the same connection or after a reconnect, and otherwise is `outcome_unknown` like any other call. The publish itself is atomic, so a file is either whole or absent.
 
 There is a crash window between an external effect and recording its result. This design provides duplicate suppression with explicit uncertainty, not exactly-once side effects, which matches `docs/architecture.md`.
 

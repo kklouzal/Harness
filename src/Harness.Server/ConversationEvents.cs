@@ -279,6 +279,8 @@ internal static class ConversationEvents
                 {
                     var interactiveSessions = await TryListInteractiveSessionsAsync(
                         execRuntime,
+                        configuration.GetConnectionString("Postgres"),
+                        currentIdentity.User.Id,
                         snapshot.AgentId,
                         snapshot.Runs,
                         logger,
@@ -640,6 +642,9 @@ internal static class ConversationEvents
                        stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at, device_id
                 FROM exec_jobs
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+                  -- A session of the running run lists with that run's sessions, as a Harness session does.
+                  AND NOT (pty_rows IS NOT NULL AND EXISTS (SELECT 1 FROM runs session_run
+                      WHERE session_run.id = originating_run_id AND session_run.status = 'running'))
                 ORDER BY created_at DESC, id DESC LIMIT 20
             ) recent_jobs ORDER BY created_at, id;
 
@@ -872,7 +877,7 @@ internal static class ConversationEvents
         }
         await transaction.CommitAsync(cancellationToken);
         var listedInteractiveSessions = await TryListInteractiveSessionsAsync(
-            execRuntime, agentId, runs, logger, cancellationToken);
+            execRuntime, connectionString, ownerUserId, agentId, runs, logger, cancellationToken);
         var interactiveSessions = listedInteractiveSessions
             ?? interactiveFallback
             ?? [];
@@ -907,6 +912,8 @@ internal static class ConversationEvents
 
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
         IExecRuntime execRuntime,
+        string? connectionString,
+        Guid ownerUserId,
         Guid agentId,
         IReadOnlyList<RunResponse> runs,
         ILogger logger,
@@ -917,8 +924,10 @@ internal static class ConversationEvents
             return [];
         try
         {
-            return await execRuntime.ListInteractiveSessionsAsync(
+            var harness = await execRuntime.ListInteractiveSessionsAsync(
                 agentId, activeRun.Id, cancellationToken);
+            var devices = await DeviceTerminals.ListAsync(connectionString, ownerUserId, agentId, activeRun.Id, cancellationToken);
+            return devices.Count == 0 ? harness : [.. harness, .. devices];
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

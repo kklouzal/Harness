@@ -152,6 +152,9 @@ internal static class CompanionSchema
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS node_scope text CHECK (char_length(node_scope) <= 32);
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS device_id uuid;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS device_job_id text CHECK (char_length(device_job_id) <= 128);
+        -- Set on an interactive device session, the same device_id and device_job_id pair (4.2).
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS pty_rows integer CHECK (pty_rows BETWEEN 1 AND 500);
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS pty_columns integer CHECK (pty_columns BETWEEN 1 AND 500);
         DO $companion_nodes$
         DECLARE
             selection record;
@@ -222,6 +225,9 @@ internal static class CompanionSchema
         );
         CREATE INDEX IF NOT EXISTS companion_device_outputs_due_idx
             ON companion_device_outputs (created_at) WHERE expired_at IS NULL;
+
+        -- What a conversation's snapshot reads for its running run's interactive device sessions.
+        CREATE INDEX IF NOT EXISTS exec_jobs_device_terminals_idx ON exec_jobs (originating_run_id) WHERE pty_rows IS NOT NULL;
 
         -- What the device job supervisor scans every two seconds.
         CREATE INDEX IF NOT EXISTS exec_jobs_running_on_device_idx ON exec_jobs (device_id) WHERE device_id IS NOT NULL AND status = 'running';

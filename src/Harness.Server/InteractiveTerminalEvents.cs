@@ -46,6 +46,13 @@ internal static class InteractiveTerminalEvents
             await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
             return;
         }
+        var connectionString = configuration.GetConnectionString("Postgres");
+        if (await DeviceTerminals.IsDeviceSessionAsync(connectionString, currentIdentity.User.Id, conversationId, runId, sessionId, context.RequestAborted))
+        {
+            await DeviceTerminals.StreamAsync(context, applicationLifetime, context.RequestServices.GetRequiredService<ExecutionRootResolver>(),
+                loggerFactory.CreateLogger("InteractiveTerminalEvents"), connectionString, currentIdentity.User.Id, agentId.Value, conversationId, runId, sessionId, offset);
+            return;
+        }
         await StreamSessionAsync(context, applicationLifetime, execRuntime, loggerFactory, agentId.Value, runId, sessionId,
             offset, window: false);
     }

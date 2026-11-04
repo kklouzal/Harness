@@ -145,27 +145,46 @@ internal sealed partial class NodeRunSession
 
     private async Task<NodeToolOutcome> ExecBackgroundAsync(NodeTarget target, NodeArguments arguments, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
-        var supervisor = Service.Jobs ?? throw new InvalidOperationException("Background device jobs are unavailable.");
         var seconds = request.TimeoutSeconds ?? (int)Math.Min(request.DefaultBackgroundSeconds, MaxDeviceJobSeconds);
         if (seconds == -1 || seconds > MaxDeviceJobSeconds)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,
                 $"A background job on a device runs for at most {MaxDeviceJobSeconds} seconds, and unlimited is not available there; nothing was run.", Available(book)));
         var (start, failure, cwd) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
-        var jobId = await supervisor.ReserveAsync(Claim, request.AgentId, request.ExecutionId, request.Command!, target.DeviceId!.Value,
-            request.TimeoutSeconds is null ? "default" : "override", seconds, request.SteerOnComplete, cancellationToken);
-        // The reservation row says running until something settles it, and only an attached job is followed,
-        // so every way out of here settles it.
+        var (jobId, _, refused) = await StartRecordedAsync(target, request, start!, request.Command!, request.TimeoutSeconds is null ? "default" : "override", seconds,
+            request.SteerOnComplete, null, "exec", book, cancellationToken);
+        if (refused is not null) return NodeToolOutcome.Failed(refused);
+        if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
+        return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
+        {
+            status = "running",
+            background = true,
+            job_id = jobId,
+            node = target.Label,
+            steer_on_complete = request.SteerOnComplete
+        }));
+    }
+
+    // The durable row before anything reaches the device, so a job or session can never run unrecorded. It says
+    // running until something settles it, and only an attached one is followed, so every way out of here settles it.
+    private async Task<(Guid Row, CompanionStartResult? Job, NodeReceipt? Failure)> StartRecordedAsync(NodeTarget target, NodeToolRequest request, CompanionStartParams start,
+        string command, string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, (int Rows, int Columns)? terminal, string tool, NodeBook book, CancellationToken cancellationToken)
+    {
+        var supervisor = Service.Jobs ?? throw new InvalidOperationException("Device jobs are unavailable.");
+        var row = await supervisor.ReserveAsync(Claim, request.AgentId, request.ExecutionId, command, target.DeviceId!.Value,
+            timeoutPolicy, timeoutSeconds, steerOnComplete, terminal, cancellationToken);
+        var step = NextStep(request.ExecutionId);
         CompanionCallOutcome started;
         try
         {
-            started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
+            started = await CallAtStepAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, step, null, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            await CancelUnattachedStartAsync(target, DeviceCallIdentity.For(request.ExecutionId, step));
             var notSent = new CompanionCallOutcome(request.ExecutionId, "cancelled", null,
                 new CompanionErrorBody(CompanionProtocol.Errors.Cancelled, "The run stopped before this command was sent.", false, false), false);
-            await supervisor.AbandonAsync(Claim, jobId, notSent, notSent.Error!.Message, CancellationToken.None);
+            await supervisor.AbandonAsync(Claim, row, notSent, notSent.Error!.Message, CancellationToken.None);
             throw;
         }
         CompanionStartResult? job = null;
@@ -182,13 +201,14 @@ internal sealed partial class NodeRunSession
         }
         if (job is null)
         {
-            var receipt = ToReceipt(target, started, book, "exec");
-            await supervisor.AbandonAsync(Claim, jobId, started, receipt.Error, CancellationToken.None);
-            return NodeToolOutcome.Failed(receipt);
+            if (started.Status == "unknown") await CancelUnattachedStartAsync(target, DeviceCallIdentity.For(request.ExecutionId, step));
+            var receipt = ToReceipt(target, started, book, tool);
+            await supervisor.AbandonAsync(Claim, row, started, receipt.Error, CancellationToken.None);
+            return (row, null, receipt);
         }
         try
         {
-            await supervisor.AttachAsync(Claim.OwnerUserId, jobId, job.JobId, CancellationToken.None);
+            await supervisor.AttachAsync(Claim.OwnerUserId, row, job.JobId, CancellationToken.None);
         }
         catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException or InvalidOperationException)
         {
@@ -196,19 +216,41 @@ internal sealed partial class NodeRunSession
             await CancelJobAsync(target, job.JobId);
             var unrecorded = new CompanionCallOutcome(started.CallId, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown,
                 "Harness could not record this job, so it asked the device to cancel it. It may have run for a moment.", true, false), true);
-            var receipt = ToReceipt(target, unrecorded, book, "exec");
-            await supervisor.AbandonAsync(Claim, jobId, unrecorded, receipt.Error, CancellationToken.None);
-            return NodeToolOutcome.Failed(receipt);
+            var receipt = ToReceipt(target, unrecorded, book, tool);
+            await supervisor.AbandonAsync(Claim, row, unrecorded, receipt.Error, CancellationToken.None);
+            return (row, null, receipt);
         }
-        if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
-        return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
+        return (row, job, null);
+    }
+
+    // A start with no answer can still have spawned, and a job nobody holds a handle to would run to its limit on a
+    // connection that stays up. The device keeps the call's job association for this. A device that cannot be asked
+    // has lost its connection, which cancels what it owns (12.3).
+    private async Task CancelUnattachedStartAsync(NodeTarget target, Guid callId)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(CompanionProtocol.ShutdownDeadlineSeconds));
+        var device = target.DeviceId!.Value;
+        try
         {
-            status = "running",
-            background = true,
-            job_id = jobId,
-            node = target.Label,
-            steer_on_complete = request.SteerOnComplete
-        }));
+            while (Router.IsOnline(device))
+            {
+                var inspected = await Router.InspectCallAsync(device, callId, deadline.Token);
+                if (!inspected.IsOk) return;
+                var state = inspected.ResultAs<CompanionCallInspectResult>();
+                if (state?.JobId is { } job)
+                {
+                    await Router.CallAsync(device, new CompanionCall(CompanionProtocol.Methods.ProcessCancel,
+                        new CompanionJobParams(job), RunId: Claim.Id, Origin: _origin), deadline.Token);
+                    return;
+                }
+                if (state?.State is not ("accepted" or "started")) return;
+                await Task.Delay(Service.Options.PollInterval, Service.Time, deadline.Token);
+            }
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or ProviderProtocolException or System.Text.Json.JsonException or FormatException)
+        {
+            // Nothing more can be asked. The device's own limits and disconnect handling still apply.
+        }
     }
 
     private async Task<NodeToolOutcome> InteractiveAsync(NodeTarget target, NodeArguments arguments, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
@@ -220,11 +262,11 @@ internal sealed partial class NodeRunSession
             var columns = interactive.Columns ?? ExecInteractiveTool.DefaultColumns;
             var (start, failure, cwd) = await BuildStartAsync(target, arguments, interactive.Command!, CompanionProtocol.JobRuntimeMaxMs, rows, columns, book, cancellationToken);
             if (failure is not null) return NodeToolOutcome.Failed(failure);
-            var started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
-            if (!started.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, started, book, "exec_interactive"));
-            var job = started.ResultAs<CompanionStartResult>() ?? throw new ProviderProtocolException("The device returned no job handle.");
+            var (row, job, refused) = await StartRecordedAsync(target, request, start!, interactive.Command!, "override", (int)MaxDeviceJobSeconds, false, (rows, columns),
+                "exec_interactive", book, cancellationToken);
+            if (refused is not null) return NodeToolOutcome.Failed(refused);
             if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
-            var session = new InteractiveDeviceSession(Guid.NewGuid(), target, job.JobId) { Rows = rows, Columns = columns, StartedAt = Service.Time.GetUtcNow().UtcDateTime };
+            var session = new InteractiveDeviceSession(row, target, job!.JobId) { Rows = rows, Columns = columns, StartedAt = Service.Time.GetUtcNow().UtcDateTime };
             _terminals[session.Id] = session;
             return await ReadTerminalAsync(session, interactive.WaitSeconds, book, cancellationToken);
         }
@@ -251,6 +293,7 @@ internal sealed partial class NodeRunSession
             var resized = await CallAsync(target, CompanionProtocol.Methods.ProcessResize, new CompanionResizeParams(open.JobId, open.Rows, open.Columns),
                 request.ExecutionId, null, cancellationToken);
             if (!resized.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, resized, book, "exec_interactive"));
+            await Service.Jobs!.ResizeTerminalAsync(Claim.OwnerUserId, open.Id, open.Rows, open.Columns, cancellationToken);
         }
         if (TerminalInput(interactive) is { Length: > 0 } input)
         {
@@ -322,7 +365,9 @@ internal sealed record DeviceJobTerminal(DeviceJobEnd Outcome, CompanionInspectR
             "exited" => ("failed", State.ExitCode ?? (State.Signal is { } signal ? 128 + signal : 1),
                 State.Signal is { } killed ? $"Terminated by signal {killed}.{reason}{truncation}" : truncation.Length == 0 && reason.Length == 0 ? null : (reason + truncation).Trim()),
             "timed_out" => ("timed_out", null, "The command reached its timeout on the device." + reason + truncation),
-            "cancelled" => ("cancelled", null, "The command was cancelled on the device." + reason + truncation),
+            // Harness asked for neither of the paths that reach here with this state, and a caller that did says so itself. The
+            // device ended it: it lost its connection (12.3), which a server or proxy replacement causes, or it is stopping or exiting.
+            "cancelled" => ("interrupted", null, "The device ended this command before it finished." + reason + " Its partial output is kept. No command was replayed." + truncation),
             "unknown" => ("interrupted", null, "The companion restarted while this command was executing; its outcome is unknown. Inspect the device before repeating it. No command was replayed." + reason + truncation),
             _ => ("execution_failed", null, "The device could not run or observe this command." + reason + truncation)
         };

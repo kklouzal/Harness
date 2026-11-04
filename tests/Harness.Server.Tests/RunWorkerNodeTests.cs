@@ -943,8 +943,10 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // A43 and 12.3: a server or proxy replacement ends the connection, so the device has cancelled the job. The row is not the
+    // sidecar's to interrupt blindly: the next lifetime reads how the job really ended, with its output, and reports it interrupted.
     [PostgreSqlFact]
-    public async Task ADeviceJobSurvivesAServerRestartWhileSidecarJobsAreInterrupted()
+    public async Task AfterAServerRestartADeviceJobIsReadFromTheDeviceAndReportedInterrupted()
     {
         await using var rig = await NodeRigAsync();
         var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
@@ -952,15 +954,40 @@ public sealed partial class RunWorkerPostgreSqlTests
         await rig.SqlAsync("""
             INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
             SELECT @tool,@owner,@agent,@conversation,@run,1,1,'bg',gen_random_uuid(),'exec','{}','exec','succeeded',now,now,0 FROM (SELECT clock_timestamp() AS now) t;
-            INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,status,started_at,process_settled_at,device_id,device_job_id)
-            VALUES(@job,@owner,@agent,@conversation,@run,@tool,'make','running',clock_timestamp(),clock_timestamp(),@device,'job-1');
+            INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,status,started_at,process_settled_at,device_id,device_job_id,stdout_path,stderr_path)
+            VALUES(@job,@owner,@agent,@conversation,@run,@tool,'make','running',clock_timestamp(),clock_timestamp(),@device,'job-1',
+                '.harness/exec-jobs/' || @conversation::text || '/' || @tool::text || '/stdout.log', '.harness/exec-jobs/' || @conversation::text || '/' || @tool::text || '/stderr.log');
             """, ("tool", tool), ("run", claim.Id), ("job", tool));
         var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
         var worker = new ExecJobWorker(configuration, new ExecutionRootResolver(rig.Workspaces, NoCodingRootSource.Instance), new ExecJobWakeSignal(), new ExecJobCancellationCoordinator(),
             new DatabaseInitializationReadiness(), new AssistantDeltaBroadcaster(), new RecordingExecRuntime(rig.Workspaces), NullLogger<ExecJobWorker>.Instance);
         await worker.InterruptRunningAsync(rig.Token);
         Assert.Equal("running", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE id=@id", ("id", tool)));
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+
+        var (supervisor, store, _) = JobRig(rig);
+        rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.ProcessInspect
+            ? FakeDeviceRouter.Ok(call, new CompanionInspectResult("cancelled", null, 15, "The connection to Harness was lost.", Stream(((CompanionInspectParams)call.Params!).StdoutOffset == 0 ? "partial" : "", ((CompanionInspectParams)call.Params!).StdoutOffset ?? 0), Stream(""), "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z"))
+            : FakeDeviceRouter.Ok(call, new { });
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, tool, rig.Token),
+                read => read.ObservedTerminal, "terminal job");
+            Assert.Equal("interrupted", finished.Status);
+            var payload = JsonSerializer.SerializeToNode(finished.Payload)!;
+            Assert.Equal("partial", payload["stdout_tail"]!.GetValue<string>());
+            Assert.Contains("The connection to Harness was lost.", payload["error"]!.GetValue<string>(), StringComparison.Ordinal);
+            Assert.Contains("No command was replayed", payload["error"]!.GetValue<string>(), StringComparison.Ordinal);
+            Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversation_wakes WHERE kind='exec_job' AND source_id=@id", ("id", tool)));
+            Assert.DoesNotContain(rig.Router.Calls, sent => sent.Method == CompanionProtocol.Methods.ProcessStart);
+        }
+        finally
+        {
+            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
     }
 
     [PostgreSqlFact]
@@ -989,6 +1016,306 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal("unknown", await rig.ScalarAsync<string>("SELECT state FROM companion_device_calls WHERE call_id=@call", ("call", call)));
         Assert.DoesNotContain(rig.Router.Calls, sent => sent.Method == CompanionProtocol.Methods.ProcessStart);
         await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+    }
+
+    // A publish's answer can be lost with its connection. Asked again when the device is back: nothing is sent twice.
+    [PostgreSqlFact]
+    public async Task ACopyWhosePublishAnswerWasLostAsksTheDeviceInsteadOfSendingAgain()
+    {
+        await using var rig = await NodeRigAsync();
+        await File.WriteAllTextAsync(Path.Combine(rig.WorkspaceOf, "lost.txt"), "lost answer", rig.Token);
+        var end = Guid.NewGuid();
+        var uploads = 0;
+        rig.Router.OnUpload = (_, _, _, _, _) =>
+        {
+            uploads++;
+            return Task.FromResult(new CompanionCallOutcome(end, "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown, "The connection ended.", true, false), true));
+        };
+        rig.Router.OnCall = (call, _) => call.Method == "call.inspect"
+            ? FakeDeviceRouter.Ok(call, new CompanionCallInspectResult("completed", "ok", JsonSerializer.SerializeToElement(new { path = "/home/me/lost.txt" }), null, null))
+            : FakeDeviceRouter.Ok(call, new { });
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [(NodeTools.CopyName, new { from_node = "harness", from_path = "lost.txt", to_node = "dev-01", to_path = "/home/me/lost.txt" })]);
+        Assert.Equal("copied", (string)JsonNode.Parse(results[0].Content)!["status"]!);
+        Assert.Equal(1, uploads);
+    }
+
+    private static CompanionInspectResult Terminal(string state, string output = "", long offset = 0, int? exit = null) =>
+        new(state, exit, null, state == "running" ? null : "Cancelled.", Stream(output, offset), Stream(""), "2026-11-02T18:00:00Z", state == "running" ? null : "2026-11-02T18:00:01Z");
+
+    // Spec 4.2 and 17.4: the same pair as a job, listed with its run's sessions, read by exec_status, and it ends with its run.
+    [PostgreSqlFact]
+    public async Task AnInteractiveDeviceSessionIsARowListedWithItsRunAndEndsWithIt()
+    {
+        await using var rig = await NodeRigAsync();
+        var (supervisor, store, _) = JobRig(rig);
+        var service = WithJobs(rig, supervisor);
+        var cancelled = false;
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("pty-1", 1)),
+            CompanionProtocol.Methods.ProcessCancel => Cancel(call),
+            CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, cancelled
+                ? Terminal("cancelled", "", 6)
+                : ((CompanionInspectParams)call.Params!).StdoutOffset == 0 ? Terminal("running", "ready\n") : Terminal("running", "", 6)),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        CompanionCallOutcome Cancel(CompanionCall call)
+        {
+            cancelled = true;
+            return FakeDeviceRouter.Ok(call, new { });
+        }
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            var results = new List<HarnessToolResult>();
+            var agent = await rig.ScalarAsync<Guid>("SELECT agent_id FROM runs WHERE id=@run", ("run", claim.Id));
+            IReadOnlyList<InteractiveSessionSummary> listed = [];
+            object? status = null;
+            var executor = new DelegateTurnExecutor(async (_, request, token) =>
+            {
+                results.Add(await request.OrderedToolCallback!(new(new("pty", ExecInteractiveTool.Name, JsonSerializer.Serialize(new { action = "start", command = "bash", node = "dev-01", wait_seconds = 0 })), []), token));
+                var session = (Guid)JsonNode.Parse(results[0].Content)!["session_id"]!;
+                listed = await EventuallyAsync(() => DeviceTerminals.ListAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, agent, claim.Id, token),
+                    items => items.Count == 1 && items[0].OutputBytes >= 0, "listed session");
+                status = (await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, token),
+                    read => JsonSerializer.SerializeToNode(read.Payload)!["stdout_tail"]!.GetValue<string>() == "ready\n", "exec_status tail")).Payload;
+                results.Add(await request.OrderedToolCallback!(new(new("pty2", ExecInteractiveTool.Name, JsonSerializer.Serialize(new { action = "interact", session_id = session, rows = 30, columns = 100, wait_seconds = 0 })), []), token));
+                return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+            });
+            await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution, nodeTools: service,
+                execRuntime: new RecordingExecRuntime(rig.Workspaces), execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            var receipt = JsonNode.Parse(results[0].Content)!;
+            var id = (Guid)receipt["session_id"]!;
+            Assert.Equal("dev-01", (string)receipt["node"]!);
+            Assert.Equal("ready\n", (string)receipt["output"]!);
+            Assert.Equal("pty-1", await rig.ScalarAsync<string>("SELECT device_job_id FROM exec_jobs WHERE id=@id", ("id", id)));
+            Assert.Equal(rig.Device, await rig.ScalarAsync<Guid>("SELECT device_id FROM exec_jobs WHERE id=@id", ("id", id)));
+            Assert.Equal(30, await rig.ScalarAsync<int>("SELECT pty_rows FROM exec_jobs WHERE id=@id", ("id", id)));
+            Assert.Equal(100, await rig.ScalarAsync<int>("SELECT pty_columns FROM exec_jobs WHERE id=@id", ("id", id)));
+            var session = Assert.Single(listed);
+            Assert.Equal((id, "bash", "running", "dev-01"), (session.SessionId, session.Command, session.Status, session.NodeLabel));
+            Assert.Equal("running", JsonSerializer.SerializeToNode(status)!["status"]!.GetValue<string>());
+
+            // The run closed it, so the row settles from the device's answer, and with nobody to tell, no wake.
+            Assert.True(cancelled);
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, id, rig.Token),
+                read => read.ObservedTerminal, "terminal session");
+            Assert.Equal("cancelled", finished.Status);
+            Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversation_wakes WHERE kind='exec_job' AND source_id=@id", ("id", id)));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    private static async Task<Guid> InsertSessionAsync(NodeRig rig, Guid run, string deviceJob)
+    {
+        var tool = Guid.NewGuid();
+        await rig.SqlAsync("""
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
+            SELECT @tool,@owner,@agent,@conversation,@run,1,1,'pty',gen_random_uuid(),'exec_interactive','{}','bash','succeeded',now,now,0 FROM (SELECT clock_timestamp() AS now) t;
+            INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,status,started_at,process_settled_at,device_id,device_job_id,pty_rows,pty_columns,stdout_path)
+            VALUES(@tool,@owner,@agent,@conversation,@run,@tool,'bash','running',clock_timestamp(),clock_timestamp(),@device,@device_job,40,120,'.harness/exec-jobs/' || @conversation::text || '/' || @tool::text || '/stdout.log');
+            """, ("tool", tool), ("run", run), ("device_job", deviceJob));
+        return tool;
+    }
+
+    // Owner, 2026-11-04: no PTY left running on a device with nothing able to reach it. The state a server restart or a
+    // run that could not close it leaves: a row whose run is over, with the device connected and the job still running.
+    [PostgreSqlFact]
+    public async Task ASessionThatOutlivedItsRunIsCancelledFromItsRow()
+    {
+        await using var rig = await NodeRigAsync();
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var session = await InsertSessionAsync(rig, claim.Id, "pty-orphan");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "The server restarted.");
+        var (supervisor, store, _) = JobRig(rig);
+        var cancelled = false;
+        rig.Router.OnCall = (call, _) =>
+        {
+            if (call.Method == CompanionProtocol.Methods.ProcessCancel) cancelled = true;
+            return call.Method == CompanionProtocol.Methods.ProcessInspect
+                ? FakeDeviceRouter.Ok(call, cancelled ? Terminal("cancelled") : Terminal("running"))
+                : FakeDeviceRouter.Ok(call, new { });
+        };
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, rig.Token),
+                read => read.ObservedTerminal, "terminal session");
+            Assert.True(cancelled, "the device was asked to end it");
+            Assert.Equal("cancelled", finished.Status);
+            Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversation_wakes WHERE kind='exec_job' AND source_id=@id", ("id", session)));
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    // A device that never answers again cancelled its own work on losing the connection; Harness says it does not know, once.
+    [PostgreSqlFact]
+    public async Task ASessionWhoseDeviceDisconnectsIsReportedWithAWakeAndItsPartialOutput()
+    {
+        await using var rig = await NodeRigAsync();
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var session = await InsertSessionAsync(rig, claim.Id, "pty-lost");
+        var (supervisor, store, _) = JobRig(rig);
+        var inspected = 0;
+        rig.Router.OnCall = (call, _) => call.Method == CompanionProtocol.Methods.ProcessInspect
+            ? inspected++ == 0
+                ? FakeDeviceRouter.Ok(call, Terminal("running", "partial"))
+                : new(call.CallId ?? Guid.NewGuid(), "error", null, new CompanionErrorBody(NodeErrors.DeviceOffline, "gone", true, false), false)
+            : FakeDeviceRouter.Ok(call, new { });
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, rig.Token),
+                read => read.ObservedTerminal, "terminal session");
+            Assert.Equal("interrupted", finished.Status);
+            Assert.Equal("partial", JsonSerializer.SerializeToNode(finished.Payload)!["stdout_tail"]!.GetValue<string>());
+            Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversation_wakes WHERE kind='exec_job' AND source_id=@id", ("id", session)));
+            var listed = Assert.Single(await DeviceTerminals.ListAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId,
+                await rig.ScalarAsync<Guid>("SELECT agent_id FROM runs WHERE id=@run", ("run", claim.Id)), claim.Id, rig.Token));
+            Assert.Equal("execution_failed", listed.Status);
+        }
+        finally
+        {
+            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    // The first 1 MiB, then it ends, as a Harness session: a browser's validator refuses a longer one.
+    [PostgreSqlFact]
+    public async Task ADeviceSessionEndsAtTheSameOutputLimitAsAHarnessSession()
+    {
+        await using var rig = await NodeRigAsync();
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var session = await InsertSessionAsync(rig, claim.Id, "pty-loud");
+        var (supervisor, store, _) = JobRig(rig);
+        var offset = 0L;
+        var cancelled = false;
+        var chunk = new string('x', (int)CompanionProtocol.ProcessChunkBytes);
+        rig.Router.OnCall = (call, _) =>
+        {
+            if (call.Method == CompanionProtocol.Methods.ProcessCancel) cancelled = true;
+            if (call.Method != CompanionProtocol.Methods.ProcessInspect) return FakeDeviceRouter.Ok(call, new { });
+            if (cancelled) return FakeDeviceRouter.Ok(call, Terminal("cancelled", "", ((CompanionInspectParams)call.Params!).StdoutOffset ?? 0));
+            var answer = Terminal("running", chunk, offset);
+            offset += chunk.Length;
+            return FakeDeviceRouter.Ok(call, answer);
+        };
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, rig.Token),
+                read => read.ObservedTerminal, "terminal session");
+            Assert.True(cancelled);
+            Assert.Equal(DeviceJobSupervisor.OutputLimitStatus, finished.Status);
+            Assert.Equal((long)ExecInteractiveTool.MaxSessionOutputBytes, await rig.ScalarAsync<long>("SELECT stdout_bytes FROM exec_jobs WHERE id=@id", ("id", session)));
+            var listed = Assert.Single(await DeviceTerminals.ListAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId,
+                await rig.ScalarAsync<Guid>("SELECT agent_id FROM runs WHERE id=@run", ("run", claim.Id)), claim.Id, rig.Token));
+            Assert.Equal("output_limit_exceeded", listed.Status);
+        }
+        finally
+        {
+            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    // A start with no answer may have spawned, and a connected device would otherwise run that PTY to its limit, unreachable.
+    [PostgreSqlFact]
+    public async Task AStartWithNoAnswerIsAskedAboutAndWhatItStartedIsCancelled()
+    {
+        await using var rig = await NodeRigAsync();
+        var (supervisor, store, _) = JobRig(rig);
+        var service = WithJobs(rig, supervisor);
+        var cancelledJob = (string?)null;
+        var inspects = 0;
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => new(call.CallId ?? Guid.NewGuid(), "unknown", null, new CompanionErrorBody(CompanionProtocol.Errors.OutcomeUnknown, "no answer", true, false), true),
+            // The journal asks first and reports unknown; the second asking finds what it spawned.
+            "call.inspect" => FakeDeviceRouter.Ok(call, inspects++ == 0
+                ? new CompanionCallInspectResult("unknown", null, null, null, null)
+                : new CompanionCallInspectResult("started", null, null, null, "pty-unattached")),
+            CompanionProtocol.Methods.ProcessCancel => Cancelled(call),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        CompanionCallOutcome Cancelled(CompanionCall call)
+        {
+            cancelledJob = ((CompanionJobParams)call.Params!).JobId;
+            return FakeDeviceRouter.Ok(call, new { });
+        }
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = new List<HarnessToolResult>();
+        var executor = new DelegateTurnExecutor(async (_, request, token) =>
+        {
+            results.Add(await request.OrderedToolCallback!(new(new("pty", ExecInteractiveTool.Name, JsonSerializer.Serialize(new { action = "start", command = "bash", node = "dev-01", wait_seconds = 0 })), []), token));
+            return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+        });
+        await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,
+            providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution, nodeTools: service,
+            execRuntime: new RecordingExecRuntime(rig.Workspaces), execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+        Assert.Equal("pty-unattached", cancelledJob);
+        Assert.Equal("unknown", (string)JsonNode.Parse(results[0].Content)!["executed"]!);
+        Assert.Equal("interrupted", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE originating_run_id=@run", ("run", claim.Id)));
+    }
+
+    // What the browser's read-only terminal shows, from the log on Harness, for the frame contract it validates.
+    [Fact]
+    public void ATerminalFrameHoldsBackACharacterStillArriving()
+    {
+        var workspace = Path.Combine(Path.GetTempPath(), "harness-terminal-frame-" + Guid.NewGuid().ToString("N"));
+        var conversation = Guid.NewGuid();
+        var session = Guid.NewGuid();
+        var relative = ExecJobStore.JobOutputPath(conversation, session, "stdout.log");
+        var path = Path.Combine(workspace, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        try
+        {
+            InteractiveSessionSummary Summary(string status) => new(session, Guid.NewGuid(), Guid.NewGuid(), "bash", status, null, 0, 40, 120, DateTime.UtcNow, status == "running" ? null : DateTime.UtcNow, null);
+            var bytes = Encoding.UTF8.GetBytes("héllo");
+            File.WriteAllBytes(path, bytes[..2]);
+            var frame = DeviceTerminals.ReadFrame(workspace, conversation, Summary("running"), relative, 0);
+            InteractiveTerminalEvents.Validate(frame, session, 0, false);
+            Assert.Equal(("h", 1L, 2L, true), (frame.Output, frame.NextOffset, frame.OutputBytes, frame.HasMore));
+
+            File.WriteAllBytes(path, bytes);
+            frame = DeviceTerminals.ReadFrame(workspace, conversation, Summary("running"), relative, 1);
+            InteractiveTerminalEvents.Validate(frame, session, 1, false);
+            Assert.Equal(("éllo", bytes.Length * 1L, false), (frame.Output, frame.NextOffset, frame.HasMore));
+
+            // At its end, nothing more is coming: what is left is shown as it is.
+            File.WriteAllBytes(path, bytes[..2]);
+            frame = DeviceTerminals.ReadFrame(workspace, conversation, Summary("terminated"), relative, 1);
+            InteractiveTerminalEvents.Validate(frame, session, 1, false);
+            Assert.Equal((2L, false), (frame.NextOffset, frame.HasMore));
+
+            // No log yet is an empty terminal, and a forged path reads nothing.
+            File.Delete(path);
+            frame = DeviceTerminals.ReadFrame(workspace, conversation, Summary("running"), relative, 0);
+            Assert.Equal(("", 0L), (frame.Output, frame.OutputBytes));
+            Assert.Equal("", DeviceTerminals.ReadFrame(workspace, conversation, Summary("running"), "../../etc/passwd", 0).Output);
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
     }
 
     [PostgreSqlFact]
