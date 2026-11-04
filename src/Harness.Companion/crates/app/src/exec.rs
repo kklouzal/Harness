@@ -282,7 +282,8 @@ impl Dispatcher {
             Ok(Reservation::Duplicate(record)) => return duplicate_outcome(&record),
             Ok(Reservation::New) => {}
         }
-        if cancel.is_cancelled() {
+        // A release is what cancelling leads to. Refused here, a run's end would leave the desktop held for the rest of its lease.
+        if cancel.is_cancelled() && call.method != methods::DESKTOP_RELEASE {
             let error = CallError::new(codes::CANCELLED, "Cancelled before it started; nothing ran.");
             self.record_finish(&call.call_id, CallState::Cancelled, "cancelled", None, Some(error.body())).await;
             return Outcome::from_error(error);

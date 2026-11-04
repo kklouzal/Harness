@@ -802,6 +802,27 @@ async fn a77_a_stop_the_disk_refused_is_said_plainly_and_saved_when_it_can_be() 
     app.begin_exit();
 }
 
+/// A run's end sends a release under a short deadline, and a cancel can overtake it on the device. Seen for real on Wayland: the
+/// release came back cancelled, and the next conversation found the desktop held until the lease ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a27_a_cancel_cannot_lose_a_release() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    for attempt in 0..100 {
+        let run = format!("run-{attempt}");
+        let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some(&run)).await;
+        let id = acquired["desktop_session_id"].as_str().unwrap().to_string();
+        let call = uuid::Uuid::new_v4().to_string();
+        session.call_full(&call, "desktop.release", serde_json::json!({ "desktop_session_id": id }), Some(&run), wire::RPC_TIMEOUT_DEFAULT_MS);
+        session.send(&Frame::Cancel(wire::CancelFrame { call_id: call.clone() }));
+        session.result_of(&call).await;
+        let again = session.call_ok("desktop.acquire", serde_json::Value::Null, Some(&format!("next-{attempt}"))).await;
+        let held = again["desktop_session_id"].as_str().unwrap().to_string();
+        session.call_ok("desktop.release", serde_json::json!({ "desktop_session_id": held }), Some(&format!("next-{attempt}"))).await;
+    }
+    app.begin_exit();
+}
+
 /// The save a Stop retries runs every two seconds, and it decides from the stopped flag, which Resume clears only after its own save:
 /// a retry landing inside that save wrote the stop back, so the next launch was Stopped with no one having asked. Seen for real on a
 /// loaded machine: e2e/logs/hostnames.log's device, after tray_stop's Resume.
