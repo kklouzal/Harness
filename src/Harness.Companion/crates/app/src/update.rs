@@ -215,7 +215,34 @@ pub fn make_runnable(path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+/// A file that is not a program makes Windows raise a modal dialog, "Unsupported 16-Bit Application", from
+/// inside CreateProcess, which then waits for a person: a device left offline by a bad update, until someone
+/// clicks OK. For this thread only, so that what an agent starts later does not inherit it.
+#[cfg(windows)]
+struct NoSystemDialogs(u32);
+
+#[cfg(windows)]
+impl NoSystemDialogs {
+    fn new() -> Self {
+        use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode};
+        let mut previous = 0u32;
+        // SAFETY: `previous` is a valid out pointer. A failure leaves the mode as it was, and only the dialog returns.
+        unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mut previous) };
+        Self(previous)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NoSystemDialogs {
+    fn drop(&mut self) {
+        // SAFETY: a null old mode is permitted.
+        unsafe { windows_sys::Win32::System::Diagnostics::Debug::SetThreadErrorMode(self.0, std::ptr::null_mut()) };
+    }
+}
+
 fn proves_version(slot: &Path, version: &str) -> bool {
+    #[cfg(windows)]
+    let _no_dialogs = NoSystemDialogs::new();
     let Ok(mut child) = std::process::Command::new(slot).arg("print-version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return false };
     let deadline = Instant::now() + RUNNABLE_CHECK;
     loop {
@@ -273,6 +300,8 @@ pub enum LauncherOutcome {
 }
 
 fn spawn_detached(slot: &Path) -> std::io::Result<std::process::Child> {
+    #[cfg(windows)]
+    let _no_dialogs = NoSystemDialogs::new();
     let mut command = std::process::Command::new(slot);
     command.arg("app").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
@@ -415,6 +444,33 @@ fn replace_launcher(paths: &Paths, version: &str) -> Result<(), Failure> {
 
 fn remove_aside(paths: &Paths) {
     let _ = std::fs::remove_file(paths.launcher().with_extension("old"));
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    /// On a thread with a limit, because without the fix this does not return until a person clicks OK.
+    fn fails_in_time(work: impl FnOnce() -> bool + Send + 'static) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        assert!(receiver.recv_timeout(Duration::from_secs(15)).expect("a system dialog held this up"), "it should have refused");
+    }
+
+    #[test]
+    fn a_slot_that_is_not_a_program_fails_at_once_with_no_dialog() {
+        let root = std::env::temp_dir().join(format!("hc-notprogram-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("harness-companion.exe");
+        let bytes: Vec<u8> = (0..4096u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        std::fs::write(&path, bytes).unwrap();
+        let (first, second) = (path.clone(), path.clone());
+        fails_in_time(move || spawn_detached(&first).is_err());
+        fails_in_time(move || !proves_version(&second, "1.0.0"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
