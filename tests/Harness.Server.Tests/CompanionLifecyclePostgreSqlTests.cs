@@ -172,6 +172,22 @@ public sealed class CompanionLifecyclePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task SavingOnlyTheBrowserHostnameCannotTakeTheCompanionsName()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("devices.example.test"), Token);
+        await Assert.ThrowsAsync<ArgumentException>(() => fixture.Automation.ConfigureAsync("Devices.Example.Test", CompanionHostnameUpdate.Unchanged, Token));
+        await Assert.ThrowsAsync<ArgumentException>(() => fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("harness.example.test"), Token));
+        var instance = await fixture.Instances.GetInstanceAsync(Token);
+        Assert.Equal("harness.example.test", instance.ManagedHostname);
+        Assert.Equal("devices.example.test", instance.CompanionHostname);
+        // The two can swap only by saving both, which leaves them different.
+        await fixture.Automation.ConfigureAsync("devices.example.test", CompanionHostnameUpdate.Set("harness.example.test"), Token);
+        Assert.Equal("devices.example.test", (await fixture.Instances.GetInstanceAsync(Token)).ManagedHostname);
+    }
+
+    [PostgreSqlFact]
     public async Task AHostnameChangeClearsAnErrorAboutThePreviousName()
     {
         await using var fixture = await Fixture.CreateAsync();

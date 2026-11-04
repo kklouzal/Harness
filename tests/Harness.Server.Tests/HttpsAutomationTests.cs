@@ -259,6 +259,12 @@ public sealed class HttpsAutomationTests
         Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         Assert.Equal(1, automation.ConfigureCalls);
 
+        // A hostname the state makes invalid is the same answer as one the text makes invalid.
+        automation.RefuseHostname = true;
+        using var refused = await client.PutAsJsonAsync("/api/https", new { hostname = "taken.example.test" });
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        automation.RefuseHostname = false;
+
         using var certificate = await client.GetAsync("/api/https/ca-certificate");
         Assert.Equal(HttpStatusCode.OK, certificate.StatusCode);
         Assert.Equal("application/x-pem-file", certificate.Content.Headers.ContentType?.MediaType);
@@ -642,6 +648,7 @@ public sealed class HttpsAutomationTests
         internal int DisableCalls { get; private set; }
         internal bool ThrowUnavailable { get; set; }
         internal byte[]? CertificateBytes { get; set; } = Certificate;
+        internal bool RefuseHostname { get; set; }
 
         public Task<HttpsAutomationStatus> GetStatusAsync(CancellationToken cancellationToken = default)
         {
@@ -656,6 +663,7 @@ public sealed class HttpsAutomationTests
             CompanionHostnameUpdate companion,
             CancellationToken cancellationToken = default)
         {
+            if (RefuseHostname) throw new ArgumentException("The companion hostname must differ from the browser hostname.");
             ConfigureCalls++;
             ConfiguredHostname = hostname;
             return Task.FromResult(Status(hostname));
