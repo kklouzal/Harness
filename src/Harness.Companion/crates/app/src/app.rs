@@ -130,6 +130,8 @@ pub struct App {
     started: Instant,
     trust_document: Mutex<Option<TrustDocument>>,
     trust_refresh_at: Mutex<i64>,
+    /// Stop, Resume and a retried save each read and write both the stopped flag and its saved copy.
+    stop_transition: Mutex<()>,
     renewal_check_at: Mutex<i64>,
     hostname: Mutex<(String, i64)>,
     url_retry_at: Mutex<i64>,
@@ -208,6 +210,7 @@ impl App {
             started: Instant::now(),
             trust_document: Mutex::new(None),
             trust_refresh_at: Mutex::new(0),
+            stop_transition: Mutex::new(()),
             renewal_check_at: Mutex::new(0),
             hostname: Mutex::new((platform::hostname(), 0)),
             url_retry_at: Mutex::new(0),
@@ -963,9 +966,15 @@ impl App {
     }
 
     pub fn stop_agent(self: &Arc<Self>) {
-        // Durable first, so a restart cannot quietly hand control back.
+        // At once, whatever the disk is doing, and durable straight after, so a restart cannot quietly hand control back.
         self.gate.stopped.store(true, Ordering::SeqCst);
-        match self.config.update(|c| c.agent_stopped = true) {
+        let saved = {
+            let _transition = self.stop_transition.lock().expect("stop transition lock");
+            // Again: a Resume finishing while this waited has just cleared it.
+            self.gate.stopped.store(true, Ordering::SeqCst);
+            self.config.update(|c| c.agent_stopped = true)
+        };
+        match saved {
             Ok(()) => self.activity.note("Agent stopped by the user", "ok"),
             // Stopped all the same. Said plainly, because a restart before the retry in `ticks`
             // succeeds would resume: nothing else can keep that promise with a disk that refuses it.
@@ -981,11 +990,14 @@ impl App {
     }
 
     pub fn resume_agent(self: &Arc<Self>) {
-        if let Err(failure) = self.config.update(|c| c.agent_stopped = false) {
-            self.record_error("resume agent", &failure);
-            return;
+        {
+            let _transition = self.stop_transition.lock().expect("stop transition lock");
+            if let Err(failure) = self.config.update(|c| c.agent_stopped = false) {
+                self.record_error("resume agent", &failure);
+                return;
+            }
+            self.gate.stopped.store(false, Ordering::SeqCst);
         }
-        self.gate.stopped.store(false, Ordering::SeqCst);
         self.activity.note("Agent resumed by the user", "ok");
         let mut state = Self::empty_state();
         state.agent_stopped = Some(false);
@@ -1042,7 +1054,9 @@ impl App {
 
     /// A Stop Agent the disk refused keeps trying, so the promise that a restart cannot resume is kept
     /// as soon as the disk allows it.
-    fn retry_saving_stop(&self) {
+    pub fn retry_saving_stop(&self) {
+        // Held from the check to the write, or a Resume inside that span would be written back to stopped.
+        let _transition = self.stop_transition.lock().expect("stop transition lock");
         if !self.gate.stopped.load(Ordering::SeqCst) || self.config.get().agent_stopped {
             return;
         }

@@ -802,6 +802,42 @@ async fn a77_a_stop_the_disk_refused_is_said_plainly_and_saved_when_it_can_be() 
     app.begin_exit();
 }
 
+/// The save a Stop retries runs every two seconds, and it decides from the stopped flag, which Resume clears only after its own save:
+/// a retry landing inside that save wrote the stop back, so the next launch was Stopped with no one having asked. Seen for real on a
+/// loaded machine: e2e/logs/hostnames.log's device, after tray_stop's Resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a77_a_retried_stop_cannot_undo_a_resume() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, session) = connected(&harness).await;
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let retries = {
+        let (app, done) = (app.clone(), done.clone());
+        std::thread::spawn(move || {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                app.retry_saving_stop();
+            }
+        })
+    };
+    let mut undone = 0;
+    for _ in 0..200 {
+        app.stop_agent();
+        app.resume_agent();
+        // Long enough for a retry already past its check to have written.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let saved = std::fs::read_to_string(bed.paths.config()).unwrap();
+        if saved.contains("\"agent_stopped\": true") {
+            undone += 1;
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    retries.join().unwrap();
+    assert_eq!(undone, 0, "a resume was written back to stopped {undone} times in 200");
+    assert_eq!(app.tray_state(), harness_companion_ui::TrayState::Idle);
+    app.begin_exit();
+    wait_for("exit", || app.exit_finished()).await;
+    drop(session);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a77_stop_agent_ends_work_refuses_new_work_survives_restart_and_only_resume_ends_it() {
     let harness = FakeHarness::start().await;
