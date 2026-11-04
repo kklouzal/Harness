@@ -36,6 +36,9 @@ struct Atoms {
     text_plain: Atom,
     text_plain_utf8: Atom,
     incr: Atom,
+    /// KDE's marker for text a clipboard manager must not keep. Offered only with pasted text, so a
+    /// tool's text stays out of history, and history's newest entry stays the person's own.
+    secret_hint: Atom,
     transfer: Atom,
     wake: Atom,
 }
@@ -52,6 +55,7 @@ impl Atoms {
             text_plain: atom("text/plain")?,
             text_plain_utf8: atom("text/plain;charset=utf-8")?,
             incr: atom("INCR")?,
+            secret_hint: atom("x-kde-passwordManagerHint")?,
             transfer: atom("HARNESS_COMPANION_CLIPBOARD")?,
             wake: atom("HARNESS_COMPANION_WAKE")?,
         })
@@ -120,6 +124,7 @@ pub(super) fn read_clipboard(display: &str) -> Result<Previous, DesktopError> {
         atoms.text,
         atoms.text_plain,
         atoms.text_plain_utf8,
+        atoms.secret_hint,
         AtomEnum::STRING.into(),
     ]
     .into_iter()
@@ -295,6 +300,8 @@ impl ClipboardOwner {
 fn serve(conn: &RustConnection, window: Window, atoms: Atoms, commands: &Receiver<Command>) {
     let mut offered: Option<Vec<u8>> = None;
     let mut served: Option<Arc<Served>> = None;
+    // True while `offered` is pasted text and not the person's restored contents.
+    let mut pasted = false;
     // Events read while waiting for the stamp below, handled in order afterwards.
     let mut queued: VecDeque<Event> = VecDeque::new();
     // The time of a property change on our window, the correct stamp for taking ownership.
@@ -327,6 +334,7 @@ fn serve(conn: &RustConnection, window: Window, atoms: Atoms, commands: &Receive
                             if outcome.is_ok() {
                                 offered = Some(text);
                                 served = Some(progress);
+                                pasted = true;
                             }
                             let _ = reply.send(outcome);
                         }
@@ -340,6 +348,7 @@ fn serve(conn: &RustConnection, window: Window, atoms: Atoms, commands: &Receive
                                 }
                                 offered = data;
                                 served = None;
+                                pasted = false;
                                 RestoreResult::Restored
                             };
                             let _ = reply.send(result);
@@ -350,12 +359,13 @@ fn serve(conn: &RustConnection, window: Window, atoms: Atoms, commands: &Receive
             Event::SelectionClear(clear) if clear.selection == atoms.clipboard => {
                 offered = None;
                 served = None;
+                pasted = false;
             }
             Event::SelectionRequest(request) if request.selection == atoms.clipboard => {
                 if let Some(progress) = &served {
                     *progress.last_request.lock().unwrap() = Some(Instant::now());
                 }
-                if answer(conn, &atoms, &request, offered.as_deref()).is_err() {
+                if answer(conn, &atoms, &request, offered.as_deref(), pasted).is_err() {
                     return;
                 }
             }
@@ -370,15 +380,22 @@ fn take_selection(conn: &RustConnection, window: Window, selection: Atom, time: 
     if owner == window { Ok(()) } else { Err("another client kept the clipboard".into()) }
 }
 
-fn answer(conn: &RustConnection, atoms: &Atoms, request: &SelectionRequestEvent, data: Option<&[u8]>) -> Result<(), x11rb::errors::ConnectionError> {
+fn answer(conn: &RustConnection, atoms: &Atoms, request: &SelectionRequestEvent, data: Option<&[u8]>, pasted: bool) -> Result<(), x11rb::errors::ConnectionError> {
     // ICCCM: an obsolete client passes no property and means the target.
     let property = if request.property == x11rb::NONE { request.target } else { request.property };
     let string_atom: Atom = AtomEnum::STRING.into();
     let delivered = match data {
         None => false,
         Some(_) if request.target == atoms.targets => {
-            let targets = [atoms.targets, atoms.timestamp, atoms.utf8_string, atoms.text_plain_utf8, atoms.text, atoms.text_plain, string_atom];
+            let mut targets = vec![atoms.targets, atoms.timestamp, atoms.utf8_string, atoms.text_plain_utf8, atoms.text, atoms.text_plain, string_atom];
+            if pasted {
+                targets.push(atoms.secret_hint);
+            }
             conn.change_property32(PropMode::REPLACE, request.requestor, property, AtomEnum::ATOM, &targets)?;
+            true
+        }
+        Some(_) if pasted && request.target == atoms.secret_hint => {
+            conn.change_property8(PropMode::REPLACE, request.requestor, property, request.target, b"secret")?;
             true
         }
         Some(_) if request.target == atoms.timestamp => {

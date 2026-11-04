@@ -23,6 +23,10 @@ const DIALOG_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_RESTORE_BYTES: usize = 4 * 1024 * 1024;
 const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const TEXT_MIME_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+/// KDE's marker for text a clipboard manager must not keep. Offered only with pasted text, so a tool's
+/// text stays out of history, and history's newest entry stays the person's own.
+const SECRET_HINT_MIME_TYPE: &str = "x-kde-passwordManagerHint";
+const PASTE_MIME_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", SECRET_HINT_MIME_TYPE];
 
 pub(crate) enum InputOp {
     Motion { node_id: u32, x: f64, y: f64 },
@@ -51,6 +55,7 @@ pub(crate) enum Command {
     StreamLost(String),
     /// A clipboard writer thread finished.
     TransferDone(u32, bool),
+    HintDone(u32, bool),
     SessionClosed,
     /// The backend is gone: close the session and end this thread.
     Shutdown,
@@ -126,7 +131,7 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
             Command::Offer(text, reply, done) => {
                 let result = match &mut live {
                     Some(session) if session.clipboard_enabled => {
-                        let outcome = session.clipboard.set_selection(&*session.session, SetSelectionOptions::default().set_mime_types(&TEXT_MIME_TYPES)).await;
+                        let outcome = session.clipboard.set_selection(&*session.session, SetSelectionOptions::default().set_mime_types(&PASTE_MIME_TYPES)).await;
                         if outcome.is_ok() {
                             session.offered = Some(text);
                             session.transfers_done = Some(done);
@@ -153,6 +158,12 @@ async fn actor(shared: &Arc<Shared>, commands: &async_channel::Receiver<Command>
                     None => Err("no portal session".into()),
                 };
                 let _ = reply.send(result);
+            }
+            // A clipboard manager reading the hint says nothing about the target having read the text.
+            Command::HintDone(serial, success) => {
+                if let Some(session) = &live {
+                    let _ = session.clipboard.selection_write_done(&*session.session, serial, success).await;
+                }
             }
             Command::TransferDone(serial, success) => {
                 if let Some(session) = &live {
@@ -466,7 +477,9 @@ fn read_bounded(fd: OwnedFd, lost_formats: Vec<String>) -> PreviousClipboard {
 }
 
 async fn serve_transfer(shared: &Arc<Shared>, session: &Live, mime_type: &str, serial: u32) {
-    let Some(data) = session.offered.clone().filter(|_| TEXT_MIME_TYPES.contains(&mime_type)) else {
+    let hint = mime_type == SECRET_HINT_MIME_TYPE;
+    let data = if hint { session.transfers_done.as_ref().map(|_| b"secret".to_vec()) } else { session.offered.clone().filter(|_| TEXT_MIME_TYPES.contains(&mime_type)) };
+    let Some(data) = data else {
         let _ = session.clipboard.selection_write_done(&*session.session, serial, false).await;
         return;
     };
@@ -478,7 +491,7 @@ async fn serve_transfer(shared: &Arc<Shared>, session: &Live, mime_type: &str, s
                 let mut file = std::fs::File::from(OwnedFd::from(fd));
                 let success = file.write_all(&data).and_then(|()| file.flush()).is_ok();
                 drop(file);
-                let _ = commands.try_send(Command::TransferDone(serial, success));
+                let _ = commands.try_send(if hint { Command::HintDone(serial, success) } else { Command::TransferDone(serial, success) });
             });
             drop(spawned);
         }

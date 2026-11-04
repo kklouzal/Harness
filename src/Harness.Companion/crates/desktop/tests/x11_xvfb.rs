@@ -554,6 +554,36 @@ impl OtherOwner {
     }
 }
 
+/// The target names `CLIPBOARD` offers now, read as an unrelated client would.
+fn clipboard_targets_as_client(display: &str) -> Vec<String> {
+    let (conn, screen) = RustConnection::connect(Some(display)).unwrap();
+    let window = conn.generate_id().unwrap();
+    let root = conn.setup().roots[screen].root;
+    conn.create_window(0, window, root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new()).unwrap();
+    let clipboard = conn.intern_atom(false, b"CLIPBOARD").unwrap().reply().unwrap().atom;
+    let targets = conn.intern_atom(false, b"TARGETS").unwrap().reply().unwrap().atom;
+    let property = conn.intern_atom(false, b"HARNESS_TEST_TARGETS").unwrap().reply().unwrap().atom;
+    conn.convert_selection(window, clipboard, targets, property, x11rb::CURRENT_TIME).unwrap();
+    conn.flush().unwrap();
+    let started = Instant::now();
+    loop {
+        assert!(started.elapsed() < Duration::from_secs(5), "the clipboard owner did not answer");
+        if let Some(Event::SelectionNotify(_)) = conn.poll_for_event().unwrap() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let reply = conn.get_property(false, window, property, AtomEnum::ANY, 0, 1024).unwrap().reply().unwrap();
+    reply
+        .value
+        .chunks_exact(4)
+        .map(|atom| {
+            let name = conn.get_atom_name(u32::from_ne_bytes(atom.try_into().unwrap())).unwrap().reply().unwrap();
+            String::from_utf8_lossy(&name.name).into_owned()
+        })
+        .collect()
+}
+
 /// What `CLIPBOARD` holds now, read as an unrelated client would.
 fn read_clipboard_as_client(display: &str) -> Option<String> {
     let (conn, screen_number) = RustConnection::connect(Some(display)).unwrap();
@@ -597,6 +627,8 @@ fn paste_delivers_the_text_and_restores_previous_text() {
     assert_eq!(client.events.lock().unwrap().pasted[0], text);
     assert!(other.stop(), "taking the clipboard takes it from the other owner");
     assert_eq!(read_clipboard_as_client(&xvfb.display).as_deref(), Some("what was there before ✓"));
+    // Only the pasted text is marked: a clipboard manager should keep the person's restored text.
+    assert!(!clipboard_targets_as_client(&xvfb.display).contains(&"x-kde-passwordManagerHint".to_owned()));
 }
 
 #[test]
