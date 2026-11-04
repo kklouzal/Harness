@@ -904,7 +904,8 @@ internal sealed class KubernetesHttpsAutomation(
     }
 
     private static bool IsExpectedFailure(Exception exception, CancellationToken cancellationToken) =>
-        exception is HttpRequestException or IOException or InvalidDataException or JsonException or CryptographicException or FormatException
+        // The hostnames and generation are read from the database first, so an outage reaches here too.
+        exception is HttpRequestException or IOException or InvalidDataException or JsonException or CryptographicException or FormatException or System.Data.Common.DbException
         || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested);
 
     private static string? Bound(string? value, int maximumLength) => value is null

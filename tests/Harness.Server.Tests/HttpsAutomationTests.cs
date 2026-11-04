@@ -519,6 +519,16 @@ public sealed class HttpsAutomationTests
         "nginx",
         "172.16.8.17"));
 
+    [Fact]
+    public async Task ADatabaseOutageIsTheUnavailableAnswerNotAServerError()
+    {
+        var state = new MemoryHttpsAutomationState { ReadFailure = new Npgsql.NpgsqlException("The database is down.") };
+        var automation = Automation("/no/token", new PausedKubernetesApi(), state);
+        await Assert.ThrowsAsync<HttpsAutomationUnavailableException>(() => automation.GetStatusAsync(TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<HttpsAutomationUnavailableException>(() => automation.ConfigureAsync("a.example.test", CompanionHostnameUpdate.Unchanged, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<HttpsAutomationUnavailableException>(() => automation.DisableAsync(TestContext.Current.CancellationToken));
+    }
+
     internal static KubernetesHttpsAutomation Automation(HttpsAutomationSettings settings) => new(
         settings, settings.CreateApiClient(), new MemoryHttpsAutomationState(), new CompanionTrustView(), TimeProvider.System,
         NullLogger<KubernetesHttpsAutomation>.Instance);
@@ -706,7 +716,10 @@ internal sealed class MemoryHttpsAutomationState : IHttpsAutomationState
         Guid.Parse("11111111-1111-4111-8111-111111111111"),
         null, null, null, null, 1, "stable", null, null, null, null, null, null, null, null, null);
 
-    public Task<CompanionInstance> GetInstanceAsync(CancellationToken cancellationToken) => Task.FromResult(Instance);
+    internal Exception? ReadFailure { get; set; }
+
+    public Task<CompanionInstance> GetInstanceAsync(CancellationToken cancellationToken) =>
+        ReadFailure is { } failure ? Task.FromException<CompanionInstance>(failure) : Task.FromResult(Instance);
 
     public Task SetManagedHostnameAsync(string? hostname, CancellationToken cancellationToken)
     {
