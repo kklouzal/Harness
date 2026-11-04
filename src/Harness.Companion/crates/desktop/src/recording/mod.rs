@@ -28,6 +28,8 @@ const CEILING_BITS_PER_PIXEL: f64 = 0.3;
 const KEYFRAME_SECONDS: u32 = 5;
 /// Share of the cap the encoder aims for; the rest absorbs rate-control overshoot and container cost.
 const BUDGET_SHARE: f64 = 0.85;
+/// The smallest side OpenH264 accepts, measured: it refuses a smaller picture on its first frame.
+const MIN_ENCODED_SIDE: u32 = 16;
 
 /// Acquires one frame. Implemented by each backend's shared state.
 pub(crate) trait FrameSource: Send + Sync + 'static {
@@ -50,6 +52,13 @@ fn validate(request: &RecordingRequest) -> Result<(), DesktopError> {
     problem.map_or(Ok(()), |message| Err(DesktopError::Failed { code: errors::RECORDING_FAILED, message: message.into() }))
 }
 
+/// A frame the pipeline can use. Every step after this indexes by its dimensions, and a release build
+/// aborts on a panic, so a backend's bad frame must not get that far.
+fn frame_problem(frame: &RawFrame) -> Option<String> {
+    let expected = u64::from(frame.width) * u64::from(frame.height) * 4;
+    (expected == 0 || frame.rgba.len() as u64 != expected).then(|| format!("the desktop returned an inconsistent {}x{} frame of {} bytes", frame.width, frame.height, frame.rgba.len()))
+}
+
 pub(crate) fn target_bitrate(cap: u64, duration: Duration, width: u32, height: u32, fps: u32) -> u32 {
     let budget = cap as f64 * 8.0 * BUDGET_SHARE / duration.as_secs_f64().max(0.1);
     let ceiling = f64::from(width) * f64::from(height) * f64::from(fps) * CEILING_BITS_PER_PIXEL;
@@ -64,10 +73,20 @@ pub(crate) fn start(source: Arc<dyn FrameSource>, request: RecordingRequest) -> 
 fn start_with_bitrate(source: Arc<dyn FrameSource>, request: RecordingRequest, bitrate: Option<u32>) -> Result<Box<dyn RecordingSession>, DesktopError> {
     validate(&request)?;
     let first = source.grab(&request.region)?;
-    let file = File::create(&request.output).map_err(|error| storage_error(&request.output, &error))?;
+    if let Some(problem) = frame_problem(&first) {
+        return Err(DesktopError::Failed { code: errors::RECORDING_FAILED, message: problem });
+    }
     let (width, height) = fit_even(first.width, first.height, request.max_width, request.max_height);
+    if width < MIN_ENCODED_SIDE || height < MIN_ENCODED_SIDE {
+        return Err(DesktopError::Failed {
+            code: errors::RECORDING_FAILED,
+            message: format!("this region fits to {width}x{height}, and a recording is at least {MIN_ENCODED_SIDE} pixels on each side"),
+        });
+    }
     let bitrate = bitrate.unwrap_or_else(|| target_bitrate(request.byte_cap, request.max_duration, width, height, request.fps));
+    // Last of what can fail before the threads, so a refused start leaves no file behind.
     let encoder = VideoEncoder::new(bitrate, request.fps)?;
+    let file = File::create(&request.output).map_err(|error| storage_error(&request.output, &error))?;
 
     let shared = Arc::new(Shared::default());
     let (frames_tx, frames_rx) = sync_channel(1);
@@ -82,7 +101,7 @@ fn start_with_bitrate(source: Arc<dyn FrameSource>, request: RecordingRequest, b
         std::thread::Builder::new()
             .name("recording-capture".into())
             .spawn(move || acquire(&*source, &region, fps, limit, started, (src_width, src_height), generation, frames_tx, &shared))
-            .map_err(thread_error)?;
+            .map_err(|error| thread_error(error, &request.output))?;
     }
     {
         let shared = shared.clone();
@@ -93,12 +112,13 @@ fn start_with_bitrate(source: Arc<dyn FrameSource>, request: RecordingRequest, b
                 let outcome = encode(job, file, encoder, frames_rx, &shared);
                 shared.finish(outcome);
             })
-            .map_err(thread_error)?;
+            .map_err(|error| thread_error(error, &request.output))?;
     }
     Ok(Box::new(Session { shared, finished: None, output: request.output }))
 }
 
-fn thread_error(error: std::io::Error) -> DesktopError {
+fn thread_error(error: std::io::Error, output: &std::path::Path) -> DesktopError {
+    let _ = std::fs::remove_file(output);
     DesktopError::Failed { code: errors::RECORDING_FAILED, message: format!("cannot start a recording thread: {error}") }
 }
 
@@ -185,6 +205,10 @@ fn acquire(
                 return;
             }
         };
+        if let Some(problem) = frame_problem(&frame) {
+            *shared.capture_failure.lock().unwrap() = Some(problem);
+            return;
+        }
         if frame.generation != generation || (frame.width, frame.height) != size {
             *shared.capture_failure.lock().unwrap() = Some(format!("{}: the display layout changed during the recording", errors::DISPLAY_CHANGED));
             return;
@@ -382,6 +406,7 @@ impl EncodeState<'_> {
             return failed(match (&ending, &finish) {
                 (Ending::Failed(reason, code), _) => format!("{code}: {reason}"),
                 (_, Err(error)) => io_failure(error).0,
+                (Ending::Capped, _) => format!("the byte cap of {} bytes cannot hold even one frame", job.byte_cap),
                 _ => "no frame was encoded".into(),
             });
         }

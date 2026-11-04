@@ -12,11 +12,13 @@ struct FakeSource {
     change_generation_after: Option<u32>,
     noisy: bool,
     delay: Duration,
+    /// From this grab on, frames claim this size while holding the true one's bytes.
+    wrong_size_after: Option<(u32, u32, u32)>,
 }
 
 impl FakeSource {
     fn new(width: u32, height: u32) -> Self {
-        Self { width, height, grabs: AtomicU32::new(0), fail_after: None, change_generation_after: None, noisy: false, delay: Duration::ZERO }
+        Self { width, height, grabs: AtomicU32::new(0), fail_after: None, change_generation_after: None, noisy: false, delay: Duration::ZERO, wrong_size_after: None }
     }
 }
 
@@ -39,7 +41,8 @@ impl FrameSource for FakeSource {
             pixel.copy_from_slice(&[value as u8, (value >> 3) as u8, (value >> 5) as u8, 255]);
         }
         let generation = if self.change_generation_after.is_some_and(|limit| count >= limit) { 2 } else { 1 };
-        Ok(RawFrame { width: self.width, height: self.height, rgba, display_id: "fake".into(), origin_x: 0, origin_y: 0, generation })
+        let (width, height) = self.wrong_size_after.filter(|(limit, ..)| count >= *limit).map_or((self.width, self.height), |(_, width, height)| (width, height));
+        Ok(RawFrame { width, height, rgba, display_id: "fake".into(), origin_x: 0, origin_y: 0, generation })
     }
 }
 
@@ -291,6 +294,84 @@ fn a_slow_source_keeps_real_time_rather_than_nominal_time() {
     let probe = probe(&path);
     assert!((probe.duration - 2.0).abs() < 0.5, "duration {}", probe.duration);
     assert!(probe.frames <= 14, "frames {}", probe.frames);
+}
+
+/// A bad frame from a backend ended the process: a release build aborts on a panic, and these index by
+/// the frame's claimed size.
+#[test]
+fn a_first_frame_with_no_pixels_or_the_wrong_bytes_is_refused_and_leaves_no_file() {
+    for (name, width, height, wrong) in [("zero-w.mp4", 0, 16, None), ("zero-h.mp4", 16, 0, None), ("zero.mp4", 0, 0, None), ("short.mp4", 64, 64, Some((0, 64, 65))), ("huge.mp4", 64, 64, Some((0, 65_535, 65_535)))] {
+        let path = scratch(name);
+        let mut source = FakeSource::new(width, height);
+        source.wrong_size_after = wrong;
+        let error = start(Arc::new(source), request(&path, 5.0, 10, 1 << 20)).err().expect(name);
+        assert!(error.to_string().starts_with(errors::RECORDING_FAILED), "{name}: {error}");
+        assert!(!path.exists(), "{name}");
+    }
+}
+
+#[test]
+fn a_later_frame_with_the_wrong_bytes_ends_as_partial_with_a_valid_file() {
+    let path = scratch("later-short.mp4");
+    let mut source = FakeSource::new(320, 180);
+    // The size it started with, so only the byte count can tell: the layout check would pass this.
+    source.wrong_size_after = Some((6, 320, 182));
+    let mut session = start(Arc::new(source), request(&path, 30.0, 20, 8 << 20)).unwrap();
+    let started = Instant::now();
+    let outcome = loop {
+        if let Some(outcome) = session.poll() {
+            break outcome;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(outcome.state, "partial", "{outcome:?}");
+    assert!(outcome.reason.as_deref().unwrap().contains("inconsistent"), "{outcome:?}");
+    assert!(probe(&path).frames >= 1);
+}
+
+/// What a crop can ask for. Below the encoder's minimum the answer names the limit when it starts, not
+/// as OpenH264's "Native:5" from a recording already reported as running.
+#[test]
+fn a_region_below_the_encoders_minimum_is_refused_with_the_limit_named() {
+    for (index, (width, height)) in [(1, 1), (2, 2), (3, 5), (15, 15), (17, 3), (3, 1000), (1000, 3), (8192, 2), (4096, 16)].into_iter().enumerate() {
+        let path = scratch(&format!("tiny-{index}.mp4"));
+        let error = start(Arc::new(FakeSource::new(width, height)), request(&path, 0.5, 10, 8 << 20)).err().unwrap_or_else(|| panic!("{width}x{height}"));
+        assert!(error.to_string().contains("at least 16 pixels"), "{width}x{height}: {error}");
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn the_smallest_regions_the_encoder_takes_end_in_a_valid_file() {
+    for (index, (width, height)) in [(16, 16), (17, 17), (16, 1080), (1920, 16)].into_iter().enumerate() {
+        let path = scratch(&format!("small-{index}.mp4"));
+        let mut session = start(Arc::new(FakeSource::new(width, height)), request(&path, 0.5, 10, 8 << 20)).unwrap();
+        let started = Instant::now();
+        let outcome = loop {
+            if let Some(outcome) = session.poll() {
+                break outcome;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(outcome.state, "complete", "{width}x{height}: {outcome:?}");
+        let probe = probe(&path);
+        assert!(probe.frames >= 1 && probe.duration > 0.0, "{width}x{height}");
+    }
+}
+
+#[test]
+fn a_cap_that_holds_the_header_but_no_frame_says_so() {
+    // The header fits: the first frame is what does not.
+    let path = scratch("header-only.mp4");
+    let mut source = FakeSource::new(1280, 720);
+    source.noisy = true;
+    let mut session = start(Arc::new(source), request(&path, 5.0, 10, 1200)).unwrap();
+    let outcome = session.stop(Duration::from_secs(10));
+    assert_eq!(outcome.state, "failed", "{outcome:?}");
+    assert!(outcome.reason.as_deref().unwrap().contains("cannot hold even one frame"), "{outcome:?}");
+    assert!(!path.exists());
 }
 
 #[test]
