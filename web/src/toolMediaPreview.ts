@@ -25,7 +25,9 @@ export async function loadViewedMedia(id: string, signal: AbortSignal, fetcher: 
   return parseViewedMedia(await response.json())
 }
 
-const viewedMediaTools = new Set(['media_view', 'cloak_capture', 'desktop_view', 'desktop_record'])
+// The same list as the server's preview routes (`ToolMediaPreviews.OwnedPreview`). `desktop_act` has a
+// preview when it was asked for a frame after its actions, and otherwise says none is available.
+const viewedMediaTools = new Set(['media_view', 'cloak_capture', 'desktop_view', 'desktop_act', 'desktop_record'])
 
 export function ToolMediaPreview({ tool, expanded }: { tool: PreviewTool; expanded: boolean }) {
   if (!expanded || tool.status !== 'succeeded') return null

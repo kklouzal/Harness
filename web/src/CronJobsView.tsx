@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from './icons.tsx'
 import { NodeSelectField } from './NodeControls.tsx'
-import { nodeWriteField } from './nodes.ts'
+import { nodeOptionLabel, nodeWriteField } from './nodes.ts'
 import { AcknowledgedResponseError, jsonRequest, type ApiResponseAcknowledgement } from './appApi.ts'
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
@@ -635,7 +635,7 @@ export function CronJobsView({
           {agent && !loading && !loadError && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
           {jobs.map((job) => (
             <button aria-current={job.id === selectedJobId ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => openEdit(job)} type="button">
-              <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)} · {job.isolated ? 'isolated' : 'continuous'} · {job.oneShot ? 'one-shot' : `every ${formatCronDuration(job.intervalSeconds)}`}{job.node ? ` · on ${job.node.label}` : ''}</small></span>
+              <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)} · {job.isolated ? 'isolated' : 'continuous'} · {job.oneShot ? 'one-shot' : `every ${formatCronDuration(job.intervalSeconds)}`}{job.node?.id ? ` · on ${nodeOptionLabel(job.node)}` : ''}</small></span>
             </button>
           ))}
         </div>

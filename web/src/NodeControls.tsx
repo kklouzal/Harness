@@ -23,7 +23,8 @@ const selectionPath = (conversationId: string) => `/api/conversations/${encodeUR
 
 type ConversationNodeState = {
   selection: NodeSelection | null
-  /** A read failed and no selection is known, so the field says the node is unavailable. */
+  /** The last read failed. With no selection known the field says the node is unavailable, and with
+   * one the notes say that its state may be out of date. */
   readFailure: string | null
   saving: boolean
   saveError: string | null
@@ -31,7 +32,8 @@ type ConversationNodeState = {
 }
 
 /** The shown conversation's node. Online state changes with no event on this page, so it is reread
- * while the page is visible; a read already in flight never overwrites a newer save. */
+ * while the page is visible. A read in flight never overwrites a newer save, and none starts during
+ * one: it could return the node from before the save, and starting it would disown the save's answer. */
 export function useConversationNode({ conversationId, active, locked, request = api }: {
   conversationId: string | null
   active: boolean
@@ -43,6 +45,7 @@ export function useConversationNode({ conversationId, active, locked, request = 
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const generation = useRef(0)
+  const savingRef = useRef(false)
   const lockedRef = useRef(locked)
   lockedRef.current = locked
   const conversationRef = useRef(conversationId)
@@ -53,6 +56,7 @@ export function useConversationNode({ conversationId, active, locked, request = 
     setReadFailure(null)
     setSaveError(null)
     setSaving(false)
+    savingRef.current = false
     generation.current += 1
   }, [conversationId])
 
@@ -60,6 +64,7 @@ export function useConversationNode({ conversationId, active, locked, request = 
     if (!active || !conversationId) return
     const controller = new AbortController()
     const refresh = async () => {
+      if (savingRef.current) return
       const isCurrent = latestRequestGuard(generation, controller.signal)
       try {
         const loaded = decodeNodeSelection(await request<unknown>(selectionPath(conversationId), { signal: controller.signal }), conversationId)
@@ -75,17 +80,24 @@ export function useConversationNode({ conversationId, active, locked, request = 
   }, [active, conversationId, request])
 
   async function choose(nodeId: string | null) {
-    if (!conversationId || lockedRef.current || saving) return
+    if (!conversationId || lockedRef.current || savingRef.current) return
     const isCurrent = latestRequestGuard(generation)
+    savingRef.current = true
     setSaving(true)
     setSaveError(null)
     try {
       const saved = decodeNodeSelection(await request<unknown>(selectionPath(conversationId), jsonRequest({ nodeId }, 'PUT')), conversationId)
-      if (isCurrent()) setSelection(saved)
+      if (isCurrent()) {
+        setSelection(saved)
+        setReadFailure(null)
+      }
     } catch (failure) {
       if (conversationRef.current === conversationId) setSaveError(failureText(failure, 'The node could not be changed.'))
     } finally {
-      if (conversationRef.current === conversationId) setSaving(false)
+      if (conversationRef.current === conversationId) {
+        savingRef.current = false
+        setSaving(false)
+      }
     }
   }
 
@@ -126,13 +138,14 @@ export function ConversationNodeField({ state, locked }: { state: ConversationNo
 
 /** What the selection means now: why it cannot be changed, and what a device's state does to tool calls. */
 export function ConversationNodeNotes({ state }: { state: ConversationNodeState }) {
-  const { selection, saveError } = state
+  const { selection, readFailure, saveError } = state
   const reason = selection && !selection.hidden && !selection.editable ? selection.reason : null
   const note = selection && !selection.hidden ? selectedNodeNote(selection.node) : null
   return <>
     {saveError && <p className="provider-switch-error" id="conversation-node-error" role="alert">{saveError}</p>}
     {reason && <p className="provider-switch-note">{reason}</p>}
     {note && <p className="provider-switch-note" role="status">{note}</p>}
+    {selection && !selection.hidden && readFailure && <p className="provider-switch-note" role="status">This node’s state may be out of date: {readFailure}</p>}
   </>
 }
 

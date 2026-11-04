@@ -372,6 +372,50 @@ try {
       await third.context.close()
     })
 
+    const forcePoll = (page) => page.evaluate(() => {
+      const setHidden = (hidden) => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden }); document.dispatchEvent(new Event('visibilitychange')) }
+      setHidden(true)
+      setHidden(false)
+    })
+
+    await check(`${label}: a read during a save neither drops the save's answer nor brings the old node back`, async () => {
+      const s = state()
+      const { page, context } = await open(browser, origin, width, height, s)
+      let release
+      const held = new Promise((resolve) => { release = resolve })
+      await page.route(`**/api/conversations/${conversationId}/node-selection`, async (route) => {
+        if (route.request().method() === 'PUT') await held
+        await route.fallback()
+      })
+      await page.goto(origin)
+      const node = page.locator('#conversation-node')
+      await node.waitFor()
+      await node.selectOption(offlineId)
+      await page.waitForFunction(() => document.querySelector('#conversation-node')?.disabled === true)
+      await forcePoll(page)
+      await page.waitForTimeout(150)
+      release()
+      await page.waitForFunction(() => document.querySelector('#conversation-node')?.disabled === false)
+      await page.waitForTimeout(150)
+      assert.equal(await node.inputValue(), offlineId)
+      await context.close()
+    })
+
+    await check(`${label}: a selection the page can no longer reread says so`, async () => {
+      const s = state()
+      const { page, context } = await open(browser, origin, width, height, s)
+      await page.goto(origin)
+      const node = page.locator('#conversation-node')
+      await node.waitFor()
+      await page.route(`**/api/conversations/${conversationId}/node-selection`, (route) => route.fulfill({ status: 503, json: { error: 'Node state unavailable.' } }))
+      await forcePoll(page)
+      await page.getByText(/may be out of date.*Node state unavailable\./).waitFor()
+      await page.unroute(`**/api/conversations/${conversationId}/node-selection`)
+      await forcePoll(page)
+      await page.getByText(/may be out of date/).waitFor({ state: 'detached' })
+      await context.close()
+    })
+
     await check(`${label}: a fixed conversation is read-only with its reason; none is shown when hidden`, async () => {
       const s = state()
       s.selection = { ...s.selection, source: 'binding', editable: false, reason: 'Change it in this binding’s settings.', scope: 'fixed', nodeId: deviceId, node: nodeOf(deviceId, 'dev-01'), options: [nodeOf(deviceId, 'dev-01')] }
@@ -439,6 +483,7 @@ try {
       const second = await open(browser, origin, width, height, removed)
       await go(second.page, origin, 'cron')
       await openRail(second.page)
+      assert.match(await second.page.locator('.cron-job-row').first().innerText(), /on laptop \(removed\)/, 'the list says a job cannot run')
       await second.page.locator('.cron-job-row').first().click()
       await second.page.locator('#cron-node option', { hasText: 'laptop (removed)' }).waitFor({ state: 'attached' })
       assert.equal(await second.page.locator('#cron-node').inputValue(), offlineId)

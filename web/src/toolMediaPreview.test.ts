@@ -16,7 +16,7 @@ test('collapsed, failed, running and unrelated tools do not mount a preview', ()
 })
 
 test('expanded media views and Cloak captures mount lazy metadata while generation keeps its existing preview', () => {
-  for (const providerToolName of ['media_view', 'cloak_capture', 'desktop_view', 'desktop_record']) {
+  for (const providerToolName of ['media_view', 'cloak_capture', 'desktop_view', 'desktop_act', 'desktop_record']) {
     const html = renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName }, expanded: true }))
     assert.match(html, /Loading viewed media/)
     assert.doesNotMatch(html, /<img|<video|src=/)
