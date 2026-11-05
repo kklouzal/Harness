@@ -206,6 +206,10 @@ internal static class AccountEndpoints
         catch (FormatException) { return invalid; }
         var account = await users.FindByIdAsync(userId.ToString("D"));
         if (account is null || account.State != AccountStates.Active) return invalid;
+        if (!await users.VerifyUserTokenAsync(account, users.Options.Tokens.PasswordResetTokenProvider, UserManager<HarnessAccount>.ResetPasswordTokenPurpose, token)) return invalid;
+        // Before the link is spent: a password the policy refuses must not cost the person their link.
+        foreach (var validator in users.PasswordValidators)
+            if (await validator.ValidateAsync(users, account, request.Password) is { Succeeded: false } refused) return IdentityErrors(refused.Errors);
         if (!await resets.TryConsumeAsync(userId, token, context.RequestAborted)) return invalid;
         // The framework validates purpose, expiry and the security stamp; the update rotates that stamp.
         var result = await users.ResetPasswordAsync(account, token, request.Password);

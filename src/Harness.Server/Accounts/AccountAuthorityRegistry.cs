@@ -12,7 +12,9 @@ internal sealed class AccountAuthorityRegistry
 {
     internal sealed record Handle(Guid SessionId, Guid UserId, CancellationTokenSource Cancellation);
 
-    private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Handle, byte>> _bySession = new();
+    // Flat on purpose: a set per session has to be removed when empty, which can orphan a handle another request is adding
+    // to it, and an orphan is a stream no revocation reaches. Invalidations are rare and live handles few.
+    private readonly ConcurrentDictionary<Handle, byte> _handles = new();
     private long _invalidations;
 
     /// <summary>
@@ -24,46 +26,30 @@ internal sealed class AccountAuthorityRegistry
     internal Handle Register(Guid sessionId, Guid userId)
     {
         var handle = new Handle(sessionId, userId, new CancellationTokenSource());
-        var set = _bySession.GetOrAdd(sessionId, static _ => new ConcurrentDictionary<Handle, byte>());
-        set[handle] = 0;
+        _handles[handle] = 0;
         return handle;
     }
 
     internal void Unregister(Handle handle)
     {
-        if (_bySession.TryGetValue(handle.SessionId, out var set))
-        {
-            set.TryRemove(handle, out _);
-            if (set.IsEmpty) _bySession.TryRemove(new KeyValuePair<Guid, ConcurrentDictionary<Handle, byte>>(handle.SessionId, set));
-        }
+        _handles.TryRemove(handle, out _);
         handle.Cancellation.Dispose();
     }
 
-    internal void InvalidateSession(Guid sessionId)
+    internal void InvalidateSession(Guid sessionId) => Invalidate(handle => handle.SessionId == sessionId);
+
+    internal void InvalidateUser(Guid userId, Guid? exceptSession = null) =>
+        Invalidate(handle => handle.UserId == userId && handle.SessionId != exceptSession);
+
+    internal IReadOnlyList<Guid> LiveSessions() => _handles.Keys.Select(handle => handle.SessionId).Distinct().ToArray();
+
+    internal void InvalidateAll() => Invalidate(static _ => true);
+
+    private void Invalidate(Func<Handle, bool> matches)
     {
         Interlocked.Increment(ref _invalidations);
-        if (_bySession.TryGetValue(sessionId, out var set))
-            foreach (var handle in set.Keys) Cancel(handle);
-    }
-
-    internal void InvalidateUser(Guid userId, Guid? exceptSession = null)
-    {
-        Interlocked.Increment(ref _invalidations);
-        foreach (var (sessionId, set) in _bySession)
-        {
-            if (sessionId == exceptSession) continue;
-            foreach (var handle in set.Keys)
-                if (handle.UserId == userId) Cancel(handle);
-        }
-    }
-
-    internal IReadOnlyList<Guid> LiveSessions() => _bySession.Keys.ToArray();
-
-    internal void InvalidateAll()
-    {
-        Interlocked.Increment(ref _invalidations);
-        foreach (var set in _bySession.Values)
-            foreach (var handle in set.Keys) Cancel(handle);
+        foreach (var handle in _handles.Keys)
+            if (matches(handle)) Cancel(handle);
     }
 
     private static void Cancel(Handle handle)

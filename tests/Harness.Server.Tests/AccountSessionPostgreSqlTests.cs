@@ -547,7 +547,191 @@ public sealed class AccountSessionPostgreSqlTests
     [InlineData("127.0.0.0/8", false)]
     [InlineData("169.254.0.0/16", false)]
     [InlineData("fe80::/10", false)]
+    // Overlapping counts, not just the first address: each of these contains something refused.
+    [InlineData("169.0.0.0/8", false)]
+    [InlineData("126.0.0.0/7", false)]
+    [InlineData("0.0.0.0/1", false)]
+    [InlineData("128.0.0.0/1", false)]
+    [InlineData("192.0.0.0/2", false)]
+    [InlineData("0.0.0.0/8", false)]
+    [InlineData("224.0.0.0/4", false)]
+    [InlineData("::/1", false)]
+    [InlineData("8000::/1", false)]
+    [InlineData("fe00::/7", false)]
+    [InlineData("::1/128", false)]
+    [InlineData("::ffff:10.0.0.0/104", false)]
+    [InlineData("::ffff:127.0.0.1/128", false)]
+    [InlineData("172.16.0.0/12", true)]
+    [InlineData("100.64.0.0/10", true)]
     [InlineData("not-a-range", false)]
     public void TheNetworkAllowlistValidatesEachRange(string range, bool valid) =>
         Assert.Equal(valid, AccountNetworkAllowlist.TryCanonicalize([range], out _));
+
+    // A revocation must reach a handle registered at any moment around another request of that session ending: an emptied
+    // per-session set used to be able to swallow it, leaving a stream nothing would ever close.
+    [Fact]
+    public void ARevocationReachesAHandleRegisteredWhileAnotherRequestOfTheSessionEnds()
+    {
+        var registry = new AccountAuthorityRegistry();
+        var (session, user) = (Guid.NewGuid(), Guid.NewGuid());
+        using var stop = new CancellationTokenSource();
+        var churn = Task.Run(() =>
+        {
+            while (!stop.IsCancellationRequested) registry.Unregister(registry.Register(session, user));
+        });
+        for (var attempt = 0; attempt < 100_000; attempt++)
+        {
+            var handle = registry.Register(session, user);
+            Assert.Contains(session, registry.LiveSessions());
+            registry.InvalidateSession(session);
+            Assert.True(handle.Cancellation.IsCancellationRequested);
+            registry.Unregister(handle);
+        }
+        stop.Cancel();
+        churn.Wait();
+        Assert.Empty(registry.LiveSessions());
+    }
+
+    // AC01: the operator binds credentials to the existing owner's UUID, and the account is usable only through that one link.
+    [PostgreSqlFact]
+    public async Task TheOperatorBootstrapKeepsTheExistingOwnersIdentityThroughOneLink()
+    {
+        await using var fixture = await StartAsync();
+        var (owner, _) = await fixture.AccountAsync(AccountRoles.Administrator, AccountStates.Pending);
+        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var legacy = new NpgsqlCommand("""
+                UPDATE users SET origin='bootstrap' WHERE id=@id;
+                UPDATE user_credentials SET password_hash=NULL WHERE user_id=@id;
+                """, connection);
+            legacy.Parameters.AddWithValue("id", owner);
+            await legacy.ExecuteNonQueryAsync();
+        }
+        var store = fixture.Factory.Services.GetRequiredService<AccountStore>();
+        var username = "boot-" + Guid.NewGuid().ToString("N")[..12];
+        var issued = await store.OperatorBootstrapAsync(owner, username, "First", CancellationToken.None);
+        Assert.NotNull(issued);
+        Assert.Equal(owner, issued!.UserId);
+        Assert.True(issued.ExpiresAt <= DateTimeOffset.UtcNow + AccountStore.OperatorCapabilityLifetime + TimeSpan.FromMinutes(1));
+        // Not a repeatable way in, and not available for an account already established.
+        var again = await store.OperatorBootstrapAsync(owner, username, "First", CancellationToken.None);
+        Assert.NotEqual(issued.Capability, again!.Capability);
+        var (established, _) = await fixture.AccountAsync();
+        Assert.Null(await store.OperatorBootstrapAsync(established, "boot-" + Guid.NewGuid().ToString("N")[..12], "Other", CancellationToken.None));
+        // No first-visitor election with an account present.
+        Assert.Null(await store.OperatorBootstrapNewInstanceAsync("boot-" + Guid.NewGuid().ToString("N")[..12], "Other", CancellationToken.None));
+
+        using var browser = fixture.Factory.NewBrowser();
+        await browser.StateAsync();
+        using (var stale = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued.Capability, password = Password }))
+            Assert.Equal(HttpStatusCode.BadRequest, stale.StatusCode);
+        using (var activated = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = again.Capability, password = Password }))
+            Assert.Equal(HttpStatusCode.NoContent, activated.StatusCode);
+        using var signedIn = await fixture.LoggedInAsync(username);
+        using var me = await signedIn.SendAsync(HttpMethod.Get, "/api/me");
+        var view = await me.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(owner, view.GetProperty("id").GetGuid());
+        Assert.Equal(AccountRoles.Administrator, view.GetProperty("role").GetString());
+    }
+
+    // A new installation has no row to bind to: without this nobody could ever sign in, since only an Administrator invites.
+    [PostgreSqlFact]
+    public async Task ANewInstanceGetsItsFirstAdministratorOnlyFromTheOperatorAndOnlyOnce()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "Unused"));
+        await schema.GrantRuntimeAsync();
+        await using var factory = new RealSessionFactory(schema.ConnectionString);
+        var store = factory.Services.GetRequiredService<AccountStore>();
+        var issued = await store.OperatorBootstrapNewInstanceAsync("first-admin", "First Admin", CancellationToken.None);
+        Assert.NotNull(issued);
+        Assert.Null(await store.OperatorBootstrapNewInstanceAsync("second-admin", "Second", CancellationToken.None));
+
+        using var browser = factory.NewBrowser();
+        await browser.StateAsync();
+        using (var activated = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued!.Capability, password = Password }))
+            Assert.Equal(HttpStatusCode.NoContent, activated.StatusCode);
+        using var login = await browser.LoginAsync("first-admin", Password);
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        using var accounts = await browser.SendAsync(HttpMethod.Get, "/api/admin/accounts");
+        Assert.Equal(HttpStatusCode.OK, accounts.StatusCode);
+        using var agents = await browser.SendAsync(HttpMethod.Get, "/api/agents");
+        Assert.Single((await agents.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray());
+    }
+
+    // AC06: one-time, ends sessions, and a disabled account stays disabled. A password the policy refuses does not spend the link.
+    [PostgreSqlFact]
+    public async Task APasswordResetCompletesOnceEndsSessionsAndNeverRevivesADisabledAccount()
+    {
+        await using var fixture = await StartAsync();
+        var (id, username) = await fixture.AccountAsync();
+        using var session = await fixture.LoggedInAsync(username);
+        async Task<string> CapabilityAsync()
+        {
+            using var scope = fixture.Factory.Services.CreateScope();
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<HarnessAccount>>();
+            var token = await users.GeneratePasswordResetTokenAsync((await users.FindByIdAsync(id.ToString("D")))!);
+            return $"{id:D}.{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(token)).TrimEnd('=').Replace('+', '-').Replace('/', '_')}";
+        }
+        using var browser = fixture.Factory.NewBrowser();
+        await browser.StateAsync();
+        var capability = await CapabilityAsync();
+        const string next = "a different horse battery staple";
+
+        using (var forged = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability = $"{id:D}.Zm9yZ2Vk", password = "short" }))
+            Assert.Equal("capability_invalid", (await forged.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        using (var weak = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = "short" }))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, weak.StatusCode);
+            Assert.NotEqual("capability_invalid", (await weak.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+        }
+        var raced = await Task.WhenAll(
+            browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = next }),
+            browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = next }));
+        Assert.Single(raced, result => result.StatusCode == HttpStatusCode.NoContent);
+        foreach (var result in raced) result.Dispose();
+        using (var replay = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = next }))
+            Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);
+
+        using (var ended = await session.SendAsync(HttpMethod.Get, "/api/me"))
+            Assert.Equal(HttpStatusCode.Unauthorized, ended.StatusCode);
+        using (var oldPassword = await fixture.Factory.NewBrowser().LoginAsync(username, Password))
+            Assert.Equal(HttpStatusCode.Unauthorized, oldPassword.StatusCode);
+        using (var newPassword = await fixture.Factory.NewBrowser().LoginAsync(username, next))
+            Assert.Equal(HttpStatusCode.OK, newPassword.StatusCode);
+
+        var forDisabled = await CapabilityAsync();
+        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var disable = new NpgsqlCommand("UPDATE users SET state='disabled' WHERE id=@id", connection);
+            disable.Parameters.AddWithValue("id", id);
+            await disable.ExecuteNonQueryAsync();
+        }
+        using (var refused = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability = forDisabled, password = "yet another horse battery staple" }))
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Equal(AccountStates.Disabled, (await fixture.Factory.Services.GetRequiredService<AccountStore>().GetAsync(id, CancellationToken.None))!.State);
+    }
+
+    // A never-activated account has no credentials: "active" would strand it, with no invitation route left and no way to sign in.
+    [PostgreSqlFact]
+    public async Task ReactivatingANeverActivatedAccountReturnsItToPendingAndItsInvitationWorksAgain()
+    {
+        await using var fixture = await StartAsync();
+        var (_, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+        using var admin = await fixture.LoggedInAsync(adminName);
+        var newName = "n-" + Guid.NewGuid().ToString("N")[..16];
+        using var created = await admin.SendAsync(HttpMethod.Post, "/api/admin/accounts", new { username = newName, role = AccountRoles.User });
+        var accountId = (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("accountId").GetGuid();
+        fixture.Users.Add(accountId);
+        using (var disabled = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{accountId}/disable"))
+            Assert.Equal(HttpStatusCode.NoContent, disabled.StatusCode);
+        using (var reactivated = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{accountId}/reactivate"))
+            Assert.Equal(HttpStatusCode.NoContent, reactivated.StatusCode);
+        Assert.Equal(AccountStates.Pending, (await fixture.Factory.Services.GetRequiredService<AccountStore>().GetAsync(accountId, CancellationToken.None))!.State);
+        using var reissued = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{accountId}/invitation");
+        Assert.Equal(HttpStatusCode.OK, reissued.StatusCode);
+    }
 }
