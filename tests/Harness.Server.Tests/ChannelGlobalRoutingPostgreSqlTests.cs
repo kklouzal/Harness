@@ -372,6 +372,34 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task TheSweepLeavesAPendingOwnersRoutesUntilActivationButSuspendsADisabledOwners()
+    {
+        // An upgraded instance: the old owner is a pending Administrator from the migration until the operator bootstraps them.
+        await using var fixture = await GlobalConnection.CreateAsync();
+        var (binding, _) = await fixture.BindAsync(fixture.Other, "room");
+        await fixture.Exec("UPDATE users SET state='pending' WHERE id=@id", ("id", fixture.Other.Id));
+        await fixture.Lifecycle.SweepOwnersAsync(CancellationToken.None);
+        Assert.True(await fixture.Scalar<bool>("SELECT enabled FROM channel_bindings WHERE id=@id", ("id", binding)));
+        Assert.Null(await fixture.Scalar<string?>("SELECT suspended_reason FROM channel_bindings WHERE id=@id", ("id", binding)));
+        // Nothing runs for them meanwhile: the event is refused and the route stays as it was.
+        await fixture.Inbox.ReceiveAsync(fixture.Context(), Envelope("while-pending", "allowed", "hello") with
+        { Address = new("server", "room", null) }, CancellationToken.None);
+        Assert.Equal("owner_ineligible", await ReceiptDispositionAsync(fixture, "message:while-pending"));
+        Assert.True(await fixture.Scalar<bool>("SELECT enabled FROM channel_routes WHERE binding_id=@id", ("id", binding)));
+
+        // Activating needs nothing re-enabled.
+        await fixture.Exec("UPDATE users SET state='active' WHERE id=@id", ("id", fixture.Other.Id));
+        await fixture.Inbox.ReceiveAsync(fixture.Context(), Envelope("once-active", "allowed", "hello") with
+        { Address = new("server", "room", null) }, CancellationToken.None);
+        Assert.Equal("admitted", await ReceiptDispositionAsync(fixture, "message:once-active"));
+
+        // A crash after disabling still suspends.
+        await fixture.Exec("UPDATE users SET state='disabled' WHERE id=@id", ("id", fixture.Other.Id));
+        await fixture.Lifecycle.SweepOwnersAsync(CancellationToken.None);
+        Assert.Equal("owner_ineligible", await fixture.Scalar<string>("SELECT suspended_reason FROM channel_bindings WHERE id=@id", ("id", binding)));
+    }
+
+    [PostgreSqlFact]
     public async Task DisablingAnOwnerSuspendsBindingsAndOwnerDeletionLeavesTheConnectionAndAnOpaqueClosedRoute()
     {
         await using var fixture = await GlobalConnection.CreateAsync();

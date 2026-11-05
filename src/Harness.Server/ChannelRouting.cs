@@ -525,7 +525,9 @@ internal sealed class ChannelRouteLifecycle(
 
     /// <summary>
     /// What a crash may have left: an owner no longer eligible with a route still enabled is suspended; any
-    /// owner with a route settles. Idle cost: one statement, then one per owner with a route.
+    /// owner with a route settles. Idle cost: one statement, then one per owner with a route. A pending Administrator
+    /// is the owner of an upgraded instance before activation: demoted and disabled are what suspends (spec 10.3), and
+    /// their events stay refused until then, so activating finds the routes as they were.
     /// </summary>
     internal async Task<int> SweepOwnersAsync(CancellationToken cancellationToken)
     {
@@ -536,7 +538,7 @@ internal sealed class ChannelRouteLifecycle(
             await using (var command = new NpgsqlCommand("""
                 SELECT DISTINCT route.owner_user_id FROM channel_routes route
                 JOIN users u ON u.id=route.owner_user_id
-                WHERE route.enabled AND NOT (u.state='active' AND u.role='Administrator');
+                WHERE route.enabled AND NOT (u.state IN ('active', 'pending') AND u.role='Administrator');
                 """, connection))
             await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                 while (await reader.ReadAsync(cancellationToken)) stranded.Add(reader.GetGuid(0));

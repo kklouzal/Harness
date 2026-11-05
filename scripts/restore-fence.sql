@@ -98,9 +98,10 @@ UPDATE channel_message_mutations SET status = 'failed', updated_at = clock_times
         error = 'This database was restored from a backup; this change was not applied.'
 WHERE status = 'received';
 -- A route's generation is only ever ended by its trigger, on a change like this one. Twice leaves each binding as it was,
--- with a generation that started now.
-UPDATE channel_bindings SET enabled = NOT enabled;
-UPDATE channel_bindings SET enabled = NOT enabled;
+-- with a generation that started now. A suspended binding may not be enabled even for an instant (its check constraint),
+-- and needs no change: only its owner's re-enabling reopens it, and that starts a new generation.
+UPDATE channel_bindings SET enabled = NOT enabled WHERE suspended_reason IS NULL;
+UPDATE channel_bindings SET enabled = NOT enabled WHERE suspended_reason IS NULL;
 UPDATE channel_accounts SET connection_generation = connection_generation + 1 WHERE retired_at IS NULL;
 
 INSERT INTO account_audit_events (actor_user_id, action, target_user_id, resource_class, outcome, metadata)

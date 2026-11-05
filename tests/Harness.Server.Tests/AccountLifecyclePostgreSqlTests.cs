@@ -1014,6 +1014,10 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         var aliceWork = await SeedWorkAsync(rig, alice);
         var bobWork = await SeedWorkAsync(rig, bob);
         var (_, binding) = await SeedBindingAsync(rig, alice, aliceWork);
+        // A suspended binding, which may not be enabled even for an instant: the real upgrade data has them.
+        var (_, suspendedBinding) = await SeedBindingAsync(rig, bob, bobWork);
+        await rig.ExecAsync("UPDATE channel_bindings SET enabled=FALSE, suspended_reason='owner_ineligible' WHERE id=@id", ("id", suspendedBinding));
+        var suspendedGeneration = await rig.ScalarAsync<long>("SELECT generation FROM channel_routes WHERE binding_id=@id", ("id", suspendedBinding));
         var due = Guid.NewGuid();
         var oneShot = Guid.NewGuid();
         var future = Guid.NewGuid();
@@ -1098,6 +1102,8 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.True(await rig.ScalarAsync<long>("SELECT generation FROM channel_routes WHERE binding_id=@id", ("id", binding)) > routeBefore);
         var enabled = await rig.ScalarAsync<bool>("SELECT enabled FROM channel_bindings WHERE id=@id", ("id", binding));
         Assert.True(enabled);
+        Assert.Equal("owner_ineligible", await rig.ScalarAsync<string>("SELECT suspended_reason FROM channel_bindings WHERE id=@id AND NOT enabled", ("id", suspendedBinding)));
+        Assert.Equal(suspendedGeneration, await rig.ScalarAsync<long>("SELECT generation FROM channel_routes WHERE binding_id=@id", ("id", suspendedBinding)));
         var route = new ChannelRoute(binding, alice, 1, startedAt, true);
         Assert.Equal("provenance_too_old", ChannelRoutingProvenance(route, startedAt.AddSeconds(-1)));
         Assert.Equal("provenance_ambiguous", ChannelRoutingProvenance(route, null));
