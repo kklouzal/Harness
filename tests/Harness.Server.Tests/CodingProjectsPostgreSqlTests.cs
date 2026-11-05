@@ -1537,4 +1537,85 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.True(body.GetProperty("measurement").GetProperty("historyBytes").GetInt64() > 0);
         Assert.NotEqual(JsonValueKind.Null, body.GetProperty("disk").ValueKind);
     }
+
+    [PostgreSqlFact]
+    public async Task AClaimedConversationRefusesTurnsAndRewindsUntilItsClaimSettles()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-git-claim");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+        Guid claim;
+        await using (var claiming = await harness.Store.BeginAsync(harness.Owner.Id, Token))
+        {
+            claim = await CodingStore.ClaimGitOperationAsync(claiming.Connection, claiming.Transaction, harness.Owner.Id, conversation, Token);
+            await claiming.CommitAsync(Token);
+        }
+        using (var turn = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/turns", new { content = "Held" }, Token))
+            Assert.Equal(HttpStatusCode.Conflict, turn.StatusCode);
+        await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.RedoAsync(harness.Owner.Id, conversation, Token));
+        // A restart releases what a crash left; the holder then finds its claim gone.
+        await harness.Store.ReleaseInterruptedClaimsAsync(harness.Owner.Id, Token);
+        await using (var settling = await harness.Store.BeginAsync(harness.Owner.Id, Token))
+            Assert.False(await CodingStore.SettleGitOperationAsync(settling.Connection, settling.Transaction, conversation, claim, Token));
+        await AdmitTurnAsync(harness, conversation, "Admitted after the claim");
+    }
+
+    [PostgreSqlFact]
+    public async Task AWorktreeClaimedForRemovalRefusesTurnsAndAnActiveOneCannotBeClaimed()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-worktree-claim");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var run = await AdmitTurnAsync(harness, conversation, "Working");
+        Assert.False(await harness.Store.ClaimWorktreeAsync(harness.Owner.Id, conversation, "removing", "TRUE", _ => { }, () => false, Token));
+        await FinishRunAsync(harness, run);
+        Assert.False(await harness.Store.ClaimWorktreeAsync(harness.Owner.Id, conversation, "removing", "TRUE", _ => { }, () => true, Token));
+        Assert.True(await harness.Store.ClaimWorktreeAsync(harness.Owner.Id, conversation, "removing", "TRUE", _ => { }, () => false, Token));
+        var claimed = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Equal("removing", claimed.WorktreeState);
+        await Assert.ThrowsAsync<CodingWorktreeUnavailableException>(() => harness.Service.EnsureWorktreeAsync(claimed, Token));
+        await harness.Store.SetWorktreeStateAsync(harness.Owner.Id, conversation, "present", null, Token);
+        Assert.True(await harness.Store.ClaimWorktreeAsync(harness.Owner.Id, conversation, "reclaiming", "TRUE", _ => { }, () => false, Token));
+        // No holder of the lane is left: a starting turn settles the mark and proceeds.
+        var reclaiming = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Equal("present", (await harness.Service.EnsureWorktreeAsync(reclaiming, Token)).WorktreeState);
+        Assert.Equal(branch.ConversationId, reclaiming.ConversationId);
+    }
+
+    [PostgreSqlFact]
+    public async Task AnInterruptedDefaultBranchRenameFollowsTheRepository()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-rename-claim");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var projectRoot = ExecRootDescriptor.Project(agent, project);
+        async Task MarkAsync(string target)
+        {
+            await using var ownerDb = await harness.Store.ScopeAsync(harness.Owner.Id, Token);
+            await using var mark = new NpgsqlCommand(
+                "UPDATE projects SET renaming_default_branch = @target WHERE id = @id;", ownerDb.Connection);
+            mark.Parameters.AddWithValue("target", target);
+            mark.Parameters.AddWithValue("id", project);
+            await mark.ExecuteNonQueryAsync(Token);
+        }
+        // The crash came before git: the row keeps its name and the mark goes.
+        await MarkAsync("trunk");
+        var marked = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Equal("trunk", marked.RenamingDefaultBranch);
+        await harness.Service.EnsureNotRenamingAsync(marked, Token);
+        var kept = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Null(kept.RenamingDefaultBranch);
+        Assert.Equal("main", kept.DefaultBranch);
+        // The crash came after git: the row follows the repository.
+        await MarkAsync("trunk");
+        await GitAsync(harness, projectRoot, "branch", "-m", "main", "trunk");
+        await harness.Service.FinishInterruptedRenameAsync(harness.Owner.Id, project, Token);
+        var moved = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Null(moved.RenamingDefaultBranch);
+        Assert.Equal("trunk", moved.DefaultBranch);
+    }
 }
