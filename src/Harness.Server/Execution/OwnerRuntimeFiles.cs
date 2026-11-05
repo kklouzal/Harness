@@ -38,7 +38,8 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed,
                 "The execution environment's storage is not provisioned.");
         Directory.CreateDirectory(settings.ServerOwnerRoot(owner));
-        Directory.CreateDirectory(settings.ServerNativeHome(owner), OwnerOnly);
+        RequirePlainDirectories(settings.ServerWorkspaceRoot, settings.ServerOwnerRoot(owner));
+        PrepareNativeHome(owner);
     }
 
     /// <summary>The sign-in Pod mounts only the native home, so nothing about the owner's workspace is touched for it.</summary>
@@ -47,6 +48,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
         if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Owner runtimes are Linux Pods.");
         RequireBacking();
         Directory.CreateDirectory(settings.ServerNativeHome(owner), OwnerOnly);
+        RequirePlainDirectories(settings.ServerNativeRoot, settings.ServerNativeHome(owner));
     }
 
     internal void PrepareGeneration(Guid owner, Guid generation)
@@ -64,6 +66,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
     {
         if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Owner runtimes are Linux Pods.");
         Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, component), OwnerOnly);
+        RequirePlainDirectories(settings.ServerControlRoot, settings.ServerControlLeaf(owner, generation, component));
         using var stream = new FileStream(settings.ControlTokenPath(owner, generation, component), new FileStreamOptions
         {
             Mode = FileMode.CreateNew,
@@ -72,6 +75,17 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
         });
         stream.Write(System.Text.Encoding.ASCII.GetBytes(Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))));
         stream.Flush(flushToDisk: true);
+    }
+
+    // Directory.CreateDirectory accepts a link to a directory, and so would the kubelet, which mounts whatever a hostPath reaches. This
+    // server never makes one, so one here is refused before any Pod names the path. Only a check for this server's own mistakes: the
+    // boundary against a compromised one is the initializer's and the native worker's own check of what they were given (spec 12.1).
+    private static void RequirePlainDirectories(string root, string path)
+    {
+        for (var current = path; current.Length > root.Length; current = Path.GetDirectoryName(current)!)
+            if (new DirectoryInfo(current) is not { Exists: true, LinkTarget: null })
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StorageUnavailable,
+                    "The execution environment's storage is not a plain directory.");
     }
 
     /// <summary>
@@ -130,17 +144,32 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
         }
     }
 
-    /// <summary>
-    /// A restarted server remembers no sign-in, and has just proved none of their Pods remains. A leaf with no execution component is one
-    /// of theirs: every generation has both, and is otherwise left to its row. Its token must not outlive the only process that had it.
-    /// </summary>
-    internal void RemoveOrphanSignInLeaves()
+    /// <summary>Owners with a directory under the control root: everyone who ever ran a generation or a sign-in here since the node booted.</summary>
+    internal IEnumerable<Guid> ControlLeafOwners() =>
+        Directory.Exists(settings.ServerControlRoot)
+            ? new DirectoryInfo(settings.ServerControlRoot).EnumerateDirectories().Select(item => Guid.TryParseExact(item.Name, "D", out var owner) ? owner : Guid.Empty)
+                .Where(owner => owner != Guid.Empty).ToArray()
+            : [];
+
+    /// <summary>The generations and sign-ins this owner has control files for.</summary>
+    internal IEnumerable<Guid> ControlLeafGenerations(Guid owner)
     {
-        if (!Directory.Exists(settings.ServerControlRoot)) return;
-        foreach (var owner in new DirectoryInfo(settings.ServerControlRoot).EnumerateDirectories())
-            foreach (var leaf in owner.EnumerateDirectories())
-                if (Guid.TryParse(leaf.Name, out _) && !Directory.Exists(Path.Combine(leaf.FullName, OwnerRuntimeSettings.ComponentExecution)))
-                    leaf.Delete(recursive: true);
+        var directory = new DirectoryInfo(Path.Combine(settings.ServerControlRoot, owner.ToString("D")));
+        return directory.Exists && directory.LinkTarget is null
+            ? directory.EnumerateDirectories().Select(item => Guid.TryParseExact(item.Name, "D", out var generation) ? generation : Guid.Empty)
+                .Where(generation => generation != Guid.Empty).ToArray()
+            : [];
+    }
+
+    /// <summary>
+    /// Removes this owner's control files for every generation outside <paramref name="live"/>: one whose end was proved but whose files
+    /// could not go then, or a sign-in a restarted server cannot follow up. A token must not outlive the only process that had it. The caller
+    /// holds what keeps any new leaf from appearing meanwhile.
+    /// </summary>
+    internal void RemoveStaleControlLeaves(Guid owner, IReadOnlySet<Guid> live)
+    {
+        foreach (var generation in ControlLeafGenerations(owner))
+            if (!live.Contains(generation)) RetireGeneration(owner, generation);
     }
 
     /// <summary>Removes a settled generation's control files. Unresolved evidence lives in journals, not here.</summary>

@@ -87,7 +87,7 @@ internal static class WorkspaceLayout
             if (!existing.IsDirectory)
                 throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.MountConflict, 409,
                     "The project path exists and is not a plain directory; refusing to mount over it.");
-            if (System.IO.Directory.EnumerateFileSystemEntries(options.Target(ownerId, projectId)).Any())
+            if (!IsEmptyDirectoryAt(projects, name))
                 throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.MountConflict, 409,
                     "The project directory already has local content; refusing to hide it under a share.");
             if (existing.UserId != options.GuardUserId || existing.Permissions != (uint)options.GuardMode)
@@ -132,8 +132,7 @@ internal static class WorkspaceLayout
             if (Native.TryGetMetadataAt(owner, ProjectsName) is not null)
             {
                 using var projects = OpenChild(owner, ProjectsName, "The owner's projects directory");
-                // Listed through the pinned descriptor: by path, a workspace-owned parent swapped for a link would have root list somewhere else.
-                foreach (var entry in System.IO.Directory.EnumerateFileSystemEntries($"/proc/self/fd/{(int)projects.DangerousGetHandle()}"))
+                foreach (var entry in Entries(projects))
                 {
                     Native.RemoveDirectoryAt(projects, Path.GetFileName(entry));
                     removed++;
@@ -149,6 +148,20 @@ internal static class WorkspaceLayout
         }
         return removed;
     }
+
+    /// <summary>
+    /// Whether <paramref name="name"/> in <paramref name="parent"/> is a directory with nothing in it, read through a no-follow descriptor:
+    /// by path, a workspace-owned entry swapped for a link in between would have root report on somewhere else.
+    /// </summary>
+    internal static bool IsEmptyDirectoryAt(SafeFileHandle parent, string name)
+    {
+        using var directory = OpenChild(parent, name, "The project directory");
+        return !Entries(directory).Any();
+    }
+
+    // Listed through the pinned descriptor, never by a path someone else could repoint.
+    private static IEnumerable<string> Entries(SafeFileHandle directory) =>
+        System.IO.Directory.EnumerateFileSystemEntries($"/proc/self/fd/{(int)directory.DangerousGetHandle()}");
 
     private const string UsersName = "users";
     private const string ProjectsName = "projects";

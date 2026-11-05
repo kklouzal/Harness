@@ -120,6 +120,11 @@ internal sealed class OwnerRuntimeCoordinator(
 {
     internal static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
+    // Waits on the API poll fast for the first 5 s, which covers a measured cold start (4.0 s in staging, 06d-memory), then every 2 s:
+    // at most about 60 reads over a 120 s deadline instead of 240.
+    private const int FastPolls = 10;
+    private static readonly TimeSpan SlowPollInterval = TimeSpan.FromSeconds(2);
+    private static TimeSpan PollDelay(int attempt) => attempt < FastPolls ? PollInterval : SlowPollInterval;
     internal const int MaximumWaitersPerOwner = 32;
     internal const int MaximumWaiters = 256;
 
@@ -158,6 +163,11 @@ internal sealed class OwnerRuntimeCoordinator(
     }
 
     private readonly ConcurrentDictionary<Guid, Entry> _entries = new();
+    // Pods startup found that no row claims and that are not yet proved gone, by owner. Only that owner waits for them (spec 13.5); the
+    // rest are admitted. In memory: a restarted server lists the same API objects again. Changed only at startup or under the owner's gate.
+    private readonly ConcurrentDictionary<Guid, UnclaimedPods> _unclaimed = new();
+
+    private sealed record UnclaimedPods(OwnerPodObservation[] Pods, DateTimeOffset Since);
     private readonly TaskCompletionSource _reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _closing = new();
     private int _waiters;
@@ -183,9 +193,50 @@ internal sealed class OwnerRuntimeCoordinator(
     public async Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken)
     {
         var row = await store.GetAsync(owner, cancellationToken);
-        return row is null
+        var status = row is null
             ? new OwnerRuntimeStatus(OwnerRuntimeStates.Stopped, null, null, null, false)
             : new OwnerRuntimeStatus(row.State, row.Generation, row.LastActivityAt, row.ReasonCode, row.State == OwnerRuntimeStates.Quarantined);
+        // A Pod an earlier server left, which no row claims, is this owner's until it is proved gone.
+        if (status.State == OwnerRuntimeStates.Stopped && _unclaimed.TryGetValue(owner, out var unclaimed))
+            return timeProvider.GetUtcNow() - unclaimed.Since > 2 * settings.TerminationGrace
+                ? status with { State = OwnerRuntimeStates.Quarantined, ReasonCode = "unclaimed_pod", OperatorActionRequired = true }
+                : status with { State = OwnerRuntimeStates.Draining, ReasonCode = "unclaimed_pod" };
+        return status;
+    }
+
+    // Whether nothing a previous server left for this owner can still be running. Not reconciled yet is not known, so it is no.
+    private bool NoUnclaimedPods(Guid owner) => _reconciled.Task.IsCompleted && !_unclaimed.ContainsKey(owner);
+
+    /// <summary>
+    /// Settles what startup found unclaimed for this owner: gone from the API by its exact identity, and its components refusing with their
+    /// locks free, as for any generation (spec 13.5). With <paramref name="delete"/> the graceful exact delete is repeated first. True when
+    /// nothing remains. Called at startup, then only under the owner's gate.
+    /// </summary>
+    private async Task<bool> SettleUnclaimedAsync(Guid owner, bool delete, CancellationToken cancellationToken)
+    {
+        if (!_unclaimed.TryGetValue(owner, out var unclaimed)) return true;
+        var remaining = new List<OwnerPodObservation>();
+        foreach (var pod in unclaimed.Pods)
+        {
+            if (await pods.GetPodAsync(pod.Name, cancellationToken) is { } still && still.Uid == pod.Uid)
+            {
+                if (delete) await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+                remaining.Add(pod);
+            }
+            else if (!await connector.BothComponentsGoneAsync(pod.Owner, pod.Generation, cancellationToken)) remaining.Add(pod);
+            else files.RetireGeneration(pod.Owner, pod.Generation);
+        }
+        // Conditional on what was read, so a concurrent settlement's result is never overwritten with an older one.
+        if (remaining.Count == 0) _unclaimed.TryRemove(KeyValuePair.Create(owner, unclaimed));
+        else if (remaining.Count < unclaimed.Pods.Length) _unclaimed.TryUpdate(owner, unclaimed with { Pods = [.. remaining] }, unclaimed);
+        return remaining.Count == 0;
+    }
+
+    private async Task RequireNoUnclaimedPodsAsync(Entry entry, CancellationToken cancellationToken)
+    {
+        if (!await SettleUnclaimedAsync(entry.Owner, delete: false, cancellationToken))
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
+                "This execution environment is waiting for a Pod an earlier server left to be confirmed stopped.");
     }
 
     private async Task WaitForReconciliationAsync(CancellationToken cancellationToken)
@@ -218,9 +269,9 @@ internal sealed class OwnerRuntimeCoordinator(
             {
                 // Under the gate: a disablement commits before StopForAccountAsync takes it, so either this lease exists
                 // when that drain begins, or this read sees the account denied. Neither order leaves work behind.
-                if (purpose != OwnerRuntimePurpose.Settlement
-                    && !await AccountDirectory.IsActiveAsync(ConnectionString, owner, deadline.Token))
+                if (!await AccountDirectory.IsActiveAsync(ConnectionString, owner, deadline.Token))
                     throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.AccountInactive, "This account cannot start work.");
+                await RequireNoUnclaimedPodsAsync(entry, deadline.Token);
                 var connection = entry.Connection ?? await StartAsync(entry, deadline.Token);
                 Interlocked.Increment(ref entry.Leases);
                 Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
@@ -248,8 +299,9 @@ internal sealed class OwnerRuntimeCoordinator(
             if (entry.SignIn is { } signIn)
             {
                 RequestSignInStop(entry, signIn);
-                await TryFinishSignInAsync(entry, signIn, cancellationToken);
+                await TryFinishSignInAsync(entry, signIn, delete: true, cancellationToken);
             }
+            await SettleUnclaimedAsync(owner, delete: true, cancellationToken);
             if (await store.GetAsync(owner, cancellationToken) is { } row && row.Generation is { } generation && row.PodName is not null)
                 switch (row.State)
                 {
@@ -281,9 +333,11 @@ internal sealed class OwnerRuntimeCoordinator(
         }
         finally { entry.Gate.Release(); }
         var status = await GetStatusAsync(owner, cancellationToken);
-        // Stopped is what purge waits for, and a sign-in Pod still has the native home mounted.
-        return entry.SignIn is not null && status.State == OwnerRuntimeStates.Stopped
-            ? status with { State = OwnerRuntimeStates.Draining, ReasonCode = "sign_in_stopping" } : status;
+        // Stopped is what purge waits for, and a sign-in Pod still has the native home mounted. Before startup has listed every Pod, one an
+        // earlier server left may exist unseen.
+        if (status.State != OwnerRuntimeStates.Stopped) return status;
+        if (entry.SignIn is not null) return status with { State = OwnerRuntimeStates.Draining, ReasonCode = "sign_in_stopping" };
+        return _reconciled.Task.IsCompleted ? status : status with { State = OwnerRuntimeStates.Draining, ReasonCode = "reconciling" };
     }
 
     // Under the gate every start takes, so a start cannot begin while the home goes. Purge has already made the account inactive.
@@ -294,7 +348,7 @@ internal sealed class OwnerRuntimeCoordinator(
         try
         {
             var row = await store.GetAsync(owner, cancellationToken);
-            if (entry.Connection is not null || entry.SignIn is not null || row is not null && row.State != OwnerRuntimeStates.Stopped)
+            if (entry.Connection is not null || entry.SignIn is not null || !NoUnclaimedPods(owner) || row is not null && row.State != OwnerRuntimeStates.Stopped)
                 throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
                     "This account's execution environment has not been proved stopped.");
             files.EraseNativeHome(owner);
@@ -312,7 +366,7 @@ internal sealed class OwnerRuntimeCoordinator(
         try
         {
             var row = await store.GetAsync(owner, cancellationToken);
-            return entry.Connection is not null || entry.SignIn is not null || row is not null && row.State != OwnerRuntimeStates.Stopped
+            return entry.Connection is not null || entry.SignIn is not null || !NoUnclaimedPods(owner) || row is not null && row.State != OwnerRuntimeStates.Stopped
                 ? 0 : files.SweepNativeSessions(owner, timeProvider.GetUtcNow());
         }
         finally { entry.Gate.Release(); }
@@ -394,6 +448,7 @@ internal sealed class OwnerRuntimeCoordinator(
             {
                 if (!await AccountDirectory.IsActiveAsync(ConnectionString, entry.Owner, cancellationToken))
                     throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.AccountInactive, "This account cannot start work.");
+                await RequireNoUnclaimedPodsAsync(entry, cancellationToken);
                 if (entry.SignIn is { } current)
                 {
                     if (!current.Stopping) throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity, "A sign-in is already in progress for this account.");
@@ -459,8 +514,16 @@ internal sealed class OwnerRuntimeCoordinator(
         var giveUp = timeProvider.GetUtcNow() + 2 * settings.TerminationGrace;
         try
         {
-            while (!await TryFinishSignInAsync(entry, signIn, _closing.Token) && timeProvider.GetUtcNow() < giveUp)
-                await Task.Delay(PollInterval, timeProvider, _closing.Token);
+            // One graceful delete, once its starter has returned and so no create can still arrive; after that only its end is watched for.
+            // A pass repeats the delete if this one did not take.
+            var deleted = false;
+            for (var attempt = 0; ; attempt++)
+            {
+                var startDone = signIn.StartDone;
+                if (await TryFinishSignInAsync(entry, signIn, delete: !deleted, _closing.Token) || timeProvider.GetUtcNow() >= giveUp) break;
+                deleted |= startDone;
+                await Task.Delay(PollDelay(attempt), timeProvider, _closing.Token);
+            }
         }
         catch (OperationCanceledException) when (_closing.IsCancellationRequested) { }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -470,11 +533,12 @@ internal sealed class OwnerRuntimeCoordinator(
     }
 
     // Same proof as a generation's: gone from the API by its exact identity, and its socket refusing, since a force-delete also empties the API.
-    private async Task<bool> TryFinishSignInAsync(Entry entry, SignInPod signIn, CancellationToken cancellationToken)
+    private async Task<bool> TryFinishSignInAsync(Entry entry, SignInPod signIn, bool delete, CancellationToken cancellationToken)
     {
         if (!signIn.StartDone) return false;
         if (await pods.GetPodAsync(signIn.PodName, cancellationToken) is { } pod)
         {
+            if (!delete) return false;
             await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
             if (await pods.GetPodAsync(signIn.PodName, cancellationToken) is not null) return false;
         }
@@ -496,7 +560,7 @@ internal sealed class OwnerRuntimeCoordinator(
         }
         if (signIn.Stopping)
         {
-            await TryFinishSignInAsync(entry, signIn, cancellationToken);
+            await TryFinishSignInAsync(entry, signIn, delete: true, cancellationToken);
             return;
         }
         var pod = await pods.GetPodAsync(signIn.PodName, cancellationToken);
@@ -586,7 +650,7 @@ internal sealed class OwnerRuntimeCoordinator(
 
     private async Task WaitForRunningAsync(string podName, DateTimeOffset deadline, CancellationToken cancellationToken)
     {
-        while (true)
+        for (var attempt = 0; ; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var pod = await pods.GetPodAsync(podName, cancellationToken);
@@ -597,7 +661,7 @@ internal sealed class OwnerRuntimeCoordinator(
             if (timeProvider.GetUtcNow() >= deadline)
                 throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed,
                     pod?.WaitingReason is { } reason ? $"The execution environment did not start in time ({reason})." : "The execution environment did not start in time.");
-            await Task.Delay(PollInterval, timeProvider, cancellationToken);
+            await Task.Delay(PollDelay(attempt), timeProvider, cancellationToken);
         }
     }
 
@@ -628,15 +692,20 @@ internal sealed class OwnerRuntimeCoordinator(
             await store.TransitionAsync(row.OwnerUserId, generation, row.State, OwnerRuntimeStates.Quarantined, null, "termination_unproved", null, cancellationToken);
             return await store.GetAsync(row.OwnerUserId, cancellationToken);
         }
-        if (!pod.Terminated)
-            await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+        // Terminated containers still leave the API object, and only its delete lets the next request settle it.
+        await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
         return await store.GetAsync(row.OwnerUserId, cancellationToken);
     }
 
     private async Task SettleStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
     {
         if (!await store.MarkStoppedAsync(owner, generation, cancellationToken)) return;
-        files.RetireGeneration(owner, generation);
+        // Stopped is proved and recorded; a leaf left behind is the next pass's sweep (RemoveStaleControlLeavesAsync).
+        try { files.RetireGeneration(owner, generation); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not remove the control files of stopped generation {Generation}", generation);
+        }
         foreach (var recovery in recoveries)
         {
             // The owner is already stopped. A failure here leaves rows for the next generation's recovery, never a stuck owner.
@@ -668,7 +737,6 @@ internal sealed class OwnerRuntimeCoordinator(
                 await Task.Delay(ReconcileInterval, timeProvider, stoppingToken);
             }
         }
-        _reconciled.TrySetResult();
         using var timer = new PeriodicTimer(ReconcileInterval, timeProvider);
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
@@ -687,19 +755,23 @@ internal sealed class OwnerRuntimeCoordinator(
         var actual = await pods.ListPodsAsync(cancellationToken);
         var rows = await store.ListLiveAsync(cancellationToken);
         var known = rows.Where(row => row.PodName is not null).ToDictionary(row => row.PodName!, StringComparer.Ordinal);
-        var unclaimed = actual.Where(pod => !known.ContainsKey(pod.Name)).ToArray();
-        foreach (var pod in unclaimed)
+        // A Pod no row claims may be its owner's about to be started, and one owner never has two, so that owner admits nothing until it is
+        // proved gone; nobody else waits for it. A sign-in Pod is always unclaimed here: no row is ever written for one, and this server cannot
+        // follow its sign-in up. Its mark stays in the home, so that account reads as needing a sign-in.
+        foreach (var owner in actual.Where(pod => !known.ContainsKey(pod.Name)).GroupBy(pod => pod.Owner))
         {
-            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Deleting owner Pod {Pod}: no durable generation claims it.", pod.Name);
-            await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("Deleting {Count} Pods of owner {Owner}: no durable generation claims them.", owner.Count(), owner.Key);
+            _unclaimed[owner.Key] = new([.. owner], timeProvider.GetUtcNow());
+            try { await SettleUnclaimedAsync(owner.Key, delete: true, cancellationToken); }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not settle owner {Owner}'s unclaimed Pods yet; that owner waits.", owner.Key);
+            }
         }
-        await WaitForUnclaimedPodsAsync(unclaimed, cancellationToken);
-        // A sign-in Pod is always unclaimed here: no row is ever written for one, and this server cannot follow its sign-in up. Its mark stays in the home,
-        // so that account reads as needing a sign-in. Its socket must refuse too, as for any Pod whose end stands between it and a writer on that home.
-        foreach (var pod in unclaimed.Where(pod => pod.Role == OwnerPodTemplate.RoleSignIn))
-            if (!await connector.BothComponentsGoneAsync(pod.Owner, pod.Generation, cancellationToken))
-                throw new InvalidOperationException($"Sign-in Pod {pod.Name} has left the API, but its worker has not been proved stopped.");
-        files.RemoveOrphanSignInLeaves();
+        // Nothing can start before this pass ends, so every leaf no live row or unclaimed Pod names is one no process can still hold.
+        foreach (var owner in files.ControlLeafOwners())
+            files.RemoveStaleControlLeaves(owner, LiveGenerations(owner, rows.FirstOrDefault(row => row.OwnerUserId == owner)));
         foreach (var row in rows)
         {
             if (row.State is OwnerRuntimeStates.Ready && row.Generation is { } generation && row.PodUid is { } uid)
@@ -707,11 +779,12 @@ internal sealed class OwnerRuntimeCoordinator(
                 var pod = actual.FirstOrDefault(candidate => candidate.Name == row.PodName && candidate.Uid == uid);
                 if (pod is { AllRunning: true })
                 {
+                    OwnerRuntimeConnection? connection = null;
                     try
                     {
                         var entry = EntryFor(row.OwnerUserId);
                         if (entry.Connection is not null && entry.Generation == generation) continue; // A retried pass.
-                        var connection = await connector.ConnectAsync(row.OwnerUserId, generation, uid, cancellationToken);
+                        connection = await connector.ConnectAsync(row.OwnerUserId, generation, uid, cancellationToken);
                         foreach (var recovery in recoveries)
                             await recovery.OnGenerationReadyAsync(row.OwnerUserId, generation, connection.Execution, cancellationToken);
                         // This server lost every sign-in's session binding, so none can be followed up. Pending ones would only pin the Pod.
@@ -724,6 +797,7 @@ internal sealed class OwnerRuntimeCoordinator(
                     }
                     catch (Exception exception) when (exception is not OperationCanceledException)
                     {
+                        if (connection is not null) await connection.DisposeAsync();
                         if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not reconnect to generation {Generation}", generation);
                     }
                 }
@@ -735,25 +809,38 @@ internal sealed class OwnerRuntimeCoordinator(
             }
         }
         await ReconcileOnceAsync(cancellationToken);
+        _reconciled.TrySetResult();
     }
 
-    // A Pod no row claims may be the owner's about to be started, and one owner never has two: nothing is admitted while one
-    // still terminates. Past the bound the pass fails, so admission stays closed and startup reconciliation runs again.
-    private async Task WaitForUnclaimedPodsAsync(IReadOnlyList<OwnerPodObservation> unclaimed, CancellationToken cancellationToken)
+    // The generations whose control leaves something may still use: the owner's live row, an unclaimed Pod not yet proved gone, and a sign-in.
+    private HashSet<Guid> LiveGenerations(Guid owner, OwnerRuntimeRow? row)
     {
-        var deadline = timeProvider.GetUtcNow() + 2 * settings.TerminationGrace;
-        foreach (var pod in unclaimed)
-            while (await pods.GetPodAsync(pod.Name, cancellationToken) is { } still && still.Uid == pod.Uid)
-            {
-                if (timeProvider.GetUtcNow() >= deadline)
-                    throw new InvalidOperationException($"Owner Pod {pod.Name}, which no durable generation claims, has not terminated.");
-                await Task.Delay(PollInterval, timeProvider, cancellationToken);
-            }
+        var live = new HashSet<Guid>();
+        if (row is { State: not OwnerRuntimeStates.Stopped, Generation: { } generation }) live.Add(generation);
+        if (_unclaimed.TryGetValue(owner, out var unclaimed)) live.UnionWith(unclaimed.Pods.Select(pod => pod.Generation));
+        if (_entries.TryGetValue(owner, out var entry) && entry.SignIn is { } signIn) live.Add(signIn.Id);
+        return live;
+    }
+
+    // A stopped generation whose leaf could not be removed then. Read again under the owner's gate, which every start and sign-in reservation
+    // takes before it creates a leaf, so a leaf that appears meanwhile is never mistaken for a stale one.
+    private async Task RemoveStaleControlLeavesAsync(IReadOnlyList<OwnerRuntimeRow> rows, CancellationToken cancellationToken)
+    {
+        foreach (var owner in files.ControlLeafOwners())
+        {
+            var listed = LiveGenerations(owner, rows.FirstOrDefault(row => row.OwnerUserId == owner));
+            if (files.ControlLeafGenerations(owner).All(listed.Contains)) continue;
+            var entry = EntryFor(owner);
+            if (!await entry.Gate.WaitAsync(0, cancellationToken)) continue;
+            try { files.RemoveStaleControlLeaves(owner, LiveGenerations(owner, await store.GetAsync(owner, cancellationToken))); }
+            finally { entry.Gate.Release(); }
+        }
     }
 
     internal async Task ReconcileOnceAsync(CancellationToken cancellationToken)
     {
-        foreach (var row in await store.ListLiveAsync(cancellationToken))
+        var rows = await store.ListLiveAsync(cancellationToken);
+        foreach (var row in rows)
         {
             if (row.Generation is not { } generation || row.PodName is null) continue;
             // One owner's failure stays that owner's: the rest still get their idle stop and settlement this pass.
@@ -790,6 +877,22 @@ internal sealed class OwnerRuntimeCoordinator(
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Reviewing sign-in {SignIn} failed; retrying next pass.", signIn.Id);
             }
+        }
+        foreach (var owner in _unclaimed.Keys)
+        {
+            var entry = EntryFor(owner);
+            if (!await entry.Gate.WaitAsync(0, cancellationToken)) continue;
+            try { await SettleUnclaimedAsync(owner, delete: true, cancellationToken); }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Settling owner {Owner}'s unclaimed Pods failed; retrying next pass.", owner);
+            }
+            finally { entry.Gate.Release(); }
+        }
+        try { await RemoveStaleControlLeavesAsync(rows, cancellationToken); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Removing stale control leaves failed; retrying next pass.");
         }
     }
 

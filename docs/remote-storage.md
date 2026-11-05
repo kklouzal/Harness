@@ -123,6 +123,14 @@ so a stalled share cannot accumulate children. One operation per project runs at
   not undo the detach, so success is judged from the mount table.
 - **Probe**: `stat --file-system` (statfs always asks the server; `stat` could be answered by the
   attribute cache).
+- **Git compatibility probe**: runs as uid 1654 in the helper's mount namespace, where every owner's
+  tree is visible, against a server the User controls, which can answer any name with a link or a
+  referral. So it does nothing by path: every file is opened with `openat2` beneath its own probe
+  directory's descriptor (`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_XDEV`), and every other
+  call names a single entry of that directory, which the kernel never follows. Cleanup removes only
+  the names the probe created, then the directory. It runs no git.
+- **Emptiness checks** (an existing project directory before mounting, a mount point before
+  removing it) list the entry through a no-follow descriptor, never by path.
 - **SMB credentials** go only through a `credentials=` file: created exclusively with mode 0600 in
   a root-owned 0700 tmpfs directory, removed after the attempt whatever the outcome (removal
   failures are reported). The password never appears in argv, the environment, the option string

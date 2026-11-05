@@ -1,4 +1,5 @@
 using Harness.Storage;
+using Microsoft.Win32.SafeHandles;
 
 namespace Harness.StorageHelper;
 
@@ -18,78 +19,112 @@ internal sealed record GitCompatibilityObservations(
 /// (uid/gid 1654) in a child process the helper starts through <c>setpriv</c>, so a stalled share
 /// blocks only that killable child, and results reflect what git in the sidecar will see.
 /// The probe works in a fresh hidden directory at the share root and removes it afterwards.
+///
+/// The share's server is the User's, and the child sees every owner's tree: a link or referral it answers for any name would
+/// resolve here, as uid 1654, in the helper's mount namespace. So nothing is done by path. Every file is opened with openat2
+/// beneath the probe directory's descriptor, on its own mount and following no link, and every other call names one entry of
+/// that directory, which the kernel never follows (mkdirat, renameat, symlinkat, readlinkat, linkat, unlinkat, fstatat with
+/// AT_SYMLINK_NOFOLLOW). No git runs here.
 /// </summary>
 internal static class GitCompatibilityProbe
 {
     internal const string DirectoryPrefix = ".harness-storage-probe-";
+    private const string Index = "index", Lock = "index.lock", Link = "link", ModeFile = "mode", Case = "CaseProbe", HardLink = "index.link";
+    private const uint PrivateDirectory = 0x1c0; // 0700
+    private const uint PlainFile = 0x1a4; // 0644
+    private const uint ExecutableFile = 0x1ed; // 0755
+    private const uint UserExecute = 0x40;
 
     internal static GitCompatibilityReport Run(string shareRoot) => Decide(Observe(shareRoot));
 
-    internal static GitCompatibilityObservations Observe(string shareRoot)
+    internal static GitCompatibilityObservations Observe(string shareRoot) => Observe(shareRoot, DirectoryPrefix + Guid.NewGuid().ToString("N"));
+
+    /// <summary>With a fixed <paramref name="name"/>, so a test can stand in for a server that answers it with a link.</summary>
+    internal static GitCompatibilityObservations Observe(string shareRoot, string name)
     {
-        var directory = Path.Combine(shareRoot, DirectoryPrefix + Guid.NewGuid().ToString("N"));
-        try { Directory.CreateDirectory(directory); }
+        SafeFileHandle? root = null, directory = null;
+        try
+        {
+            root = Native.OpenBeneath(null, shareRoot, Native.OpenReadOnly | Native.OpenDirectoryFlag);
+            if (!Native.TryMakeDirectoryAt(root, name, PrivateDirectory))
+                throw new IOException($"{name} already exists.");
+            directory = Native.OpenBeneath(root, name, Native.OpenReadOnly | Native.OpenDirectoryFlag);
+        }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
         {
+            directory?.Dispose();
+            root?.Dispose();
             return new($"The workspace user (uid {RemoteStorageValidation.WorkspaceUid}) cannot create a directory on the share: {failure.Message}",
                 false, false, false, false, false, false, null);
         }
 
-        bool exclusive = false, rename = false, symlinks = false, mode = false, caseSensitive = false, hardLinks = false;
-        string? setupFailure = null;
-        try
+        using (root!)
+        using (directory!)
         {
-            // git creates every lock (index.lock, refs/*.lock) with O_CREAT|O_EXCL and commits it
-            // by renaming it over the target; both must hold for concurrent git to be safe.
-            var target = Path.Combine(directory, "index");
-            var lockFile = target + ".lock";
-            File.WriteAllText(target, "old");
-            using (var created = new FileStream(lockFile, FileMode.CreateNew, FileAccess.Write)) created.Write("new"u8);
+            bool exclusive = false, rename = false, symlinks = false, mode = false, caseSensitive = false, hardLinks = false;
+            string? setupFailure = null;
             try
             {
-                using var second = new FileStream(lockFile, FileMode.CreateNew, FileAccess.Write);
-            }
-            catch (IOException) when (File.Exists(lockFile)) { exclusive = true; }
-            File.Move(lockFile, target, overwrite: true);
-            rename = !File.Exists(lockFile) && File.ReadAllText(target) == "new";
+                // git creates every lock (index.lock, refs/*.lock) with O_CREAT|O_EXCL and commits it
+                // by renaming it over the target; both must hold for concurrent git to be safe.
+                Create(directory, Index, "old"u8);
+                Create(directory, Lock, "new"u8);
+                using (var second = Native.TryOpenBeneath(directory, Lock, Native.OpenWriteOnly | Native.OpenCreateExclusive, PlainFile, out _))
+                    exclusive = second is null && Exists(directory, Lock);
+                Native.RenameAt(directory, Lock, Index);
+                rename = !Exists(directory, Lock) && Read(directory, Index) == "new";
 
-            var link = Path.Combine(directory, "link");
+                symlinks = Native.TrySymbolicLinkAt("probe-target", directory, Link)
+                           && Native.TryReadLinkAt(directory, Link) == "probe-target";
+
+                using (var executable = Native.OpenBeneath(directory, ModeFile, Native.OpenWriteOnly | Native.OpenCreateExclusive, PlainFile))
+                    try
+                    {
+                        Native.SetMode(executable, ExecutableFile);
+                        var set = (Native.GetMetadata(executable, synchronize: true).Mode & UserExecute) != 0;
+                        Native.SetMode(executable, PlainFile);
+                        mode = set && (Native.GetMetadata(executable, synchronize: true).Mode & UserExecute) == 0;
+                    }
+                    catch (IOException) { }
+
+                Create(directory, Case, ""u8);
+                caseSensitive = !Exists(directory, "caseprobe");
+
+                hardLinks = Native.TryLinkAt(directory, Index, HardLink)
+                            && Native.TryGetMetadataAt(directory, Index) is { LinkCount: 2 };
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                setupFailure = $"Basic file operations failed on the share as the workspace user: {failure.Message}";
+            }
+
+            // Only the names the probe made, then the directory: whatever else the server shows there stays, and is reported.
+            string? cleanupFailure = null;
             try
             {
-                File.CreateSymbolicLink(link, "probe-target");
-                symlinks = new FileInfo(link).LinkTarget == "probe-target";
+                foreach (var entry in new[] { Index, Lock, Link, ModeFile, Case, HardLink }) Native.TryRemoveFileAt(directory, entry);
+                Native.RemoveDirectoryAt(root, name);
             }
-            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException) { }
-
-            var executable = Path.Combine(directory, "mode");
-            File.WriteAllText(executable, "");
-            try
-            {
-                const UnixFileMode plain = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
-                File.SetUnixFileMode(executable, plain | UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
-                var set = File.GetUnixFileMode(executable).HasFlag(UnixFileMode.UserExecute);
-                File.SetUnixFileMode(executable, plain);
-                mode = set && !File.GetUnixFileMode(executable).HasFlag(UnixFileMode.UserExecute);
-            }
-            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException) { }
-
-            File.WriteAllText(Path.Combine(directory, "CaseProbe"), "");
-            caseSensitive = !File.Exists(Path.Combine(directory, "caseprobe"));
-
-            hardLinks = Native.TryLink(target, Path.Combine(directory, "index.link"), out _)
-                        && Native.TryGetMetadata(target) is { LinkCount: 2 };
+            catch (IOException failure) { cleanupFailure = $"The probe directory {name} could not be removed: {failure.Message}"; }
+            return new(setupFailure, exclusive, rename, symlinks, mode, caseSensitive, hardLinks, cleanupFailure);
         }
-        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
-        {
-            setupFailure = $"Basic file operations failed on the share as the workspace user: {failure.Message}";
-        }
-
-        string? cleanupFailure = null;
-        try { Directory.Delete(directory, recursive: true); }
-        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
-        { cleanupFailure = $"The probe directory {Path.GetFileName(directory)} could not be removed: {failure.Message}"; }
-        return new(setupFailure, exclusive, rename, symlinks, mode, caseSensitive, hardLinks, cleanupFailure);
     }
+
+    private static void Create(SafeFileHandle directory, string name, ReadOnlySpan<byte> content)
+    {
+        using var file = Native.OpenBeneath(directory, name, Native.OpenWriteOnly | Native.OpenCreateExclusive, PlainFile);
+        if (!content.IsEmpty) RandomAccess.Write(file, content, 0);
+    }
+
+    private static string Read(SafeFileHandle directory, string name)
+    {
+        using var file = Native.OpenBeneath(directory, name, Native.OpenReadOnly);
+        var buffer = new byte[16];
+        return System.Text.Encoding.UTF8.GetString(buffer, 0, RandomAccess.Read(file, buffer, 0));
+    }
+
+    // As stat would answer: the server decides, not the client's cache.
+    private static bool Exists(SafeFileHandle directory, string name) => Native.TryGetMetadataAt(directory, name, synchronize: true) is not null;
 
     internal static GitCompatibilityReport Decide(GitCompatibilityObservations observed)
     {
