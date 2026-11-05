@@ -111,7 +111,7 @@ public sealed class GoalLedgerDynamicWorkerTests
     }
 
     private sealed class Fixture(string schema, string connectionString, IConfiguration configuration,
-        ProviderConfig provider) : IAsyncDisposable
+        ProviderConfig provider, Guid owner) : IAsyncDisposable
     {
         internal readonly CompletionPlugin Plugin = new(provider.Type);
         private readonly AssistantDeltaBroadcaster broadcaster = new();
@@ -146,7 +146,7 @@ public sealed class GoalLedgerDynamicWorkerTests
                 insert.Parameters.AddWithValue("agent", Guid.NewGuid());
                 insert.Parameters.AddWithValue("conversation", Guid.NewGuid());
                 await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
-                return new(schema, cs, configuration, provider);
+                return new(schema, cs, configuration, provider, owner.Id);
             }
             catch
             {
@@ -167,7 +167,7 @@ public sealed class GoalLedgerDynamicWorkerTests
                 new Registry(provider), gate);
         }
         internal Task<GoalLedgerPendingWork?> PendingAsync(CancellationToken token) =>
-            GoalLedgerPendingWorker.ReadPendingAsync(connectionString, Guid.Empty, token);
+            GoalLedgerPendingWorker.ReadPendingAsync(connectionString, owner, Guid.Empty, token);
         internal async Task<string> AttemptDiagnosticsAsync(CancellationToken token)
         {
             await using var connection = new NpgsqlConnection(connectionString);

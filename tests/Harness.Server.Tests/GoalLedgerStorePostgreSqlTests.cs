@@ -178,7 +178,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
                 finish.Parameters.AddWithValue("run", run);
                 await finish.ExecuteNonQueryAsync();
                 var after = Guid.Empty;
-                while (await GoalLedgerPendingWorker.ReadPendingAsync(cs, after, CancellationToken.None) is { } pending)
+                while (await GoalLedgerPendingWorker.ReadPendingAsync(cs, owner.Id, after, CancellationToken.None) is { } pending)
                 {
                     Assert.NotEqual(scope, pending.Scope);
                     after = pending.Scope;

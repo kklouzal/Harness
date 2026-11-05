@@ -339,13 +339,14 @@ internal static class ManagedAttachmentRetirements
             try
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, deadline.Token);
+                // One registration holds one owner's transaction, so its copies share that owner.
+                var owner = copies.Select(copy => copy.OwnerUserId).Distinct().Single();
+                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, owner, deadline.Token);
                 var recovery = recoveryOwnerDb.Connection;
                 var recoveryTransaction = recoveryOwnerDb.Transaction;
                 // Same owner fence as registration. Missing owner is meaningful:
                 // deletion cannot complete until the original lock is released.
-                foreach (var owner in copies.Select(copy => copy.OwnerUserId).Distinct().Order())
-                    await LockOwnerAsync(recovery, recoveryTransaction, owner, deadline.Token);
+                await LockOwnerAsync(recovery, recoveryTransaction, owner, deadline.Token);
                 var confirmed = true;
                 var rolledBack = true;
                 foreach (var copy in copies)
@@ -422,13 +423,14 @@ internal static class ManagedAttachmentRetirements
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         var bounded = deadline.Token;
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, bounded);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, expected.OwnerUserId, bounded);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         ManagedAttachmentRetirement copy; int attempts; string? previousError; bool available; bool completed; bool captured; Guid? captureAttempt;
-        await using (var command = new NpgsqlCommand($"SELECT {ReceiptColumns},automatic_attempts,last_error_code,available_at<=clock_timestamp(),completed_at IS NOT NULL,captured_at IS NOT NULL,capture_attempt_id FROM managed_attachment_retirements WHERE attachment_id=@id FOR UPDATE", connection, transaction))
+        await using (var command = new NpgsqlCommand($"SELECT {ReceiptColumns},automatic_attempts,last_error_code,available_at<=clock_timestamp(),completed_at IS NOT NULL,captured_at IS NOT NULL,capture_attempt_id FROM managed_attachment_retirements WHERE attachment_id=@id AND owner_user_id=@owner FOR UPDATE", connection, transaction))
         {
             command.Parameters.AddWithValue("id", expected.Id);
+            command.Parameters.AddWithValue("owner", expected.OwnerUserId);
             await using var reader = await command.ExecuteReaderAsync(bounded);
             if (!await reader.ReadAsync(bounded)) return true; // A joined earlier cleanup already settled.
             copy = ManagedAttachmentRetirement.ReadReceipt(reader); attempts = reader.GetInt32(ReceiptColumnCount);

@@ -111,7 +111,7 @@ public sealed partial class SubagentStoreTests
                     VALUES(@job,@owner,@agent,@child_conversation,@child,@tool,'printf evidence','override',60,true,'queued');
                 """, ("job", job), ("child_conversation", child.Conversation), ("child", child.Id), ("tool", tool));
             await f.Finish(child, "succeeded", "Launched the requested detached verification process.");
-            await f.Store.SettleAsync(child.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             using (var result = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), null, f.Token)))
             {

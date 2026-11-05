@@ -1185,6 +1185,7 @@ public sealed partial class ConversationEventsTests
 
             await RunWorker.MarkFailedAsync(
                 connectionString,
+                user.Id,
                 runId,
                 "synthetic failure",
                 cancellation.Token,

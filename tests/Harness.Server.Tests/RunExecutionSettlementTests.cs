@@ -1164,7 +1164,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         try
         {
             await RetirementTerminalAsync(fixture, fixture.RunId, original);
-            Assert.True(await RunWorker.TryRecordCleanupFailureAsync(fixture.ConnectionString, fixture.RunId,
+            Assert.True(await RunWorker.TryRecordCleanupFailureAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId,
                 Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance));
             await AssertRetirementHistoryAsync(fixture, original);
         }
@@ -1218,7 +1218,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         Assert.False(await RunWorker.TryRecordCleanupFailureAsync(
-            "Host=127.0.0.1;Database=unused;Username=unused;Pooling=false", Guid.NewGuid(),
+            "Host=127.0.0.1;Database=unused;Username=unused;Pooling=false", Guid.NewGuid(), Guid.NewGuid(),
             Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, cancellation.Token));
     }
 
@@ -1226,7 +1226,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     public async Task CleanupDiagnosticDoesNotHideInvalidConfiguration()
     {
         await Assert.ThrowsAsync<ArgumentException>(() => RunWorker.TryRecordCleanupFailureAsync(
-            "unsupported_connection_option=value", Guid.NewGuid(),
+            "unsupported_connection_option=value", Guid.NewGuid(), Guid.NewGuid(),
             Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance));
     }
 
@@ -1314,7 +1314,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await command.ExecuteNonQueryAsync();
             }
             execution.RetainAfterCleanupFailure();
-            Assert.True(await RunWorker.TryRecordCleanupFailureAsync(fixture.ConnectionString, fixture.RunId,
+            Assert.True(await RunWorker.TryRecordCleanupFailureAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId,
                 Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance));
             execution.Dispose();
             Assert.Null(await settlement.ClaimAsync(fixture.ConnectionString, () => { }));

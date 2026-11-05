@@ -14,7 +14,7 @@ internal static class CompletedOutputPersistence
         ProviderResultContract.ValidateOrderedOutput(output);
         ArgumentOutOfRangeException.ThrowIfNegative(runSequence);
         var nextSequence = checked(runSequence + output.Count);
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockRunAsync(connection, transaction, claim, cancellationToken);
@@ -34,10 +34,9 @@ internal static class CompletedOutputPersistence
             // the original connection before checking on an independent one.
             try
             {
-                await transaction.DisposeAsync();
-                await connection.DisposeAsync();
+                await ownerDb.DisposeAsync();
                 using var recoveryTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, recoveryTimeout.Token);
+                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, recoveryTimeout.Token);
                 var recovery = recoveryOwnerDb.Connection;
                 var recoveryTransaction = recoveryOwnerDb.Transaction;
                 await LockRunAsync(recovery, recoveryTransaction, claim, recoveryTimeout.Token);

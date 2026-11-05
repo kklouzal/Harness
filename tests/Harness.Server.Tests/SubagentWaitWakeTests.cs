@@ -15,12 +15,12 @@ public sealed partial class SubagentStoreTests
             var waitTool = await CreateWaitTool(f);
             await f.Store.WaitAsync(f.Parent, waitTool, f.Token);
             await f.Finish(child, "succeeded", "Verified child outcome.");
-            await f.Store.SettleAsync(child.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             using var signal = new ConversationWakeSignal();
             var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused"), signal);
             var wake = (Guid)(await f.Scalar("SELECT id FROM conversation_wakes WHERE source_id=@child", ("child", child.Id)))!;
-            Assert.Null(await wakes.ReserveSteeringAsync(wake, f.Parent.Id, f.Token));
+            Assert.Null(await wakes.ReserveSteeringAsync(f.Parent.OwnerUserId, wake, f.Parent.Id, f.Token));
             Assert.Null(await wakes.TryDeliverAtProviderBoundaryAsync(f.Parent, DateTime.UtcNow, f.Token));
             await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
             var queued = Assert.IsType<ConversationWakeQueuedRun>(await wakes.TryQueueDueRunAsync(
@@ -38,18 +38,18 @@ public sealed partial class SubagentStoreTests
             await AddParentUserMessage(f);
             var child = await f.Create();
             await f.Finish(child, "succeeded", "Verified result must be processed.");
-            await f.Store.SettleAsync(child.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             using var signal = new ConversationWakeSignal();
             var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused"), signal);
             var wake = (Guid)(await f.Scalar("SELECT id FROM conversation_wakes WHERE source_id=@child", ("child", child.Id)))!;
-            Assert.NotNull(await wakes.ReserveSteeringAsync(wake, f.Parent.Id, f.Token));
+            Assert.NotNull(await wakes.ReserveSteeringAsync(f.Parent.OwnerUserId, wake, f.Parent.Id, f.Token));
             var waitTool = await CreateWaitTool(f);
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Store.WaitAsync(f.Parent, waitTool, f.Token));
             Assert.Contains("steered", error.Message, StringComparison.Ordinal);
             Assert.Equal("running", await f.Scalar("SELECT status FROM tool_executions WHERE id=@tool", ("tool", waitTool)));
             Assert.Equal(true, await f.Scalar("SELECT delivered_at IS NULL FROM conversation_wakes WHERE id=@wake", ("wake", wake)));
-            await wakes.MarkSteeredAsync(wake, f.Parent.Id, f.Token);
+            await wakes.MarkSteeredAsync(f.Parent.OwnerUserId, wake, f.Parent.Id, f.Token);
             Assert.Contains("Verified result must be processed.", (string)(await f.Scalar("SELECT content FROM messages WHERE run_id=@run AND role='user'"))!);
             await Assert.ThrowsAsync<InvalidOperationException>(() => f.Store.WaitAsync(f.Parent, waitTool, f.Token));
         });
@@ -63,7 +63,7 @@ public sealed partial class SubagentStoreTests
             await AddParentUserMessage(f);
             var child = await f.Create();
             await f.Finish(child, "succeeded", "Completed while parent stops.");
-            await f.Store.SettleAsync(child.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             var waitTool = await CreateWaitTool(f);
             var wake = (Guid)(await f.Scalar("SELECT id FROM conversation_wakes WHERE source_id=@child", ("child", child.Id)))!;
@@ -78,7 +78,7 @@ public sealed partial class SubagentStoreTests
                 take.Parameters.AddWithValue("run", f.Parent.Id);
                 await take.ExecuteScalarAsync(f.Token);
             }
-            var reservation = wakes.ReserveSteeringAsync(wake, f.Parent.Id, f.Token);
+            var reservation = wakes.ReserveSteeringAsync(f.Parent.OwnerUserId, wake, f.Parent.Id, f.Token);
             var committed = false;
             try
             {

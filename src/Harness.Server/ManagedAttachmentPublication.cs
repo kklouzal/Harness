@@ -54,7 +54,7 @@ internal static class ManagedAttachmentPublication
             try
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, deadline.Token);
+                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, identity.OwnerUserId, deadline.Token);
                 var recovery = recoveryOwnerDb.Connection;
                 var recoveryTransaction = recoveryOwnerDb.Transaction;
                 await LockRecoveryFenceAsync(recovery, recoveryTransaction, identity, deadline.Token);

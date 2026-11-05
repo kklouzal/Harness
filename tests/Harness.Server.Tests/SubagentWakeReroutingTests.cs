@@ -51,13 +51,13 @@ public sealed partial class SubagentStoreTests
             await Enqueue(0);
             var wake = (Guid)(await f.Scalar("SELECT id FROM conversation_wakes WHERE source_id=@job", ("job", job)))!;
             Assert.Equal(child.Conversation, await f.Scalar("SELECT conversation_id FROM conversation_wakes WHERE id=@wake", ("wake", wake)));
-            if (reserved) Assert.NotNull(await wakes.ReserveSteeringAsync(wake, child.Id, f.Token));
+            if (reserved) Assert.NotNull(await wakes.ReserveSteeringAsync(f.Parent.OwnerUserId, wake, child.Id, f.Token));
             await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@child", ("child", child.Id));
             // The process worker can finish draining after CancelAsync has already
             // created the notification and the child run has returned its report.
             if (reconcile)
             {
-                await f.Store.SettleAsync(child.Id, f.Token);
+                await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
                 await f.Store.ReconcileAsync(f.Token);
                 var report = (string)(await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@child", ("child", child.Id)))!;
                 if (reserved) Assert.Contains(job.ToString(), report, StringComparison.Ordinal);

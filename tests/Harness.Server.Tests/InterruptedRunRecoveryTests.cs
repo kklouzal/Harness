@@ -54,9 +54,9 @@ public sealed class InterruptedRunRecoveryTests
         var fixture = await CreateFixtureAsync();
         try
         {
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Run,
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run,
                 "Server stopped while this run was executing.", resumeAfterInterruption: true);
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Run,
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run,
                 "Server stopped while this run was executing.", resumeAfterInterruption: true);
             await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
             await VerifyRecoveryAsync(fixture);
@@ -81,7 +81,7 @@ public sealed class InterruptedRunRecoveryTests
                     update.Parameters.AddWithValue("run", fixture.Run);
                     Assert.Equal(1, await update.ExecuteNonQueryAsync());
                 }
-                await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Run,
+                await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run,
                     "Server stopped while this run was executing.", resumeAfterInterruption: true);
                 await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
                 await using var verify = new NpgsqlCommand("""
@@ -99,7 +99,7 @@ public sealed class InterruptedRunRecoveryTests
         var ordinary = await CreateFixtureAsync();
         try
         {
-            await RunWorker.MarkFailedAsync(ordinary.ConnectionString, ordinary.Run, "Provider error.");
+            await RunWorker.MarkFailedAsync(ordinary.ConnectionString, ordinary.Owner, ordinary.Run, "Provider error.");
             await RunWorker.FailInterruptedRunsAsync(ordinary.ConnectionString);
             await using var connection = new NpgsqlConnection(ordinary.ConnectionString);
             await connection.OpenAsync();
@@ -144,7 +144,7 @@ public sealed class InterruptedRunRecoveryTests
                     if (startup)
                         await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
                     else
-                        await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Run,
+                        await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.Owner, fixture.Run,
                             "Server stopped while this run was executing.", resumeAfterInterruption: true);
                     await using var verify = new NpgsqlCommand("""
                         SELECT status,error,(SELECT count(*) FROM conversation_wakes WHERE source_id=@run)

@@ -75,7 +75,7 @@ public sealed class ConversationWakePostgreSqlTests
             var due = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(DateTime.UtcNow, token));
             Assert.Equal(conversation, due.ConversationId);
             Assert.Equal("subagent", Assert.Single(due.Wakes).Kind);
-            var reserved = await store.ReserveSteeringAsync(due.Wakes[0].Id, run, token);
+            var reserved = await store.ReserveSteeringAsync(owner.Id, due.Wakes[0].Id, run, token);
             Assert.Equal("Child complete with verified result.", reserved);
             Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(await ClaimAsync(cs, run), DateTime.UtcNow, token));
             // A reservation not received before the parent ends stays durable and
@@ -285,7 +285,7 @@ public sealed class ConversationWakePostgreSqlTests
             Assert.Equal(expectedRun, candidate.ActiveRunId);
             var wake = Assert.Single(candidate.Wakes);
             Assert.Equal("exec_job", wake.Kind);
-            Assert.NotNull(await store.ReserveSteeringAsync(wake.Id, expectedRun, token));
+            Assert.NotNull(await store.ReserveSteeringAsync(owner.Id, wake.Id, expectedRun, token));
             await using (var verify = new NpgsqlCommand("SELECT conversation_id FROM exec_jobs WHERE id=@job", connection))
             {
                 verify.Parameters.AddWithValue("job", job);
@@ -405,7 +405,7 @@ public sealed class ConversationWakePostgreSqlTests
                 await setup.ExecuteNonQueryAsync(token);
             }
             Assert.Null(await store.PeekDueAsync(now, token));
-            Assert.Null(await store.ReserveSteeringAsync(wake, isolatedRun, token));
+            Assert.Null(await store.ReserveSteeringAsync(owner.Id, wake, isolatedRun, token));
             Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(await ClaimAsync(cs, isolatedRun), now, token));
             await using (var finish = new NpgsqlCommand(
                 "UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run", connection))
@@ -491,7 +491,7 @@ public sealed class ConversationWakePostgreSqlTests
                 resume.Parameters.AddWithValue("conversation", conversation);
                 await resume.ExecuteNonQueryAsync(token);
             }
-            Assert.Null(await store.ReserveSteeringAsync(timer, nextRun, token));
+            Assert.Null(await store.ReserveSteeringAsync(owner.Id, timer, nextRun, token));
             var claim = await ClaimAsync(cs, nextRun);
             Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(claim, now, token));
             Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(claim, now, token, passiveOnly: true));
@@ -1045,7 +1045,7 @@ public sealed class ConversationWakePostgreSqlTests
             var offered = Assert.Single(Assert.IsType<ConversationWakeCandidate>(candidate).Wakes);
             Assert.Contains("Command: " + new string('x', 298) + "…", offered.Content, StringComparison.Ordinal);
             Assert.Contains("Error: " + new string('e', 298) + "…", offered.Content, StringComparison.Ordinal);
-            Assert.Equal(offered.Content, await store.ReserveSteeringAsync(offered.Id, runId, TestContext.Current.CancellationToken));
+            Assert.Equal(offered.Content, await store.ReserveSteeringAsync(owner.Id, offered.Id, runId, TestContext.Current.CancellationToken));
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
@@ -1054,7 +1054,7 @@ public sealed class ConversationWakePostgreSqlTests
                     "updated diagnostic", "succeeded", completedAt, 0, null, 99, 0, TestContext.Current.CancellationToken);
                 await transaction.CommitAsync(TestContext.Current.CancellationToken);
             }
-            Assert.Equal(offered.Content, await store.ReserveSteeringAsync(offered.Id, runId, TestContext.Current.CancellationToken));
+            Assert.Equal(offered.Content, await store.ReserveSteeringAsync(owner.Id, offered.Id, runId, TestContext.Current.CancellationToken));
             using var lane = steering.Register(runId);
             var worker = new ConversationWakeWorker(
                 store,

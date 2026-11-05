@@ -40,6 +40,12 @@ internal sealed class OwnerTransaction : IAsyncDisposable
             if (!_finished && _commitOnDispose)
                 await Transaction.CommitAsync(CancellationToken.None);
         }
+        catch (ObjectDisposedException)
+        {
+            // The connection broke, which ended the transaction before this commit was sent. The
+            // failure that broke it is the one propagating; replacing it here would hide it from
+            // every caller that filters on NpgsqlException.
+        }
         finally
         {
             await Transaction.DisposeAsync();
@@ -169,6 +175,51 @@ internal static class AccountDirectory
         var owners = new List<Guid>();
         while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));
         return owners;
+    }
+}
+
+/// <summary>
+/// One pass of a worker that polls each active owner once: the owners with possibly due work, whom it then
+/// visits, and how long to wait when it finds nothing to do. An idle pass costs one statement per owner.
+/// </summary>
+internal sealed record OwnerSchedule(IReadOnlyList<Guid> DueOwners, TimeSpan Delay)
+{
+    internal static TimeSpan DelayUntil(DateTime? next, DateTime utcNow, TimeSpan maximumDelay)
+    {
+        if (next is null) return maximumDelay;
+        var delay = next.Value - utcNow;
+        if (delay <= TimeSpan.Zero) return TimeSpan.Zero;
+        return delay < maximumDelay ? delay : maximumDelay;
+    }
+}
+
+/// <summary>
+/// Where a worker's owner scan resumes: just past the owner it last served, wrapping, so one owner's
+/// backlog cannot starve another. It is in-memory: a restart begins the rotation again, and the durable
+/// rows stay the queue.
+/// </summary>
+internal sealed class OwnerRotation
+{
+    private readonly object _gate = new();
+    private Guid? _lastServed;
+
+    /// <summary>The owners, ordered as <see cref="AccountDirectory"/> returns them, in visiting order.</summary>
+    internal Guid[] Order(IReadOnlyList<Guid> owners)
+    {
+        Guid? last;
+        lock (_gate) last = _lastServed;
+        var start = 0;
+        if (last is { } served)
+            while (start < owners.Count && owners[start].CompareTo(served) <= 0) start++;
+        var ordered = new Guid[owners.Count];
+        for (var offset = 0; offset < ordered.Length; offset++)
+            ordered[offset] = owners[(start + offset) % ordered.Length];
+        return ordered;
+    }
+
+    internal void Served(Guid owner)
+    {
+        lock (_gate) _lastServed = owner;
     }
 }
 

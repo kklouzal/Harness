@@ -102,17 +102,17 @@ public sealed class RunSteeringPostgreSqlTests
                 await setup.ExecuteNonQueryAsync();
             }
             var token = TestContext.Current.CancellationToken;
-            Assert.Equal(content, await store.ReserveSteeringAsync(wake, turn.Run.Id, token));
+            Assert.Equal(content, await store.ReserveSteeringAsync(owner.Id, wake, turn.Run.Id, token));
             // A detached/timed-out waiter can retry without double-reserving its offer.
-            Assert.Equal(content, await store.ReserveSteeringAsync(wake, turn.Run.Id, token));
-            Assert.Null(await store.ReserveSteeringAsync(otherWake, turn.Run.Id, token));
+            Assert.Equal(content, await store.ReserveSteeringAsync(owner.Id, wake, turn.Run.Id, token));
+            Assert.Null(await store.ReserveSteeringAsync(owner.Id, otherWake, turn.Run.Id, token));
             Assert.Equal(RunSteeringRequestStatus.TranscriptLimit,
                 (await service.ApplyAsync(owner.Id, turn.Run.Id, "cannot-fit", "follow up", token)).Status);
-            await store.MarkSteeredAsync(wake, turn.Run.Id, token);
-            await store.MarkSteeredAsync(wake, turn.Run.Id, token);
+            await store.MarkSteeredAsync(owner.Id, wake, turn.Run.Id, token);
+            await store.MarkSteeredAsync(owner.Id, wake, turn.Run.Id, token);
             Assert.Equal(1_048_576, await ScalarAsync<int>(cs,
                 "SELECT octet_length(content) FROM messages WHERE run_id=@id AND role='user'", turn.Run.Id));
-            Assert.Null(await store.ReserveSteeringAsync(otherWake, turn.Run.Id, token));
+            Assert.Null(await store.ReserveSteeringAsync(owner.Id, otherWake, turn.Run.Id, token));
 
             // Pending user delivery reserves the same bytes before and after its
             // atomic receipt; a later wake cannot spend either representation twice.
@@ -129,7 +129,7 @@ public sealed class RunSteeringPostgreSqlTests
                 pending.Parameters.AddWithValue("conversation", conversation.Id);
                 await pending.ExecuteNonQueryAsync();
             }
-            Assert.Null(await store.ReserveSteeringAsync(otherWake, turn.Run.Id, token));
+            Assert.Null(await store.ReserveSteeringAsync(owner.Id, otherWake, turn.Run.Id, token));
             await using (var receipt = new NpgsqlCommand("""
                 WITH delivered AS (
                     UPDATE run_steering_requests SET delivery_status='delivered',delivered_at=clock_timestamp()
@@ -142,7 +142,7 @@ public sealed class RunSteeringPostgreSqlTests
                 receipt.Parameters.AddWithValue("addition", userAddition);
                 Assert.Equal(1, await receipt.ExecuteNonQueryAsync());
             }
-            Assert.Null(await store.ReserveSteeringAsync(otherWake, turn.Run.Id, token));
+            Assert.Null(await store.ReserveSteeringAsync(owner.Id, otherWake, turn.Run.Id, token));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

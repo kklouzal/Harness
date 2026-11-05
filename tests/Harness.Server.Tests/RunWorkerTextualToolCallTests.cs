@@ -244,7 +244,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(new[] { "assistant", "user", "assistant", "user" },
                 last[^4..].Select(message => message.GetProperty("role").GetString()));
 
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.RunId, RunWorker.FailureText(failure, label),
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId, RunWorker.FailureText(failure, label),
                 TestContext.Current.CancellationToken);
             Assert.Equal("failed", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
             Assert.Equal(failure.Message, await ReadRunError(fixture.ConnectionString, fixture.RunId));

@@ -78,7 +78,7 @@ public sealed partial class SubagentStoreTests
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(0L, await f.WakeCount(child.Id));
             Assert.True(await f.HasOutstanding(f.Parent));
-            await f.Store.SettleAsync(child.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(1L, await f.WakeCount(child.Id));
@@ -112,7 +112,7 @@ public sealed partial class SubagentStoreTests
             Assert.True(registration.Token.IsCancellationRequested);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(0L, await f.WakeCount(child.Id));
-            await f.Store.SettleAsync(child.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(1L, await f.WakeCount(child.Id));
             using var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));
@@ -166,7 +166,7 @@ public sealed partial class SubagentStoreTests
         {
             var child = await f.Create();
             await f.Finish(child, "succeeded", "Prepared the bounded result before foreground cleanup failed.");
-            await f.Store.RecordCleanupFailureAsync(child.Id, f.Token);
+            await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(DBNull.Value, await f.Scalar("SELECT settled_at FROM subagent_tasks WHERE id=@child", ("child", child.Id)));
             using (var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token)))
@@ -197,9 +197,9 @@ public sealed partial class SubagentStoreTests
             var child = await f.Create();
             await f.Finish(child, "failed", "Partial work completed before cleanup failed.");
             await f.Execute("UPDATE runs SET error='Original execution failure' WHERE id=@child", ("child", child.Id));
-            Assert.True(await RunWorker.TryRecordCleanupFailureAsync(f.ConnectionString, child.Id,
+            Assert.True(await RunWorker.TryRecordCleanupFailureAsync(f.ConnectionString, f.Parent.OwnerUserId, child.Id,
                 Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, f.Token));
-            await f.Store.RecordCleanupFailureAsync(child.Id, f.Token);
+            await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.RecoverAsync(f.Token);
             await f.Store.ReconcileAsync(f.Token);
             using var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));

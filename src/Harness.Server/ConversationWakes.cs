@@ -107,26 +107,37 @@ internal sealed class ConversationWakeStore(
     private readonly IPendingConversationRewindSource _pendingRewinds =
         pendingRewinds ?? NoPendingConversationRewindSource.Instance;
 
+    // The runtime's events name a conversation, not its owner, so each owner's transaction inserts the
+    // events of its own conversations. Every account, as settlement: a lost handle's notice stays durable
+    // for a disabled account, and starts nothing while it is disabled. A repeat is safe (unique source).
     internal async Task EnqueueRuntimeEventsAsync(IReadOnlyList<RuntimeLifecycleEvent> items, CancellationToken token)
     {
         if (items.Count == 0) return;
         if (items.Count > RuntimeLifecycleJournal.Capacity) throw new ArgumentOutOfRangeException(nameof(items));
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        foreach (var item in items) EnsureContent(RuntimeLifecycleJournal.Content(item));
+        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(_connectionString, token))
+            await EnqueueRuntimeEventsForOwnerAsync(ownerUserId, items, token);
+        wakeSignal.Signal();
+    }
+
+    private async Task EnqueueRuntimeEventsForOwnerAsync(Guid ownerUserId, IReadOnlyList<RuntimeLifecycleEvent> items, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using var batch = new NpgsqlBatch(connection, transaction);
         foreach (var item in items)
         {
             var content = RuntimeLifecycleJournal.Content(item);
-            EnsureContent(content);
             var command = new NpgsqlBatchCommand("""
             INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at,channel_origin_event_id)
             SELECT @id,c.owner_user_id,c.id,'runtime',@id,@content,@at,
                 (SELECT channel_origin_event_id FROM runs WHERE conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1)
-            FROM conversations c WHERE c.id=@conversation AND c.agent_id=@agent
+            FROM conversations c WHERE c.id=@conversation AND c.agent_id=@agent AND c.owner_user_id=@owner
             ON CONFLICT (kind,source_id) DO NOTHING;
             """);
             command.Parameters.AddWithValue("id", item.Id);
+            command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("conversation", item.ConversationId);
             command.Parameters.AddWithValue("agent", item.AgentId);
             command.Parameters.AddWithValue("content", content);
@@ -135,7 +146,6 @@ internal sealed class ConversationWakeStore(
         }
         await batch.ExecuteNonQueryAsync(token);
         await transaction.CommitAsync(token);
-        wakeSignal.Signal();
     }
 
     internal async Task EnqueueRuntimeBootAsync(RuntimeIdentity runtime, long droppedOldest, CancellationToken token)
@@ -149,26 +159,30 @@ internal sealed class ConversationWakeStore(
             $"Runtime event journal: {droppedOldest} dropped, oldest-first (bounded at {RuntimeLifecycleJournal.Capacity}); " +
             "delivered conversation events are durable.";
         EnsureContent(content);
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at,channel_origin_event_id)
-            SELECT gen_random_uuid(),c.owner_user_id,c.id,'runtime',
-                md5(@identity || ':' || c.id::text)::uuid,@content,@at,
-                (SELECT channel_origin_event_id FROM runs WHERE conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1)
-            FROM conversations c WHERE EXISTS (
-                SELECT 1 FROM tool_executions t WHERE t.conversation_id=c.id
-                    AND t.provider_tool_name IN ('playwright_page','playwright_act','playwright_inspect') AND t.started_at >= @since AND t.started_at <= @before)
-            ON CONFLICT (kind,source_id) DO NOTHING;
-            """, connection);
-        // MD5 is only a deterministic deduplication identity, never authentication.
-        command.Parameters.AddWithValue("identity", $"runtime:{runtime.InstanceId:D}:{droppedOldest}");
-        command.Parameters.AddWithValue("content", content);
-        command.Parameters.AddWithValue("at", runtime.StartedAt.UtcDateTime);
         var observation = droppedOldest == 0 ? runtime.StartedAt.UtcDateTime : DateTime.UtcNow;
-        command.Parameters.AddWithValue("since", observation.AddHours(-2));
-        command.Parameters.AddWithValue("before", observation);
-        await command.ExecuteNonQueryAsync(token);
+        // Every account, as with the runtime's events above; a repeat is safe (deterministic source).
+        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(_connectionString, token))
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, token);
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at,channel_origin_event_id)
+                SELECT gen_random_uuid(),c.owner_user_id,c.id,'runtime',
+                    md5(@identity || ':' || c.id::text)::uuid,@content,@at,
+                    (SELECT channel_origin_event_id FROM runs WHERE conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1)
+                FROM conversations c WHERE c.owner_user_id=@owner AND EXISTS (
+                    SELECT 1 FROM tool_executions t WHERE t.conversation_id=c.id
+                        AND t.provider_tool_name IN ('playwright_page','playwright_act','playwright_inspect') AND t.started_at >= @since AND t.started_at <= @before)
+                ON CONFLICT (kind,source_id) DO NOTHING;
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            // MD5 is only a deterministic deduplication identity, never authentication.
+            command.Parameters.AddWithValue("identity", $"runtime:{runtime.InstanceId:D}:{droppedOldest}");
+            command.Parameters.AddWithValue("content", content);
+            command.Parameters.AddWithValue("at", runtime.StartedAt.UtcDateTime);
+            command.Parameters.AddWithValue("since", observation.AddHours(-2));
+            command.Parameters.AddWithValue("before", observation);
+            await command.ExecuteNonQueryAsync(token);
+        }
         wakeSignal.Signal();
     }
 
@@ -188,7 +202,7 @@ internal sealed class ConversationWakeStore(
         EnsureContent(content);
         var providerResult = YieldUntilTool.ProviderResult(wakeId, wakeAtUtc, arguments.Note);
 
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var insert = new NpgsqlCommand("""
@@ -300,10 +314,7 @@ internal sealed class ConversationWakeStore(
     // A job can finish just before the child does, or enqueue from an older
     // snapshot after its report was committed. Reconcile durable pending notices
     // independently of report state; reserved notices retain their delivery owner.
-    internal static async Task<int> RouteTerminalChildJobWakesAsync(
-        NpgsqlConnection connection, CancellationToken token)
-    {
-        await using var command = new NpgsqlCommand("""
+    internal const string RouteTerminalChildJobWakesSql = """
             WITH pending AS (
                 SELECT wake.id, task.parent_conversation_id, task.parent_execution_scope_id,
                        parent.channel_origin_event_id
@@ -315,7 +326,7 @@ internal sealed class ConversationWakeStore(
                 JOIN runs child ON child.id=task.id AND child.status NOT IN ('queued','running')
                 JOIN runs parent ON parent.id=task.parent_run_id AND parent.owner_user_id=task.owner_user_id
                     AND parent.conversation_id=task.parent_conversation_id
-                WHERE wake.kind='exec_job' AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
+                WHERE wake.owner_user_id=@owner AND wake.kind='exec_job' AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
                 ORDER BY wake.wake_at,wake.id LIMIT 64 FOR UPDATE OF wake SKIP LOCKED
             )
             UPDATE conversation_wakes wake
@@ -323,9 +334,7 @@ internal sealed class ConversationWakeStore(
                 execution_scope_id=pending.parent_execution_scope_id,
                 channel_origin_event_id=pending.channel_origin_event_id
             FROM pending WHERE wake.id=pending.id;
-            """, connection);
-        return await command.ExecuteNonQueryAsync(token);
-    }
+            """;
 
     // Called in the transaction that records the child's terminal report. The
     // durable source identity makes recovery/idempotent completion safe.
@@ -362,6 +371,7 @@ internal sealed class ConversationWakeStore(
     }
 
     internal async Task<ConversationWakeCandidate?> PeekDueAsync(
+        Guid ownerUserId,
         DateTime utcNow,
         CancellationToken cancellationToken,
         IReadOnlyCollection<Guid>? excludedConversationIds = null)
@@ -379,7 +389,7 @@ internal sealed class ConversationWakeStore(
                     WHERE run_id=run.id AND role='user'
                     LIMIT 1
                 ) message ON TRUE
-                WHERE run.status IN ('queued','running')
+                WHERE run.owner_user_id=@owner AND run.status IN ('queued','running')
             ), candidate AS (
                 SELECT wake.conversation_id, wake.channel_origin_event_id, wake.execution_scope_id,
                        MIN(wake.wake_at) AS first_wake_at
@@ -393,7 +403,7 @@ internal sealed class ConversationWakeStore(
                 LEFT JOIN active
                     ON active.conversation_id=wake.conversation_id
                    AND active.owner_user_id=wake.owner_user_id
-                WHERE wake.delivered_at IS NULL AND wake.wake_at <= @now
+                WHERE wake.owner_user_id=@owner AND wake.delivered_at IS NULL AND wake.wake_at <= @now
                   AND provider.enabled
                   AND {{AutonomousWakeSql}}
                   -- Held while a files-and-conversation rewind is pending (TryQueueDueRunAsync rechecks
@@ -457,16 +467,16 @@ internal sealed class ConversationWakeStore(
             ORDER BY wake.wake_at, wake.created_at, wake.id
             LIMIT @limit;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
         command.Parameters.AddWithValue("limit", MaximumBatchSize);
         command.Parameters.AddWithValue(
             "excluded_conversation_ids",
             excludedConversationIds?.ToArray() ?? []);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        Guid ownerUserId = default;
         Guid conversationId = default;
         Guid executionScopeId = default;
         string? providerType = null;
@@ -478,7 +488,6 @@ internal sealed class ConversationWakeStore(
         {
             if (wakes.Count == 0)
             {
-                ownerUserId = reader.GetGuid(1);
                 conversationId = reader.GetGuid(2);
                 executionScopeId = reader.GetGuid(12);
                 providerType = reader.GetString(3);
@@ -502,9 +511,9 @@ internal sealed class ConversationWakeStore(
     // A timed-out steering waiter does not retract an already queued provider offer.
     // Reserve its exact content until receipt or run termination, without holding a
     // database lock across provider I/O. User follow-ups share this capacity budget.
-    internal async Task<string?> ReserveSteeringAsync(Guid wakeId, Guid runId, CancellationToken token)
+    internal async Task<string?> ReserveSteeringAsync(Guid ownerUserId, Guid wakeId, Guid runId, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var run = new NpgsqlCommand($$"""
@@ -513,11 +522,12 @@ internal sealed class ConversationWakeStore(
               AND wake.owner_user_id=run.owner_user_id AND wake.conversation_id=run.conversation_id
               AND wake.channel_origin_event_id IS NOT DISTINCT FROM run.channel_origin_event_id
               AND wake.execution_scope_id=run.execution_scope_id
-            WHERE run.id=@run AND run.status='running' AND wake.delivered_at IS NULL
+            WHERE run.id=@run AND run.owner_user_id=@owner AND run.status='running' AND wake.delivered_at IS NULL
               AND {{UnsuppressedWakeSql}}
             FOR UPDATE OF run;
             """, connection, transaction))
         {
+            run.Parameters.AddWithValue("owner", ownerUserId);
             run.Parameters.AddWithValue("wake", wakeId);
             run.Parameters.AddWithValue("run", runId);
             if (await run.ExecuteScalarAsync(token) is null) return null;
@@ -576,11 +586,12 @@ internal sealed class ConversationWakeStore(
     }
 
     internal async Task MarkSteeredAsync(
+        Guid ownerUserId,
         Guid wakeId,
         Guid runId,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         string? content;
@@ -827,7 +838,7 @@ internal sealed class ConversationWakeStore(
         CancellationToken cancellationToken,
         bool passiveOnly = false)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         // Status observation and native steering take this same run -> wake
@@ -930,12 +941,27 @@ internal sealed class ConversationWakeStore(
         return new(content, wakes.Count);
     }
 
-    internal async Task<TimeSpan> NextWakeDelayAsync(
+    // Each active owner's earliest autonomous wake, the one statement an idle pass costs per owner. An
+    // owner whose earliest is not yet due has nothing PeekDueAsync could return, so it is not visited.
+    internal async Task<OwnerSchedule> ReadScheduleAsync(
         DateTime utcNow,
         TimeSpan maximumDelay,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var due = new List<Guid>();
+        DateTime? earliest = null;
+        foreach (var ownerUserId in await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken))
+        {
+            if (await ReadNextWakeAsync(ownerUserId, cancellationToken) is not { } next) continue;
+            if (earliest is null || next < earliest) earliest = next;
+            if (next <= utcNow) due.Add(ownerUserId);
+        }
+        return new(due, OwnerSchedule.DelayUntil(earliest, utcNow, maximumDelay));
+    }
+
+    private async Task<DateTime?> ReadNextWakeAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($$"""
             SELECT MIN(wake.wake_at)
@@ -946,15 +972,12 @@ internal sealed class ConversationWakeStore(
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
                AND provider.owner_user_id=conversation.owner_user_id
-            WHERE wake.delivered_at IS NULL AND provider.enabled
+            WHERE wake.owner_user_id=@owner AND wake.delivered_at IS NULL AND provider.enabled
               AND {{AutonomousWakeSql}}
               AND NOT {{CodingStore.PendingRewindSql("wake.conversation_id")}};
             """, connection);
-        var value = await command.ExecuteScalarAsync(cancellationToken);
-        if (value is null or DBNull) return maximumDelay;
-        var delay = (DateTime)value - utcNow;
-        if (delay <= TimeSpan.Zero) return TimeSpan.Zero;
-        return delay < maximumDelay ? delay : maximumDelay;
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) is DateTime next ? next : null;
     }
 
     private string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes)
@@ -1040,7 +1063,8 @@ internal sealed class ConversationWakeWorker(
     private static readonly TimeSpan FallbackInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan BlockedInterval = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan SteeringHandoffTimeout = TimeSpan.FromSeconds(15);
-    private const int MaximumActionsPerSweep = 256;
+    // Per owner, each sweep: every due owner is visited, so one owner's backlog cannot hold back another's.
+    private const int MaximumActionsPerOwner = 64;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -1050,11 +1074,43 @@ internal sealed class ConversationWakeWorker(
             await runtimeReadiness.WaitAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
+                var schedule = await store.ReadScheduleAsync(
+                    timeProvider.GetUtcNow().UtcDateTime,
+                    FallbackInterval,
+                    stoppingToken);
                 var progressed = false;
                 var blockedConversations = new HashSet<Guid>();
-                for (var index = 0; index < MaximumActionsPerSweep; index++)
+                foreach (var ownerUserId in schedule.DueOwners)
+                    progressed |= await SweepOwnerAsync(ownerUserId, blockedConversations, stoppingToken);
+
+                if (progressed)
+                {
+                    await Task.Yield();
+                    continue;
+                }
+                var delay = schedule.Delay;
+                if (delay <= TimeSpan.Zero) delay = BlockedInterval;
+                await wakeSignal.WaitAsync(delay, stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Normal hosted-service shutdown.
+        }
+        catch (Exception exception)
+        {
+            if (logger.IsEnabled(LogLevel.Critical)) logger.LogCritical(exception, "Conversation wake scheduler stopped unexpectedly");
+            throw;
+        }
+    }
+
+    private async Task<bool> SweepOwnerAsync(Guid ownerUserId, HashSet<Guid> blockedConversations, CancellationToken stoppingToken)
+    {
+        var progressed = false;
+                for (var index = 0; index < MaximumActionsPerOwner; index++)
                 {
                     var candidate = await store.PeekDueAsync(
+                        ownerUserId,
                         timeProvider.GetUtcNow().UtcDateTime,
                         stoppingToken,
                         blockedConversations);
@@ -1085,7 +1141,7 @@ internal sealed class ConversationWakeWorker(
                             blockedConversations.Add(candidate.ConversationId);
                             continue;
                         }
-                        var reservedContent = await store.ReserveSteeringAsync(wake.Id, activeRunId, stoppingToken);
+                        var reservedContent = await store.ReserveSteeringAsync(ownerUserId, wake.Id, activeRunId, stoppingToken);
                         if (reservedContent is null)
                         {
                             blockedConversations.Add(candidate.ConversationId);
@@ -1125,7 +1181,7 @@ internal sealed class ConversationWakeWorker(
                             blockedConversations.Add(candidate.ConversationId);
                             continue;
                         }
-                        await store.MarkSteeredAsync(wake.Id, activeRunId, stoppingToken);
+                        await store.MarkSteeredAsync(ownerUserId, wake.Id, activeRunId, stoppingToken);
                         goalLedgerObserver?.NotifyEvidence(candidate.OwnerUserId, candidate.ConversationId);
                         deltaBroadcaster.NotifyDurableStateChanged(
                             candidate.OwnerUserId, candidate.ConversationId);
@@ -1150,28 +1206,6 @@ internal sealed class ConversationWakeWorker(
                         queued.OwnerUserId, queued.ConversationId);
                     progressed = true;
                 }
-
-                if (progressed)
-                {
-                    await Task.Yield();
-                    continue;
-                }
-                var delay = await store.NextWakeDelayAsync(
-                    timeProvider.GetUtcNow().UtcDateTime,
-                    FallbackInterval,
-                    stoppingToken);
-                if (delay <= TimeSpan.Zero) delay = BlockedInterval;
-                await wakeSignal.WaitAsync(delay, stoppingToken);
-            }
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            // Normal hosted-service shutdown.
-        }
-        catch (Exception exception)
-        {
-            if (logger.IsEnabled(LogLevel.Critical)) logger.LogCritical(exception, "Conversation wake scheduler stopped unexpectedly");
-            throw;
-        }
+        return progressed;
     }
 }

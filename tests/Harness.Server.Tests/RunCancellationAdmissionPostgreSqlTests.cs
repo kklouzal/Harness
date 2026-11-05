@@ -86,7 +86,7 @@ public sealed class RunCancellationAdmissionPostgreSqlTests
                 await Assert.ThrowsAsync<OperationCanceledException>(() =>
                     RunWorker.EnsureClaimExecutionEligibleAsync(
                         connectionString, owner.Id, scheduledClaim.Id, registration.Token));
-            await RunWorker.MarkFailedAsync(connectionString, scheduledClaim.Id,
+            await RunWorker.MarkFailedAsync(connectionString, scheduledClaim.OwnerUserId, scheduledClaim.Id,
                 "Cancelled before execution.", token);
 
             await using var verifyConnection = new NpgsqlConnection(connectionString);

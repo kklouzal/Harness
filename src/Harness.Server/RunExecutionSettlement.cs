@@ -10,6 +10,7 @@ internal sealed class RunExecutionSettlement
     internal const int MaximumConversationGuards = TrackedFileExecutionRegistry.ForegroundCapacity + MaximumPendingRetirements;
     internal const int MaximumDeletionLeases = PlaywrightSessionManager.MaximumSessions;
     private readonly SemaphoreSlim _claimGate = new(1, 1);
+    private readonly OwnerRotation _claimRotation = new();
     private readonly Dictionary<Guid, ClaimIdentity> _conversations = [];
     private readonly HashSet<DeletionOwner> _deletions = [];
     private int _pendingDeletionAdmissions;
@@ -63,7 +64,7 @@ internal sealed class RunExecutionSettlement
                 if (capacity is null)
                 {
                     var claim = await RunWorker.ClaimAsync(connectionString, cancellationToken, excluded,
-                        deletingAgents, deletingRoots);
+                        deletingAgents, deletingRoots, _claimRotation);
                     if (claim is null) return null;
                     lock (_conversations)
                         _conversations.Add(claim.ConversationId, new(claim.AgentId, claim.Id));

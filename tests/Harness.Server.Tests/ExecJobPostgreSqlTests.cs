@@ -144,6 +144,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 await using var explain = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + ExecJobWorker.ClaimSql,
                     connection, transaction)
                 { CommandTimeout = 30 };
+                explain.Parameters.AddWithValue("owner", fixtures[0].UserId);
                 explain.Parameters.AddWithValue("queue_limit", policy.MaxQueued);
                 explain.Parameters.AddWithValue("finite_limit", policy.FiniteConcurrency);
                 explain.Parameters.AddWithValue("service_limit", policy.ServiceConcurrency);
@@ -397,8 +398,11 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             await InsertJob(first, "printf same-conversation");
             var otherConversationJob = await InsertJob(otherConversation, "printf another-conversation");
             var otherOwnerJob = await InsertJob(otherOwner, "printf another-owner");
-            Assert.Equal(firstJob, (await worker.ClaimAsync())!.Id);
-            Assert.Equal(otherOwnerJob, (await worker.ClaimAsync())!.Id);
+            // Owners take turns from either end of the rotation; within the first owner,
+            // its other conversation precedes its same-conversation backlog.
+            var firstTwo = new[] { (await worker.ClaimAsync())!.Id, (await worker.ClaimAsync())!.Id };
+            Assert.Contains(firstJob, firstTwo);
+            Assert.Contains(otherOwnerJob, firstTwo);
             Assert.Equal(otherConversationJob, (await worker.ClaimAsync())!.Id);
         }
         finally { await DeleteSchedulingFixtures(first, otherOwner); }

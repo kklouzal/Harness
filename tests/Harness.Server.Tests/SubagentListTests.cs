@@ -25,8 +25,8 @@ public sealed partial class SubagentStoreTests
             await f.Finish(completed, "succeeded", "Done.");
             await f.Finish(failed, "failed", "Partial.");
             // Settled children leave the active capacity, so the fixture can delegate two more.
-            await f.Store.SettleAsync(completed.Id, f.Token);
-            await f.Store.SettleAsync(failed.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, completed.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, failed.Id, f.Token);
             await f.Execute("UPDATE runs SET error=@error WHERE id=@child", ("child", failed.Id), ("error", new string('e', 1_000)));
             var waiting = await f.Create();
             var cancelled = await f.Create();
@@ -59,7 +59,7 @@ public sealed partial class SubagentStoreTests
 
             // Unconfirmed cleanup is a failure with its diagnostic, whatever the run's own outcome.
             await f.Execute("UPDATE subagent_tasks SET settled_at=NULL WHERE id=@child", ("child", completed.Id));
-            await f.Store.RecordCleanupFailureAsync(completed.Id, f.Token);
+            await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, completed.Id, f.Token);
             var cleanup = (await f.List())!.Items.Single(item => item.Id == completed.Id);
             Assert.Equal("failed", cleanup.Status);
             Assert.Contains("quarantined", cleanup.Error);
@@ -88,7 +88,7 @@ public sealed partial class SubagentStoreTests
                         ("continuation", continuation), ("active", active.Id));
                 var child = await f.Create();
                 await f.Finish(child, "succeeded", "Done " + i);
-                await f.Store.SettleAsync(child.Id, f.Token);
+                await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
                 await f.Execute("UPDATE subagent_tasks SET created_at=clock_timestamp()-make_interval(secs=>@offset) WHERE id=@child",
                     ("child", child.Id), ("offset", (double)(SubagentStore.MaximumListed + 2 - i)));
                 finished.Add(child.Id);
@@ -111,7 +111,7 @@ public sealed partial class SubagentStoreTests
             var active = await f.Create();
             await f.Finish(finished, "succeeded", "Report.");
             await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child", ("child", active.Id));
-            await f.Store.SettleAsync(finished.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, finished.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(1L, await f.WakeCount(finished.Id));
             await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
@@ -191,15 +191,15 @@ public sealed partial class SubagentStoreTests
             await f.Finish(clean, "succeeded", "Report.");
             using var subscription = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, f.Parent.ConversationId)!;
             // Recorded after the child's run worker last notified the parent: the list shows the failure at once.
-            await f.Store.RecordCleanupFailureAsync(child.Id, f.Token);
+            await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             Assert.True(subscription.DurableStateChanges.TryRead(out _));
             Assert.Equal("failed", (await f.List())!.Items.Single(item => item.Id == child.Id).Status);
             // Confirmed settlement restores the run's outcome.
-            await f.Store.SettleAsync(child.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             Assert.True(subscription.DurableStateChanges.TryRead(out _));
             Assert.Equal("completed", (await f.List())!.Items.Single(item => item.Id == child.Id).Status);
             // Settlement without a recorded failure changes nothing listed and does not notify.
-            await f.Store.SettleAsync(clean.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, clean.Id, f.Token);
             Assert.False(subscription.DurableStateChanges.TryRead(out _));
         });
     }
@@ -288,7 +288,7 @@ public sealed partial class SubagentStoreTests
             var finished = await f.Create();
             await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child", ("child", running.Id));
             await f.Finish(finished, "succeeded", "Report.");
-            await f.Store.SettleAsync(finished.Id, f.Token);
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, finished.Id, f.Token);
 
             var status = await f.ProviderTool(SubagentTools.StatusName);
             await f.Store.StatusAsync(f.Parent, status, finished.Id, f.Token);

@@ -438,7 +438,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             if (recovery)
                 await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString, voiceOutboxWakeSignal: voiceWake);
             else
-                await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.RunId, "failed",
+                await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId, "failed",
                     voiceOutboxWakeSignal: voiceWake);
             Assert.True(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
             Assert.Equal("failed", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
@@ -476,7 +476,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 """, setup))
                 await install.ExecuteNonQueryAsync();
             var failure = await Assert.ThrowsAsync<PostgresException>(() => RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, fixture.RunId, "failed", voiceOutboxWakeSignal: voiceWake));
+                fixture.ConnectionString, fixture.UserId, fixture.RunId, "failed", voiceOutboxWakeSignal: voiceWake));
             Assert.Equal("injected terminal commit failure", failure.MessageText);
             Assert.False(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
             Assert.Equal("running", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
@@ -1265,7 +1265,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             await reader.DisposeAsync();
             await RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, fixture.RunId, "Provider call timed out.");
+                fixture.ConnectionString, fixture.UserId, fixture.RunId, "Provider call timed out.");
         }
         finally
         {
@@ -1318,7 +1318,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() => execution);
             Assert.Contains("system prompt changed", error.Message, StringComparison.OrdinalIgnoreCase);
             await RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, fixture.RunId, error.Message);
+                fixture.ConnectionString, fixture.UserId, fixture.RunId, error.Message);
 
             await using var verify = new NpgsqlConnection(fixture.ConnectionString);
             await verify.OpenAsync();
@@ -1464,7 +1464,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Workspace(fixture), client, claim,
                     providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+                fixture.ConnectionString, claim.OwnerUserId, claim.Id, RunWorker.FailureText(exception));
 
             Assert.Equal("unfinished thought", exception.PartialTurn.ReasoningContent);
             Assert.Equal("unfinished answer", exception.PartialTurn.Content);
@@ -1540,7 +1540,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         promptTokenCount: 3),
                     runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(1)));
             await RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+                fixture.ConnectionString, claim.OwnerUserId, claim.Id, RunWorker.FailureText(exception));
 
             using var request = JsonDocument.Parse(requestBody!);
             Assert.Equal(maxCompletionTokens, request.RootElement.GetProperty("max_tokens").GetInt32());
@@ -1587,7 +1587,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Workspace(fixture), client, claim,
                     providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+                fixture.ConnectionString, claim.OwnerUserId, claim.Id, RunWorker.FailureText(exception));
 
             using (var request = JsonDocument.Parse(requestBody!))
                 Assert.Equal(4096, request.RootElement.GetProperty("max_tokens").GetInt32());
@@ -1674,7 +1674,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Workspace(fixture), client, claim,
                     providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+                fixture.ConnectionString, claim.OwnerUserId, claim.Id, RunWorker.FailureText(exception));
 
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
@@ -1712,7 +1712,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Workspace(fixture), client, claim,
                     providerContextService: CreateProviderContextService()));
             await RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+                fixture.ConnectionString, claim.OwnerUserId, claim.Id, RunWorker.FailureText(exception));
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
@@ -2248,7 +2248,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     providerCapabilities: adapter.Descriptor.Capabilities,
                     providerDisplayName: "TensorFold",
                     runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64)));
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, RunWorker.FailureText(failure));
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.OwnerUserId, claim.Id, RunWorker.FailureText(failure));
 
             // The cut text is continued twice before the third cut fails the run; usage is
             // the sum of the reported calls, never invented when a call reported none.
@@ -3760,7 +3760,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
                     Workspace(fixture), client, claim,
                     providerContextService: CreateProviderContextService()));
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.OwnerUserId, claim.Id, exception.Message);
 
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
@@ -5816,7 +5816,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     client,
                     claim,
                     providerContextService: CreateProviderContextService()));
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.OwnerUserId, claim.Id, exception.Message);
 
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
@@ -5925,7 +5925,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     providerDisplayName: "TensorFold",
                     runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64)));
             await RunWorker.MarkFailedAsync(
-                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+                fixture.ConnectionString, claim.OwnerUserId, claim.Id, RunWorker.FailureText(exception));
 
             const string expected =
                 "TensorFold returned an empty terminal assistant response after reasoning; partial output was saved.";
@@ -6262,7 +6262,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     client,
                     claim,
                     providerContextService: CreateProviderContextService()));
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, exception.Message);
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.OwnerUserId, claim.Id, exception.Message);
 
             Assert.Equal(0, providerCalls);
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
@@ -6433,7 +6433,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await command.ExecuteNonQueryAsync();
             }
 
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.RunId, "synthetic failure");
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId, "synthetic failure");
 
             await using var verifyConnection = new NpgsqlConnection(fixture.ConnectionString);
             await verifyConnection.OpenAsync();
