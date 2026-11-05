@@ -102,13 +102,15 @@ spec:
   validations:
     - expression: "request.userInfo.username == 'system:serviceaccount:harness:harness-server'"
       message: Only the Harness server creates owner Pods.
-    - expression: "request.subResource == '' && request.operation == 'CREATE'"
+    # An admission request leaves out an empty subResource, so reading it unguarded fails every create.
+    - expression: "!has(request.subResource) && request.operation == 'CREATE'"
       message: Owner Pods are immutable, with no ephemeral containers.
     - expression: "variables.owner.matches('^' + variables.uuid + '$') && variables.generation.matches('^' + variables.uuid + '$')"
       message: Owner and generation labels must be UUIDs.
     - expression: "object.spec.restartPolicy == 'Never' && object.spec.automountServiceAccountToken == false && object.spec.enableServiceLinks == false"
       message: Owner Pods do not restart and have no API token.
-    - expression: "object.spec.shareProcessNamespace == false && object.spec.hostNetwork == false && object.spec.hostPID == false && object.spec.hostIPC == false"
+    # A false host namespace field is left out of the object, so has() is the check.
+    - expression: "object.spec.shareProcessNamespace == false && !has(object.spec.hostNetwork) && !has(object.spec.hostPID) && !has(object.spec.hostIPC)"
       message: Owner Pods use separate process namespaces and no host namespaces.
     - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'k8s-cp-03'"
       message: Owner Pods run on the storage node.
