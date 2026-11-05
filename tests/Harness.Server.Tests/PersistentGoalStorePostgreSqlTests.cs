@@ -11,7 +11,9 @@ public sealed class PersistentGoalStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task PromptOrSchemaUpgradeReleasesOnlyTheHeldObsoleteGenerationOnce()
     {
-        var cs = InstanceScope.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
         var config = PostgresTestSupport.Configuration(cs,
             $"goal-contract-retry-{Guid.NewGuid():N}", "Goal contract retry owner");
         var owner = await TestDatabase.InitializeAsync(config);
@@ -283,7 +285,9 @@ public sealed class PersistentGoalStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task StartupImportsIdleLegacyGoalsOnceAndOnlyKeepsProvenCoverage()
     {
-        var cs = InstanceScope.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
         var config = PostgresTestSupport.Configuration(cs, $"goal-migration-{Guid.NewGuid():N}", "Goal migration owner");
         var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
@@ -390,7 +394,9 @@ public sealed class PersistentGoalStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task StartupBatchesKnownScopesAndPreservesInitializedHoldsWithoutAdmittingUnknownHistory()
     {
-        var cs = InstanceScope.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
         var config = PostgresTestSupport.Configuration(cs, $"goal-migration-batch-{Guid.NewGuid():N}", "Goal batch owner");
         var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
