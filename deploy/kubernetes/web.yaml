@@ -31,7 +31,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:2e1218f15342
+          image: harness-web:6ece90dae8b0
           imagePullPolicy: IfNotPresent
           # Rendered into the /api proxy's X-Harness-Proxy-Key header at start
           # (deploy/nginx-proxy-key.sh); the server rejects API requests without it.
