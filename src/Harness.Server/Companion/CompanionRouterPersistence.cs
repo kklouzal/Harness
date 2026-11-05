@@ -23,12 +23,12 @@ internal sealed class CompanionRouterPersistence(
         return entry is null ? null : new CompanionUpdateOffer(manifest.Version, entry.Sha256, entry.Size, entry.Format);
     }
 
-    public Task<bool> ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken) =>
-        devices.ApplyHelloAsync(deviceId, update, now, cancellationToken);
+    public Task<bool> ApplyHelloAsync(Guid ownerUserId, Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken) =>
+        devices.ApplyHelloAsync(ownerUserId, deviceId, update, now, cancellationToken);
 
-    public Task ApplyDeviceStateAsync(Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken) =>
-        devices.ApplyDeviceStateAsync(deviceId, update, now, cancellationToken);
+    public Task ApplyDeviceStateAsync(Guid ownerUserId, Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken) =>
+        devices.ApplyDeviceStateAsync(ownerUserId, deviceId, update, now, cancellationToken);
 
-    public Task TouchLastSeenAsync(Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken) =>
-        devices.TouchLastSeenAsync(deviceId, now, cancellationToken);
+    public Task TouchLastSeenAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken) =>
+        devices.TouchLastSeenAsync(ownerUserId, deviceId, now, cancellationToken);
 }

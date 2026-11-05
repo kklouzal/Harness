@@ -1,11 +1,13 @@
-// Additive device schema (docs/companion.md#persistent-records). Revoked rows are tombstones: they
-// are never deleted while the owner exists, so an unknown or revoked UUID can never come back merely
+// The device schema (docs/companion.md#persistent-records). Revoked rows are tombstones: they are
+// never deleted while the owner exists, so an unknown or revoked UUID can never come back merely
 // because a CA-signed certificate is presented.
 internal static class CompanionSchema
 {
     internal const string SchemaSql = """
+        -- The Harness instance, one row whoever configured it: its identity, hostnames and trust state
+        -- outlive every account (multi-user specification 15.1).
         CREATE TABLE IF NOT EXISTS companion_instances (
-            owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+            singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
             instance_id uuid NOT NULL UNIQUE,
             managed_hostname text CHECK (char_length(managed_hostname) BETWEEN 1 AND 253),
             companion_hostname text CHECK (char_length(companion_hostname) BETWEEN 1 AND 253),
@@ -25,6 +27,27 @@ internal static class CompanionSchema
             trust_document text CHECK (octet_length(trust_document) <= 1048576),
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
+
+        -- The record from before accounts, keyed by and cascading from its owner, becomes the instance's
+        -- row in place, with the same UUID, hostnames, trust and transition state. More than one such row
+        -- means more than one Harness identity, and which one this instance is is a person's decision.
+        DO $companion_instance_scope$
+        DECLARE
+            existing bigint;
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_attribute
+                WHERE attrelid = 'companion_instances'::regclass AND attname = 'owner_user_id' AND NOT attisdropped) THEN
+                SELECT count(*) INTO existing FROM companion_instances;
+                IF existing > 1 THEN
+                    RAISE EXCEPTION 'companion_instances holds % owner-keyed rows, and one Harness instance has one record', existing
+                        USING HINT = 'Decide which instance UUID, hostnames and trust document this Harness keeps, delete the other rows, and run the migration again.';
+                END IF;
+                ALTER TABLE companion_instances DROP COLUMN owner_user_id;
+                ALTER TABLE companion_instances ADD COLUMN singleton boolean NOT NULL DEFAULT TRUE CHECK (singleton);
+                ALTER TABLE companion_instances ADD PRIMARY KEY (singleton);
+            END IF;
+        END
+        $companion_instance_scope$;
 
         CREATE TABLE IF NOT EXISTS companion_devices (
             id uuid PRIMARY KEY,

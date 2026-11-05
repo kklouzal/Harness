@@ -1,8 +1,10 @@
 # Native desktop companion: server side
 
-A companion is a native program on the owner's Windows or Linux desktop that connects outbound to its parent Harness over WSS, so tools can run on that computer. This guide covers what the server provides: device identity, certificates, the reverse proxy, the device router, updates and root lifecycle. The authoritative design is [the implementation specification](design/companion-implementation.md); the wire shapes are [`src/Harness.Companion/docs/http-contract.md`](../src/Harness.Companion/docs/http-contract.md) and [`protocol.json`](../src/Harness.Companion/protocol/protocol.json). Node routing, tools and the Devices page build on this.
+A companion is a native program on a Harness account's Windows or Linux desktop that connects outbound to its parent Harness over WSS, so tools can run on that computer. This guide covers what the server provides: device identity, certificates, the reverse proxy, the device router, updates and root lifecycle. The authoritative design is [the implementation specification](design/companion-implementation.md); the wire shapes are [`src/Harness.Companion/docs/http-contract.md`](../src/Harness.Companion/docs/http-contract.md) and [`protocol.json`](../src/Harness.Companion/protocol/protocol.json). Node routing, tools and the Devices page build on this.
 
-**Web UI access means command execution on every enrolled computer**, as the enrolling user. [Trust boundaries](architecture.md#trust-boundaries) states this and its other consequences plainly.
+**A signed-in account's web access means command execution on every computer that account enrolled**, as the enrolling user, and on no other account's. [Trust boundaries](architecture.md#trust-boundaries) states this and its other consequences plainly.
+
+Device registrations, enrollments, issuances, challenges and calls each belong to one account, the one that created the enrollment. Owner routes act on the signed-in account's own, and another account's ID answers as one that does not exist. A device has no browser session: its enrollment secret, renewal proof or certificate finds one registration by its globally unique ID, and everything after that happens as the owner stored there, which no request can name. A run's tools see the devices of the run's owner. Two accounts' computers can share a hostname. The instance's own identity, hostnames and trust belong to no account, so another account signing in changes none of them, and deleting whoever configured them leaves them in place.
 
 The first release supports the Kubernetes deployment only, because device issuance needs cert-manager. Elsewhere `GET /api/devices/support` reports the feature unavailable with the reason.
 
@@ -31,11 +33,11 @@ The web proxy answers `~* ^/api/companion(/|$)` with 404 in any case or percent-
 
 ## Persistent records
 
-All are additive in [`CompanionSchema`](../src/Harness.Server/Companion/CompanionSchema.cs) and carry `owner_user_id`:
+All are in [`CompanionSchema`](../src/Harness.Server/Companion/CompanionSchema.cs). Every table but `companion_instances` carries `owner_user_id`; that one holds a single row for the instance and refers to no account. A database from before accounts has its owner-keyed row converted in place, with everything it held, and the migration refuses more than one such row, because which instance identity to keep is an operator's decision:
 
 | Table | Holds |
 |---|---|
-| `companion_instances` | Stable instance UUID, managed and companion hostnames (and the previous companion name during a change), active trust generation, transition state, the last good trust document |
+| `companion_instances` | The instance's one row: stable instance UUID, managed and companion hostnames (and the previous companion name during a change), active trust generation, transition state, the last good trust document |
 | `companion_devices` | One row per identity: state `pending`, `active` or `revoked`; reported host facts; registered key; credential, trust and server-certificate evidence; update and stop state; cached capability summary. Revoked rows are tombstones |
 | `companion_enrollments` | One setup: hash of its secret, expiry, digest of the last download, and the bound operation, key and exact CSR |
 | `companion_issuances` | One result per operation, unique across devices: the CSR, issuer generation, serial, chain, validity, and whether its CertificateRequest was deleted |
@@ -90,7 +92,7 @@ The image's stages `companion-linux` and `companion-windows` build the pinned to
 
 ## Hostnames
 
-`PUT /api/https` takes `companionHostname`: omitted keeps it, `null` clears it. A change puts both names on `harness-companion-tls` and publishes the new URL in `welcome` and the trust document. Each companion verifies and moves on its own, then acknowledges; the old name leaves when every active device has acknowledged, or after 30 days. A connected companion learns the change from its hourly trust refresh, since `welcome` comes only at a session's start. It saves a verified name at once, so a later reconnect cannot strand it, and reconnects through it as soon as it is idle. Until then Settings and the Devices page say the move is waiting. Running work can hold the reconnect for 7 days. New work is then refused with `device_updating`, which is retryable, and about 70 minutes later the reconnect happens anyway. A job ended by it is reported like any lost connection: `interrupted`, with its partial output kept and nothing replayed. A device offline past the 30 days uses a registration file, and so does one that could not verify the new name by then: its live session keeps running, since only a handshake reads the certificate, and its next reconnect fails on the name. The name lives only in the certificate, so no proxy change is needed.
+`PUT /api/https` takes `companionHostname`: omitted keeps it, `null` clears it. A change puts both names on `harness-companion-tls` and publishes the new URL in `welcome` and the trust document. Each companion verifies and moves on its own, then acknowledges; the old name leaves when every active device of every account has acknowledged, or after 30 days. A connected companion learns the change from its hourly trust refresh, since `welcome` comes only at a session's start. It saves a verified name at once, so a later reconnect cannot strand it, and reconnects through it as soon as it is idle. Until then Settings and the Devices page say the move is waiting. Running work can hold the reconnect for 7 days. New work is then refused with `device_updating`, which is retryable, and about 70 minutes later the reconnect happens anyway. A job ended by it is reported like any lost connection: `interrupted`, with its partial output kept and nothing replayed. A device offline past the 30 days uses a registration file, and so does one that could not verify the new name by then: its live session keeps running, since only a handshake reads the certificate, and its next reconnect fails on the name. The name lives only in the certificate, so no proxy change is needed.
 
 ## Trust lifecycle
 

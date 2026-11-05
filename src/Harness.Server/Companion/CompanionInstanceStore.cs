@@ -33,9 +33,10 @@ internal interface IHttpsAutomationState
     Task<int> CountDevicesBehindCompanionCertificateAsync(DateTimeOffset certificateNotAfter, CancellationToken cancellationToken);
 }
 
-// The per-owner instance record: stable identity, configured origins and trust transition state.
-// The managed hostname is also held in memory for the origin gate, which runs on every request.
-internal sealed class CompanionInstanceStore(IConfiguration configuration, CurrentIdentity identity, ILogger<CompanionInstanceStore> logger)
+// The instance's one record: stable identity, configured origins and trust transition state. No account
+// selects or owns it. The managed hostname is also held in memory for the origin gate, which runs on
+// every request.
+internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogger<CompanionInstanceStore> logger)
     : IHttpsAutomationState, IManagedHostnameSource
 {
     private readonly string? _connectionString = configuration.GetConnectionString("Postgres");
@@ -84,15 +85,14 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
             """
-            INSERT INTO companion_instances (owner_user_id, instance_id) VALUES (@owner, @instance)
-            ON CONFLICT (owner_user_id) DO NOTHING;
+            INSERT INTO companion_instances (instance_id) VALUES (@instance)
+            ON CONFLICT (singleton) DO NOTHING;
             SELECT instance_id, managed_hostname, companion_hostname, companion_previous_hostname,
                    companion_hostname_changed_at, trust_generation, transition_phase, transition_generation,
                    transition_started_at, transition_cutover_at, transition_failure, cutover_attempt_started_at,
                    cutover_web_revision, cutover_companion_revision, cutover_retry_at, trust_document
-            FROM companion_instances WHERE owner_user_id = @owner;
+            FROM companion_instances;
             """, connection);
-        command.Parameters.AddWithValue("owner", identity.User.Id);
         command.Parameters.AddWithValue("instance", Guid.NewGuid());
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
@@ -123,21 +123,8 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
     {
         // An error about the name being left behind says nothing about a new one, and a device reports again if it still
         // applies. Dropping only the old name is the opposite: that is when a device still on it needs its warning kept.
-        // First, so a failure here changes nothing; a failure after it costs one report until the device's next retry.
-        await using (var connection = new NpgsqlConnection(RequireConnectionString()))
-        {
-            await connection.OpenAsync(cancellationToken);
-            await using var clear = new NpgsqlCommand(
-                """
-                UPDATE companion_devices SET companion_url_error = NULL
-                WHERE owner_user_id = @owner AND companion_url_error IS NOT NULL
-                  AND EXISTS (SELECT 1 FROM companion_instances
-                              WHERE owner_user_id = @owner AND companion_hostname IS DISTINCT FROM CAST(@hostname AS text));
-                """, connection);
-            clear.Parameters.AddWithValue("owner", identity.User.Id);
-            clear.Parameters.AddWithValue("hostname", (object?)hostname ?? DBNull.Value);
-            await clear.ExecuteNonQueryAsync(cancellationToken);
-        }
+        // First, so a failure here keeps the hostname; a failure after it costs one report until the device's next retry.
+        await ClearDeviceUrlErrorsAsync(hostname, cancellationToken);
         await UpdateAsync(
             "companion_hostname = @hostname, companion_previous_hostname = @previous, companion_hostname_changed_at = @changed",
             command =>
@@ -149,8 +136,36 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
             cancellationToken);
     }
 
+    // Only this read crosses owners: it names the accounts, and each one's devices are then updated under that account.
+    private async Task ClearDeviceUrlErrorsAsync(string? hostname, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(RequireConnectionString());
+        await connection.OpenAsync(cancellationToken);
+        var owners = new List<Guid>();
+        await using (var read = new NpgsqlCommand(
+            """
+            SELECT DISTINCT owner_user_id FROM companion_devices
+            WHERE companion_url_error IS NOT NULL
+              AND EXISTS (SELECT 1 FROM companion_instances WHERE companion_hostname IS DISTINCT FROM CAST(@hostname AS text));
+            """, connection))
+        {
+            read.Parameters.AddWithValue("hostname", (object?)hostname ?? DBNull.Value);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));
+        }
+        foreach (var owner in owners)
+        {
+            await using var clear = new NpgsqlCommand(
+                "UPDATE companion_devices SET companion_url_error = NULL WHERE owner_user_id = @owner AND companion_url_error IS NOT NULL;",
+                connection);
+            clear.Parameters.AddWithValue("owner", owner);
+            await clear.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
     // Section 10.2's only proxy evidence: online devices reporting an older certificate than the
-    // Certificate's status mean the proxy has not loaded the renewal.
+    // Certificate's status mean the proxy has not loaded the renewal. One proxy serves every owner's
+    // devices, so this counts them all and reveals nothing about any one.
     public async Task<int> CountDevicesBehindCompanionCertificateAsync(DateTimeOffset certificateNotAfter, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(RequireConnectionString());
@@ -158,11 +173,10 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
         await using var command = new NpgsqlCommand(
             """
             SELECT count(*)::integer FROM companion_devices
-            WHERE owner_user_id = @owner AND state = 'active' AND session_generation IS NOT NULL
+            WHERE state = 'active' AND session_generation IS NOT NULL
               AND last_seen_at > clock_timestamp() - interval '5 minutes'
               AND server_cert_not_after < @not_after - interval '1 second'
             """, connection);
-        command.Parameters.AddWithValue("owner", identity.User.Id);
         command.Parameters.AddWithValue("not_after", certificateNotAfter);
         return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
@@ -227,11 +241,10 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, Curre
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
             $"""
-            INSERT INTO companion_instances (owner_user_id, instance_id) VALUES (@owner, @new_instance)
-            ON CONFLICT (owner_user_id) DO NOTHING;
-            UPDATE companion_instances SET {assignments}, updated_at = clock_timestamp() WHERE owner_user_id = @owner;
+            INSERT INTO companion_instances (instance_id) VALUES (@new_instance)
+            ON CONFLICT (singleton) DO NOTHING;
+            UPDATE companion_instances SET {assignments}, updated_at = clock_timestamp();
             """, connection);
-        command.Parameters.AddWithValue("owner", identity.User.Id);
         command.Parameters.AddWithValue("new_instance", Guid.NewGuid());
         bind(command);
         await command.ExecuteNonQueryAsync(cancellationToken);

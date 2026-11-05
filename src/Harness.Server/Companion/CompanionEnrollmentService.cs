@@ -65,8 +65,9 @@ internal sealed record CompanionRenewalRequest(
     [property: JsonPropertyName("csr_der")] string CsrDer,
     [property: JsonPropertyName("proof")] string Proof);
 
-// Enrollment (section 7) and the one renewal protocol (section 9.2). The database decides identity;
-// cert-manager only signs what was validated; every retry converges on one issuance record.
+// Enrollment (section 7) and the one renewal protocol (section 9.2). The database decides identity,
+// and its stored owner: no request names an account. cert-manager only signs what was validated; every
+// retry converges on one issuance record.
 internal sealed class CompanionEnrollmentService(
     CompanionDeviceStore devices,
     CompanionInstanceStore instances,
@@ -107,7 +108,7 @@ internal sealed class CompanionEnrollmentService(
         }
         var document = RequireTrust();
         var now = time.GetUtcNow();
-        var status = await devices.BindEnrollmentAsync(
+        var (status, owner) = await devices.BindEnrollmentAsync(
             request.EnrollmentId, request.DeviceId, SHA256.HashData(secret), request.OperationId, csr,
             RequestName(request.OperationId), document.ActiveGeneration, now, cancellationToken);
         switch (status)
@@ -122,7 +123,7 @@ internal sealed class CompanionEnrollmentService(
             case EnrollmentBindStatus.Expired:
                 throw new CompanionRefusal(410, CompanionProtocol.Errors.SetupExpired, "This setup expired. Generate a new one in Harness.");
         }
-        var issuance = await devices.GetIssuanceAsync(request.OperationId, cancellationToken)
+        var issuance = await devices.GetIssuanceAsync(owner!.Value, request.OperationId, cancellationToken)
             ?? throw new InvalidOperationException("A bound enrollment has no issuance record.");
         return await CompleteAsync(
             issuance, new HostReport(request.Hostname, request.Platform, request.Arch, request.Version), instance, cancellationToken);
@@ -161,7 +162,7 @@ internal sealed class CompanionEnrollmentService(
     internal async Task<CompanionCertificateResponse> RenewAsync(CompanionRenewalRequest request, CancellationToken cancellationToken)
     {
         var instance = await instances.GetInstanceAsync(cancellationToken);
-        var device = await devices.GetDeviceAsync(request.DeviceId, cancellationToken)
+        var device = await devices.FindDeviceForProofAsync(request.DeviceId, cancellationToken)
             ?? throw new CompanionRefusal(404, CompanionProtocol.Errors.RegistrationRequired, "This device is not registered.");
         if (device.State == "revoked")
             throw new CompanionRefusal(403, CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.");
@@ -203,7 +204,7 @@ internal sealed class CompanionEnrollmentService(
             case ChallengeConsumeStatus.RateLimited:
                 throw new CompanionRefusal(429, CompanionProtocol.Errors.Overload, "Too many certificate renewals for this device today.", true, 3600);
         }
-        var issuance = await devices.GetIssuanceAsync(challenge.OperationId, cancellationToken)
+        var issuance = await devices.GetIssuanceAsync(device.OwnerUserId, challenge.OperationId, cancellationToken)
             ?? throw new InvalidOperationException("A consumed challenge has no issuance record.");
         return await CompleteAsync(issuance, null, instance, cancellationToken);
     }
@@ -252,7 +253,7 @@ internal sealed class CompanionEnrollmentService(
         if (!token.TryGetPayloadValue<string>("challenge_id", out var challengeText)
             || !Guid.TryParse(challengeText, out var challengeId))
             throw Invalid("The renewal proof names no challenge.");
-        var challenge = await devices.GetChallengeAsync(challengeId, cancellationToken)
+        var challenge = await devices.GetChallengeAsync(device.OwnerUserId, challengeId, cancellationToken)
             ?? throw Invalid("The renewal proof names an unknown challenge.");
         if (challenge.DeviceId != device.Id || challenge.OperationId != request.OperationId
             || !challenge.SpkiSha256.AsSpan().SequenceEqual(device.SpkiSha256!))
@@ -327,14 +328,14 @@ internal sealed class CompanionEnrollmentService(
         }
 
         var issued = ValidateIssuedChain(issuance, result.CertificateChainPem!);
-        var status = await devices.CommitIssuanceAsync(issuance.OperationId, issued, report, time.GetUtcNow(), cancellationToken);
+        var status = await devices.CommitIssuanceAsync(issuance.OwnerUserId, issuance.OperationId, issued, report, time.GetUtcNow(), cancellationToken);
         if (status == IssuanceCommitStatus.Revoked)
         {
             await TryDeleteRequestAsync(issuance, markDeleted: true, cancellationToken);
             throw new CompanionRefusal(403, CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.");
         }
         await TryDeleteRequestAsync(issuance, markDeleted: true, cancellationToken);
-        return await devices.GetIssuanceAsync(issuance.OperationId, cancellationToken)
+        return await devices.GetIssuanceAsync(issuance.OwnerUserId, issuance.OperationId, cancellationToken)
             ?? throw new InvalidOperationException("A committed issuance record disappeared.");
     }
 
@@ -375,7 +376,7 @@ internal sealed class CompanionEnrollmentService(
         try
         {
             await signer.DeleteAsync(issuance.RequestName, cancellationToken);
-            if (markDeleted) await devices.MarkRequestDeletedAsync(issuance.OperationId, time.GetUtcNow(), cancellationToken);
+            if (markDeleted) await devices.MarkRequestDeletedAsync(issuance.OwnerUserId, issuance.OperationId, time.GetUtcNow(), cancellationToken);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested && IsSignerUnavailable(exception))
         {

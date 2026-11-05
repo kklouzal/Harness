@@ -265,17 +265,17 @@ internal static class NodeReceipts
     }
 }
 
-/// <summary>Reads the device list for routing. Owner-scoped like every device read.</summary>
+/// <summary>Reads one owner's device list for routing: a run's or a request's account, never an ambient one.</summary>
 internal interface INodeBookSource
 {
-    Task<NodeBook> ReadAsync(CancellationToken cancellationToken);
+    Task<NodeBook> ReadAsync(Guid ownerUserId, CancellationToken cancellationToken);
 }
 
 internal sealed class CompanionNodeBookSource(CompanionDeviceStore devices) : INodeBookSource
 {
-    public async Task<NodeBook> ReadAsync(CancellationToken cancellationToken)
+    public async Task<NodeBook> ReadAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        var rows = await devices.ListDevicesAsync(includeRevoked: true, cancellationToken);
+        var rows = await devices.ListDevicesAsync(ownerUserId, includeRevoked: true, cancellationToken);
         var labels = CompanionDeviceManagement.NodeLabels(rows);
         return new(rows.Where(device => device.State != "pending")
             .Select(device => new NodeBookEntry(device.Id, labels[device.Id], device.State, device.LastSeenAt, device.UpdateState))

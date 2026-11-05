@@ -69,7 +69,7 @@ internal static class CompanionEndpoints
             GuardAsync(context, async () =>
             {
                 var device = await authenticator.AuthenticateAsync(context.Request, context.RequestAborted);
-                await management.RevokeAsync(device.Device.Id, context.RequestAborted);
+                await management.RevokeAsync(device.Owner, device.Device.Id, context.RequestAborted);
                 return Results.NoContent();
             }));
     }

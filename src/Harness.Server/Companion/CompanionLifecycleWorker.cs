@@ -7,7 +7,9 @@ using Npgsql;
 // The server's half of trust lifecycle: creates the generation-1 bundle, follows the bundle into
 // memory and PostgreSQL, runs staging's cutover at its scheduled date (specification section 10.3),
 // retires old companion hostnames, and keeps device-issuance state bounded. The root rotator owns
-// everything that needs a root key; the server never can.
+// everything that needs a root key; the server never can. This is instance infrastructure with no
+// account of its own: it reads the instance record and the device store's cross-owner counts, and it
+// works on each owner's records as that owner (multi-user specification 8.2 and 15.1).
 internal sealed class CompanionLifecycleWorker(
     HttpsAutomationSettings settings,
     CompanionTrustBundleClient bundles,
@@ -117,7 +119,7 @@ internal sealed class CompanionLifecycleWorker(
         {
             // The bundle outlives a replaced database. Cross-certificates name its instance, so with
             // no registrations to protect, the instance follows it; otherwise a person decides.
-            if (await devices.CountDevicesAsync(cancellationToken) != 0)
+            if (await devices.CountRegisteredAcrossOwnersAsync(cancellationToken) != 0)
                 throw new InvalidDataException(
                     $"The trust bundle belongs to instance {document.InstanceId}, not this database's {instance.InstanceId}. Follow the restore runbook.");
             await instances.SetInstanceIdAsync(document.InstanceId, cancellationToken);
@@ -219,18 +221,21 @@ internal sealed class CompanionLifecycleWorker(
         if (instance.CompanionPreviousHostname is null || instance.CompanionUrl is not { } url) return;
         var overlapEnded = instance.CompanionHostnameChangedAt is { } changed
             && time.GetUtcNow() - changed >= HttpsAutomationSettings.CompanionHostnameOverlap;
-        if (overlapEnded || await devices.CountActiveWithoutUrlAckAsync(url, cancellationToken) == 0)
+        if (overlapEnded || await devices.CountActiveWithoutUrlAckAcrossOwnersAsync(url, cancellationToken) == 0)
             await LeafIssuers.RemovePreviousCompanionHostnameAsync(cancellationToken);
     }
 
     private async Task CleanUpAsync(CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
-        await devices.RunMaintenanceAsync(now, cancellationToken);
-        foreach (var (operationId, requestName) in await devices.ListUndeletedRequestsAsync(cancellationToken))
+        foreach (var owner in await devices.ListOwnersDueForMaintenanceAsync(now, cancellationToken))
         {
-            await signer.DeleteAsync(requestName, cancellationToken);
-            await devices.MarkRequestDeletedAsync(operationId, now, cancellationToken);
+            await devices.RunMaintenanceAsync(owner, now, cancellationToken);
+            foreach (var (operationId, requestName) in await devices.ListUndeletedRequestsAsync(owner, cancellationToken))
+            {
+                await signer.DeleteAsync(requestName, cancellationToken);
+                await devices.MarkRequestDeletedAsync(owner, operationId, now, cancellationToken);
+            }
         }
     }
 }

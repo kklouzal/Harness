@@ -5,6 +5,7 @@ using NpgsqlTypes;
 
 internal sealed record CompanionDevice(
     Guid Id,
+    Guid OwnerUserId,
     string State,
     string? Hostname,
     string? Platform,
@@ -51,6 +52,7 @@ internal sealed record CompanionEnrollment(
 
 internal sealed record CompanionIssuance(
     Guid OperationId,
+    Guid OwnerUserId,
     Guid DeviceId,
     string Kind,
     string State,
@@ -71,7 +73,7 @@ internal sealed record CompanionIssuedCertificate(
     string Serial, string ChainPem, string? IssuerKeyId, DateTimeOffset NotBefore, DateTimeOffset NotAfter);
 
 internal sealed record CompanionChallenge(
-    Guid Id, Guid DeviceId, Guid OperationId, byte[] Nonce, byte[] CsrSha256, byte[] SpkiSha256,
+    Guid Id, Guid OwnerUserId, Guid DeviceId, Guid OperationId, byte[] Nonce, byte[] CsrSha256, byte[] SpkiSha256,
     string Audience, DateTimeOffset ExpiresAt, DateTimeOffset? ConsumedAt);
 
 internal enum SetupSecretResult { Replaced, NotFound, Bound, Expired, Revoked }
@@ -96,17 +98,24 @@ internal sealed record DeviceStateUpdate(
 // Device registrations, enrollment transactions, issuance results and renewal challenges. Every
 // state transition is one transaction that locks the device row first, so revocation serializes
 // with binding and commit: a device revoked while cert-manager was signing cannot come back.
-internal sealed class CompanionDeviceStore(IConfiguration configuration, CurrentIdentity identity)
+//
+// Every record belongs to one account. Owner routes name the signed-in account. A machine path has no
+// account until its proof is checked: it finds one registration by its globally unique device ID,
+// enrollment or challenge, then names the owner stored there for everything after. The maintenance
+// projections at the end are the only cross-owner reads, and they return counts and account IDs.
+internal sealed class CompanionDeviceStore(IConfiguration configuration)
 {
     internal const int MaxOutstandingChallengesPerDevice = 16;
     internal const int MaxIssuancesPerDevicePerDay = 12;
+    internal const int MaxMaintenanceOwnersPerTick = 64;
+    private static readonly TimeSpan IssuanceRetention = TimeSpan.FromDays(400);
     private readonly string? _connectionString = configuration.GetConnectionString("Postgres");
     private const string DeviceColumns = """
         id, state, hostname, platform, os_version, architecture, version, public_key_spki, spki_sha256, key_id,
         created_at, registered_at, last_seen_at, revoked_at, credential_serial, credential_not_after,
         credential_generation, trust_generation_ack, successor_root_ack, successor_credential_ack, trust_error,
         server_cert_serial, server_cert_not_after, companion_url_ack, companion_url_error, update_state, update_version, update_error,
-        agent_stopped, capability_summary::text
+        agent_stopped, capability_summary::text, owner_user_id
         """;
     private const string EnrollmentColumns = """
         id, device_id, platform, architecture, delivery, state, expires_at, created_at,
@@ -114,10 +123,8 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         """;
     private const string IssuanceColumns = """
         operation_id, device_id, kind, state, csr_der, csr_sha256, public_key_spki, spki_sha256, issuer_generation,
-        request_name, serial, chain_pem, issuer_key_id, not_before, not_after, failure
+        request_name, serial, chain_pem, issuer_key_id, not_before, not_after, failure, owner_user_id
         """;
-
-    private Guid Owner => identity.User.Id;
 
     private async Task<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken)
     {
@@ -128,7 +135,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
     }
 
     internal async Task<(CompanionDevice Device, CompanionEnrollment Enrollment)> CreateEnrollmentAsync(
-        string platform, string architecture, string delivery, DateTimeOffset expiresAt, CancellationToken cancellationToken)
+        Guid ownerUserId, string platform, string architecture, string delivery, DateTimeOffset expiresAt, CancellationToken cancellationToken)
     {
         var deviceId = Guid.NewGuid();
         var enrollmentId = Guid.NewGuid();
@@ -141,7 +148,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             """, connection, transaction))
         {
             device.Parameters.AddWithValue("id", deviceId);
-            device.Parameters.AddWithValue("owner", Owner);
+            device.Parameters.AddWithValue("owner", ownerUserId);
             device.Parameters.AddWithValue("platform", platform);
             device.Parameters.AddWithValue("architecture", architecture);
             await device.ExecuteNonQueryAsync(cancellationToken);
@@ -153,7 +160,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             """, connection, transaction))
         {
             enrollment.Parameters.AddWithValue("id", enrollmentId);
-            enrollment.Parameters.AddWithValue("owner", Owner);
+            enrollment.Parameters.AddWithValue("owner", ownerUserId);
             enrollment.Parameters.AddWithValue("device", deviceId);
             enrollment.Parameters.AddWithValue("platform", platform);
             enrollment.Parameters.AddWithValue("architecture", architecture);
@@ -162,21 +169,34 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             await enrollment.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        return ((await GetDeviceAsync(deviceId, cancellationToken))!, (await GetEnrollmentAsync(enrollmentId, cancellationToken))!);
+        return ((await GetDeviceAsync(ownerUserId, deviceId, cancellationToken))!, (await GetEnrollmentAsync(ownerUserId, enrollmentId, cancellationToken))!);
     }
 
-    internal async Task<CompanionDevice?> GetDeviceAsync(Guid id, CancellationToken cancellationToken)
+    internal async Task<CompanionDevice?> GetDeviceAsync(Guid ownerUserId, Guid id, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
             $"SELECT {DeviceColumns} FROM companion_devices WHERE id = @id AND owner_user_id = @owner", connection);
         command.Parameters.AddWithValue("id", id);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadDevice(reader) : null;
     }
 
-    internal async Task<IReadOnlyList<CompanionDevice>> ListDevicesAsync(bool includeRevoked, CancellationToken cancellationToken)
+    /// <summary>
+    /// A machine path's one lookup with no owner yet. The caller must verify the route's certificate or key
+    /// proof against this registration before believing anything, and then use its stored owner.
+    /// </summary>
+    internal async Task<CompanionDevice?> FindDeviceForProofAsync(Guid id, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"SELECT {DeviceColumns} FROM companion_devices WHERE id = @id", connection);
+        command.Parameters.AddWithValue("id", id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadDevice(reader) : null;
+    }
+
+    internal async Task<IReadOnlyList<CompanionDevice>> ListDevicesAsync(Guid ownerUserId, bool includeRevoked, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -186,7 +206,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             ORDER BY registered_at NULLS LAST, id
             LIMIT 1000
             """, connection);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("revoked", includeRevoked);
         var devices = new List<CompanionDevice>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -194,19 +214,19 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         return devices;
     }
 
-    internal async Task<CompanionEnrollment?> GetEnrollmentAsync(Guid id, CancellationToken cancellationToken)
+    internal async Task<CompanionEnrollment?> GetEnrollmentAsync(Guid ownerUserId, Guid id, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
             $"SELECT {EnrollmentColumns} FROM companion_enrollments WHERE id = @id AND owner_user_id = @owner", connection);
         command.Parameters.AddWithValue("id", id);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadEnrollment(reader) : null;
     }
 
     // Pending and recently expired setups for the Add device flow; registered devices are listed apart.
-    internal async Task<IReadOnlyList<CompanionEnrollment>> ListOpenEnrollmentsAsync(CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<CompanionEnrollment>> ListOpenEnrollmentsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -216,7 +236,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             ORDER BY created_at DESC, id
             LIMIT 200
             """, connection);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         var enrollments = new List<CompanionEnrollment>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) enrollments.Add(ReadEnrollment(reader));
@@ -226,7 +246,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
     // Harness stores only a hash, so every download gets a fresh secret that replaces the old one,
     // and refuses once an operation is bound: the enrollment's secret is then frozen for retries.
     internal async Task<SetupSecretResult> ReplaceSetupSecretAsync(
-        Guid enrollmentId, byte[] secretHash, string? setupSha256, string? fileName, DateTimeOffset now, CancellationToken cancellationToken)
+        Guid ownerUserId, Guid enrollmentId, byte[] secretHash, string? setupSha256, string? fileName, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -237,13 +257,13 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         await using (var select = new NpgsqlCommand(
             """
             SELECT e.state, e.expires_at, e.operation_id IS NOT NULL, d.state
-            FROM companion_enrollments e JOIN companion_devices d ON d.id = e.device_id
+            FROM companion_enrollments e JOIN companion_devices d ON d.id = e.device_id AND d.owner_user_id = e.owner_user_id
             WHERE e.id = @id AND e.owner_user_id = @owner
             FOR UPDATE OF d, e
             """, connection, transaction))
         {
             select.Parameters.AddWithValue("id", enrollmentId);
-            select.Parameters.AddWithValue("owner", Owner);
+            select.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return SetupSecretResult.NotFound;
             state = reader.GetString(0);
@@ -257,10 +277,11 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         await using (var update = new NpgsqlCommand(
             """
             UPDATE companion_enrollments SET secret_hash = @hash, setup_sha256 = @sha, setup_file_name = @file, setup_downloaded_at = @now
-            WHERE id = @id
+            WHERE id = @id AND owner_user_id = @owner
             """, connection, transaction))
         {
             update.Parameters.AddWithValue("id", enrollmentId);
+            update.Parameters.AddWithValue("owner", ownerUserId);
             update.Parameters.AddWithValue("hash", secretHash);
             update.Parameters.AddWithValue("sha", (object?)setupSha256 ?? DBNull.Value);
             update.Parameters.AddWithValue("file", (object?)fileName ?? DBNull.Value);
@@ -274,7 +295,8 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
     // Steps 1 and 3 of section 7.2: checks the credential and state, then atomically binds the
     // enrollment to its operation, key and exact CSR. A bound operation may finish after the
     // secret's deadline; a different key, CSR or operation is a conflict; revocation always wins.
-    internal async Task<EnrollmentBindStatus> BindEnrollmentAsync(
+    // The enrollment names its owner, and nothing in the request can: the caller goes on as that owner.
+    internal async Task<(EnrollmentBindStatus Status, Guid? OwnerUserId)> BindEnrollmentAsync(
         Guid enrollmentId, Guid deviceId, ReadOnlyMemory<byte> secretHash, Guid operationId,
         ValidatedDeviceCsr csr, string requestName, int issuerGeneration, DateTimeOffset now, CancellationToken cancellationToken)
     {
@@ -284,19 +306,19 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         DateTimeOffset expiresAt;
         byte[]? storedHash, boundSpki, boundCsr;
         Guid? boundOperation;
+        Guid owner;
         await using (var select = new NpgsqlCommand(
             """
-            SELECT e.state, e.expires_at, e.secret_hash, e.operation_id, e.bound_spki_sha256, e.bound_csr_sha256, d.state
-            FROM companion_enrollments e JOIN companion_devices d ON d.id = e.device_id
-            WHERE e.id = @id AND e.device_id = @device AND e.owner_user_id = @owner
+            SELECT e.state, e.expires_at, e.secret_hash, e.operation_id, e.bound_spki_sha256, e.bound_csr_sha256, d.state, e.owner_user_id
+            FROM companion_enrollments e JOIN companion_devices d ON d.id = e.device_id AND d.owner_user_id = e.owner_user_id
+            WHERE e.id = @id AND e.device_id = @device
             FOR UPDATE OF d, e
             """, connection, transaction))
         {
             select.Parameters.AddWithValue("id", enrollmentId);
             select.Parameters.AddWithValue("device", deviceId);
-            select.Parameters.AddWithValue("owner", Owner);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return EnrollmentBindStatus.NotFound;
+            if (!await reader.ReadAsync(cancellationToken)) return (EnrollmentBindStatus.NotFound, null);
             state = reader.GetString(0);
             expiresAt = reader.GetFieldValue<DateTimeOffset>(1);
             storedHash = reader.IsDBNull(2) ? null : reader.GetFieldValue<byte[]>(2);
@@ -304,28 +326,30 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             boundSpki = reader.IsDBNull(4) ? null : reader.GetFieldValue<byte[]>(4);
             boundCsr = reader.IsDBNull(5) ? null : reader.GetFieldValue<byte[]>(5);
             deviceState = reader.GetString(6);
+            owner = reader.GetGuid(7);
         }
-        if (state == "revoked" || deviceState == "revoked") return EnrollmentBindStatus.Revoked;
+        if (state == "revoked" || deviceState == "revoked") return (EnrollmentBindStatus.Revoked, null);
         if (storedHash is null || !CryptographicOperations.FixedTimeEquals(storedHash, secretHash.Span))
-            return EnrollmentBindStatus.BadSecret;
+            return (EnrollmentBindStatus.BadSecret, null);
         if (boundOperation is { } existing)
             return existing == operationId
                 && boundSpki!.AsSpan().SequenceEqual(csr.SpkiSha256)
                 && boundCsr!.AsSpan().SequenceEqual(csr.CsrSha256)
-                ? EnrollmentBindStatus.Existing
-                : EnrollmentBindStatus.Conflict;
-        if (state == "expired" || expiresAt <= now) return EnrollmentBindStatus.Expired;
+                ? (EnrollmentBindStatus.Existing, owner)
+                : (EnrollmentBindStatus.Conflict, null);
+        if (state == "expired" || expiresAt <= now) return (EnrollmentBindStatus.Expired, null);
 
-        await using (var issuance = NewIssuanceInsert(connection, transaction, operationId, deviceId, "enrollment", csr, requestName, issuerGeneration))
-            if (await issuance.ExecuteNonQueryAsync(cancellationToken) == 0) return EnrollmentBindStatus.Conflict;
+        await using (var issuance = NewIssuanceInsert(connection, transaction, operationId, owner, deviceId, "enrollment", csr, requestName, issuerGeneration))
+            if (await issuance.ExecuteNonQueryAsync(cancellationToken) == 0) return (EnrollmentBindStatus.Conflict, null);
         await using (var bind = new NpgsqlCommand(
             """
             UPDATE companion_enrollments
             SET state = 'redeeming', operation_id = @operation, bound_spki_sha256 = @spki, bound_csr_sha256 = @csr, bound_at = @now
-            WHERE id = @id
+            WHERE id = @id AND owner_user_id = @owner
             """, connection, transaction))
         {
             bind.Parameters.AddWithValue("id", enrollmentId);
+            bind.Parameters.AddWithValue("owner", owner);
             bind.Parameters.AddWithValue("operation", operationId);
             bind.Parameters.AddWithValue("spki", csr.SpkiSha256);
             bind.Parameters.AddWithValue("csr", csr.CsrSha256);
@@ -333,10 +357,10 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             await bind.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        return EnrollmentBindStatus.Bound;
+        return (EnrollmentBindStatus.Bound, owner);
     }
 
-    private NpgsqlCommand NewIssuanceInsert(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid operationId, Guid deviceId,
+    private static NpgsqlCommand NewIssuanceInsert(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid operationId, Guid ownerUserId, Guid deviceId,
         string kind, ValidatedDeviceCsr csr, string requestName, int issuerGeneration)
     {
         var command = new NpgsqlCommand(
@@ -347,7 +371,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             ON CONFLICT (operation_id) DO NOTHING
             """, connection, transaction);
         command.Parameters.AddWithValue("operation", operationId);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("device", deviceId);
         command.Parameters.AddWithValue("kind", kind);
         command.Parameters.AddWithValue("der", csr.CsrDer);
@@ -359,13 +383,13 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         return command;
     }
 
-    internal async Task<CompanionIssuance?> GetIssuanceAsync(Guid operationId, CancellationToken cancellationToken)
+    internal async Task<CompanionIssuance?> GetIssuanceAsync(Guid ownerUserId, Guid operationId, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
             $"SELECT {IssuanceColumns} FROM companion_issuances WHERE operation_id = @operation AND owner_user_id = @owner", connection);
         command.Parameters.AddWithValue("operation", operationId);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadIssuance(reader) : null;
     }
@@ -373,7 +397,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
     // Persists the one result of an operation and activates the registration in one transaction,
     // rechecking revocation under the device lock (A17).
     internal async Task<IssuanceCommitStatus> CommitIssuanceAsync(
-        Guid operationId, CompanionIssuedCertificate certificate, HostReport? report, DateTimeOffset now, CancellationToken cancellationToken)
+        Guid ownerUserId, Guid operationId, CompanionIssuedCertificate certificate, HostReport? report, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -384,13 +408,13 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         await using (var select = new NpgsqlCommand(
             """
             SELECT i.device_id, i.state, i.kind, i.public_key_spki, i.spki_sha256, i.issuer_generation, d.state
-            FROM companion_issuances i JOIN companion_devices d ON d.id = i.device_id
+            FROM companion_issuances i JOIN companion_devices d ON d.id = i.device_id AND d.owner_user_id = i.owner_user_id
             WHERE i.operation_id = @operation AND i.owner_user_id = @owner
             FOR UPDATE OF d, i
             """, connection, transaction))
         {
             select.Parameters.AddWithValue("operation", operationId);
-            select.Parameters.AddWithValue("owner", Owner);
+            select.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return IssuanceCommitStatus.NotFound;
             deviceId = reader.GetGuid(0);
@@ -405,9 +429,10 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         if (deviceState == "revoked" || (kind == "renewal" && deviceState != "active"))
         {
             await using var failed = new NpgsqlCommand(
-                "UPDATE companion_issuances SET state = 'failed', failure = 'registration_removed', completed_at = @now WHERE operation_id = @operation",
+                "UPDATE companion_issuances SET state = 'failed', failure = 'registration_removed', completed_at = @now WHERE operation_id = @operation AND owner_user_id = @owner",
                 connection, transaction);
             failed.Parameters.AddWithValue("operation", operationId);
+            failed.Parameters.AddWithValue("owner", ownerUserId);
             failed.Parameters.AddWithValue("now", now);
             await failed.ExecuteNonQueryAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
@@ -418,10 +443,11 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             UPDATE companion_issuances
             SET state = 'issued', serial = @serial, chain_pem = @chain, issuer_key_id = @issuer, not_before = @not_before,
                 not_after = @not_after, failure = NULL, completed_at = @now
-            WHERE operation_id = @operation
+            WHERE operation_id = @operation AND owner_user_id = @owner
             """, connection, transaction))
         {
             issued.Parameters.AddWithValue("operation", operationId);
+            issued.Parameters.AddWithValue("owner", ownerUserId);
             issued.Parameters.AddWithValue("serial", certificate.Serial);
             issued.Parameters.AddWithValue("chain", certificate.ChainPem);
             issued.Parameters.AddWithValue("issuer", (object?)certificate.IssuerKeyId ?? DBNull.Value);
@@ -438,10 +464,11 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
                 credential_serial = @serial, credential_not_after = @not_after, credential_generation = @generation,
                 hostname = COALESCE(@hostname, hostname), platform = COALESCE(@platform, platform),
                 architecture = COALESCE(@architecture, architecture), version = COALESCE(@version, version)
-            WHERE id = @id
+            WHERE id = @id AND owner_user_id = @owner
             """, connection, transaction))
         {
             device.Parameters.AddWithValue("id", deviceId);
+            device.Parameters.AddWithValue("owner", ownerUserId);
             device.Parameters.AddWithValue("spki", spki);
             device.Parameters.AddWithValue("spki_sha", spkiSha);
             device.Parameters.AddWithValue("key_id", CompanionCertificates.KeyId(spkiSha));
@@ -458,29 +485,30 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         if (kind == "enrollment")
         {
             await using var completed = new NpgsqlCommand(
-                "UPDATE companion_enrollments SET state = 'completed' WHERE operation_id = @operation",
+                "UPDATE companion_enrollments SET state = 'completed' WHERE operation_id = @operation AND owner_user_id = @owner",
                 connection, transaction);
             completed.Parameters.AddWithValue("operation", operationId);
+            completed.Parameters.AddWithValue("owner", ownerUserId);
             await completed.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
         return IssuanceCommitStatus.Committed;
     }
 
-    internal async Task MarkRequestDeletedAsync(Guid operationId, DateTimeOffset now, CancellationToken cancellationToken)
+    internal async Task MarkRequestDeletedAsync(Guid ownerUserId, Guid operationId, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
             "UPDATE companion_issuances SET request_deleted_at = @now WHERE operation_id = @operation AND owner_user_id = @owner",
             connection);
         command.Parameters.AddWithValue("operation", operationId);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("now", now);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     // CertificateRequests whose result is persisted but whose deletion has not been confirmed.
-    internal async Task<IReadOnlyList<(Guid OperationId, string RequestName)>> ListUndeletedRequestsAsync(CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<(Guid OperationId, string RequestName)>> ListUndeletedRequestsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -489,14 +517,14 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             WHERE owner_user_id = @owner AND state <> 'pending' AND request_deleted_at IS NULL
             ORDER BY completed_at LIMIT 64
             """, connection);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         var requests = new List<(Guid, string)>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) requests.Add((reader.GetGuid(0), reader.GetString(1)));
         return requests;
     }
 
-    internal async Task<bool> IsIssuedSerialAsync(Guid deviceId, string serial, CancellationToken cancellationToken)
+    internal async Task<bool> IsIssuedSerialAsync(Guid ownerUserId, Guid deviceId, string serial, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -506,13 +534,13 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             """, connection);
         command.Parameters.AddWithValue("device", deviceId);
         command.Parameters.AddWithValue("serial", serial);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     // A challenge is bound to the device, its registered key, the operation and the exact CSR.
     // Returns null when the device is not an active registration; conflicting CSRs are refused here
-    // too, before anything is signed.
+    // too, before anything is signed. The challenge takes the device's stored owner.
     internal async Task<(ChallengeConsumeStatus Status, CompanionChallenge? Challenge)> CreateChallengeAsync(
         Guid deviceId, Guid operationId, byte[] csrSha256, byte[] nonce, string audience, DateTimeOffset now, DateTimeOffset expiresAt,
         CancellationToken cancellationToken)
@@ -521,20 +549,22 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         string state;
         byte[]? spkiSha;
+        Guid owner;
         await using (var device = new NpgsqlCommand(
-            "SELECT state, spki_sha256 FROM companion_devices WHERE id = @id AND owner_user_id = @owner FOR UPDATE",
+            "SELECT state, spki_sha256, owner_user_id FROM companion_devices WHERE id = @id FOR UPDATE",
             connection, transaction))
         {
             device.Parameters.AddWithValue("id", deviceId);
-            device.Parameters.AddWithValue("owner", Owner);
             await using var reader = await device.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return (ChallengeConsumeStatus.Unknown, null);
             state = reader.GetString(0);
             spkiSha = reader.IsDBNull(1) ? null : reader.GetFieldValue<byte[]>(1);
+            owner = reader.GetGuid(2);
         }
         if (state == "revoked") return (ChallengeConsumeStatus.Revoked, null);
         if (state != "active" || spkiSha is null) return (ChallengeConsumeStatus.Unknown, null);
 
+        // By operation alone: its ID is unique across owners, and another's is a conflict like any other device's.
         await using (var existing = new NpgsqlCommand(
             "SELECT device_id, csr_sha256 FROM companion_issuances WHERE operation_id = @operation",
             connection, transaction))
@@ -546,21 +576,23 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
                 return (ChallengeConsumeStatus.Conflict, null);
         }
         await using (var cleanup = new NpgsqlCommand(
-            "DELETE FROM companion_renewal_challenges WHERE device_id = @device AND (expires_at <= @now OR consumed_at IS NOT NULL)",
+            "DELETE FROM companion_renewal_challenges WHERE device_id = @device AND owner_user_id = @owner AND (expires_at <= @now OR consumed_at IS NOT NULL)",
             connection, transaction))
         {
             cleanup.Parameters.AddWithValue("device", deviceId);
+            cleanup.Parameters.AddWithValue("owner", owner);
             cleanup.Parameters.AddWithValue("now", now);
             await cleanup.ExecuteNonQueryAsync(cancellationToken);
         }
         await using (var count = new NpgsqlCommand(
-            "SELECT count(*) FROM companion_renewal_challenges WHERE device_id = @device", connection, transaction))
+            "SELECT count(*) FROM companion_renewal_challenges WHERE device_id = @device AND owner_user_id = @owner", connection, transaction))
         {
             count.Parameters.AddWithValue("device", deviceId);
+            count.Parameters.AddWithValue("owner", owner);
             if ((long)(await count.ExecuteScalarAsync(cancellationToken))! >= MaxOutstandingChallengesPerDevice)
                 return (ChallengeConsumeStatus.RateLimited, null);
         }
-        var challenge = new CompanionChallenge(Guid.NewGuid(), deviceId, operationId, nonce, csrSha256, spkiSha, audience, expiresAt, null);
+        var challenge = new CompanionChallenge(Guid.NewGuid(), owner, deviceId, operationId, nonce, csrSha256, spkiSha, audience, expiresAt, null);
         await using (var insert = new NpgsqlCommand(
             """
             INSERT INTO companion_renewal_challenges (id, owner_user_id, device_id, operation_id, nonce, csr_sha256, spki_sha256, audience, expires_at)
@@ -568,7 +600,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             """, connection, transaction))
         {
             insert.Parameters.AddWithValue("id", challenge.Id);
-            insert.Parameters.AddWithValue("owner", Owner);
+            insert.Parameters.AddWithValue("owner", owner);
             insert.Parameters.AddWithValue("device", deviceId);
             insert.Parameters.AddWithValue("operation", operationId);
             insert.Parameters.AddWithValue("nonce", nonce);
@@ -582,7 +614,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         return (ChallengeConsumeStatus.Consumed, challenge);
     }
 
-    internal async Task<CompanionChallenge?> GetChallengeAsync(Guid id, CancellationToken cancellationToken)
+    internal async Task<CompanionChallenge?> GetChallengeAsync(Guid ownerUserId, Guid id, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -591,11 +623,11 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             FROM companion_renewal_challenges WHERE id = @id AND owner_user_id = @owner
             """, connection);
         command.Parameters.AddWithValue("id", id);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new CompanionChallenge(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+            reader.GetGuid(0), ownerUserId, reader.GetGuid(1), reader.GetGuid(2),
             reader.GetFieldValue<byte[]>(3), reader.GetFieldValue<byte[]>(4), reader.GetFieldValue<byte[]>(5),
             reader.GetString(6), reader.GetFieldValue<DateTimeOffset>(7),
             reader.IsDBNull(8) ? null : reader.GetFieldValue<DateTimeOffset>(8));
@@ -613,7 +645,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             connection, transaction))
         {
             device.Parameters.AddWithValue("id", challenge.DeviceId);
-            device.Parameters.AddWithValue("owner", Owner);
+            device.Parameters.AddWithValue("owner", challenge.OwnerUserId);
             await using var reader = await device.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return ChallengeConsumeStatus.Unknown;
             var state = reader.GetString(0);
@@ -625,10 +657,11 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         await using (var consume = new NpgsqlCommand(
             """
             UPDATE companion_renewal_challenges SET consumed_at = @now
-            WHERE id = @id AND consumed_at IS NULL AND expires_at > @now
+            WHERE id = @id AND owner_user_id = @owner AND consumed_at IS NULL AND expires_at > @now
             """, connection, transaction))
         {
             consume.Parameters.AddWithValue("id", challenge.Id);
+            consume.Parameters.AddWithValue("owner", challenge.OwnerUserId);
             consume.Parameters.AddWithValue("now", now);
             if (await consume.ExecuteNonQueryAsync(cancellationToken) == 0)
                 return challenge.ExpiresAt <= now ? ChallengeConsumeStatus.Expired : ChallengeConsumeStatus.Replayed;
@@ -650,22 +683,23 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             }
         }
         await using (var recent = new NpgsqlCommand(
-            "SELECT count(*) FROM companion_issuances WHERE device_id = @device AND created_at > @since",
+            "SELECT count(*) FROM companion_issuances WHERE device_id = @device AND owner_user_id = @owner AND created_at > @since",
             connection, transaction))
         {
             recent.Parameters.AddWithValue("device", challenge.DeviceId);
+            recent.Parameters.AddWithValue("owner", challenge.OwnerUserId);
             recent.Parameters.AddWithValue("since", now - TimeSpan.FromDays(1));
             if ((long)(await recent.ExecuteScalarAsync(cancellationToken))! >= MaxIssuancesPerDevicePerDay)
                 return ChallengeConsumeStatus.RateLimited;
         }
-        await using (var issuance = NewIssuanceInsert(connection, transaction, challenge.OperationId, challenge.DeviceId, "renewal", csr, requestName, issuerGeneration))
+        await using (var issuance = NewIssuanceInsert(connection, transaction, challenge.OperationId, challenge.OwnerUserId, challenge.DeviceId, "renewal", csr, requestName, issuerGeneration))
             await issuance.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return ChallengeConsumeStatus.Consumed;
     }
 
     // Section 18.2 steps 1, 2 and 6 in one commit; the caller then closes sessions and CertificateRequests.
-    internal async Task<IReadOnlyList<string>?> RevokeDeviceAsync(Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<string>?> RevokeDeviceAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -676,32 +710,35 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             """, connection, transaction))
         {
             revoke.Parameters.AddWithValue("id", deviceId);
-            revoke.Parameters.AddWithValue("owner", Owner);
+            revoke.Parameters.AddWithValue("owner", ownerUserId);
             revoke.Parameters.AddWithValue("now", now);
             if (await revoke.ExecuteNonQueryAsync(cancellationToken) == 0) return null;
         }
         await using (var setups = new NpgsqlCommand(
-            "UPDATE companion_enrollments SET state = 'revoked', secret_hash = NULL WHERE device_id = @id AND state <> 'completed'",
+            "UPDATE companion_enrollments SET state = 'revoked', secret_hash = NULL WHERE device_id = @id AND owner_user_id = @owner AND state <> 'completed'",
             connection, transaction))
         {
             setups.Parameters.AddWithValue("id", deviceId);
+            setups.Parameters.AddWithValue("owner", ownerUserId);
             await setups.ExecuteNonQueryAsync(cancellationToken);
         }
         await using (var challenges = new NpgsqlCommand(
-            "DELETE FROM companion_renewal_challenges WHERE device_id = @id", connection, transaction))
+            "DELETE FROM companion_renewal_challenges WHERE device_id = @id AND owner_user_id = @owner", connection, transaction))
         {
             challenges.Parameters.AddWithValue("id", deviceId);
+            challenges.Parameters.AddWithValue("owner", ownerUserId);
             await challenges.ExecuteNonQueryAsync(cancellationToken);
         }
         var pending = new List<string>();
         await using (var issuances = new NpgsqlCommand(
             """
             UPDATE companion_issuances SET state = 'failed', failure = 'registration_removed', completed_at = @now
-            WHERE device_id = @id AND state = 'pending'
+            WHERE device_id = @id AND owner_user_id = @owner AND state = 'pending'
             RETURNING request_name
             """, connection, transaction))
         {
             issuances.Parameters.AddWithValue("id", deviceId);
+            issuances.Parameters.AddWithValue("owner", ownerUserId);
             issuances.Parameters.AddWithValue("now", now);
             await using var reader = await issuances.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) pending.Add(reader.GetString(0));
@@ -710,7 +747,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         return pending;
     }
 
-    internal async Task<bool> ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
+    internal async Task<bool> ApplyHelloAsync(Guid ownerUserId, Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -726,7 +763,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             WHERE id = @id AND owner_user_id = @owner AND state = 'active'
             """, connection);
         command.Parameters.AddWithValue("id", deviceId);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("hostname", update.Hostname);
         command.Parameters.AddWithValue("platform", update.Platform);
         command.Parameters.AddWithValue("os_version", update.OsVersion);
@@ -751,7 +788,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
     }
 
     // Applies only the fields a device_state frame carried.
-    internal async Task ApplyDeviceStateAsync(Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
+    internal async Task ApplyDeviceStateAsync(Guid ownerUserId, Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -775,7 +812,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             WHERE id = @id AND owner_user_id = @owner AND state = 'active'
             """, connection);
         command.Parameters.AddWithValue("id", deviceId);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("now", now);
         AddNullableText(command, "hostname", update.Hostname);
         command.Parameters.Add(new NpgsqlParameter("stopped", NpgsqlDbType.Boolean) { Value = (object?)update.AgentStopped ?? DBNull.Value });
@@ -794,43 +831,69 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task TouchLastSeenAsync(Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken)
+    internal async Task TouchLastSeenAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
             "UPDATE companion_devices SET last_seen_at = @now WHERE id = @id AND owner_user_id = @owner AND state = 'active'",
             connection);
         command.Parameters.AddWithValue("id", deviceId);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("now", now);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task<int> CountDevicesAsync(CancellationToken cancellationToken)
+    // Registrations on this instance, whoever owns them: a new instance identity would orphan any of them.
+    internal async Task<int> CountRegisteredAcrossOwnersAsync(CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
-            "SELECT count(*)::integer FROM companion_devices WHERE owner_user_id = @owner AND state <> 'pending'", connection);
-        command.Parameters.AddWithValue("owner", Owner);
+            "SELECT count(*)::integer FROM companion_devices WHERE state <> 'pending'", connection);
         return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    // Active devices that have not yet acknowledged a companion URL (section 8.2 step 3).
-    internal async Task<int> CountActiveWithoutUrlAckAsync(string companionUrl, CancellationToken cancellationToken)
+    // Active devices of every owner that have not yet acknowledged a companion URL (section 8.2 step 3), so
+    // one owner's devices cannot end the hostname change for another's. A disabled account's devices count:
+    // they keep their maintenance connection, and the overlap still bounds the wait.
+    internal async Task<int> CountActiveWithoutUrlAckAcrossOwnersAsync(string companionUrl, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
             """
             SELECT count(*)::integer FROM companion_devices
-            WHERE owner_user_id = @owner AND state = 'active' AND companion_url_ack IS DISTINCT FROM @url
+            WHERE state = 'active' AND companion_url_ack IS DISTINCT FROM @url
             """, connection);
-        command.Parameters.AddWithValue("owner", Owner);
         command.Parameters.AddWithValue("url", companionUrl);
         return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
+    // The accounts with device issuance state due for maintenance, a bounded page per tick. An account
+    // leaves this list when its maintenance finishes, so the next page reaches the others.
+    internal async Task<IReadOnlyList<Guid>> ListOwnersDueForMaintenanceAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT owner_user_id FROM companion_enrollments
+            WHERE state = 'pending' AND operation_id IS NULL AND expires_at <= @now
+            UNION
+            SELECT owner_user_id FROM companion_renewal_challenges WHERE expires_at <= @now
+            UNION
+            SELECT owner_user_id FROM companion_issuances
+            WHERE state <> 'pending' AND (request_deleted_at IS NULL OR COALESCE(not_after, completed_at) < @prune_before)
+            ORDER BY owner_user_id LIMIT @limit
+            """, connection);
+        command.Parameters.AddWithValue("now", now);
+        command.Parameters.AddWithValue("prune_before", now - IssuanceRetention);
+        command.Parameters.AddWithValue("limit", MaxMaintenanceOwnersPerTick);
+        var owners = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));
+        return owners;
+    }
+
     // Expires setups, removes spent challenges and prunes issuance detail no retry can reach.
-    internal async Task RunMaintenanceAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    internal async Task RunMaintenanceAsync(Guid ownerUserId, DateTimeOffset now, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -842,9 +905,9 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
             WHERE owner_user_id = @owner AND state <> 'pending' AND request_deleted_at IS NOT NULL
               AND COALESCE(not_after, completed_at) < @prune_before;
             """, connection);
-        command.Parameters.AddWithValue("owner", Owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("now", now);
-        command.Parameters.AddWithValue("prune_before", now - TimeSpan.FromDays(400));
+        command.Parameters.AddWithValue("prune_before", now - IssuanceRetention);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -860,7 +923,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
     private static byte[]? Bytes(NpgsqlDataReader reader, int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetFieldValue<byte[]>(ordinal);
 
     private static CompanionDevice ReadDevice(NpgsqlDataReader reader) => new(
-        reader.GetGuid(0), reader.GetString(1), Text(reader, 2), Text(reader, 3), Text(reader, 4), Text(reader, 5), Text(reader, 6),
+        reader.GetGuid(0), reader.GetGuid(30), reader.GetString(1), Text(reader, 2), Text(reader, 3), Text(reader, 4), Text(reader, 5), Text(reader, 6),
         Bytes(reader, 7), Bytes(reader, 8), Text(reader, 9),
         reader.GetFieldValue<DateTimeOffset>(10), Time(reader, 11), Time(reader, 12), Time(reader, 13),
         Text(reader, 14), Time(reader, 15), Int(reader, 16), Int(reader, 17), Int(reader, 18), Int(reader, 19), Text(reader, 20),
@@ -873,7 +936,7 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration, Current
         Text(reader, 8), Text(reader, 9), Time(reader, 10), reader.IsDBNull(11) ? null : reader.GetGuid(11));
 
     private static CompanionIssuance ReadIssuance(NpgsqlDataReader reader) => new(
-        reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+        reader.GetGuid(0), reader.GetGuid(16), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
         reader.GetFieldValue<byte[]>(4), reader.GetFieldValue<byte[]>(5), reader.GetFieldValue<byte[]>(6), reader.GetFieldValue<byte[]>(7),
         reader.GetInt32(8), reader.GetString(9), Text(reader, 10), Text(reader, 11), Text(reader, 12),
         Time(reader, 13), Time(reader, 14), Text(reader, 15));

@@ -140,7 +140,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
                 : NodeReceipts.Required(toolName, [NodeTarget.HarnessName]);
             return arguments.Node is not null && refusal.Code == NodeErrors.NodeRequired ? HarnessRoute(arguments) : NodeRoute.Refused(refusal, arguments);
         }
-        var book = await session.Service.Books.ReadAsync(cancellationToken);
+        var book = await session.Service.Books.ReadAsync(claim.OwnerUserId, cancellationToken);
         if (toolName == NodeTools.CopyName) return session.RouteCopy(argumentsJson, book);
         var requested = arguments.Node;
         if (deviceOnly)
@@ -231,7 +231,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     {
         if (route.Copy is { } copy) return await CopyAsync(copy, request, cancellationToken);
         var target = route.Target ?? throw new InvalidOperationException("A device tool has no resolved device.");
-        var book = await Service.Books.ReadAsync(cancellationToken);
+        var book = await Service.Books.ReadAsync(claim.OwnerUserId, cancellationToken);
         if (Preflight(target, book, CapabilityFor(request.ToolName)) is { } refused) return NodeToolOutcome.Failed(refused);
         try
         {
@@ -280,6 +280,8 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         if (entry is null || entry.Removed) return NodeReceipts.RegistrationRemoved(target.Label, available);
         var presence = Router.GetPresence(device);
         if (presence is null) return NodeReceipts.Offline(target.Label, entry.LastSeenAt, Service.Time.GetUtcNow(), available);
+        // The book is this run's owner's; the session's owner came from its own authentication. Both must agree.
+        if (presence.OwnerUserId != claim.OwnerUserId) return NodeReceipts.RegistrationRemoved(target.Label, available);
         if (presence.AgentStopped) return NodeReceipts.Stopped(target.Label, available);
         if (entry.Updating) return NodeReceipts.Updating(target.Label, entry.LastSeenAt, available);
         if (capability is not null && !Router.HasCapability(device, capability))
@@ -316,7 +318,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         CancellationToken cancellationToken)
     {
         var origin = await OriginAsync(cancellationToken);
-        return await Service.Calls.CallAsync(target.DeviceId!.Value, new CompanionCall(method, parameters, timeout, claim.Id, origin), executionId, step, cancellationToken);
+        return await Service.Calls.CallAsync(claim.OwnerUserId, target.DeviceId!.Value, new CompanionCall(method, parameters, timeout, claim.Id, origin), executionId, step, cancellationToken);
     }
 
     // Harness never treats a transport hiccup as "did not run" for an effect: the router and the
@@ -387,7 +389,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         await connection.OpenAsync(cancellationToken);
         var hasTools = await NodeSelectionStore.HasNodeToolsAsync(connection, null, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, cancellationToken);
         if (!hasTools) return null;
-        var book = await Service.Books.ReadAsync(cancellationToken);
+        var book = await Service.Books.ReadAsync(claim.OwnerUserId, cancellationToken);
         var defaultEntry = claim.DefaultNodeId is { } selected ? book.Find(selected) : null;
         var lines = new List<NodeFrames.NodeLine>();
         if (claim.NodeScope != NodeScopes.Fixed)

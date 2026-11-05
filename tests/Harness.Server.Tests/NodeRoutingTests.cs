@@ -353,7 +353,7 @@ public sealed class NodeRoutingTests
         internal bool Fail;
         internal FakeJournal(List<string> log) => Log = log;
 
-        public Task<(CallReservation Status, JournaledCall? Existing)> ReserveAsync(Guid callId, Guid deviceId, Guid? runId, Guid? toolExecutionId, string method, byte[] requestSha256, DateTimeOffset admissionExpiry, CancellationToken cancellationToken)
+        public Task<(CallReservation Status, JournaledCall? Existing)> ReserveAsync(Guid ownerUserId, Guid callId, Guid deviceId, Guid? runId, Guid? toolExecutionId, string method, byte[] requestSha256, DateTimeOffset admissionExpiry, CancellationToken cancellationToken)
         {
             if (Fail) throw new TimeoutException("journal down");
             Log.Add("reserve");
@@ -367,7 +367,7 @@ public sealed class NodeRoutingTests
                 : (CallReservation.Duplicate, new JournaledCall(callId, method, row.State, row.Result, row.Code, null)));
         }
 
-        public Task CompleteAsync(Guid callId, string state, JsonElement? result, string? errorCode, CancellationToken cancellationToken)
+        public Task CompleteAsync(Guid ownerUserId, Guid callId, string state, JsonElement? result, string? errorCode, CancellationToken cancellationToken)
         {
             Log.Add("complete:" + state);
             Rows[callId] = Rows[callId] with { State = state, Result = result, Code = errorCode };
@@ -378,6 +378,7 @@ public sealed class NodeRoutingTests
     private static JsonElement Params(int value) => JsonSerializer.SerializeToElement(new { x = value });
 
     private static readonly Guid Execution = Guid.Parse("44444444-4444-4444-8444-444444444444");
+    private static readonly Guid Owner = Guid.Parse("55555555-5555-4555-8555-555555555555");
 
     [Fact]
     public async Task TheReservationCommitsBeforeTheFrameLeaves()
@@ -385,7 +386,7 @@ public sealed class NodeRoutingTests
         var log = new List<string>();
         var router = new FakeDeviceRouter { OnCall = (call, _) => { log.Add("send"); return FakeDeviceRouter.Ok(call, new { job_id = "j" }); } };
         var runner = new DeviceCallRunner(router, new FakeJournal(log), TimeProvider.System);
-        var outcome = await runner.CallAsync(Dev, new("process.start", Params(1)), Execution, 0, TestContext.Current.CancellationToken);
+        var outcome = await runner.CallAsync(Owner, Dev, new("process.start", Params(1)), Execution, 0, TestContext.Current.CancellationToken);
         Assert.True(outcome.IsOk);
         Assert.Equal(["reserve", "send", "complete:completed"], log);
     }
@@ -395,7 +396,7 @@ public sealed class NodeRoutingTests
     {
         var router = new FakeDeviceRouter();
         var runner = new DeviceCallRunner(router, new FakeJournal([]) { Fail = true }, TimeProvider.System);
-        var outcome = await runner.CallAsync(Dev, new("process.start", Params(1)), Execution, 0, TestContext.Current.CancellationToken);
+        var outcome = await runner.CallAsync(Owner, Dev, new("process.start", Params(1)), Execution, 0, TestContext.Current.CancellationToken);
         Assert.False(outcome.Sent);
         Assert.False(outcome.Error!.MayHaveExecuted);
         Assert.Equal(DeviceCallRunner.JournalUnavailableCode, outcome.Error.Code);
@@ -408,17 +409,17 @@ public sealed class NodeRoutingTests
         var router = new FakeDeviceRouter { OnCall = (call, _) => FakeDeviceRouter.Ok(call, new { job_id = "j" }) };
         var runner = new DeviceCallRunner(router, new FakeJournal([]), TimeProvider.System);
         var token = TestContext.Current.CancellationToken;
-        var first = await runner.CallAsync(Dev, new("process.start", Params(1)), Execution, 0, token);
-        var repeat = await runner.CallAsync(Dev, new("process.start", Params(1)), Execution, 0, token);
+        var first = await runner.CallAsync(Owner, Dev, new("process.start", Params(1)), Execution, 0, token);
+        var repeat = await runner.CallAsync(Owner, Dev, new("process.start", Params(1)), Execution, 0, token);
         Assert.Equal(first.CallId, repeat.CallId);
         Assert.Equal("j", repeat.Result!.Value.GetProperty("job_id").GetString());
         Assert.Single(router.Calls); // No second process, no repeated input.
-        var changed = await runner.CallAsync(Dev, new("process.start", Params(2)), Execution, 0, token);
+        var changed = await runner.CallAsync(Owner, Dev, new("process.start", Params(2)), Execution, 0, token);
         Assert.Equal(CompanionProtocol.Errors.DuplicateIdConflict, changed.Error!.Code);
         Assert.Single(router.Calls);
         // Keys order does not make a different request, and a later step is a different call.
-        var reordered = await runner.CallAsync(Dev, new("file.write", JsonSerializer.SerializeToElement(new { a = 1, b = 2 })), Execution, 1, token);
-        var same = await runner.CallAsync(Dev, new("file.write", JsonDocument.Parse("""{"b":2,"a":1}""").RootElement), Execution, 1, token);
+        var reordered = await runner.CallAsync(Owner, Dev, new("file.write", JsonSerializer.SerializeToElement(new { a = 1, b = 2 })), Execution, 1, token);
+        var same = await runner.CallAsync(Owner, Dev, new("file.write", JsonDocument.Parse("""{"b":2,"a":1}""").RootElement), Execution, 1, token);
         Assert.Equal(reordered.CallId, same.CallId);
         Assert.Equal(2, router.Calls.Count);
     }
@@ -428,7 +429,7 @@ public sealed class NodeRoutingTests
     {
         var log = new List<string>();
         var router = new FakeDeviceRouter { OnCall = (call, _) => FakeDeviceRouter.Ok(call, new { }) };
-        await new DeviceCallRunner(router, new FakeJournal(log), TimeProvider.System).CallAsync(Dev, new("file.stat", new CompanionStatParams("/x")), Execution, 0, TestContext.Current.CancellationToken);
+        await new DeviceCallRunner(router, new FakeJournal(log), TimeProvider.System).CallAsync(Owner, Dev, new("file.stat", new CompanionStatParams("/x")), Execution, 0, TestContext.Current.CancellationToken);
         Assert.Empty(log);
         Assert.Single(router.Calls);
     }
@@ -451,7 +452,7 @@ public sealed class NodeRoutingTests
                 : Lost(call)
         };
         var journal = new FakeJournal([]);
-        var outcome = await new DeviceCallRunner(router, journal, TimeProvider.System).CallAsync(Dev, new("process.start", Params(1)), Execution, 0, TestContext.Current.CancellationToken);
+        var outcome = await new DeviceCallRunner(router, journal, TimeProvider.System).CallAsync(Owner, Dev, new("process.start", Params(1)), Execution, 0, TestContext.Current.CancellationToken);
         Assert.Equal(expected, outcome.Status);
         Assert.Equal(1, router.Calls.Count(call => call.Method == "process.start"));
         Assert.Equal(1, router.Calls.Count(call => call.Method == "call.inspect"));
@@ -463,7 +464,7 @@ public sealed class NodeRoutingTests
     {
         var router = new FakeDeviceRouter { Online = false, OnCall = (call, _) => Lost(call) };
         var journal = new FakeJournal([]);
-        var outcome = await new DeviceCallRunner(router, journal, TimeProvider.System).CallAsync(Dev,
+        var outcome = await new DeviceCallRunner(router, journal, TimeProvider.System).CallAsync(Owner, Dev,
             new("process.start", Params(1), TimeSpan.FromMilliseconds(50)), Execution, 0, TestContext.Current.CancellationToken);
         Assert.Equal("unknown", outcome.Status);
         Assert.True(outcome.Error!.MayHaveExecuted);
@@ -472,7 +473,7 @@ public sealed class NodeRoutingTests
         // A duplicate of a call in that state asks; it does not send again.
         router.Online = true;
         router.OnCall = (call, _) => call.Method == "call.inspect" ? FakeDeviceRouter.Ok(call, new { state = "not_found" }) : throw new InvalidOperationException("Sent twice.");
-        var repeat = await new DeviceCallRunner(router, journal, TimeProvider.System).CallAsync(Dev,
+        var repeat = await new DeviceCallRunner(router, journal, TimeProvider.System).CallAsync(Owner, Dev,
             new("process.start", Params(1), TimeSpan.FromMilliseconds(50)), Execution, 0, TestContext.Current.CancellationToken);
         Assert.Equal("unknown", repeat.Status);
     }

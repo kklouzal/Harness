@@ -1,13 +1,18 @@
 using System.Security.Cryptography.X509Certificates;
 
 internal sealed record AuthenticatedDevice(
-    CompanionDevice Device, string Serial, DateTimeOffset NotAfter, int IssuerGeneration);
+    CompanionDevice Device, string Serial, DateTimeOffset NotAfter, int IssuerGeneration)
+{
+    /// <summary>The account the registration names. Everything this connection does happens under it.</summary>
+    internal Guid Owner => Device.OwnerUserId;
+}
 
 // The application half of device authentication (section 8.4), on every connect and update
 // request. NGINX has verified the chain against the accepted roots; this decides whether that
 // leaf is still a registered identity. A valid CA signature is not permission: revocation and the
 // issuance record are what enforce removal. Identity headers are read here and nowhere else, and
-// only ever for the companion route family, whose proxy overwrites them on every request.
+// only ever for the companion route family, whose proxy overwrites them on every request. No browser
+// session is involved: the leaf names one device, and the registration names its owner.
 internal sealed class CompanionClientAuthenticator(CompanionDeviceStore devices, CompanionTrustView trust, TimeProvider time)
 {
     internal const string VerifyHeader = "X-Harness-Client-Verify";
@@ -42,7 +47,7 @@ internal sealed class CompanionClientAuthenticator(CompanionDeviceStore devices,
         var deviceId = CompanionCertificates.DeviceIdFromLeaf(leaf)
             ?? throw Refuse(400, CompanionProtocol.Errors.CertificateInvalid, "This certificate does not name exactly one device.");
 
-        var device = await devices.GetDeviceAsync(deviceId, cancellationToken)
+        var device = await devices.FindDeviceForProofAsync(deviceId, cancellationToken)
             ?? throw Refuse(404, CompanionProtocol.Errors.RegistrationRequired, "This device is not registered.");
         if (device.State == "revoked")
             throw Refuse(403, CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.");
@@ -52,7 +57,7 @@ internal sealed class CompanionClientAuthenticator(CompanionDeviceStore devices,
             throw Refuse(400, CompanionProtocol.Errors.CertificateInvalid, "This certificate does not carry the registered device key.");
         // Catches a device newer than a restored database (section 4.3).
         var serial = CompanionCertificates.Serial(leaf);
-        if (!await devices.IsIssuedSerialAsync(deviceId, serial, cancellationToken))
+        if (!await devices.IsIssuedSerialAsync(device.OwnerUserId, deviceId, serial, cancellationToken))
             throw Refuse(404, CompanionProtocol.Errors.RegistrationRequired, "This certificate is not in the issuance records. Re-enroll this device.");
         return new AuthenticatedDevice(device, serial, new DateTimeOffset(leaf.NotAfter.ToUniversalTime()), generation.Value);
     }

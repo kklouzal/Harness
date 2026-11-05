@@ -30,10 +30,11 @@ internal sealed class CompanionDeviceManagement(
     private static readonly byte[] TrailerMagic = "HARNESS-SETUP-v1"u8.ToArray();
     private static readonly JsonSerializerOptions RegistrationJson = new() { WriteIndented = true };
 
-    // Section 18.2: commit first, then stop everything that depended on the registration.
-    internal async Task<bool> RevokeAsync(Guid deviceId, CancellationToken cancellationToken)
+    // Section 18.2: commit first, then stop everything that depended on the registration. False for a
+    // device this owner does not have, whether it exists under another account or not at all.
+    internal async Task<bool> RevokeAsync(Guid ownerUserId, Guid deviceId, CancellationToken cancellationToken)
     {
-        var pendingRequests = await devices.RevokeDeviceAsync(deviceId, time.GetUtcNow(), cancellationToken);
+        var pendingRequests = await devices.RevokeDeviceAsync(ownerUserId, deviceId, time.GetUtcNow(), cancellationToken);
         if (pendingRequests is null) return false;
         router.CloseDevice(deviceId, CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.");
         foreach (var request in pendingRequests)
