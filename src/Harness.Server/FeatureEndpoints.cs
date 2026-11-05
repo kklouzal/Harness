@@ -1092,7 +1092,7 @@ internal static class FeatureEndpoints
         Guid ownerUserId,
         CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction);
+        await using var command = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@owner FOR NO KEY UPDATE", connection, transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
         await command.ExecuteScalarAsync(cancellationToken);
     }

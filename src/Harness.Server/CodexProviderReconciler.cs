@@ -36,7 +36,7 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
 
         // The owner row is the registry mutex shared with ordinary provider mutations.
         await using (var ownerLock = new NpgsqlCommand(
-                         "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
+                         "SELECT 1 FROM users WHERE id=@owner FOR NO KEY UPDATE", connection, transaction))
         {
             ownerLock.Parameters.AddWithValue("owner", ownerUserId);
             if (await ownerLock.ExecuteScalarAsync(cancellationToken) is null)

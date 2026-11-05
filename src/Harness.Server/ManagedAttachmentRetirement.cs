@@ -288,7 +288,7 @@ internal static class ManagedAttachmentRetirements
     internal static async Task<bool> LockOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, CancellationToken token)
     {
-        await using var command = new NpgsqlCommand("SELECT id FROM users WHERE id=@owner FOR UPDATE", connection, transaction);
+        await using var command = new NpgsqlCommand("SELECT id FROM users WHERE id=@owner FOR NO KEY UPDATE", connection, transaction);
         command.Parameters.AddWithValue("owner", owner);
         return await command.ExecuteScalarAsync(token) is not null;
     }

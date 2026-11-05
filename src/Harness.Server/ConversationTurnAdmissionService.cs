@@ -195,8 +195,10 @@ internal sealed class ConversationTurnAdmissionService(
             """;
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content)";
 
+        // The owner's writer mutex. NO KEY UPDATE still excludes the owner's other writers and a disable
+        // (FOR UPDATE), but not the key shares that claims and foreign-key inserts of this owner hold.
         await using (var ownerLock = new NpgsqlCommand(
-            "SELECT 1 FROM users WHERE id=@owner_user_id FOR UPDATE", connection, transaction))
+            "SELECT 1 FROM users WHERE id=@owner_user_id FOR NO KEY UPDATE", connection, transaction))
         {
             ownerLock.Parameters.AddWithValue("owner_user_id", ownerUserId);
             await ownerLock.ExecuteScalarAsync(cancellationToken);

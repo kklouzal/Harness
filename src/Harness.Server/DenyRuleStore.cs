@@ -365,7 +365,7 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
     private static async Task<bool> LockOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction);
+        await using var command = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@owner FOR NO KEY UPDATE", connection, transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }

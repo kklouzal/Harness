@@ -557,7 +557,7 @@ internal static class UserNotificationEndpoints
             VALUES (sha256(convert_to(@endpoint, 'UTF8')), @owner)
             ON CONFLICT (endpoint_sha256) DO UPDATE
             SET owner_user_id=EXCLUDED.owner_user_id, updated_at=clock_timestamp();
-            SELECT id FROM users WHERE id=@owner FOR UPDATE;
+            SELECT id FROM users WHERE id=@owner FOR NO KEY UPDATE;
             {RemoveSupersededSubscriptionsSql};
             """, connection, transaction))
         {

@@ -940,7 +940,7 @@ internal sealed class ChannelInboxWorker(
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var ownerLock = new NpgsqlCommand(
-            "SELECT 1 FROM users WHERE id=@owner_user_id FOR UPDATE", connection, transaction))
+            "SELECT 1 FROM users WHERE id=@owner_user_id FOR NO KEY UPDATE", connection, transaction))
         {
             ownerLock.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
             await ownerLock.ExecuteScalarAsync(cancellationToken);
