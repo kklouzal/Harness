@@ -19,6 +19,7 @@ import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
+import { sessionEventSource } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
   childRunStatus, isActiveSubagent, subagentStatusDescription, subagentStatusLabel, type MainStatus, type Subagent,
@@ -242,7 +243,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       try { return JSON.parse((event as MessageEvent).data) } catch { return null }
     }
     const stopEvents = openReconnectingEventSource(
-      () => new EventSource(`${path}/events?includeOutput=false&liveWindow=true`),
+      sessionEventSource(`${path}/events?includeOutput=false&liveWindow=true`),
       (events) => {
         events.addEventListener('conversation-state', (event) => {
           const parsed = parse(event)

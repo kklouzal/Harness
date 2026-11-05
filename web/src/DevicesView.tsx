@@ -37,6 +37,7 @@ import {
   type PendingSetup,
 } from './devices.ts'
 import { Icon } from './icons.tsx'
+import { sessionResourceUrl } from './sessionTransport.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 
@@ -51,7 +52,8 @@ const when = (value: string | null, none = 'Not reported'): string => value ? ne
 const removalMessage = (name: string) =>
   `Remove ${name}? It can no longer connect or renew, and any work on it is cancelled. Conversations, bindings and cron jobs set to it keep pointing at it and fail until changed. This does not uninstall the companion or remove trust from that computer; adding it again makes a new device.`
 
-export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSettings: () => void; request?: typeof api }) {
+/** `openHttpsSettings` is null for a User, who has no Settings to be sent to. */
+export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSettings: (() => void) | null; request?: typeof api }) {
   const [list, setList] = useState<DeviceList | null>(null)
   const [support, setSupport] = useState<DeviceSupport | null>(null)
   const [listError, setListError] = useState<string | null>(null)
@@ -166,14 +168,17 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
   </WorkspaceFrame>
 }
 
-function UnavailableNotice({ support, openHttpsSettings }: { support: DeviceSupport | null; openHttpsSettings: () => void }) {
+function UnavailableNotice({ support, openHttpsSettings }: { support: DeviceSupport | null; openHttpsSettings: (() => void) | null }) {
   if (!support || support.available) return null
   const fixable = support.code === 'hostname_missing' || support.code === 'companion_hostname_missing'
+  const description = fixable && !openHttpsSettings
+    ? 'An Administrator needs to finish this Harness’s HTTPS setup first.'
+    : support.reason ?? 'Devices are not available on this Harness.'
   return <section aria-labelledby="devices-unavailable-title" className={`${workspaceClasses.surface} devices-notice`}>
-    <WorkspaceSurfaceHeader description={support.reason ?? 'Devices are not available on this Harness.'} title="Devices are unavailable" titleId="devices-unavailable-title" />
+    <WorkspaceSurfaceHeader description={description} title="Devices are unavailable" titleId="devices-unavailable-title" />
     {fixable && <>
       <p className="muted">Registered devices cannot reach Harness until this is set.</p>
-      <div className="form-actions"><button onClick={openHttpsSettings} type="button">Open Settings → HTTPS</button></div>
+      {openHttpsSettings && <div className="form-actions"><button onClick={openHttpsSettings} type="button">Open Settings → HTTPS</button></div>}
     </>}
   </section>
 }
@@ -278,7 +283,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
   refresh: () => void
   remove: (id: string) => void
   removing: string | null
-  openHttpsSettings: () => void
+  openHttpsSettings: (() => void) | null
 }) {
   const [targetChoice, setTargetChoice] = useState<string | null>(null)
   const [creating, setCreating] = useState<'installer' | 'registration' | null>(null)
@@ -312,8 +317,8 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
     <section aria-labelledby="device-consequences-title" className={`${workspaceClasses.surface} devices-notice`}>
       <WorkspaceSurfaceHeader title="What adding a computer means" titleId="device-consequences-title" />
       <ul className="devices-consequences">
-        <li><strong>Anyone who can use this web UI can run commands on it,</strong> as the user who installs the companion. There is no per-agent or per-device permission, and no login yet.</li>
-        <li><strong>A command running on it can reach Harness.</strong> From that computer it can call the owner API over the LAN and act on Harness and on your other devices. Treat a prompt injection on one device as reaching all of them.</li>
+        <li><strong>Your Harness account can run commands on it,</strong> as the user who installs the companion. There is no per-agent or per-device permission, so anyone signed in as you has that power.</li>
+        <li><strong>A command running on it can reach Harness.</strong> From that computer it can reach Harness over the LAN, and it runs with your account’s tools and your other devices. Treat a prompt injection on one device as reaching all of them.</li>
         <li><strong>Its screen contents leave it.</strong> Screenshots and recordings go to the conversation’s model provider, which can be a cloud service, and are stored on Harness.</li>
         <li><strong>It will trust the Harness root for every HTTPS site.</strong> Anyone able to read that root’s key could impersonate any site to this computer.</li>
         <li><strong>Keep it on your LAN.</strong> Do not publish the companion address or the web UI beyond the trusted network.</li>
@@ -363,7 +368,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
         <button disabled={!canCreate} onClick={() => void create('registration')} type="button">{creating === 'registration' ? 'Generating…' : 'Already installed? Download registration file'}</button>
       </div>
       <p className="muted">A registration file is imported from the companion’s Settings, or by a generic installer. Both options use the same enrollment and register nothing until the file is used.</p>
-      {support.https && target !== null && <p className="muted devices-generic-installer">Generic installer for {platformLabel(target.platform)}: <a download={target.genericInstallerFileName} href={target.genericInstallerPath}>{target.genericInstallerFileName}</a>. It holds no secret and asks for a registration file when run. SHA-256 <code>{target.sha256}</code>.</p>}
+      {support.https && target !== null && <p className="muted devices-generic-installer">Generic installer for {platformLabel(target.platform)}: <a download={target.genericInstallerFileName} href={sessionResourceUrl(target.genericInstallerPath)}>{target.genericInstallerFileName}</a>. It holds no secret and asks for a registration file when run. SHA-256 <code>{target.sha256}</code>.</p>}
     </section>
 
     {created && <div ref={createdPanel}><CreatedSetupPanel created={created} now={now} pending={createdPending} support={support} /></div>}

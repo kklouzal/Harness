@@ -4,7 +4,7 @@ import type { Agent, CurrentUser, Health, ProviderStatus } from './appTypes.ts'
 import { notificationText, type HarnessNotification } from './notifications.ts'
 import { compactModelName, providerRuntimeRows, shellHealthLabel } from './shellStatus.ts'
 import type { summarizeUnsentWork } from './unsentWork.ts'
-import { workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
+import { workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import { ConfirmButton } from './AppPrimitives.tsx'
 
 /** An unsent-work entry; orphaned ones carry their inline removal warning. */
@@ -12,11 +12,13 @@ type UnsentWorkItem = ReturnType<typeof summarizeUnsentWork>[number] & { removal
 
 type ShellHeaderProps = {
   activeView: WorkspaceViewId
+  /** What this account's role may open; a role's views never appear in another's navigation. */
+  views: readonly WorkspaceViewId[]
   pendingQuestionCount: number
   apiStatus: Health
   databaseStatus: Health
   providerStatus: ProviderStatus | null
-  currentUser: CurrentUser | null
+  currentUser: CurrentUser
   selectView: (view: WorkspaceViewId) => void
   /** Opening the status menu rereads provider status, whose server load is volatile. */
   refreshProviderStatus: () => void
@@ -35,7 +37,7 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
  * collapses behind a menu button naming the current view; choosing a view, Escape or
  * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
-  activeView, pendingQuestionCount, apiStatus, databaseStatus, providerStatus, currentUser, selectView,
+  activeView, views, pendingQuestionCount, apiStatus, databaseStatus, providerStatus, currentUser, selectView,
   refreshProviderStatus,
 }: ShellHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false)
@@ -87,7 +89,7 @@ export const ShellHeader = memo(function ShellHeader({
         className={`primary-navigation${menuOpen ? ' open' : ''}`}
         id="primary-navigation"
       >
-        {workspaceViewIds.map((viewId) => (
+        {views.map((viewId) => (
           <button
             aria-current={activeView === viewId ? 'page' : undefined}
             key={viewId}
@@ -131,7 +133,7 @@ export const ShellHeader = memo(function ShellHeader({
           <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
           {providerStatus?.providerRuntime && providerRuntimeRows(providerStatus.providerRuntime).map((row) =>
             <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
-          <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
+          <div><dt>User</dt><dd>{currentUser.displayName}</dd></div>
         </dl>
       </details>
     </header>

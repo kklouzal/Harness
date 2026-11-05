@@ -26,6 +26,7 @@ import {
   type McpSelectionDraft,
 } from './mcpRegistry.ts'
 import { conversationSelectionLockedNote } from './providerSelection.ts'
+import { useIsAdministrator } from './AccountSessionContext.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, useMcpHeaderSignIn } from './McpOAuthSignIn.tsx'
 
 /** The header control's latest read of the conversation's selection. */
@@ -139,6 +140,7 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
   const totals = mcpServerTotals(draft, server)
   const attention = enabled && server.status === 'failed'
   const signInRequired = server.status === 'sign_in_required'
+  const administrator = useIsAdministrator()
   return <li className={`mcp-panel-server${enabled ? '' : ' off'}`} aria-labelledby={`${id}-name`}>
     <div className="mcp-panel-server-heading">
       <label className="checkbox-label mcp-server-switch">
@@ -156,9 +158,13 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
     {attention && <p className="mcp-panel-warning">The server is failing{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until it is reachable.</p>}
     {(signInRequired || signIn !== null) && <div className="mcp-panel-signin">
       {signInRequired && signIn?.phase !== 'waiting' && <>
-        <p className="mcp-panel-warning">Sign-in required{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until you sign in.</p>
-        <button className="secondary-button" disabled={signInBusy} type="button" aria-label={`Sign in to ${server.name}`} onClick={onSignIn}>
-          {signIn?.phase === 'starting' ? 'Starting sign-in…' : 'Sign in'}</button>
+        {administrator
+          ? <>
+            <p className="mcp-panel-warning">Sign-in required{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until you sign in.</p>
+            <button className="secondary-button" disabled={signInBusy} type="button" aria-label={`Sign in to ${server.name}`} onClick={onSignIn}>
+              {signIn?.phase === 'starting' ? 'Starting sign-in…' : 'Sign in'}</button>
+          </>
+          : <p className="mcp-panel-warning">Sign-in required. Its tools cannot be called until an Administrator signs this server in; your selection here is kept.</p>}
       </>}
       {signIn?.phase === 'waiting' && <McpSignInWaiting disabled={false} flow={signIn.flow} onPaste={onPaste} server={signIn.server} />}
       {signIn?.phase === 'done' && <p className={signIn.tone === 'success' ? 'workspace-success' : 'error'} role={signIn.tone === 'success' ? 'status' : 'alert'}>{signIn.text}</p>}

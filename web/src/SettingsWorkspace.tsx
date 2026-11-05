@@ -3,19 +3,6 @@ import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { decodeHttpsAutomationStatus, httpsConfigurationBody } from './httpsAutomation.ts'
 import { providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import {
-  defaultPushPreferences,
-  disablePush,
-  enablePush,
-  inspectPushState,
-  readPushPreferences,
-  updatePushPreferences,
-  writePushPreferences,
-  decodePushConfiguration,
-  type PushConfiguration,
-  type PushPreferences,
-  type PushUiState,
-} from './notifications.ts'
-import {
   tokensFromPercentage,
   validateExecTimeoutSeconds,
   validateInteractiveSessionLimit,
@@ -98,7 +85,11 @@ type SettingsRegistry = SettingsRegistryId
 const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; description: string }> = {
   connections: {
     title: 'Connections',
-    description: 'Accounts, browser trust, and attention preferences.',
+    description: 'Provider accounts and browser trust.',
+  },
+  accounts: {
+    title: 'Accounts',
+    description: 'Who can sign in to this Harness. Metadata and administrative actions only: nothing here shows an account’s private content.',
   },
   channels: {
     title: 'Channels',
@@ -250,13 +241,6 @@ function useSettingsController({
   const httpsReadAbortRef = useRef<AbortController | null>(null)
   const httpsWritePendingRef = useRef(false)
   const httpsMountedRef = useRef(true)
-  const [pushConfiguration, setPushConfiguration] = useState<PushConfiguration | null>(null)
-  const [pushPreferences, setPushPreferences] = useState<PushPreferences>(() => {
-    try { return readPushPreferences(localStorage) } catch { return defaultPushPreferences }
-  })
-  const [pushState, setPushState] = useState<PushUiState>('checking')
-  const [pushBusy, setPushBusy] = useState(false)
-  const [pushStatus, setPushStatus] = useState<string | null>(null)
   const [storageStatus, setStorageStatus] = useState<StorageGovernanceStatus | null>(null)
   const [storageLoading, setStorageLoading] = useState(false)
   const [storageError, setStorageError] = useState<string | null>(null)
@@ -441,33 +425,6 @@ function useSettingsController({
   }, [])
 
   useEffect(() => {
-    let stopped = false
-    api<unknown>('/api/push/configuration')
-      .then(async (value) => {
-        if (stopped) return
-        let configuration: PushConfiguration
-        try {
-          configuration = decodePushConfiguration(value)
-        } catch (error) {
-          setPushState('error')
-          setPushStatus(error instanceof Error ? error.message : 'Desktop notification configuration is invalid.')
-          return
-        }
-        setPushConfiguration(configuration)
-        try {
-          const state = await inspectPushState(configuration, pushPreferences)
-          if (!stopped) setPushState(state)
-        } catch {
-          if (!stopped) setPushState('error')
-        }
-      })
-      .catch(() => {
-        if (!stopped) setPushState('unavailable')
-      })
-    return () => { stopped = true }
-  }, [])
-
-  useEffect(() => {
     if (!active || !selectedSettingsProviderId
         || !providerSupports(selectedRegistryPlugin, 'health')) {
       registryStatusAbortRef.current?.abort()
@@ -648,55 +605,6 @@ function useSettingsController({
     }
   }, [active, providerLogin, providerLoginCancelling, authenticationPlugin?.type])
 
-  async function enableDesktopNotifications() {
-    if (!pushConfiguration || pushBusy) return
-    setPushBusy(true)
-    setPushStatus(null)
-    try {
-      await enablePush(pushConfiguration, pushPreferences)
-      setPushState('enabled')
-      setPushStatus('Desktop notifications enabled for this browser.')
-    } catch (error) {
-      setPushState('Notification' in window && Notification.permission === 'denied'
-        ? 'denied' : 'error')
-      setPushStatus(error instanceof Error ? error.message : 'Desktop notifications could not be enabled.')
-    } finally {
-      setPushBusy(false)
-    }
-  }
-
-  async function disableDesktopNotifications() {
-    if (pushBusy) return
-    setPushBusy(true)
-    setPushStatus(null)
-    try {
-      await disablePush()
-      setPushState('disabled')
-      setPushStatus('Desktop notifications disabled for this browser.')
-    } catch (error) {
-      setPushState('error')
-      setPushStatus(error instanceof Error ? error.message : 'Desktop notifications could not be disabled.')
-    } finally {
-      setPushBusy(false)
-    }
-  }
-
-  async function saveDesktopNotificationPreferences(next: PushPreferences) {
-    setPushPreferences(next)
-    try { writePushPreferences(localStorage, next) } catch { /* Settings still apply this session. */ }
-    if (pushState !== 'enabled') return
-    setPushBusy(true)
-    setPushStatus(null)
-    try {
-      await updatePushPreferences(next)
-      setPushStatus('Notification preferences saved.')
-    } catch (error) {
-      setPushState('error')
-      setPushStatus(error instanceof Error ? error.message : 'Notification preferences could not be saved.')
-    } finally {
-      setPushBusy(false)
-    }
-  }
 
   async function loadHttpsAutomation() {
     if (httpsWritePendingRef.current || !httpsMountedRef.current) return
@@ -1089,10 +997,8 @@ function useSettingsController({
     cancelProviderRemoval: () => setProviderRemovalReview(null),
     providerRemovalReview,
     goalLedgerDeploymentError,
-    disableDesktopNotifications,
     disableHttps,
     discoverProviderModels,
-    enableDesktopNotifications,
     goalLedgerDeployment,
     httpsAutomation,
     httpsCompanionHostname,
@@ -1132,17 +1038,12 @@ function useSettingsController({
     providerStatus,
     providers,
     providersLoading,
-    pushBusy,
-    pushPreferences,
-    pushState,
-    pushStatus,
     refreshRegistryProviderStatus,
     registryProviderStatus,
     registryStatusLoading,
     reorderProvider,
     cancelProviderLogin,
     runtimeSettings,
-    saveDesktopNotificationPreferences,
     saveProvider,
     saveRuntimeSettings,
     selectedProviderFormModel,

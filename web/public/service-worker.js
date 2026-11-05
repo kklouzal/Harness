@@ -1,9 +1,8 @@
 'use strict'
 
-// Written by the page (notifications.ts) after the server accepts a subscription: the
-// service worker cannot read localStorage, and a renewal must keep the user's choices.
-const registeredPreferencesCache = 'harness-push-v1'
-const registeredPreferencesPath = '/harness-push-registered-preferences'
+// Caches the single-owner worker wrote. This worker keeps nothing: it has no fetch handler, so no private API,
+// media or authentication response ever passes through it, and activation retires what an older version left.
+const legacyCaches = ['harness-push-v1']
 
 function sameOriginDestination(value) {
   if (typeof value !== 'string' || value.length === 0 || value.length > 4096) return null
@@ -23,13 +22,20 @@ self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting())
 })
 
-// A userVisibleOnly push must show a notification. An undecodable or invalid payload gets a
-// fixed generic one: none of its content is displayed or used as a destination.
+self.addEventListener('activate', (event) => {
+  event.waitUntil(Promise.all(legacyCaches.map((name) => self.caches.delete(name))))
+})
+
+// A userVisibleOnly push must show a notification, and the OS keeps what it shows outside any sign-in, on a
+// computer possibly shared by accounts. So titles and bodies are always fixed, whatever a payload says. Only
+// identifiers stay in its data, for the click: the page resolves them after authorizing the current account.
 // The app icon identifies Harness in the OS notification list (icons ship from web/public).
 const notificationIcon = '/icon-192.png'
+const notificationTitle = 'Harness'
+const notificationBody = 'Open Harness to review recent activity.'
 
-const showGenericNotification = () => self.registration.showNotification('Harness', {
-  body: 'Open Harness to review recent activity.',
+const showGenericNotification = () => self.registration.showNotification(notificationTitle, {
+  body: notificationBody,
   icon: notificationIcon,
   tag: 'harness-generic',
   data: { url: new URL('/', self.location.origin).href, generic: true },
@@ -44,14 +50,13 @@ self.addEventListener('push', (event) => {
       payload = null
     }
     const destination = payload ? sameOriginDestination(payload.url) : null
-    if (!payload || typeof payload.title !== 'string' || typeof payload.body !== 'string' ||
-        typeof payload.conversationId !== 'string' || !destination) {
+    if (!payload || typeof payload.conversationId !== 'string' || !destination) {
       await showGenericNotification()
       return
     }
 
-    await self.registration.showNotification(payload.title, {
-      body: payload.body,
+    await self.registration.showNotification(notificationTitle, {
+      body: notificationBody,
       icon: notificationIcon,
       tag: typeof payload.tag === 'string' ? payload.tag : undefined,
       data: { url: destination.href, conversationId: payload.conversationId,
@@ -82,52 +87,14 @@ self.addEventListener('notificationclick', (event) => {
   })())
 })
 
-async function registeredPreferences() {
-  try {
-    const cache = await self.caches.open(registeredPreferencesCache)
-    const response = await cache.match(registeredPreferencesPath)
-    const value = response ? await response.json() : null
-    return value && typeof value.notifyNeedsInput === 'boolean' &&
-      typeof value.notifyTurnCompleted === 'boolean' && typeof value.notifyTurnFailed === 'boolean'
-      ? { notifyNeedsInput: value.notifyNeedsInput, notifyTurnCompleted: value.notifyTurnCompleted,
-        notifyTurnFailed: value.notifyTurnFailed }
-      : null
-  } catch {
-    return null
-  }
-}
-
-async function configuredApplicationServerKey() {
-  const response = await fetch('/api/push/configuration', { cache: 'no-store' })
-  if (!response.ok) return null
-  const value = await response.json()
-  return value && value.available === true && typeof value.publicKey === 'string' && value.publicKey
-    ? value.publicKey : null
-}
-
-// The push service replaced or expired the subscription. Renew it with the same server key
-// and re-register it through the same owner-scoped API the page uses (the trusted-LAN
-// identity is server-side; no page secret is involved). Without registered preferences
-// (never enabled here, disabled, or unreadable) nothing is guessed: the next page load
-// reconciles. The server prunes the old endpoint when the push service reports it gone.
+// The push service replaced or expired the subscription. A worker holds no session, so it cannot tell the server:
+// it only keeps this browser subscribed. The signed-in account's next page load saves the new endpoint, or retires
+// it if the account signed in then is not the one that enabled notifications here.
 async function renewPushSubscription(event) {
-  const preferences = await registeredPreferences()
-  if (!preferences) return
-  let subscription = event.newSubscription || null
-  if (!subscription) {
-    const key = event.oldSubscription?.options?.applicationServerKey || await configuredApplicationServerKey()
-    if (!key) return
-    subscription = await self.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
-  }
-  const serialized = subscription.toJSON()
-  if (!serialized.endpoint || !serialized.keys?.p256dh || !serialized.keys?.auth) return
-  const response = await fetch('/api/push/subscriptions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ endpoint: serialized.endpoint, p256dh: serialized.keys.p256dh,
-      auth: serialized.keys.auth, ...preferences }),
-  })
-  if (!response.ok) throw new Error(`Push subscription renewal was not saved (${response.status}).`)
+  if (event.newSubscription) return
+  const key = event.oldSubscription?.options?.applicationServerKey
+  if (!key) return
+  await self.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
 }
 
 self.addEventListener('pushsubscriptionchange', (event) => {

@@ -7,38 +7,27 @@ const source = readFileSync(new URL('../public/service-worker.js', import.meta.u
 type Notification = { title: string; options: Record<string, unknown> }
 type Calls = {
   notification?: Notification; opened?: string; matched: number; skippedWaiting: number
-  subscribed: unknown[]; fetched: Array<{ url: string; init?: RequestInit }>
+  subscribed: unknown[]; fetched: string[]; deletedCaches: string[]
 }
 type WorkerOptions = {
   windows?: unknown[]
-  preferences?: unknown
-  configuration?: unknown
-  postStatus?: number
 }
 
 function worker(options: WorkerOptions | unknown[] = {}) {
   const settings: WorkerOptions = Array.isArray(options) ? { windows: options } : options
   const handlers = new Map<string, (event: unknown) => void>()
-  const calls: Calls = { matched: 0, skippedWaiting: 0, subscribed: [], fetched: [] }
-  const renewed = { endpoint: 'https://fcm.googleapis.com/fcm/send/renewed', keys: { p256dh: 'p256dh-key', auth: 'auth-key' } }
-  vm.runInNewContext(source, { URL, JSON, fetch: async (url: string, init?: RequestInit) => {
-    calls.fetched.push({ url, ...(init ? { init } : {}) })
-    if (url === '/api/push/configuration') return { ok: true, json: async () => settings.configuration ?? null }
-    return { ok: (settings.postStatus ?? 201) < 300, status: settings.postStatus ?? 201, json: async () => ({ id: 'id' }) }
+  const calls: Calls = { matched: 0, skippedWaiting: 0, subscribed: [], fetched: [], deletedCaches: [] }
+  vm.runInNewContext(source, { URL, JSON, fetch: async (url: string) => {
+    calls.fetched.push(url)
+    throw new Error('A worker holds no session, so it must not call a private route.')
   }, self: {
     location: { origin: 'https://harness.example' },
     addEventListener(type: string, handler: (event: unknown) => void) { handlers.set(type, handler) },
     async skipWaiting() { calls.skippedWaiting++ },
-    caches: { async open(name: string) {
-      assert.equal(name, 'harness-push-v1')
-      return { async match(path: string) {
-        assert.equal(path, '/harness-push-registered-preferences')
-        return settings.preferences === undefined ? undefined : { json: async () => settings.preferences }
-      } }
-    } },
+    caches: { async delete(name: string) { calls.deletedCaches.push(name); return true } },
     registration: {
       async showNotification(title: string, options: Record<string, unknown>) { calls.notification = { title, options } },
-      pushManager: { async subscribe(options: unknown) { calls.subscribed.push(options); return { toJSON: () => renewed } } },
+      pushManager: { async subscribe(options: unknown) { calls.subscribed.push(options) } },
     },
     clients: { async matchAll() { calls.matched++; return settings.windows ?? [] }, async openWindow(url: string) { calls.opened = url } },
   } })
@@ -125,45 +114,37 @@ test('a new worker version activates without waiting for every open tab to close
   assert.equal(installed.calls.skippedWaiting, 1)
 })
 
-const preferences = { notifyNeedsInput: true, notifyTurnCompleted: false, notifyTurnFailed: true }
-const postedBody = (calls: Calls) => {
-  const post = calls.fetched.find((call) => call.url === '/api/push/subscriptions')
-  assert.equal(post?.init?.method, 'POST')
-  return JSON.parse(String(post!.init!.body)) as Record<string, unknown>
-}
+test('a push payload never reaches the OS notification: title and body are fixed', async () => {
+  const shown = worker()
+  await shown.dispatch('push', { data: { json: () => ({
+    title: 'Builder needs input', body: 'Private conversation title', conversationId: 'conversation-a', agentId: 'agent-a', url: '/?conversation=conversation-a', tag: 'needs_input:conversation-a',
+  }) } })
+  assert.equal(shown.calls.notification?.title, 'Harness')
+  assert.equal(shown.calls.notification?.options.body, 'Open Harness to review recent activity.')
+  assert.doesNotMatch(JSON.stringify(shown.calls.notification), /Builder|Private conversation title/)
+})
 
-test('a replaced push subscription is renewed with the same key and registered preferences', async () => {
+test('activation retires the single-owner worker cache, and this worker caches nothing', async () => {
+  const activated = worker()
+  await activated.dispatch('activate', {})
+  assert.deepEqual(activated.calls.deletedCaches, ['harness-push-v1'])
+  assert.doesNotMatch(source, /caches\.open|cache\.put|\bfetch\(/)
+})
+
+test('a replaced subscription keeps this browser subscribed without calling the server', async () => {
   const key = new Uint8Array([4, 1, 2]).buffer
-  const renewed = worker({ preferences })
+  const renewed = worker()
   await renewed.dispatch('pushsubscriptionchange', { oldSubscription: { options: { applicationServerKey: key } } })
   assert.equal(renewed.calls.subscribed.length, 1)
   assert.equal((renewed.calls.subscribed[0] as { userVisibleOnly: boolean }).userVisibleOnly, true)
   assert.equal((renewed.calls.subscribed[0] as { applicationServerKey: unknown }).applicationServerKey, key)
-  assert.deepEqual(postedBody(renewed.calls), {
-    endpoint: 'https://fcm.googleapis.com/fcm/send/renewed', p256dh: 'p256dh-key', auth: 'auth-key', ...preferences,
-  })
-  // Without the old subscription's options, the server's configured key is used.
-  const configured = worker({ preferences, configuration: { available: true, publicKey: 'BPublicKey' } })
-  await configured.dispatch('pushsubscriptionchange', { oldSubscription: null })
-  assert.deepEqual(JSON.parse(JSON.stringify(configured.calls.subscribed)), [{ userVisibleOnly: true, applicationServerKey: 'BPublicKey' }])
-  assert.equal(postedBody(configured.calls).notifyTurnCompleted, false)
-  // A browser-supplied replacement is registered without subscribing again.
-  const supplied = worker({ preferences })
-  await supplied.dispatch('pushsubscriptionchange', { newSubscription: { toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/fcm/send/new', keys: { p256dh: 'p', auth: 'a' } }) } })
+  assert.deepEqual(renewed.calls.fetched, [])
+  // A browser-supplied replacement needs nothing from the worker; without a key nothing is guessed.
+  const supplied = worker()
+  await supplied.dispatch('pushsubscriptionchange', { newSubscription: {} })
   assert.deepEqual(supplied.calls.subscribed, [])
-  assert.equal(postedBody(supplied.calls).endpoint, 'https://fcm.googleapis.com/fcm/send/new')
-})
-
-test('renewal never guesses preferences and reports an unsaved registration', async () => {
-  for (const stored of [undefined, { notifyNeedsInput: 'yes', notifyTurnCompleted: true, notifyTurnFailed: true }, null]) {
-    const skipped = worker(stored === undefined ? {} : { preferences: stored })
-    await skipped.dispatch('pushsubscriptionchange', { oldSubscription: { options: { applicationServerKey: new ArrayBuffer(1) } } })
-    assert.deepEqual(skipped.calls.subscribed, [])
-    assert.deepEqual(skipped.calls.fetched, [])
-  }
-  const unavailable = worker({ preferences, configuration: { available: false, publicKey: null } })
-  await unavailable.dispatch('pushsubscriptionchange', { oldSubscription: null })
-  assert.deepEqual(unavailable.calls.subscribed, [])
-  const rejected = worker({ preferences, postStatus: 503 })
-  await assert.rejects(rejected.dispatch('pushsubscriptionchange', { oldSubscription: { options: { applicationServerKey: new ArrayBuffer(1) } } }), /not saved \(503\)/)
+  const keyless = worker()
+  await keyless.dispatch('pushsubscriptionchange', { oldSubscription: null })
+  assert.deepEqual(keyless.calls.subscribed, [])
+  assert.deepEqual(keyless.calls.fetched, [])
 })

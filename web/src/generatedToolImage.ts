@@ -1,5 +1,6 @@
 import { createElement, useState } from 'react'
 import type { ToolExecution } from './appTypes.ts'
+import { sessionResourceUrl } from './sessionTransport.ts'
 
 export function GeneratedToolImage({ tool, expanded }: {
   tool: Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
@@ -10,7 +11,7 @@ export function GeneratedToolImage({ tool, expanded }: {
   if (failed) return createElement('p', { className: 'tool-phase-note' }, 'Generated image preview is unavailable.')
   return createElement('img', {
     className: 'attachment-image', alt: 'Generated image', loading: 'lazy',
-    src: `/api/tool-executions/${encodeURIComponent(tool.id)}/image`,
+    src: sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/image`),
     onError: () => setFailed(true),
   })
 }

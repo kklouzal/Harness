@@ -1,0 +1,181 @@
+// The one path every same-origin /api/ request takes (spec 6.2, 17.2). Exactly one transport serves the
+// page, and AccountSessionController is its only owner: it binds a session after authentication, unbinds
+// it at teardown, and receives the refusals below. A module instance rather than a value threaded through
+// props because every view's request helper defaults to `api`; the binding captured per request, not the
+// module state, is what decides whose request it is.
+
+const ANTIFORGERY_HEADER = 'X-Harness-Antiforgery'
+const SESSION_CONTEXT_HEADER = 'X-Harness-Session-Context'
+const SESSION_CONTEXT_QUERY = 'sessionContext'
+
+/** Routes the server marks NoSessionContext: they run before, or independently of, a page's session. */
+const contextFreeRoutes = new Set([
+  '/api/auth/state',
+  '/api/auth/login',
+  '/api/auth/logout',
+  '/api/auth/activate',
+  '/api/auth/password-reset/request',
+  '/api/auth/password-reset/complete',
+  '/api/auth/recovery-email/verify',
+])
+
+/** The request belongs to a session this page no longer holds. Nothing was sent, or its reply was discarded. */
+export class SessionEndedError extends Error {
+  constructor() {
+    super('This page’s session has ended.')
+    this.name = 'SessionEndedError'
+  }
+}
+
+export type SessionIdentity = Readonly<{ sessionContext: string; userId: string }>
+
+/** One authenticated page session. Its signal aborts every request and stream it started. */
+export type SessionBinding = SessionIdentity & Readonly<{ signal: AbortSignal }>
+
+export type SessionRefusal = 'authentication_required' | 'session_context_mismatch' | 'antiforgery_failed' | 'fresh_authentication_required'
+
+export type SessionRefusalListener = (refusal: SessionRefusal, binding: SessionBinding | null) => void
+
+const refusals: ReadonlyMap<number, SessionRefusal> = new Map([
+  [401, 'authentication_required'],
+  [409, 'session_context_mismatch'],
+  [400, 'antiforgery_failed'],
+  [403, 'fresh_authentication_required'],
+])
+
+const routeOf = (path: string): string => {
+  const end = path.search(/[?#]/)
+  return end < 0 ? path : path.slice(0, end)
+}
+
+const isUnsafeMethod = (method: string | undefined): boolean =>
+  !['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes((method ?? 'GET').toUpperCase())
+
+export class SessionTransport {
+  private binding: (SessionBinding & { abort: AbortController }) | null = null
+  private antiforgeryToken: string | null = null
+  private listener: SessionRefusalListener | null = null
+  private suspended: { resume: () => void; settled: Promise<void> } | null = null
+  private readonly suspendListeners = new Set<() => void>()
+  private readonly fetcher: () => typeof fetch
+
+  constructor(fetcher: () => typeof fetch = () => globalThis.fetch) {
+    this.fetcher = fetcher
+  }
+
+  setRefusalListener(listener: SessionRefusalListener | null): void {
+    this.listener = listener
+  }
+
+  setAntiforgeryToken(token: string): void {
+    this.antiforgeryToken = token
+  }
+
+  /** The bound session, or null. Consumers capture it to keep a later request on the session that began the work. */
+  current(): SessionBinding | null {
+    return this.binding
+  }
+
+  /** Replaces any bound session: its requests and streams abort, and late replies are discarded. */
+  bind(identity: SessionIdentity): SessionBinding {
+    this.unbind()
+    const abort = new AbortController()
+    this.binding = { sessionContext: identity.sessionContext, userId: identity.userId, signal: abort.signal, abort }
+    return this.binding
+  }
+
+  unbind(): void {
+    const ended = this.binding
+    this.binding = null
+    this.releaseSuspension()
+    ended?.abort.abort()
+  }
+
+  /**
+   * Holds new requests and closes streams while the page may be restored from the back/forward cache or
+   * frozen. A held request proceeds only if {@link resume} keeps the session; {@link unbind} rejects it.
+   */
+  suspend(): void {
+    if (!this.binding || this.suspended) return
+    let resume = () => undefined as void
+    const settled = new Promise<void>((resolve) => { resume = resolve })
+    this.suspended = { resume, settled }
+    for (const listener of [...this.suspendListeners]) listener()
+  }
+
+  resume(): void {
+    this.releaseSuspension()
+  }
+
+  private releaseSuspension(): void {
+    const held = this.suspended
+    this.suspended = null
+    held?.resume()
+  }
+
+  /** Calls `listener` at each suspension, for streams to close. Returns the unsubscribe. */
+  onSuspend(listener: () => void): () => void {
+    this.suspendListeners.add(listener)
+    return () => { this.suspendListeners.delete(listener) }
+  }
+
+  isSuspended(): boolean {
+    return this.suspended !== null
+  }
+
+  /** Resolves when no suspension holds the page, and throws if the binding did not survive it. */
+  async whenResumed(binding: SessionBinding): Promise<void> {
+    while (this.suspended) await this.suspended.settled
+    if (this.binding !== binding) throw new SessionEndedError()
+  }
+
+  /**
+   * Adds the session headers, classifies session refusals for the owner and discards a reply that outlived its
+   * session, even when its HTTP request succeeded. `binding` pins a stream to the session that opened it, so a
+   * reconnect is refused rather than silently adopting whoever is signed in now.
+   */
+  async fetch(path: string, init: RequestInit = {}, binding: SessionBinding | null = this.binding): Promise<Response> {
+    if (!path.startsWith('/api/')) return this.fetcher()(path, init)
+    const contextFree = contextFreeRoutes.has(routeOf(path))
+    if (!contextFree) {
+      if (!binding) throw new SessionEndedError()
+      await this.whenResumed(binding)
+    }
+    const headers = new Headers(init.headers)
+    if (isUnsafeMethod(init.method) && this.antiforgeryToken !== null) headers.set(ANTIFORGERY_HEADER, this.antiforgeryToken)
+    if (!contextFree) headers.set(SESSION_CONTEXT_HEADER, binding!.sessionContext)
+    const owner = contextFree ? null : binding
+    const signal = owner
+      ? (init.signal ? AbortSignal.any([owner.signal, init.signal]) : owner.signal)
+      : init.signal
+    const response = await this.fetcher()(path, { ...init, headers, ...(signal ? { signal } : {}) })
+    if (owner && this.binding !== owner) {
+      void response.body?.cancel().catch(() => undefined)
+      throw new SessionEndedError()
+    }
+    if (!response.ok) await this.report(response, owner)
+    return response
+  }
+
+  private async report(response: Response, binding: SessionBinding | null): Promise<void> {
+    const refusal = refusals.get(response.status)
+    if (!refusal) return
+    let code: unknown = null
+    try { code = ((await response.clone().json()) as { code?: unknown }).code } catch { return }
+    if (code === refusal) this.listener?.(refusal, binding)
+  }
+
+  /** A URL for a browser-driven request (`<img>`, `<video>`, `<a download>`) that cannot send headers. */
+  resourceUrl(path: string): string {
+    if (!this.binding) return path
+    const separator = path.includes('?') ? '&' : '?'
+    return `${path}${separator}${SESSION_CONTEXT_QUERY}=${encodeURIComponent(this.binding.sessionContext)}`
+  }
+}
+
+export const sessionTransport = new SessionTransport()
+
+export const sessionFetch = (path: string, init?: RequestInit): Promise<Response> => sessionTransport.fetch(path, init)
+
+/** Adds the non-secret session context to a same-origin URL the browser itself will request. */
+export const sessionResourceUrl = (path: string): string => sessionTransport.resourceUrl(path)

@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
+import { sessionTransport } from './sessionTransport.ts'
 import test from 'node:test'
 import { CompactionSnapshotProtocolError, liveTailCompactions, loadCompactionPage, loadRecentCompactions, loadSuccessfulCompaction, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import type { ConversationCompaction } from './appTypes.ts'
 import { insertCompactionBoundaries } from './transcript.ts'
+
+// These requests go through the session choke point, as every /api/ request does.
+sessionTransport.bind({ sessionContext: 'context-under-test', userId: 'user-under-test' })
 
 const compaction = (index: number, status: 'succeeded' | 'failed' = 'succeeded'): ConversationCompaction => ({
   id: `compaction-${index}`, conversationId: 'conversation-a', parentCompactionId: null, triggerRunId: null,
@@ -95,17 +99,22 @@ test('terminal containment preserves the complete-versus-fifty-active omission d
 })
 
 test('loads chronological history with encoded cursor and forwards cancellation signal', async (t) => {
-  const signal = new AbortController().signal
+  const cancellation = new AbortController()
+  const signal = cancellation.signal
   const requests: string[] = []
+  const forwarded: AbortSignal[] = []
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     requests.push(url)
-    assert.equal(init.signal, signal)
+    forwarded.push(init.signal!)
     return Response.json([compaction(1), compaction(2)])
   })
   const page = await loadCompactionPage('conversation-a', null, signal)
   assert.equal(page.beforeId, 'compaction-1')
   assert.equal(page.hasMore, false)
   await loadCompactionPage('conversation-a', 'cursor &', signal)
+  assert.equal(forwarded.some((item) => item.aborted), false)
+  cancellation.abort()
+  assert.equal(forwarded.every((item) => item.aborted), true)
   assert.deepEqual(requests, ['/api/conversations/conversation-a/compactions?history=true', '/api/conversations/conversation-a/compactions?beforeId=cursor%20%26'])
 })
 
@@ -160,7 +169,7 @@ test('a previous successful lookup has one encoded cursor and rejects false, dup
   let result: unknown = [compaction(1)]
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     requests.push(url)
-    assert.equal(init.signal, signal)
+    assert.equal(init.signal!.aborted, false)
     return Response.json(result)
   })
   const signal = new AbortController().signal

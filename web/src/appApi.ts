@@ -1,3 +1,4 @@
+import { SessionEndedError, sessionTransport } from './sessionTransport.ts'
 import { sortByTimestampThenId } from './timestampOrder.ts'
 
 export class ApiError extends Error {
@@ -36,7 +37,8 @@ export class AcknowledgedResponseError extends Error {
 }
 
 export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void): Promise<T> {
-  const response = await fetch(path, init)
+  const binding = sessionTransport.current()
+  const response = await sessionTransport.fetch(path, init)
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`
     let code: string | null = null
@@ -55,11 +57,16 @@ export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: 
   // request, not parsed configuration, certificate readiness or another effect.
   onAcknowledged?.({ status: response.status, location: response.headers.get('Location') })
   if (response.status === 204) return undefined as T
+  let value: T
   try {
-    return await response.json() as T
+    value = await response.json() as T
   } catch (cause) {
+    if (sessionTransport.current() !== binding) throw new SessionEndedError()
     throw new AcknowledgedResponseError(response.status, cause, response.headers.get('Location'))
   }
+  // A body that finished arriving after its session ended belongs to no one now.
+  if (sessionTransport.current() !== binding) throw new SessionEndedError()
+  return value
 }
 
 type RequestIdCrypto = { randomUUID?: () => string; getRandomValues?: (array: Uint8Array<ArrayBuffer>) => Uint8Array<ArrayBuffer> }

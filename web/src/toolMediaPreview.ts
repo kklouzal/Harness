@@ -1,6 +1,7 @@
 import { createElement, useEffect, useState } from 'react'
 import type { ToolExecution } from './appTypes.ts'
 import { GeneratedToolImage } from './generatedToolImage.ts'
+import { sessionFetch, sessionResourceUrl } from './sessionTransport.ts'
 
 type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
 export type ViewedMedia = { kind: 'image' | 'video' | 'audio'; mediaType: string; byteLength: number }
@@ -18,7 +19,7 @@ export function parseViewedMedia(value: unknown): ViewedMedia {
   return { kind: media.kind as ViewedMedia['kind'], mediaType: media.mediaType, byteLength: media.byteLength }
 }
 
-export async function loadViewedMedia(id: string, signal: AbortSignal, fetcher: typeof fetch = fetch): Promise<ViewedMedia | null> {
+export async function loadViewedMedia(id: string, signal: AbortSignal, fetcher: (path: string, init: RequestInit) => Promise<Response> = sessionFetch): Promise<ViewedMedia | null> {
   const response = await fetcher(`/api/tool-executions/${encodeURIComponent(id)}/media`, { signal, cache: 'no-store' })
   if (response.status === 404) return null
   if (!response.ok) throw new Error('Media preview could not be loaded.')
@@ -58,7 +59,8 @@ function ViewedMediaPreview({ id }: { id: string }) {
 
 export function ViewedMediaContent({ id, media }: { id: string; media: ViewedMedia }) {
   const [failed, setFailed] = useState(false)
-  const source = `/api/tool-executions/${encodeURIComponent(id)}/media/content`
+  const path = `/api/tool-executions/${encodeURIComponent(id)}/media/content`
+  const source = sessionResourceUrl(path)
   const content = failed
     ? createElement('p', { className: 'tool-phase-note' }, 'Your browser could not display this media. You can download the saved file.')
     : media.kind === 'image'
@@ -69,5 +71,5 @@ export function ViewedMediaContent({ id, media }: { id: string; media: ViewedMed
         : createElement('video', { className: 'attachment-video', 'aria-label': 'Viewed video', controls: true, playsInline: true,
           preload: 'metadata', src: source, onError: () => setFailed(true) })
   return createElement('div', null, content,
-    createElement('a', { href: `${source}?download=true`, download: true }, 'Download viewed media'))
+    createElement('a', { href: sessionResourceUrl(`${path}?download=true`), download: true }, 'Download viewed media'))
 }

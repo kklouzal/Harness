@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { SessionEndedError, SessionTransport, type SessionRefusal } from './sessionTransport.ts'
+
+const alice = { sessionContext: 'aaaaaaaa-0000-4000-8000-000000000001', userId: 'alice' }
+const bob = { sessionContext: 'bbbbbbbb-0000-4000-8000-000000000002', userId: 'bob' }
+
+function fixture(reply: () => Response | Promise<Response> = () => Response.json({ ok: true })) {
+  const requests: Array<{ path: string; init: RequestInit; headers: Headers }> = []
+  const transport = new SessionTransport(() => (async (path: RequestInfo | URL, init: RequestInit = {}) => {
+    requests.push({ path: String(path), init, headers: new Headers(init.headers) })
+    return reply()
+  }) as typeof fetch)
+  const refused: Array<{ refusal: SessionRefusal; context: string | null }> = []
+  transport.setRefusalListener((refusal, binding) => refused.push({ refusal, context: binding?.sessionContext ?? null }))
+  return { transport, requests, refused }
+}
+
+test('every API request names its session, and an unsafe one its antiforgery token', async () => {
+  const { transport, requests } = fixture()
+  transport.setAntiforgeryToken('token-1')
+  transport.bind(alice)
+  await transport.fetch('/api/agents')
+  await transport.fetch('/api/agents', { method: 'POST', body: '{}' })
+  await transport.fetch('/api/agents/1', { method: 'delete' })
+  assert.equal(requests[0]!.headers.get('X-Harness-Session-Context'), alice.sessionContext)
+  assert.equal(requests[0]!.headers.has('X-Harness-Antiforgery'), false)
+  assert.equal(requests[1]!.headers.get('X-Harness-Antiforgery'), 'token-1')
+  assert.equal(requests[1]!.headers.get('X-Harness-Session-Context'), alice.sessionContext)
+  assert.equal(requests[2]!.headers.get('X-Harness-Antiforgery'), 'token-1')
+})
+
+test('bootstrap routes that take no context carry none, and activity and reauthentication do', async () => {
+  const { transport, requests } = fixture()
+  transport.setAntiforgeryToken('token-1')
+  transport.bind(alice)
+  for (const path of ['/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate',
+    '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/recovery-email/verify'])
+    await transport.fetch(path, { method: 'POST' })
+  for (const request of requests) {
+    assert.equal(request.headers.has('X-Harness-Session-Context'), false, request.path)
+    assert.equal(request.headers.get('X-Harness-Antiforgery'), 'token-1', request.path)
+  }
+  requests.length = 0
+  await transport.fetch('/api/auth/activity', { method: 'POST' })
+  await transport.fetch('/api/auth/reauthenticate', { method: 'POST' })
+  assert.deepEqual(requests.map((request) => request.headers.get('X-Harness-Session-Context')), [alice.sessionContext, alice.sessionContext])
+})
+
+test('no session headers ever leave for anything but a same-origin API path', async () => {
+  const { transport, requests } = fixture()
+  transport.setAntiforgeryToken('token-1')
+  transport.bind(alice)
+  for (const path of ['https://elsewhere.example/api/agents', '//elsewhere.example/api/agents', '/fixture'])
+    await transport.fetch(path, { method: 'POST' })
+  for (const request of requests) assert.equal(request.init.headers, undefined, request.path)
+})
+
+test('a session-bound request without a session never reaches the network', async () => {
+  const { transport, requests } = fixture()
+  await assert.rejects(transport.fetch('/api/agents'), SessionEndedError)
+  assert.equal(requests.length, 0)
+})
+
+test('ending a session aborts its requests, and a reply that outlives it is discarded even when it succeeded', async () => {
+  let deliver: (response: Response) => void = () => undefined
+  const { transport, requests } = fixture(() => new Promise((resolve) => { deliver = resolve }))
+  const binding = transport.bind(alice)
+  const late = transport.fetch('/api/agents')
+  await new Promise((resolve) => setImmediate(resolve))
+  transport.unbind()
+  assert.equal(binding.signal.aborted, true)
+  assert.equal(requests[0]!.init.signal!.aborted, true)
+  // An independently owned transport ignores abort and still answers: nothing downstream may see it.
+  deliver(Response.json({ private: 'Alice' }))
+  await assert.rejects(late, SessionEndedError)
+})
+
+test('a caller signal and the session both abort one request', async () => {
+  const { transport, requests } = fixture()
+  transport.bind(alice)
+  const caller = new AbortController()
+  await transport.fetch('/api/agents', { signal: caller.signal })
+  assert.equal(requests[0]!.init.signal!.aborted, false)
+  caller.abort()
+  assert.equal(requests[0]!.init.signal!.aborted, true)
+})
+
+test('a binding pinned by a stream is refused after another account is bound, without a request', async () => {
+  const { transport, requests } = fixture()
+  const pinned = transport.bind(alice)
+  await transport.fetch('/api/notifications/events/v2', {}, pinned)
+  assert.equal(requests[0]!.headers.get('X-Harness-Session-Context'), alice.sessionContext)
+  transport.bind(bob)
+  await assert.rejects(transport.fetch('/api/notifications/events/v2', {}, pinned), SessionEndedError)
+  assert.equal(requests.length, 1)
+})
+
+test('the four session refusals reach the owner by their exact status and code', async () => {
+  const cases: Array<[number, string, SessionRefusal | null]> = [
+    [401, 'authentication_required', 'authentication_required'],
+    [409, 'session_context_mismatch', 'session_context_mismatch'],
+    [400, 'antiforgery_failed', 'antiforgery_failed'],
+    [403, 'fresh_authentication_required', 'fresh_authentication_required'],
+    // Same statuses, other meanings: a wrong password, a domain conflict and a plain role refusal.
+    [401, 'invalid_credentials', null],
+    [409, 'username_taken', null],
+    [400, 'capability_invalid', null],
+    [403, 'administrator_required', null],
+  ]
+  for (const [status, code, expected] of cases) {
+    const { transport, refused } = fixture(() => Response.json({ error: 'Refused', code }, { status }))
+    transport.bind(alice)
+    const response = await transport.fetch('/api/anything', { method: 'POST' })
+    assert.equal(response.status, status)
+    assert.equal(await response.json().then((body: { code: string }) => body.code), code, 'The caller can still read the refusal')
+    assert.deepEqual(refused, expected ? [{ refusal: expected, context: alice.sessionContext }] : [], `${status} ${code}`)
+  }
+  const { transport, refused } = fixture(() => new Response('<html>', { status: 401 }))
+  transport.bind(alice)
+  await transport.fetch('/api/anything')
+  assert.deepEqual(refused, [])
+})
+
+test('a suspended page holds requests until the session is confirmed, and an ended one rejects them', async () => {
+  const { transport, requests } = fixture()
+  const binding = transport.bind(alice)
+  let suspensions = 0
+  const stop = transport.onSuspend(() => { suspensions += 1 })
+  transport.suspend()
+  transport.suspend()
+  assert.equal(suspensions, 1)
+  const held = transport.fetch('/api/agents')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(requests.length, 0)
+  transport.resume()
+  await held
+  assert.equal(requests.length, 1)
+
+  transport.suspend()
+  const rejected = transport.fetch('/api/agents')
+  transport.unbind()
+  await assert.rejects(rejected, SessionEndedError)
+  await assert.rejects(transport.whenResumed(binding), SessionEndedError)
+  stop()
+})
+
+test('a browser-driven URL gets the session context exactly once and stays well formed', () => {
+  const { transport } = fixture()
+  assert.equal(transport.resourceUrl('/api/attachments/1/preview'), '/api/attachments/1/preview')
+  transport.bind(alice)
+  assert.equal(transport.resourceUrl('/api/attachments/1/preview'), `/api/attachments/1/preview?sessionContext=${alice.sessionContext}`)
+  assert.equal(transport.resourceUrl('/api/attachments/1/content?download=true'), `/api/attachments/1/content?download=true&sessionContext=${alice.sessionContext}`)
+})

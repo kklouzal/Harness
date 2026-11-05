@@ -20,6 +20,9 @@ import {
   type PendingAttachmentWork,
 } from './unsentWork.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
+import { sessionEventSource } from './sessionEventStream.ts'
+import type { AccountSession } from './accountSession.ts'
+import { scopedStorage } from './accountStorage.ts'
 import {
   attentionPagePath,
   decodeAttentionPage,
@@ -32,7 +35,7 @@ import {
 import type { AttentionView } from './ConversationRail.tsx'
 import { decodeProviderPlugins, decodeProviderStatus, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { createProviderListLoader } from './settingsActions.ts'
-import { renderWorkspaceView, type WorkspaceViewId } from './viewArchitecture.ts'
+import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 import { viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
 import {
   readWorkspaceNavigation,
@@ -56,12 +59,10 @@ import {
   restoredModeSelections,
   type ChatModeSelections,
 } from './chatSelection.ts'
-import { decodeAgents, decodeConversations, decodeCurrentUser } from './workspaceContracts.ts'
-import { decodeRuntimeSettings } from './runtimeSettings.ts'
+import { decodeAgents, decodeConversations } from './workspaceContracts.ts'
 import type {
   Agent,
   Conversation,
-  CurrentUser,
   Health,
   ProviderStatus,
   RuntimeSettings,
@@ -84,11 +85,14 @@ import { rememberAgentPlace, rememberedConversationId, rememberModeSelections, r
 import { SettingsWorkspace, type SettingsWorkspaceHandle } from './SettingsWorkspace.tsx'
 import { RootTransitionBanner } from './RootTransitionBanner.tsx'
 import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } from './ShellChrome.tsx'
+import { reconcilePushDelivery } from './DesktopNotifications.tsx'
+import { RoleDeniedView } from './RoleDeniedView.tsx'
 import { LazyView } from './ViewLoading.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 
 // Views without state that must outlive a view switch load on first use.
 const CronJobsView = lazy(() => import('./CronJobsView.tsx').then((module) => ({ default: module.CronJobsView })))
+const AccountView = lazy(() => import('./AccountView.tsx').then((module) => ({ default: module.AccountView })))
 const HelpView = lazy(() => import('./HelpView.tsx').then((module) => ({ default: module.HelpView })))
 const DevicesView = lazy(() => import('./DevicesView.tsx').then((module) => ({ default: module.DevicesView })))
 const SkillLibraryView = lazy(() => import('./SkillLibraryView.tsx').then((module) => ({ default: module.SkillLibraryView })))
@@ -121,8 +125,14 @@ const unavailableProviderStatus: ProviderStatus = {
  * (agents, conversation selection, provider registry, composer session, errors
  * and notifications). Each stateful view is an always-mounted owner that
  * renders only while active, so view-local updates never re-render the shell.
+ * The session boundary mounts one per signed-in session and unmounts it when the session
+ * ends, so everything here starts from authenticated, account-scoped state. Administrative
+ * owners mount only for an Administrator: a User never initializes their requests.
  */
-export function App() {
+export function App({ session }: { session: AccountSession }) {
+  const administrator = session.user.role === 'Administrator'
+  const currentUser = useMemo(() => ({ id: session.user.id, displayName: session.user.displayName }), [session.user.id, session.user.displayName])
+  const views = useMemo(() => visibleWorkspaceViewIds(session.user.role), [session.user.role])
   const initialNotificationRouteRef = useRef<{ agentId: string; conversationId: string } | null>((() => {
     const query = new URLSearchParams(window.location.search)
     const agentId = query.get('agent')
@@ -130,12 +140,12 @@ export function App() {
     return agentId && conversationId ? { agentId, conversationId } : null
   })())
   const initialWorkspaceNavigationRef = useRef<WorkspaceNavigation | null>((() => {
-    try { return readWorkspaceNavigation(sessionStorage) } catch { return null }
+    try { return readWorkspaceNavigation(scopedStorage(sessionStorage, session.scope)) } catch { return null }
   })())
   const [workspaceNavigationReady, setWorkspaceNavigationReady] = useState(false)
   const [composerRecovery] = useState(() => {
     try {
-      return { failed: false, session: recoverComposerSession(sessionStorage) }
+      return { failed: false, session: recoverComposerSession(scopedStorage(sessionStorage, session.scope)) }
     } catch {
       return { failed: true, session: decodeComposerSession(null) }
     }
@@ -143,7 +153,6 @@ export function App() {
   const [apiStatus, setApiStatus] = useState<Health>('checking')
   const [databaseStatus, setDatabaseStatus] = useState<Health>('checking')
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
-  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
   const [activeView, setActiveView] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
     ? 'chat'
@@ -153,6 +162,9 @@ export function App() {
   const [agentPlaces, setAgentPlaces] = useState<AgentPlaces>(() => initialWorkspaceNavigationRef.current?.agentPlaces ?? {})
   const agentPlacesRef = useRef(agentPlaces)
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
+  // The settings a context estimate depends on: known from sign-in, and followed by Settings once an
+  // Administrator loads or saves them, so opening Settings re-measures context only if they changed.
+  const contextSettings = runtimeSettings ?? session.bootstrap.contextSettings
   // One accepted bounded attention page (never the whole retained set), its cursor and a
   // revision bumped by each live invalidation; a failed reread keeps the last page as stale.
   const [attentionPage, setAttentionPage] = useState<AttentionView['page']>(null)
@@ -267,7 +279,7 @@ export function App() {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem(COMPOSER_SESSION_KEY, composerSessionFingerprint)
+      scopedStorage(sessionStorage, session.scope).setItem(COMPOSER_SESSION_KEY, composerSessionFingerprint)
       setComposerStorageWarning(null)
     } catch {
       setComposerStorageWarning('Same-tab reload recovery is unavailable because browser session storage could not be updated. Keep this tab open; composing and sending still work.')
@@ -277,7 +289,7 @@ export function App() {
   useEffect(() => {
     if (!workspaceNavigationReady) return
     try {
-      writeWorkspaceNavigation(sessionStorage, {
+      writeWorkspaceNavigation(scopedStorage(sessionStorage, session.scope), {
         view: activeView,
         agentId: selectedAgentId,
         conversationId: selectedConversationId,
@@ -396,22 +408,6 @@ export function App() {
 
     refreshProviderStatus()
 
-    api<unknown>('/api/me', { signal: controller.signal })
-      .then((value) => setCurrentUser(decodeCurrentUser(value)))
-      .catch(() => !controller.signal.aborted &&
-        setChannelError('bootstrap', 'Current user is unavailable.'))
-
-    // Runtime settings are part of the context-estimate subject. Knowing them
-    // from the start means opening Settings (which reloads them) re-measures
-    // context only if they actually changed. A later Settings load or save wins;
-    // a failure here is reported when Settings is opened.
-    api<unknown>('/api/settings', { signal: controller.signal })
-      .then((value) => {
-        const loaded = decodeRuntimeSettings(value)
-        setRuntimeSettings((current) => current ?? loaded)
-      })
-      .catch(() => undefined)
-
     api<unknown>('/api/agents', { signal: controller.signal })
       .then((value) => {
         const items = decodeAgents(value)
@@ -485,7 +481,7 @@ export function App() {
       } catch { /* Ignore an invalid transient event. */ }
     }
     const stop = openReconnectingEventSource(
-      () => new EventSource('/api/notifications/events/v2'),
+      sessionEventSource('/api/notifications/events/v2'),
       (events) => {
         events.addEventListener('attention-invalidated', consumeAttention)
         events.addEventListener('notification', consumeNotification)
@@ -498,6 +494,9 @@ export function App() {
       stop()
     }
   }, [])
+
+  // This browser's push subscription is reconciled to the signed-in account at each sign-in.
+  useEffect(() => { void reconcilePushDelivery(session.scope).catch(() => undefined) }, [session.scope])
 
   const pendingQuestionCount = attentionPage?.totalCount ?? 0
   useEffect(() => {
@@ -686,7 +685,7 @@ export function App() {
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
     setActiveView(view)
-    if (view === 'settings') {
+    if (view === 'settings' && administrator) {
       settingsRef.current?.open()
       void loadProviders()
     }
@@ -800,8 +799,8 @@ export function App() {
     selectConversation: stableSelectConversation, openChannelConversation: stableOpenChannelConversation,
     resetConversationState: () => chatRef.current?.resetConversationState(),
     setContextEstimate: (value: null) => chatRef.current?.setContextEstimate(value),
-    openProjectRules: stableOpenProjectRules,
-  }), [acknowledgeContextControlChange, invalidateAttention, releaseAgentMutation, setChannelError, stableOpenChannelConversation,
+    openProjectRules: administrator ? stableOpenProjectRules : null,
+  }), [administrator, acknowledgeContextControlChange, invalidateAttention, releaseAgentMutation, setChannelError, stableOpenChannelConversation,
     stableOpenProjectRules, stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
 
   return (
@@ -819,6 +818,7 @@ export function App() {
         providerStatus={providerStatus}
         refreshProviderStatus={refreshProviderStatus}
         selectView={stableSelectView}
+        views={views}
       />
       <div aria-atomic="true" aria-live="polite" className="visually-hidden">
         {latestToastCopy ? `${latestToastCopy.title}. ${latestToastCopy.body}` : ''}
@@ -857,13 +857,14 @@ export function App() {
           </LazyView>
         ),
         help: () => <LazyView label="Help"><HelpView /></LazyView>,
-        devices: () => <LazyView label="Devices"><DevicesView openHttpsSettings={stableOpenHttpsSettings} /></LazyView>,
+        devices: () => <LazyView label="Devices"><DevicesView openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
+        account: () => <LazyView label="Account"><AccountView /></LazyView>,
         // Rendered by their always-mounted owners below.
         chat: () => null,
         agents: () => null,
         'memory-wiki': () => null,
-        'channel-bindings': () => null,
-        settings: () => null,
+        'channel-bindings': () => administrator ? null : <RoleDeniedView view="channel-bindings" />,
+        settings: () => administrator ? null : <RoleDeniedView view="settings" />,
       })}
       <ChatWorkspace
         active={activeView === 'chat'}
@@ -883,7 +884,7 @@ export function App() {
         providers={providers}
         queuedTurnsByConversation={queuedTurnsByConversation}
         ref={chatRef}
-        runtimeSettings={runtimeSettings}
+        contextSettings={contextSettings}
         selectedAgent={selectedAgent}
         selectedAgentId={selectedAgentId}
         selectedConversationId={selectedConversationId}
@@ -909,30 +910,32 @@ export function App() {
         setWikiAgentId={setWikiAgentId}
         wikiAgentId={wikiAgentId}
       />
-      <SettingsWorkspace
-        active={activeView === 'settings'}
-        channelBindingsActive={activeView === 'channel-bindings'}
-        agents={agents}
-        controls={controls}
-        loadProviders={stableLoadProviders}
-        providerError={providerError}
-        providerLoadGenerationRef={providerLoadGenerationRef}
-        providerPlugins={providerPlugins}
-        providerStatus={providerStatus}
-        providers={providers}
-        providersLoading={providersLoading}
-        ref={settingsRef}
-        runtimeSettings={runtimeSettings}
-        selectedSettingsProviderId={selectedSettingsProviderId}
-        selectedSettingsProviderIdRef={selectedSettingsProviderIdRef}
-        setProviderError={setProviderError}
-        setProvidersLoading={setProvidersLoading}
-        setSelectedSettingsProviderId={setSelectedSettingsProviderId}
-        setSettingsRegistry={setSettingsRegistry}
-        setSettingsSection={setSettingsSection}
-        settingsRegistry={settingsRegistry}
-        settingsSection={settingsSection}
-      />
+      {administrator && (
+        <SettingsWorkspace
+          active={activeView === 'settings'}
+          channelBindingsActive={activeView === 'channel-bindings'}
+          agents={agents}
+          controls={controls}
+          loadProviders={stableLoadProviders}
+          providerError={providerError}
+          providerLoadGenerationRef={providerLoadGenerationRef}
+          providerPlugins={providerPlugins}
+          providerStatus={providerStatus}
+          providers={providers}
+          providersLoading={providersLoading}
+          ref={settingsRef}
+          runtimeSettings={runtimeSettings}
+          selectedSettingsProviderId={selectedSettingsProviderId}
+          selectedSettingsProviderIdRef={selectedSettingsProviderIdRef}
+          setProviderError={setProviderError}
+          setProvidersLoading={setProvidersLoading}
+          setSelectedSettingsProviderId={setSelectedSettingsProviderId}
+          setSettingsRegistry={setSettingsRegistry}
+          setSettingsSection={setSettingsSection}
+          settingsRegistry={settingsRegistry}
+          settingsSection={settingsSection}
+        />
+      )}
       </main>
     </div>
   )

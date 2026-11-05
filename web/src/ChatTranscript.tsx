@@ -12,6 +12,7 @@ import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
 import type { QuestionTool } from './askUser.ts'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
+import { sessionResourceUrl } from './sessionTransport.ts'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { subagentReportIds } from './subagents.ts'
 import {
@@ -215,7 +216,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
               <a
                 aria-label={`Download ${attachment.fileName}`}
                 download={attachment.fileName}
-                href={`/api/attachments/${encodeURIComponent(attachment.id)}/content`}
+                href={sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/content`)}
               >
                 Download
               </a>

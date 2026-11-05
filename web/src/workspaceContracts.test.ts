@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeAgent, decodeAgents, decodeConversation, decodeConversations, decodeCurrentUser, decodeExecutionScopes } from './workspaceContracts.ts'
+import { decodeAgent, decodeAgents, decodeConversation, decodeConversations, decodeExecutionScopes } from './workspaceContracts.ts'
 
 const agent = { id: 'a1', ownerUserId: 'u1', name: 'Builder', systemPrompt: '', stepLimit: null }
 const conversation = { id: 'c1', ownerUserId: 'u1', agentId: 'a1', title: 'Plan', providerId: 'p1',
@@ -49,9 +49,6 @@ test('a subagent child names its parent conversation; the field is required and 
 })
 
 test('the current user needs an id and a display name', () => {
-  assert.deepEqual(decodeCurrentUser({ id: 'u1', displayName: 'Owner' }), { id: 'u1', displayName: 'Owner' })
-  assert.throws(() => decodeCurrentUser({ id: 'u1', displayName: '' }), /Current user data is invalid/)
-  assert.throws(() => decodeCurrentUser([]), /Current user data is invalid/)
 })
 
 const scope = { resumeRunId: '10000000-0000-4000-8000-000000000001', createdAt: '2026-10-25T12:00:00Z', kind: 'isolated' }

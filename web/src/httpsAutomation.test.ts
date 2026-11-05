@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AcknowledgedResponseError, api, ApiError } from './appApi.ts'
+import { sessionTransport } from './sessionTransport.ts'
 import { latestRequestGuard } from './appState.ts'
 import { decodeHttpsAutomationStatus, httpsConfigurationBody, transitionRootGeneration } from './httpsAutomation.ts'
+
+// These requests go through the session choke point, as every /api/ request does.
+sessionTransport.bind({ sessionContext: 'context-under-test', userId: 'user-under-test' })
 
 const status = { supported: true, configured: true, hostname: 'new.example', state: 'ready', message: null,
   httpsUrl: 'https://new.example/', externalAddress: null, notBefore: null, notAfter: null, renewAt: null,

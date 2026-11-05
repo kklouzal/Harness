@@ -22,7 +22,7 @@ import type { ProviderRecord } from './providerRegistry.ts'
 import { PaneError, type ProjectSettingsTab } from './CodingBar.tsx'
 import { ConfirmButton, Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
-import { readLanguagePackCatalog, type LanguagePackCatalog } from './languagePacks.ts'
+import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
 import { Icon } from './icons.tsx'
 
 // Project creation -----------------------------------------------------------------------------
@@ -465,7 +465,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   upstreamChanged: (view: UpstreamView) => void
   reloadUpstream: () => void
   deleted: (projectId: string) => void
-  openRules: (project: CodingProject) => void
+  /** Null for a User: rules live in Settings, which only an Administrator has. */
+  openRules: ((project: CodingProject) => void) | null
   /** This tab's storage reads update the rail's and the coding bar's state of the share. */
   storageObserved: (projectId: string, location: StorageLocation) => void
   close: () => void
@@ -524,7 +525,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
         key={item.id} onClick={() => setTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
     </div>
     <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} role="tabpanel">
-      {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={() => openRules(project)} project={project}
+      {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={openRules ? () => openRules(project) : null} project={project}
         providers={providers} saved={saved} saving={saving} setDraft={setDraft} upstream={upstream} />}
       {tab === 'github' && <UpstreamSettings changed={upstreamChanged} project={project} reload={reloadUpstream} upstream={upstream} />}
       {tab === 'storage' && <StorageSettings draft={draft} observed={location => storageObserved(project.id, location)} project={project}
@@ -541,7 +542,7 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
   draft: ProjectSettingsDraft
   setDraft: (draft: ProjectSettingsDraft) => void
   saving: boolean
-  openRules: () => void
+  openRules: (() => void) | null
   upstream: Loadable<UpstreamView> | undefined
   saved: (project: CodingProject) => void
 }) {
@@ -595,10 +596,10 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
     </div>
     <small>New conversations use this agent and model; any agent and model can still be chosen per conversation.</small>
     <LanguageSettings draft={draft} set={set} />
-    <div className="dialog-link-row">
+    {openRules && <div className="dialog-link-row">
       <div><strong>Deny rules</strong><small>Project rules apply to every coding conversation here, with the repository’s <code>.harness/rules</code>.</small></div>
       <button className="secondary-button" onClick={openRules} type="button">Open in Settings → Rules</button>
-    </div>
+    </div>}
   </fieldset>
 }
 
@@ -653,16 +654,16 @@ function DefaultBranch({ project, upstream, saved }: {
 
 /** docs/language-packs.md#project-settings: which installed packs apply here and the format switch. */
 function LanguageSettings({ draft, set }: { draft: ProjectSettingsDraft; set: (change: Partial<ProjectSettingsDraft>) => void }) {
-  const [catalog, setCatalog] = useState<Loadable<LanguagePackCatalog>>({ status: 'loading' })
+  const [catalog, setCatalog] = useState<Loadable<ClientBootstrap['languagePacks']>>({ status: 'loading' })
   useEffect(() => {
     const controller = new AbortController()
-    api<unknown>('/api/language-packs', { signal: controller.signal })
-      .then(value => setCatalog({ status: 'loaded', value: readLanguagePackCatalog(value) }))
+    api<unknown>(CLIENT_BOOTSTRAP_PATH, { signal: controller.signal })
+      .then(value => setCatalog({ status: 'loaded', value: decodeClientBootstrap(value).languagePacks }))
       .catch(failure => { if (!controller.signal.aborted) setCatalog({ status: 'failed', error: failureText(failure, 'Language packs could not be listed.') }) })
     return () => controller.abort()
   }, [])
-  const packs = catalog.status === 'loaded' ? catalog.value.packs : []
-  const installed = packs.filter(pack => pack.installed !== null).map(pack => pack.id)
+  const packs = catalog.status === 'loaded' ? catalog.value : []
+  const installed = packs.map(pack => pack.id)
   const selected = draft.languagePacks
   const choices = [...new Set([...installed, ...selected ?? []])].sort()
   const label = (id: string) => packs.find(pack => pack.id === id)?.language ?? id
@@ -673,7 +674,7 @@ function LanguageSettings({ draft, set }: { draft: ProjectSettingsDraft; set: (c
     <label className="choice-card">
       <input checked={selected === null} name="project-language-packs" onChange={() => set({ languagePacks: null })} type="radio" />
       <span><strong>Every installed pack</strong>
-        <small>Diagnostics after edits, code navigation and formatting from all packs in Settings → Language packs.</small></span>
+        <small>Diagnostics after edits, code navigation and formatting from every pack this Harness has installed.</small></span>
     </label>
     <label className="choice-card">
       <input checked={selected !== null} name="project-language-packs" onChange={() => set({ languagePacks: [...installed].sort() })} type="radio" />
