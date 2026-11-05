@@ -302,7 +302,7 @@ spec:
             - name: Upstream__CredentialKeyPath
               value: /var/lib/harness/upstream-key/credential-key
             - name: Accounts__PublicOrigin
-              value: https://172.16.8.18
+              value: https://harness.ad.kklouzal.com
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
             - name: Tools__RootPath

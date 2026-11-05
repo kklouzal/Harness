@@ -393,13 +393,13 @@ curl --fail http://172.16.8.18/api/health/live
 curl --fail http://172.16.8.18/api/health/ready
 ```
 
-After that first release, confirm the boundaries with read-only requests: from a LAN workstation `curl -s -o /dev/null -w '%{http_code}\n' http://172.16.8.18/api/me` prints the `https_required` refusal's status, and the same request to `https://172.16.8.18/api/me` prints `401`, because the proxy's key admits the route and no session exists. A direct request to the server without the key is refused by the proxy-key gate. Owner Pods have no route to any of these addresses; see docs/execution.md#owner-pods.
+After that first release, confirm the boundaries with read-only requests: from a LAN workstation `curl -s -o /dev/null -w '%{http_code}\n' http://172.16.8.18/api/me` prints the `https_required` refusal's status, and the same request to `https://harness.ad.kklouzal.com/api/me` prints `401`, because the proxy's key admits the route and no session exists. A direct request to the server without the key is refused by the proxy-key gate. Owner Pods have no route to any of these addresses; see docs/execution.md#owner-pods.
 
 For initial installation with absent namespace/storage, after the prerequisites
 are satisfied, `kubectl apply -k deploy/kubernetes` creates the full resource set.
 Do not use that full-set command to update existing storage.
 
-Open <https://172.16.8.18/> from a LAN workstation that trusts the CA. The server uses `Recreate`, so an update never runs two database run workers concurrently and causes a brief outage.
+Open <https://harness.ad.kklouzal.com/> from a LAN workstation that trusts the CA. The server uses `Recreate`, so an update never runs two database run workers concurrently and causes a brief outage.
 
 ## Brave Web Search state
 
