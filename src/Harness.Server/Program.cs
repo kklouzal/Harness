@@ -651,6 +651,7 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapAccounts();
+app.MapClientBootstrap();
 app.MapHarnessFeatures();
 app.MapCommandEndpoints();
 app.MapConversationTurnEdits();
