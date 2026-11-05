@@ -1,7 +1,7 @@
 using Npgsql;
 using NpgsqlTypes;
 
-internal sealed record ChannelVoiceContextAuthority(bool CanCollect, bool CanTrigger);
+internal sealed record ChannelVoiceContextAuthority(bool CanCollect, bool CanTrigger, Guid? OwnerUserId = null);
 
 // Room listening and agent-turn authorization have distinct scopes. Context may
 // include any current participant, while only an enabled allowed user can trigger.
@@ -24,8 +24,8 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
                   AND u.native_user_id=@user_id AND u.enabled)
             FROM channel_accounts a
             INNER JOIN channel_bindings b
-              ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
-            WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
+              ON b.account_id=a.id
+            WHERE a.id=@account_id AND b.owner_user_id=@owner_user_id
               AND a.type='cloak' AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated')
               AND b.enabled AND b.native_available AND b.channel_mode='voice'
@@ -35,15 +35,28 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
               AND b.native_thread_id IS NULL
             LIMIT 1;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken);
+        // The room's route names its owner; an address with no route or no eligible owner collects nothing.
+        var route = await ChannelRouteAdmission.ResolveAsync(_connectionString, account.Id,
+            new(target.ScopeId, target.ConversationId, null), cancellationToken);
+        if (route is null || !route.Enabled || !await IsEligibleAsync(route.OwnerUserId, cancellationToken)) return new(false, false);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, route.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", account.Id);
-        command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
+        command.Parameters.AddWithValue("owner_user_id", route.OwnerUserId);
         command.Parameters.AddWithValue("scope_id", target.ScopeId);
         command.Parameters.AddWithValue("conversation_id", target.ConversationId);
         command.Parameters.Add("user_id", NpgsqlDbType.Text).Value = (object?)nativeUserId ?? DBNull.Value;
         return await command.ExecuteScalarAsync(cancellationToken) is bool canTrigger
-            ? new(true, canTrigger) : new(false, false);
+            ? new(true, canTrigger, route.OwnerUserId) : new(false, false);
+    }
+
+    private async Task<bool> IsEligibleAsync(Guid owner, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT state='active' AND role='Administrator' FROM users WHERE id=@owner", connection);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 }

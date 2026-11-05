@@ -784,7 +784,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
                         provider_result_content,exit_code,requested_at,started_at,completed_at)
                         VALUES(@tool,@owner,@agent,@conversation,@run,1,0,'retirement',@tool,'attach_file','{}','retirement',
                             'succeeded','Canonical fixture',0,now(),now(),now());
-                    INSERT INTO channel_accounts(id,owner_user_id,name,type,authentication_state)
+                    INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state)
                         VALUES(@account,@owner,'Retirement','fixture','not_required');
                     INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,
                         native_conversation_id,native_user_id,native_message_id,content,status)

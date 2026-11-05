@@ -475,6 +475,11 @@ internal sealed class RunWorker(
                 WHERE r.owner_user_id = @owner AND r.status = 'queued'
                   AND NOT (r.conversation_id = ANY(@unsettled_conversations))
                   AND NOT (c.agent_id = ANY(@deleting_agents))
+                  -- Channel-originated work starts only while the route that admitted it is live (spec 10.3).
+                  AND (r.channel_origin_event_id IS NULL OR EXISTS (
+                      SELECT 1 FROM channel_inbound_events origin
+                      WHERE origin.id=r.channel_origin_event_id AND origin.owner_user_id=r.owner_user_id
+                        AND harness_channel_lineage_current(origin.binding_id, origin.route_generation, origin.connection_generation)))
                   AND (cardinality(@deleting_roots)=0 OR NOT EXISTS (
                       WITH RECURSIVE ancestors(id) AS (
                           SELECT r.conversation_id

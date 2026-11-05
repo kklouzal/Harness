@@ -195,7 +195,7 @@ internal static class RunSteeringStore
                    e.reply_label, e.native_reply_user_display_name, ru.display_name, e.native_user_name,
                    e.native_reply_user_name
             FROM channel_inbound_events e
-            INNER JOIN channel_accounts a ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
+            INNER JOIN channel_accounts a ON a.id=e.account_id
             INNER JOIN channel_bindings b ON b.id=e.steering_binding_id
                 AND b.owner_user_id=e.owner_user_id AND b.account_id=e.account_id
             INNER JOIN channel_allowed_users u ON u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
@@ -210,6 +210,7 @@ internal static class RunSteeringStore
               AND e.question_id IS NULL AND e.native_attachments='[]'::jsonb
               AND e.disposition IS DISTINCT FROM 'attachment_cleanup_pending'
               AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
+              AND b.route_generation=e.route_generation AND a.connection_generation=e.connection_generation
               AND b.enabled AND b.native_available AND b.channel_mode='text' AND u.enabled
               AND COALESCE(sc.conversation_id, b.conversation_id)=@conversation
               AND b.conversation_kind=e.conversation_kind

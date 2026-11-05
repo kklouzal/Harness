@@ -877,7 +877,7 @@ public sealed class ConversationWakePostgreSqlTests
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
                 await using var command = new NpgsqlCommand("""
                     INSERT INTO channel_accounts (
-                        id, owner_user_id, name, type, configuration,
+                        id, state_namespace, name, type, configuration,
                         authentication_state, enabled)
                     VALUES (@account, @owner, 'Wake origin', 'cloak', '{}'::jsonb,
                             'authenticated', TRUE);

@@ -219,7 +219,7 @@ public sealed class InterruptedRunRecoveryTests
                 VALUES(@run,@owner,@conversation,'running',clock_timestamp(),CASE WHEN @isolated THEN @run ELSE NULL END);
                 INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
                 VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Continue the implementation.');
-                INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
                 VALUES(@account,@owner,'Recovery origin','cloak','{}'::jsonb,'authenticated',TRUE);
                 INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,
                     conversation_kind,native_scope_id,native_conversation_id,native_user_id,

@@ -278,7 +278,7 @@ internal sealed class ChannelVoiceIngressWorker(
     // One utterance row of the voice activity log; the transcript itself stays in the inbound event.
     private Task RecordUtteranceAsync(ChannelVoiceIngressItem item, string outcome, long? sttMs = null,
         int? characters = null) =>
-        activity?.RecordAsync(new(item.Account.OwnerUserId, item.Account.Id, "utterance",
+        activity?.RecordAsync(new(null, item.Account.Id, "utterance",
             item.Utterance.StartedAt ?? item.Utterance.OccurredAt ?? DateTime.UtcNow,
             item.Utterance.ScopeId, item.Utterance.ConversationId, item.Utterance.NativeUserId,
             item.Utterance.EndedAt ?? item.Utterance.OccurredAt, item.Utterance.NativeMessageId,
@@ -329,14 +329,14 @@ internal sealed class ChannelVoiceIngressWorker(
 
     // The bridge names a speaker only from its own cache; fill a nameless utterance from the names Harness
     // already stored for that user (ChannelKnownNames). A failed lookup keeps the utterance nameless.
-    private async Task<ChannelVoiceIngressItem> WithKnownNamesAsync(ChannelVoiceIngressItem item,
+    private async Task<ChannelVoiceIngressItem> WithKnownNamesAsync(ChannelVoiceIngressItem item, Guid owner,
         CancellationToken cancellationToken)
     {
         if (knownNames is null || item.Utterance.NativeUserDisplayName is not null || item.Utterance.NativeUserName is not null)
             return item;
         try
         {
-            var (displayName, userName) = await knownNames.ReadAsync(item.Account.OwnerUserId, item.Account.Id,
+            var (displayName, userName) = await knownNames.ReadAsync(owner, item.Account.Id,
                 item.Utterance.ScopeId, item.Utterance.NativeUserId, cancellationToken);
             return displayName is null && userName is null ? item
                 : item with { Utterance = item.Utterance with { NativeUserDisplayName = displayName, NativeUserName = userName } };
@@ -358,8 +358,10 @@ internal sealed class ChannelVoiceIngressWorker(
         {
             var path = queue.ValidateOwnedPath(item.Account.Id, item.Utterance.AudioPath);
             var target = new ChannelVoiceTarget(item.Utterance.ScopeId, item.Utterance.ConversationId);
-            if (item.Context is null || !contexts.IsSessionCurrent(item.Account, item.Context)
-                || !(await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, requestToken)).CanCollect)
+            var admission = item.Context is null || !contexts.IsSessionCurrent(item.Account, item.Context) ? null
+                : await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, requestToken);
+            // Speech is transcribed on the room's binding owner's behalf, never a connection's creator's.
+            if (admission is not { CanCollect: true, OwnerUserId: { } roomOwner })
             {
                 if (logger.IsEnabled(LogLevel.Information))
                     logger.LogInformation("Ignored unauthorized Cloak voice speaker {NativeUserId} for account {AccountId}",
@@ -370,7 +372,7 @@ internal sealed class ChannelVoiceIngressWorker(
             await using var audio = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.Read, 81_920, FileOptions.Asynchronous | FileOptions.SequentialScan);
             var transcriptionStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            var transcription = await speech.TranscribeAsync(item.Account.OwnerUserId,
+            var transcription = await speech.TranscribeAsync(roomOwner,
                 new(audio, item.Utterance.MediaType, FileName: Path.GetFileName(path)), requestToken);
             var sttMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(transcriptionStarted).TotalMilliseconds;
             // Atomic acceptance detaches retirement cancellation before durable
@@ -396,7 +398,7 @@ internal sealed class ChannelVoiceIngressWorker(
                     transcription.Text.Length == 0 ? "no speech" : "speaker is not an allowed user of the binding");
             if (transcription.Text.Length > 0)
             {
-                var utterance = (await WithKnownNamesAsync(item, requestToken)).Utterance;
+                var utterance = (await WithKnownNamesAsync(item, roomOwner, requestToken)).Utterance;
                 contexts.Append(item.Account, item.Context, utterance, transcription.Text);
                 if (authority.CanTrigger)
                     await inbox.ReceiveAsync(item.Account, new(
@@ -513,10 +515,11 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                          AND b.native_conversation_id=o.native_conversation_id
                          AND b.native_thread_id IS NULL
                          AND a.authentication_state IN ('not_required','authenticated')
+                         AND harness_channel_lineage_current(o.binding_id, o.route_generation, o.connection_generation)
                          AS binding_active
                 FROM channel_voice_outbox o
                 INNER JOIN channel_accounts a
-                  ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
+                  ON a.id=o.account_id
                 INNER JOIN channel_bindings b
                   ON b.id=o.binding_id AND b.owner_user_id=o.owner_user_id
                 WHERE o.owner_user_id=@owner AND o.status='queued'

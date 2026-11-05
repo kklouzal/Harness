@@ -92,13 +92,13 @@ internal static class ChannelDirectoryEndpoints
         await using var connection = await SystemDb.OpenAsync(configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."), token);
         await using var command = new NpgsqlCommand("""
-            SELECT id, owner_user_id, type, configuration::text, enabled, authentication_state, revision
-            FROM channel_accounts WHERE id=@account AND owner_user_id=@owner;
+            SELECT id, state_namespace, type, configuration::text, enabled, authentication_state, revision, connection_generation
+            FROM channel_accounts WHERE id=@account AND retired_at IS NULL;
             """, connection);
-        command.Parameters.AddWithValue("account", account); command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("account", account);
         await using var reader = await command.ExecuteReaderAsync(token);
         if (!await reader.ReadAsync(token)) return null;
-        return new(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), ChannelConfiguration.Parse(reader.GetString(3))),
+        return new(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), ChannelConfiguration.Parse(reader.GetString(3)), reader.GetInt64(7)),
             reader.GetBoolean(4), ChannelAuthenticationStates.Parse(reader.GetString(5)), reader.GetInt64(6));
     }
 }

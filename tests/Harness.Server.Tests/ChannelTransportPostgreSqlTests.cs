@@ -100,6 +100,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var account = new ChannelAccountContext(accountId, owner.Id, ControlledOutboxPlugin.Type,
                 JsonSerializer.SerializeToElement(new { }));
             var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            await AddTestRouteAsync(connectionString, owner.Id, accountId, "server", "slow");
+            await AddTestRouteAsync(connectionString, owner.Id, accountId, "server", "other");
             foreach (var (message, route) in new[] { ("slow-first", "slow"), ("slow-second", "slow"), ("other-route", "other") })
             {
                 await inbox.ReceiveAsync(account, Envelope(message, "allowed", message) with
@@ -180,9 +182,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await worker.ProcessAsync(reply, CancellationToken.None);
                 return reply;
             }
-            var unauthorized = await ReplyAsync("unauthorized", questionId, "stranger");
-            Assert.Equal("not_authorized", await ScalarAsync<string>(connectionString,
-                "SELECT disposition FROM channel_inbound_events WHERE id=@id", unauthorized.Id));
+            await inbox.ReceiveAsync(account, Envelope("unauthorized", "stranger", "1") with { QuestionId = questionId }, CancellationToken.None);
+            await AssertRefusedAtIngressAsync(connectionString, accountId, "message:unauthorized");
+            Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
             var stale = await ReplyAsync("old-card", Guid.NewGuid());
             Assert.Equal("stale_question", await ScalarAsync<string>(connectionString,
                 "SELECT disposition FROM channel_inbound_events WHERE id=@id", stale.Id));
@@ -759,6 +761,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 WHERE id=@id;
                 """, replacementRunId, owner.Id);
 
+            // No timestamp is ambiguous while a replay could still predate the route; past the horizon it is not.
+            await AgeRoutesAsync(connectionString, accountId);
             await inbox.ReceiveAsync(account,
                 Envelope("file-response", "allowed", "make file") with
                 {
@@ -1507,9 +1511,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
             await inbox.ReceiveAsync(account, Envelope("denied-activity", "stranger", "private"),
                 CancellationToken.None);
-            await inboxWorker.ProcessAsync(
-                Require(await inbox.ClaimAsync(CancellationToken.None)),
-                CancellationToken.None);
+            await AssertRefusedAtIngressAsync(connectionString, accountId, "message:denied-activity");
+            Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
             await activityWorker.ReconcileOnceAsync(CancellationToken.None);
             Assert.Empty(recorder.Updates);
 
@@ -1725,9 +1728,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
             await inbox.ReceiveAsync(account, Envelope("denied", "stranger", "private"),
                 CancellationToken.None);
-            await inboxWorker.ProcessAsync(
-                Require(await inbox.ClaimAsync(CancellationToken.None)),
-                CancellationToken.None);
+            await AssertRefusedAtIngressAsync(connectionString, accountId, "message:denied");
+            Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
             await typingWorker.ReconcileOnceAsync(CancellationToken.None);
             Assert.Empty(recorder.Updates);
 
@@ -2008,16 +2010,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
             var denied = Envelope("m3", "stranger", "not allowed");
             await inbox.ReceiveAsync(account, denied, CancellationToken.None);
-            var deniedReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
-            await worker.ProcessAsync(deniedReceipt, CancellationToken.None);
-            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
-                "SELECT status FROM channel_inbound_events WHERE id=@id", deniedReceipt.Id));
-            Assert.Equal("not allowed", await ScalarAsync<string>(connectionString,
-                "SELECT content FROM channel_inbound_events WHERE id=@id", deniedReceipt.Id));
+            var deniedId = await AssertRefusedAtIngressAsync(connectionString, accountId, "message:m3");
+            Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
             Assert.Equal(2, await ScalarAsync<int>(connectionString,
                 "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
 
-            await outbox.EnqueueResponseAsync(owner.Id, deniedReceipt.Id,
+            await outbox.EnqueueResponseAsync(owner.Id, deniedId,
                 "early rejection race probe", CancellationToken.None);
             var racedDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             await outbox.ApplyRejectionAsync(account, racedDelivery.Id, -9,
@@ -2033,7 +2031,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var noAuthAccountId = Guid.NewGuid();
             await ExecuteAsync(connectionString, """
                 INSERT INTO channel_accounts (
-                    id, owner_user_id, name, type, configuration,
+                    id, state_namespace, name, type, configuration,
                     authentication_state, enabled)
                 VALUES (@id, @owner, 'No-auth adapter', 'no-auth-test', '{}'::jsonb,
                         'not_required', TRUE);
@@ -2173,10 +2171,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await inbox.ReceiveAsync(account,
                 Envelope("denied-command", "stranger", null) with { Kind = "command", CommandName = "help" },
                 CancellationToken.None);
-            var denied = Require(await inbox.ClaimAsync(CancellationToken.None));
-            await worker.ProcessAsync(denied, CancellationToken.None);
-            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
-                "SELECT status FROM channel_inbound_events WHERE id=@id", denied.Id));
+            await AssertRefusedAtIngressAsync(connectionString, accountId, "message:denied-command");
+            Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
 
             await inbox.ReceiveAsync(account,
                 Envelope("cancel", "allowed", null) with { Kind = "command", CommandName = "cancel" },
@@ -2362,10 +2358,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 ]
             };
             await inbox.ReceiveAsync(account, denied, CancellationToken.None);
-            var deniedReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
-            await worker.ProcessAsync(deniedReceipt, CancellationToken.None);
-            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
-                "SELECT status FROM channel_inbound_events WHERE id=@id", deniedReceipt.Id));
+            await AssertRefusedAtIngressAsync(connectionString, accountId, "message:denied-attachment");
+            Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
             Assert.Equal(0, plugin.DownloadCount);
 
             var mutationService = factory.Services
@@ -2617,7 +2611,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.True(await IsNullAsync(connectionString,
                 "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
                 bindingId));
-            await store.ApplyAsync(new(Guid.NewGuid(), owner.Id, accountId,
+            await store.ApplyAsync(new(Guid.NewGuid(), accountId,
                     unavailable with
                     {
                         EventKey = "topology:equal-delete",
@@ -2626,7 +2620,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 CancellationToken.None);
             Assert.True(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
-            await store.ApplyAsync(new(Guid.NewGuid(), owner.Id, accountId,
+            await store.ApplyAsync(new(Guid.NewGuid(), accountId,
                     unavailable with
                     {
                         EventKey = "topology:late-delete",
@@ -2858,7 +2852,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
 
             await topology.ApplyAsync(new(
-                    Guid.NewGuid(), owner.Id, accountId,
+                    Guid.NewGuid(), accountId,
                     new("topology:ordered-delete", "conversation_unavailable",
                         "server", "channel", null, null, observed.AddSeconds(2)), 1),
                 CancellationToken.None);
@@ -2869,7 +2863,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 new([new("server", "channel", null, true, null)],
                     observed.AddSeconds(3)), CancellationToken.None);
             await topology.ApplyAsync(new(
-                    Guid.NewGuid(), owner.Id, accountId,
+                    Guid.NewGuid(), accountId,
                     new("topology:stale-delete", "conversation_unavailable",
                         "server", "channel", null, null, observed.AddSeconds(2.5)), 1),
                 CancellationToken.None);
@@ -3165,7 +3159,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     {
         const string sql = """
             INSERT INTO channel_accounts (
-                id, owner_user_id, name, type, configuration,
+                id, state_namespace, name, type, configuration,
                 authentication_state, authentication_display_name, enabled)
             VALUES (@account, @owner, 'Channel test', @type, '{}'::jsonb,
                     'authenticated', 'test-bot', TRUE);
@@ -3199,6 +3193,63 @@ public sealed partial class ChannelTransportPostgreSqlTests
         command.Parameters.AddWithValue("multi_user", multiUser);
         command.Parameters.AddWithValue("voice_coalescing", voiceCoalescing);
         await command.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>A further route on an existing connection, with its own agent and conversation.</summary>
+    internal static async Task<Guid> AddTestRouteAsync(string connectionString, Guid ownerId, Guid accountId,
+        string? scope, string conversation, string? thread = null, string allowedUser = "allowed", string kind = "group")
+    {
+        var bindingId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Route', 'Route agent');
+            INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Route');
+            INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id, display_name,
+                conversation_kind, native_scope_id, native_conversation_id, native_thread_id, enabled)
+            VALUES (@binding, @owner, @account, @agent, @conversation, 'Route', @kind, @scope, @native_conversation, @thread, TRUE);
+            INSERT INTO channel_allowed_users (id, owner_user_id, binding_id, native_user_id, display_name, enabled)
+            VALUES (gen_random_uuid(), @owner, @binding, @allowed, NULL, TRUE);
+            """, connection);
+        command.Parameters.AddWithValue("agent", Guid.NewGuid());
+        command.Parameters.AddWithValue("conversation", Guid.NewGuid());
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("owner", ownerId);
+        command.Parameters.AddWithValue("account", accountId);
+        command.Parameters.AddWithValue("kind", kind);
+        command.Parameters.Add("scope", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)scope ?? DBNull.Value;
+        command.Parameters.AddWithValue("native_conversation", conversation);
+        command.Parameters.Add("thread", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)thread ?? DBNull.Value;
+        command.Parameters.AddWithValue("allowed", allowedUser);
+        await command.ExecuteNonQueryAsync();
+        return bindingId;
+    }
+
+    /// <summary>Routes old enough that no adapter replay can predate them, for events with old or no timestamps.</summary>
+    internal static Task AgeRoutesAsync(string connectionString, Guid accountId) => ExecuteAsync(connectionString,
+        "UPDATE channel_routes SET generation_started_at=generation_started_at - interval '30 days' WHERE account_id=@id", accountId);
+
+    /// <summary>Asserts a participant was refused before any work: a receipt says so and nothing they sent was kept.</summary>
+    internal static async Task<Guid> AssertRefusedAtIngressAsync(string connectionString, Guid accountId, string eventKey)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT e.id, e.status, e.disposition, e.content, r.disposition, r.id=e.id
+            FROM channel_inbound_events e
+            JOIN channel_event_receipts r ON r.account_id=e.account_id AND r.stream='inbound' AND r.event_key=e.event_key
+            WHERE e.account_id=@account AND e.event_key=@key;
+            """, connection);
+        command.Parameters.AddWithValue("account", accountId);
+        command.Parameters.AddWithValue("key", eventKey);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync(), $"No refused event {eventKey}.");
+        Assert.Equal("ignored", reader.GetString(1));
+        Assert.Equal("not_authorized", reader.GetString(2));
+        Assert.True(reader.IsDBNull(3), "A refused participant's content was stored.");
+        Assert.Equal("not_authorized", reader.GetString(4));
+        Assert.True(reader.GetBoolean(5));
+        return reader.GetGuid(0);
     }
 
     private static async Task InsertReasoningAsync(

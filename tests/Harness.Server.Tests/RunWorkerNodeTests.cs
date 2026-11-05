@@ -166,7 +166,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var account = Guid.NewGuid();
         var binding = Guid.NewGuid();
         await rig.SqlAsync("""
-            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
             VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
             INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,node_id)
             VALUES(@binding,@owner,@account,@agent,@conversation,'Room','group','server','room',@device);
@@ -194,7 +194,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var account = Guid.NewGuid();
         var binding = Guid.NewGuid();
         await rig.SqlAsync("""
-            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
             VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
             INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,node_restricted)
             VALUES(@binding,@owner,@account,@agent,@conversation,'Room','group','server','room',FALSE);
@@ -232,7 +232,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var parent = Guid.NewGuid();
         await rig.SqlAsync("""
             INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@parent,@owner,@agent,'Room');
-            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
             VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
             INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,routing_mode,node_id,node_restricted)
             VALUES(@binding,@owner,@account,@agent,@parent,'Room','group','server','room','subconversation',@device,FALSE);
@@ -272,7 +272,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         // Bound and left at Harness: nothing is advertised, and a raw call naming a device is refused.
         var account = Guid.NewGuid();
         await rig.SqlAsync("""
-            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
             VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
             INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id)
             VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Room','group','server','room');
@@ -859,7 +859,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var other = await InsertDeviceAsync(rig.Fixture, "win-01");
         var account = Guid.NewGuid();
         await rig.SqlAsync("""
-            INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+            INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
             VALUES(@account,@owner,'Node account','cloak','{}','authenticated',TRUE);
             INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,native_scope_id,native_conversation_id,node_id)
             VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Room','group','server','room',@device);

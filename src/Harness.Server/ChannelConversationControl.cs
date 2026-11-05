@@ -272,12 +272,12 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
                    b.revision, b.routing_mode, sc.native_subconversation_id, b.project_id
             FROM channel_accounts a
             INNER JOIN channel_bindings b
-                ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
+                ON b.account_id = a.id
             LEFT JOIN channel_binding_subconversations sc
               ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
              AND sc.native_subconversation_id=@native_thread_id
              AND b.routing_mode='subconversation'
-            WHERE a.id = @account_id AND a.owner_user_id = @owner_user_id
+            WHERE a.id = @account_id AND b.owner_user_id = @owner_user_id
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
               AND b.enabled

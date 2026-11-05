@@ -67,7 +67,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal(ControlledDirectoryPlugin.ObservedAt, json.GetProperty("observedAt").GetDateTime());
             var call = Assert.Single(fixture.Plugin.Calls);
             Assert.Equal(fixture.AccountId, call.Account.Id);
-            Assert.Equal(fixture.OwnerId, call.Account.OwnerUserId);
+            Assert.Equal(fixture.OwnerId, call.Account.StateNamespace);
             Assert.Equal("scope-one", call.ScopeId);
             Assert.Equal(members, call.Members);
             if (members)

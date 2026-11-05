@@ -28,7 +28,7 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
                p.embedding_dimensions, p.configuration::text
         FROM channel_accounts a
         INNER JOIN channel_bindings b
-          ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
+          ON b.account_id=a.id
         INNER JOIN channel_allowed_users u
           ON u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
         LEFT JOIN channel_binding_subconversations sc
@@ -42,7 +42,7 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
           ON ag.id=c.agent_id AND ag.owner_user_id=c.owner_user_id
         INNER JOIN providers p
           ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
-        WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
+        WHERE a.id=@account_id AND b.owner_user_id=@owner_user_id
           AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
           AND b.enabled AND b.channel_mode='text'
           AND b.conversation_kind=@conversation_kind

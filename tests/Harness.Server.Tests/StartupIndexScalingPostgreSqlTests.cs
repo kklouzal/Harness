@@ -35,7 +35,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
                 INSERT INTO reasoning_messages(id,owner_user_id,conversation_id,run_id,run_sequence,content)
                 SELECT gen_random_uuid(),@owner,@conversation,@run,value,'Retained reasoning '||value
                 FROM generate_series(1,@rows) value;
-                INSERT INTO channel_accounts(id,owner_user_id,name,type,authentication_state)
+                INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state)
                 VALUES(@goal,@owner,'Startup fixture','fixture','not_required');
                 INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,
                     conversation_kind,native_conversation_id,native_user_id,native_message_id,content,status)

@@ -12,6 +12,29 @@ internal static class ChannelNativeAvailability
     // Current independent facts are authority, not an aggregate timestamp or an
     // in-memory epoch. Verification-only bridges do not emit runtime observations.
     internal static async Task<DateTime?> ReadObservedAtFloorAsync(string connectionString,
+        Guid account, CancellationToken token)
+    {
+        DateTime? floor;
+        await using (var connection = await SystemDb.OpenAsync(connectionString, token))
+        await using (var scope = new NpgsqlCommand(
+            "SELECT max(observed_at),COALESCE(bool_or(NOT isfinite(observed_at)),FALSE) FROM channel_native_scope_permissions WHERE account_id=@account",
+            connection))
+        {
+            scope.Parameters.AddWithValue("account", account);
+            await using var reader = await scope.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token))
+                throw new ChannelProtocolException("The native observation floor could not be read; startup is blocked.");
+            if (reader.GetBoolean(1))
+                throw new ChannelProtocolException("A stored native observation timestamp is not finite; startup is blocked without changing its authority.");
+            floor = reader.IsDBNull(0) ? null : reader.GetDateTime(0);
+        }
+        foreach (var owner in await ChannelOwners.OfConnectionAsync(connectionString, account, token))
+            if (await ReadOwnerObservedAtFloorAsync(connectionString, owner, account, token) is { } at && (floor is null || at > floor))
+                floor = at;
+        return floor;
+    }
+
+    private static async Task<DateTime?> ReadOwnerObservedAtFloorAsync(string connectionString,
         Guid owner, Guid account, CancellationToken token)
     {
         const string sql = """
@@ -21,8 +44,6 @@ internal static class ChannelNativeAvailability
                     (binding.native_subconversation_observed_at),(binding.native_type_observed_at),
                     (binding.native_other_observed_at)) observation(at)
                 WHERE binding.owner_user_id=@owner AND binding.account_id=@account
-                UNION ALL SELECT observed_at FROM channel_native_scope_permissions
-                    WHERE owner_user_id=@owner AND account_id=@account
                 UNION ALL SELECT observation.at FROM channel_native_child_facts child
                     JOIN channel_bindings binding ON binding.id=child.binding_id AND binding.owner_user_id=child.owner_user_id
                     CROSS JOIN LATERAL (VALUES(child.native_observed_at),(child.native_blocker_observed_at)) observation(at)
@@ -98,7 +119,7 @@ internal static class ChannelNativeAvailability
         if (reason == "view_permission_missing")
         {
             if (scope is null) throw new ChannelProtocolException("Native scope permission failure has no scope identity.");
-            await ApplyScopePermissionAsync(connection, transaction, owner, account, scope, false, observedAt, token);
+            await ApplyScopePermissionAsync(connection, transaction, account, scope, false, observedAt, token);
             return;
         }
         const string selector = "native_scope_id IS NOT DISTINCT FROM @scope AND native_conversation_id=@conversation AND native_thread_id IS NOT DISTINCT FROM @thread AND enabled";
@@ -132,48 +153,26 @@ internal static class ChannelNativeAvailability
     }
 
     internal static async Task ApplyScopePermissionObservationAsync(string connectionString,
-        Guid owner, Guid account, string scope, bool viewText, DateTime observedAt, CancellationToken token)
+        Guid account, string scope, bool viewText, DateTime observedAt, CancellationToken token)
     {
         ValidateTime(observedAt);
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        await ApplyScopePermissionAsync(connection, transaction, owner, account, scope, viewText, observedAt, token);
+        await using var connection = await SystemDb.OpenAsync(connectionString, token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        await ApplyScopePermissionAsync(connection, transaction, account, scope, viewText, observedAt, token);
         await transaction.CommitAsync(token);
     }
 
+    // The fact belongs to the connection and reaches every owner's bindings there, atomically, through the one
+    // function allowed to (harness_record_native_scope_permission). No grant is synthesized.
     private static async Task ApplyScopePermissionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid owner, Guid account, string scope, bool viewText, DateTime observedAt, CancellationToken token)
+        Guid account, string scope, bool viewText, DateTime observedAt, CancellationToken token)
     {
-        // The account fence also serializes an observation received before any
-        // binding exists with new binding creation. No grant is synthesized.
-        await using (var accountLock = new NpgsqlCommand("SELECT id FROM channel_accounts WHERE id=@account AND owner_user_id=@owner FOR UPDATE", connection, transaction))
-        {
-            accountLock.Parameters.AddWithValue("account", account);
-            accountLock.Parameters.AddWithValue("owner", owner);
-            if (await accountLock.ExecuteScalarAsync(token) is null) return;
-        }
-        await LockBindingsAsync(connection, transaction, owner, account,
-            "native_scope_id=@scope AND channel_mode='text'", scope, null, null, token);
-        await using var command = new NpgsqlCommand("""
-            INSERT INTO channel_native_scope_permissions(owner_user_id,account_id,native_scope_id,view_text,observed_at)
-            VALUES(@owner,@account,@scope,@granted,@observed)
-            ON CONFLICT(owner_user_id,account_id,native_scope_id) DO UPDATE
-            SET view_text=EXCLUDED.view_text,observed_at=EXCLUDED.observed_at
-            WHERE channel_native_scope_permissions.observed_at IS NULL
-                OR channel_native_scope_permissions.observed_at<EXCLUDED.observed_at;
-            UPDATE channel_native_child_facts fact SET native_blocker_reason=NULL,native_blocker_observed_at=@observed
-            FROM channel_bindings binding WHERE @granted AND fact.binding_id=binding.id
-                AND fact.owner_user_id=binding.owner_user_id AND binding.owner_user_id=@owner
-                AND binding.account_id=@account AND binding.native_scope_id=@scope AND binding.channel_mode='text'
-                AND fact.native_blocker_reason='view_permission_missing'
-                AND EXISTS(SELECT 1 FROM channel_native_scope_permissions permission
-                    WHERE permission.owner_user_id=@owner AND permission.account_id=@account AND permission.native_scope_id=@scope
-                        AND permission.view_text AND permission.observed_at=@observed)
-                AND (fact.native_blocker_observed_at IS NULL OR fact.native_blocker_observed_at<@observed);
-            """, connection, transaction);
-        AddAddress(command, owner, account, scope, null, null, observedAt);
+        await using var command = new NpgsqlCommand(
+            "SELECT harness_record_native_scope_permission(@account,@scope,@granted,@observed)", connection, transaction);
+        command.Parameters.AddWithValue("account", account);
+        command.Parameters.AddWithValue("scope", scope);
         command.Parameters.AddWithValue("granted", viewText);
+        command.Parameters.AddWithValue("observed", observedAt.ToUniversalTime());
         await command.ExecuteNonQueryAsync(token);
     }
 
@@ -234,10 +233,9 @@ internal static class ChannelNativeAvailability
         Guid owner, Guid account, string selector, string? scope, string? conversation, string? thread, CancellationToken token)
     {
         await using (var accountLock = new NpgsqlCommand(
-            "SELECT id FROM channel_accounts WHERE id=@account AND owner_user_id=@owner FOR UPDATE", connection, transaction))
+            "SELECT id FROM channel_accounts WHERE id=@account FOR UPDATE", connection, transaction))
         {
             accountLock.Parameters.AddWithValue("account", account);
-            accountLock.Parameters.AddWithValue("owner", owner);
             if (await accountLock.ExecuteScalarAsync(token) is null) return;
         }
         await using var command = new NpgsqlCommand($"""

@@ -64,11 +64,11 @@ internal static class ChannelNativeAvailabilitySchema
         END
         $native_facts$;
         CREATE TABLE IF NOT EXISTS channel_native_scope_permissions(
-            owner_user_id uuid NOT NULL,account_id uuid NOT NULL,native_scope_id text NOT NULL,
+            account_id uuid NOT NULL,native_scope_id text NOT NULL,
             view_text boolean NOT NULL,observed_at timestamptz,
-            CONSTRAINT channel_native_scope_permissions_pkey PRIMARY KEY(owner_user_id,account_id,native_scope_id),
-            CONSTRAINT channel_native_scope_permissions_account_fkey FOREIGN KEY(account_id,owner_user_id)
-                REFERENCES channel_accounts(id,owner_user_id) ON DELETE CASCADE,
+            CONSTRAINT channel_native_scope_permissions_pkey PRIMARY KEY(account_id,native_scope_id),
+            CONSTRAINT channel_native_scope_permissions_account_fkey FOREIGN KEY(account_id)
+                REFERENCES channel_accounts(id) ON DELETE CASCADE,
             CONSTRAINT channel_native_scope_permissions_id_check CHECK(native_scope_id=btrim(native_scope_id)
                 AND char_length(native_scope_id) BETWEEN 1 AND 500));
         CREATE TABLE IF NOT EXISTS channel_native_child_facts(
@@ -104,7 +104,6 @@ internal static class ChannelNativeAvailabilitySchema
                 ('channel_binding_subconversations','native_available','boolean',true),
                 ('channel_binding_subconversations','native_availability_reason','text',false),
                 ('channel_binding_subconversations','native_observed_at','timestamp with time zone',false),
-                ('channel_native_scope_permissions','owner_user_id','uuid',true),
                 ('channel_native_scope_permissions','account_id','uuid',true),
                 ('channel_native_scope_permissions','native_scope_id','text',true),
                 ('channel_native_scope_permissions','view_text','boolean',true),
@@ -125,8 +124,8 @@ internal static class ChannelNativeAvailabilitySchema
                 END IF;
             END LOOP;
             FOR expected IN SELECT * FROM (VALUES
-                ('channel_native_scope_permissions','channel_native_scope_permissions_pkey','p',ARRAY['owner_user_id','account_id','native_scope_id'],NULL::text,NULL::text[]),
-                ('channel_native_scope_permissions','channel_native_scope_permissions_account_fkey','f',ARRAY['account_id','owner_user_id'],'channel_accounts',ARRAY['id','owner_user_id']),
+                ('channel_native_scope_permissions','channel_native_scope_permissions_pkey','p',ARRAY['account_id','native_scope_id'],NULL::text,NULL::text[]),
+                ('channel_native_scope_permissions','channel_native_scope_permissions_account_fkey','f',ARRAY['account_id'],'channel_accounts',ARRAY['id']),
                 ('channel_native_child_facts','channel_native_child_facts_pkey','p',ARRAY['owner_user_id','binding_id','native_subconversation_id'],NULL::text,NULL::text[]),
                 ('channel_native_child_facts','channel_native_child_facts_binding_fkey','f',ARRAY['binding_id','owner_user_id'],'channel_bindings',ARRAY['id','owner_user_id'])
             ) v(table_name,constraint_name,kind,keys,parent_table,parent_keys) LOOP
@@ -180,10 +179,10 @@ internal static class ChannelNativeAvailabilitySchema
         -- old available route did not prove view_text. No positive is inferred.
         DO $native_seed$ BEGIN
         IF (SELECT initial FROM __harness_native_fact_migration) THEN
-        INSERT INTO channel_native_scope_permissions(owner_user_id,account_id,native_scope_id,view_text,observed_at)
-        SELECT owner_user_id,account_id,native_scope_id,FALSE,max(native_observed_at)
+        INSERT INTO channel_native_scope_permissions(account_id,native_scope_id,view_text,observed_at)
+        SELECT account_id,native_scope_id,FALSE,max(native_observed_at)
         FROM channel_bindings WHERE native_availability_reason='view_permission_missing' AND native_scope_id IS NOT NULL
-        GROUP BY owner_user_id,account_id,native_scope_id ON CONFLICT DO NOTHING;
+        GROUP BY account_id,native_scope_id ON CONFLICT DO NOTHING;
         INSERT INTO channel_native_child_facts(owner_user_id,binding_id,native_subconversation_id,
             native_available,native_observed_at,native_blocker_reason,native_blocker_observed_at,native_legacy_reason)
         SELECT owner_user_id,binding_id,native_subconversation_id,
@@ -201,7 +200,7 @@ internal static class ChannelNativeAvailabilitySchema
         BEGIN
             IF value.native_scope_id IS NOT NULL AND value.channel_mode='text' THEN
                 SELECT view_text,observed_at INTO permission,permission_at FROM channel_native_scope_permissions
-                    WHERE owner_user_id=value.owner_user_id AND account_id=value.account_id AND native_scope_id=value.native_scope_id;
+                    WHERE account_id=value.account_id AND native_scope_id=value.native_scope_id;
             END IF;
             value.native_available := (value.native_scope_id IS NULL OR value.native_scope_available IS TRUE)
                 AND value.native_conversation_available IS TRUE
@@ -239,7 +238,7 @@ internal static class ChannelNativeAvailabilitySchema
         CREATE OR REPLACE FUNCTION harness_guard_native_binding_projection() RETURNS trigger LANGUAGE plpgsql AS $projection$
         BEGIN
             IF TG_OP='INSERT' THEN
-                PERFORM id FROM channel_accounts WHERE id=NEW.account_id AND owner_user_id=NEW.owner_user_id FOR UPDATE;
+                PERFORM id FROM channel_accounts WHERE id=NEW.account_id FOR UPDATE;
             ELSE
                 IF ROW(NEW.native_available,NEW.native_availability_reason,NEW.native_observed_at)
                     IS DISTINCT FROM ROW(OLD.native_available,OLD.native_availability_reason,OLD.native_observed_at) THEN
@@ -314,10 +313,13 @@ internal static class ChannelNativeAvailabilitySchema
         DROP TRIGGER IF EXISTS channel_native_child_fact_projection ON channel_native_child_facts;
         CREATE TRIGGER channel_native_child_fact_projection AFTER INSERT OR UPDATE ON channel_native_child_facts
             FOR EACH ROW EXECUTE FUNCTION harness_refresh_native_child_projection();
+        -- A scope fact describes the connection, so it projects onto every owner's bindings there.
+        -- Each owner's bindings are visible only in that owner's transaction: the fact writer
+        -- (ChannelNativeAvailability.ApplyScopePermissionObservationAsync) visits each owner.
         CREATE OR REPLACE FUNCTION harness_refresh_native_scope_projection() RETURNS trigger LANGUAGE plpgsql AS $scope$
         BEGIN
             UPDATE channel_bindings SET native_type_matches=native_type_matches
-                WHERE owner_user_id=NEW.owner_user_id AND account_id=NEW.account_id AND native_scope_id=NEW.native_scope_id AND channel_mode='text';
+                WHERE account_id=NEW.account_id AND native_scope_id=NEW.native_scope_id AND channel_mode='text';
             RETURN NULL;
         END
         $scope$;
@@ -326,13 +328,13 @@ internal static class ChannelNativeAvailabilitySchema
             FOR EACH ROW EXECUTE FUNCTION harness_refresh_native_scope_projection();
         CREATE OR REPLACE FUNCTION harness_guard_native_scope_fact() RETURNS trigger LANGUAGE plpgsql AS $scope$
         BEGIN
-            IF TG_OP='UPDATE' AND ROW(NEW.owner_user_id,NEW.account_id,NEW.native_scope_id)
-                IS DISTINCT FROM ROW(OLD.owner_user_id,OLD.account_id,OLD.native_scope_id) THEN
+            IF TG_OP='UPDATE' AND ROW(NEW.account_id,NEW.native_scope_id)
+                IS DISTINCT FROM ROW(OLD.account_id,OLD.native_scope_id) THEN
                 RAISE EXCEPTION 'native scope permission identity is immutable' USING ERRCODE='23514';
             END IF;
             IF TG_OP='DELETE' THEN
-                IF EXISTS(SELECT 1 FROM channel_accounts WHERE id=OLD.account_id AND owner_user_id=OLD.owner_user_id) THEN
-                    RAISE EXCEPTION 'current native scope permission may retire only with its owned account' USING ERRCODE='23514';
+                IF EXISTS(SELECT 1 FROM channel_accounts WHERE id=OLD.account_id AND retired_at IS NULL) THEN
+                    RAISE EXCEPTION 'current native scope permission may retire only with its account' USING ERRCODE='23514';
                 END IF;
                 RETURN OLD;
             END IF;

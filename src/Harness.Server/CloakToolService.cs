@@ -38,6 +38,16 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         Scope(await ReadBindingsAsync(_connectionString, ownerUserId, conversationId, cancellationToken));
 
     // A server voice binding is a voice channel the bot can play music in (cloak_music).
+    private static async Task RequireAdministratorAsync(string connectionString, Guid owner, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT state='active' AND role='Administrator' FROM users WHERE id=@owner", connection);
+        command.Parameters.AddWithValue("owner", owner);
+        if (await command.ExecuteScalarAsync(cancellationToken) is not true)
+            throw new CloakToolsDeniedException();
+    }
+
     internal static CloakToolScope Scope(IReadOnlyList<Binding> bindings) =>
         bindings.Count == 0 ? CloakToolScope.None
         : bindings.Any(binding => binding.Mode == "voice" && binding.ScopeId is not null) ? CloakToolScope.Voice
@@ -57,11 +67,14 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
             SELECT b.id,a.id,b.agent_id,b.revision,a.revision,s.id,s.revision,
                    b.channel_mode,b.native_scope_id,b.native_conversation_id
             FROM channel_accounts a
-            JOIN channel_bindings b ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
+            JOIN channel_bindings b ON b.account_id=a.id
+            -- Cloak tools are an Administrator's, read live each time: a demoted owner's run sees no binding.
+            JOIN users owner_account ON owner_account.id=b.owner_user_id
+              AND owner_account.role='Administrator' AND owner_account.state='active'
             JOIN conversations c ON c.owner_user_id=b.owner_user_id AND c.agent_id=b.agent_id AND c.id=@conversation
             LEFT JOIN channel_binding_subconversations s ON s.owner_user_id=b.owner_user_id AND s.binding_id=b.id
               AND s.agent_id=b.agent_id AND s.conversation_id=c.id AND s.native_available
-            WHERE a.owner_user_id=@owner AND a.type='cloak' AND a.enabled AND a.authentication_state='authenticated'
+            WHERE b.owner_user_id=@owner AND a.type='cloak' AND a.enabled AND a.authentication_state='authenticated'
               AND b.enabled AND b.native_available
               AND ((b.routing_mode='single' AND b.conversation_id=c.id)
                 OR (b.routing_mode='subconversation' AND s.id IS NOT NULL))
@@ -86,6 +99,9 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         string workspace, string toolName, CloakToolArguments arguments, bool supportsImages, bool supportsVideos, bool supportsAudio,
         CancellationToken cancellationToken)
     {
+        // Denied at dispatch whatever the run's tool catalog said (spec 7.3, 10.1): the catalog is a snapshot, and
+        // this reads the role now. Every later step re-reads it through the binding query before its effect.
+        await RequireAdministratorAsync(_connectionString, claim.OwnerUserId, cancellationToken);
         await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, cancellationToken))
             await RequireExecutionAsync(ownerDb.Connection, ownerDb.Transaction, claim, agentId, toolExecutionId, toolName, lockRows: false, cancellationToken);
         var bindings = await ReadBindingsAsync(_connectionString, claim.OwnerUserId, claim.ConversationId, cancellationToken);
@@ -331,9 +347,9 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         var transaction = ownerDb.Transaction;
         // Match channel mutation order: account, binding, optional child, then
         // active work. Generic snapshot reads deliberately acquire no row locks.
-        await using (var accountLock = new NpgsqlCommand("SELECT id FROM channel_accounts WHERE id=@account AND owner_user_id=@owner FOR SHARE;", connection, transaction))
+        await using (var accountLock = new NpgsqlCommand("SELECT id FROM channel_accounts WHERE id=@account FOR SHARE;", connection, transaction))
         {
-            accountLock.Parameters.AddWithValue("account", binding.AccountId); accountLock.Parameters.AddWithValue("owner", claim.OwnerUserId);
+            accountLock.Parameters.AddWithValue("account", binding.AccountId);
             if (await accountLock.ExecuteScalarAsync(token) is null) throw new InvalidOperationException("The Cloak account was removed during capture.");
         }
         await using (var bindingLock = new NpgsqlCommand("SELECT id FROM channel_bindings WHERE id=@binding AND owner_user_id=@owner AND account_id=@account FOR SHARE;", connection, transaction))
@@ -727,3 +743,7 @@ internal static class CloakMediaFiles
         return text;
     }
 }
+
+/// <summary>A Cloak tool called by a run whose owner is not an active Administrator.</summary>
+internal sealed class CloakToolsDeniedException()
+    : InvalidOperationException("Cloak tools are available only to an Administrator; nothing was done.");

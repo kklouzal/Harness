@@ -39,15 +39,17 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
                      OR b.native_thread_id IS NOT NULL AND b.native_subconversation_available IS FALSE
                      OR b.native_type_matches IS FALSE OR b.native_other_blocker IS NOT NULL
                      OR EXISTS(SELECT 1 FROM channel_native_scope_permissions permission
-                        WHERE permission.owner_user_id=b.owner_user_id AND permission.account_id=b.account_id
+                        WHERE permission.account_id=b.account_id
                             AND permission.native_scope_id=b.native_scope_id AND b.channel_mode='text' AND NOT permission.view_text),
                    b.project_id
             FROM channel_accounts a
             INNER JOIN channel_bindings b
-              ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
+              ON b.account_id=a.id
             INNER JOIN channel_allowed_users u
               ON u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
-            WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
+            WHERE a.id=@account_id AND b.owner_user_id=@owner_user_id
+              AND b.id=@binding_id AND b.route_generation=@route_generation
+              AND a.connection_generation=@connection_generation
               AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated')
               AND b.enabled AND b.channel_mode=@channel_mode
@@ -73,6 +75,9 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
         await using (var command = new NpgsqlCommand(sql, connection, transaction))
         {
             command.Parameters.AddWithValue("account_id", receipt.AccountId);
+            command.Parameters.Add("binding_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)receipt.BindingId ?? DBNull.Value;
+            command.Parameters.Add("route_generation", NpgsqlTypes.NpgsqlDbType.Bigint).Value = (object?)receipt.RouteGeneration ?? DBNull.Value;
+            command.Parameters.Add("connection_generation", NpgsqlTypes.NpgsqlDbType.Bigint).Value = (object?)receipt.ConnectionGeneration ?? DBNull.Value;
             command.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
             command.Parameters.AddWithValue("conversation_kind", receipt.ConversationKind);
             AddNullable(command, "scope_id", receipt.Address.ScopeId);

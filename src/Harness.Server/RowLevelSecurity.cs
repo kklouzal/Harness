@@ -26,7 +26,7 @@ internal static class RowLevelSecurity
         "project_pull_requests", "project_upstreams", "projects", "reasoning_messages", "run_steering_requests", "runs",
         "side_question_calls", "skill_revision_tombstones", "skill_source_tombstones", "skills", "subagent_tasks",
         "tool_executions", "user_notification_events", "user_skill_settings", "web_push_deliveries", "web_push_subscriptions",
-        "managed_attachment_retirements", "channel_inbound_events", "channel_message_mutations", "channel_topology_events",
+        "managed_attachment_retirements", "channel_inbound_events", "channel_message_mutations",
     ];
 
     // Table, its foreign key column, parent table, parent key column.
@@ -76,6 +76,9 @@ internal static class RowLevelSecurity
         "channel_native_scope_permissions", "command_templates", "companion_instances", "language_pack_installations",
         "mcp_credentials", "mcp_oauth_flows", "mcp_server_prompts", "mcp_server_tools", "mcp_servers", "mcp_tool_definitions",
         "provider_registry_imports", "channel_projection_checkpoints", "user_execution_runtimes", "web_push_endpoint_claims",
+        // Reached before an owner is known (spec 10.2): opaque native addresses and IDs, no private content.
+        "channel_routes", "channel_route_tombstones", "channel_event_receipts", "channel_topology_events",
+        "channel_connection_maintenance",
     ];
 
     // Only touches a table whose state differs: ALTER and DROP POLICY take exclusive locks, so a repeated
@@ -121,6 +124,8 @@ internal static class RowLevelSecurity
                 EXECUTE format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA %I TO {quoted}', current_schema());
             END $grants$;
             REVOKE INSERT, UPDATE, DELETE ON harness_schema_version, provider_registry_imports FROM {quoted};
+            REVOKE INSERT, UPDATE, DELETE ON channel_routes, channel_route_tombstones FROM {quoted};
+            REVOKE UPDATE ON channel_event_receipts FROM {quoted};
             """;
     }
 

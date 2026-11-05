@@ -102,7 +102,7 @@ public sealed class ChannelVoiceContextTests
         store.Observe(account, 1, session, Session("alice"));
         var utterance = Utterance(session, "alice", "one");
         Assert.True(store.TryCapture(account, utterance, out var token));
-        Assert.Null(store.Read(account with { OwnerUserId = Guid.NewGuid() }, Room));
+        Assert.Null(store.Read(account with { StateNamespace = Guid.NewGuid() }, Room));
         Assert.Null(store.Read(account, Room with { ScopeId = "foreign" }));
         Assert.Null(store.Read(account, Room with { ConversationId = "foreign" }));
         Assert.False(store.TryCapture(account, utterance with { NativeUserId = "unknown" }, out _));

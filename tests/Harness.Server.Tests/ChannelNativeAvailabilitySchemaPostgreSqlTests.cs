@@ -268,7 +268,7 @@ public sealed class ChannelNativeAvailabilitySchemaPostgreSqlTests
         }
 
         internal Task<string> SnapshotAsync() => ScalarAsync<string>("SELECT COALESCE(jsonb_agg(to_jsonb(binding) ORDER BY id)::text,'[]') FROM channel_bindings binding");
-        internal Task<DateTime?> ObservedFloorAsync() => ChannelNativeAvailability.ReadObservedAtFloorAsync(cs, owner, account, CancellationToken.None);
+        internal Task<DateTime?> ObservedFloorAsync() => ChannelNativeAvailability.ReadObservedAtFloorAsync(cs, account, CancellationToken.None);
         internal Task<long> FallbackMarkersAsync() => ScalarAsync<long>($"SELECT (SELECT sum(marker) FROM {fallbackSchema}.channel_native_scope_permissions)+(SELECT sum(marker) FROM {fallbackSchema}.channel_native_child_facts)");
         internal async Task<T> ScalarAsync<T>(string sql) => (T)(await NullableScalarAsync(sql)
             ?? throw new InvalidOperationException("Missing owned native migration fixture value."));

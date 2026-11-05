@@ -58,7 +58,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var target = new ChannelVoiceTarget("voice-name-scope", "voice-ingress-context");
             var noSpeech = scenario.StartsWith("empty", StringComparison.Ordinal);
             var adapter = new HeldVoiceContextSpeechAdapter(noSpeech ? "" : "Nova, this came from the recorded speaker.");
-            var provider = new ProviderConfig(Guid.NewGuid(), account.OwnerUserId, "Voice context test STT",
+            var provider = new ProviderConfig(Guid.NewGuid(), account.StateNamespace, "Voice context test STT",
                 adapter.Descriptor.Type, null, "fixture", TimeSpan.FromSeconds(20), true, 0);
             var speech = new ProviderSpeechService(new VoiceContextSpeechRegistry(provider),
                 new ProviderAdapterCatalog([adapter]));

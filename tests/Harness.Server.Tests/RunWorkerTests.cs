@@ -5598,7 +5598,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand("""
                     INSERT INTO channel_accounts (
-                        id, owner_user_id, name, type, configuration,
+                        id, state_namespace, name, type, configuration,
                         authentication_state, authentication_display_name, enabled)
                     VALUES (@account, @owner, 'Attachment route', 'cloak', '{}'::jsonb,
                             'authenticated', 'test-bot', TRUE);

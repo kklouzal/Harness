@@ -152,7 +152,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt)
                     VALUES(@agent,@owner,'Voice name schema agent','Answer carefully.');
-                INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,
+                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,
                     authentication_state,enabled)
                     VALUES(@account,@owner,'Schema account','test-managed-channel','{}',
                            'not_required',TRUE);

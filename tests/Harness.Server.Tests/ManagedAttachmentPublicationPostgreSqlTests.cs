@@ -661,7 +661,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
                         command,status,provider_result_content,exit_code,requested_at,started_at,completed_at)
                     VALUES(@tool,@owner,@agent,@conversation,@run,1,0,'fixture',@tool,'attach_file','{}',
                         'fixture','succeeded','Canonical attached fixture result',0,now(),now(),now());
-                    INSERT INTO channel_accounts(id,owner_user_id,name,type,authentication_state)
+                    INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state)
                     VALUES(@tool,@owner,'Publication fixture','fixture','not_required');
                     INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,
                         native_conversation_id,native_user_id,native_message_id,content,status)

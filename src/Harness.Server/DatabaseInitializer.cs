@@ -4323,12 +4323,18 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS memory_index_retirements_scope_idx
             ON memory_index_retirements (owner_user_id, agent_id, retired_at, source_message_id);
 
+        {{ChannelRouteSchema.OwnerConversionSql}}
         -- External-channel configuration is deliberately separate from transport
-        -- inbox/outbox state. Native identifiers are opaque, owner/account scoped,
-        -- and display names never participate in routing or authorization.
+        -- inbox/outbox state. A connection is instance configuration (spec 10.1); its
+        -- creator is an audit attribute. Native identifiers are opaque, and display
+        -- names never participate in routing or authorization.
         CREATE TABLE IF NOT EXISTS channel_accounts (
             id uuid PRIMARY KEY,
-            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            state_namespace uuid NOT NULL DEFAULT gen_random_uuid(),
+            created_by_user_id uuid REFERENCES users (id) ON DELETE SET NULL,
+            connection_generation bigint NOT NULL DEFAULT 1 CHECK (connection_generation >= 1),
+            native_identity text,
+            retired_at timestamp with time zone,
             name text NOT NULL CHECK (
                 name = btrim(name) AND char_length(name) BETWEEN 1 AND 100),
             type text NOT NULL CHECK (
@@ -4352,13 +4358,13 @@ internal sealed class DatabaseInitializer(
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            UNIQUE (id, owner_user_id),
             CHECK (updated_at >= created_at),
-            CHECK (NOT enabled OR authentication_state IN ('not_required', 'authenticated'))
+            CHECK (NOT enabled OR authentication_state IN ('not_required', 'authenticated')),
+            CONSTRAINT channel_accounts_retired_check CHECK (retired_at IS NULL OR NOT enabled)
         );
 
-        CREATE INDEX IF NOT EXISTS channel_accounts_owner_name_idx
-            ON channel_accounts (owner_user_id, name, id);
+        CREATE INDEX IF NOT EXISTS channel_accounts_name_idx
+            ON channel_accounts (name, id) WHERE retired_at IS NULL;
 
         ALTER TABLE channel_accounts
             ADD COLUMN IF NOT EXISTS voice_follow_target_user_id text;
@@ -4404,8 +4410,7 @@ internal sealed class DatabaseInitializer(
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            FOREIGN KEY (account_id, owner_user_id)
-                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (account_id) REFERENCES channel_accounts (id),
             FOREIGN KEY (conversation_id, owner_user_id, agent_id)
                 REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
             UNIQUE (id, owner_user_id),
@@ -4417,14 +4422,29 @@ internal sealed class DatabaseInitializer(
             CHECK (updated_at >= created_at)
         );
 
+        -- One binding per exact native address across the instance, whoever owns it (spec 10.2).
         CREATE UNIQUE INDEX IF NOT EXISTS channel_bindings_native_address_idx
             ON channel_bindings (
-                owner_user_id, account_id, native_scope_id,
+                account_id, native_scope_id,
                 native_conversation_id, native_thread_id)
             NULLS NOT DISTINCT;
         CREATE INDEX IF NOT EXISTS channel_bindings_owner_account_idx
             ON channel_bindings (owner_user_id, account_id, display_name, id);
 
+        -- The route generation advances when a route closes or changes (ChannelRouteSchema), so
+        -- work admitted under an earlier one can never adopt this route's owner or destination.
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS route_generation bigint NOT NULL DEFAULT 1;
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS route_generation_started_at timestamp with time zone
+                NOT NULL DEFAULT clock_timestamp();
+        -- Why the system disabled this binding; only the owner's own re-enable clears it (spec 10.3).
+        ALTER TABLE channel_bindings ADD COLUMN IF NOT EXISTS suspended_reason text;
+        DO $$ BEGIN
+            ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_suspension_check
+                CHECK (suspended_reason IS NULL OR (NOT enabled AND suspended_reason IN (
+                    'owner_ineligible', 'connection_deleted', 'connection_identity_changed')));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS routing_mode text NOT NULL DEFAULT 'single';
         DO $$ BEGIN
@@ -4665,14 +4685,17 @@ internal sealed class DatabaseInitializer(
             error text CHECK (error IS NULL OR char_length(error) <= 1000),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            FOREIGN KEY (account_id, owner_user_id)
-                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
-            UNIQUE (owner_user_id, account_id, event_key),
+            FOREIGN KEY (account_id) REFERENCES channel_accounts (id),
+            UNIQUE (account_id, event_key),
             CHECK ((kind = 'message' AND (content IS NOT NULL OR status = 'ignored'))
                    OR kind = 'command'),
             CHECK (updated_at >= created_at)
         );
 
+        -- Immutable lineage of an admitted event (spec 10.3): the private row carries what its
+        -- global receipt maps it to. NULL is only historical terminal rows without a route.
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS route_generation bigint;
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS connection_generation bigint;
         -- Channel commands are one generic kind resolved by the command registry:
         -- adapters translate provider-native command syntax into a command name and
         -- its optional single argument (content) before durable ingress.
@@ -4957,9 +4980,8 @@ internal sealed class DatabaseInitializer(
             error text CHECK (error IS NULL OR char_length(error) <= 1000),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            FOREIGN KEY (account_id, owner_user_id)
-                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
-            UNIQUE (owner_user_id, account_id, event_key),
+            FOREIGN KEY (account_id) REFERENCES channel_accounts (id),
+            UNIQUE (account_id, event_key),
             CHECK ((kind='edit' AND content IS NOT NULL)
                    OR (kind='delete' AND content IS NULL)),
             CHECK (updated_at >= created_at)
@@ -5020,8 +5042,7 @@ internal sealed class DatabaseInitializer(
             dispatched_at timestamp with time zone,
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            FOREIGN KEY (account_id, owner_user_id)
-                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (account_id) REFERENCES channel_accounts (id),
             CONSTRAINT channel_outbox_topology_check CHECK (
                 (conversation_kind = 'group' AND native_target_user_id IS NULL)
                 OR (conversation_kind = 'direct'
@@ -5181,6 +5202,10 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_outbox_account_attention_idx
             ON channel_outbox (owner_user_id, account_id, status)
             WHERE status IN ('indeterminate', 'rejected', 'failed');
+        -- Immutable lineage copied from the source event at insert (ChannelRouteSchema).
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS binding_id uuid;
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS route_generation bigint;
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS connection_generation bigint;
         -- Message-granular projection is intentionally cut over from the instant
         -- this migration first runs. Without a durable watermark an upgraded
         -- installation would replay every historical intermediate assistant
@@ -5266,10 +5291,7 @@ internal sealed class DatabaseInitializer(
             completed_at timestamp with time zone,
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            FOREIGN KEY (account_id, owner_user_id)
-                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
-            FOREIGN KEY (binding_id, owner_user_id)
-                REFERENCES channel_bindings (id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (account_id) REFERENCES channel_accounts (id),
             CHECK (updated_at >= created_at),
             CHECK (completed_at IS NULL OR completed_at >= created_at)
         );
@@ -5277,6 +5299,10 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE channel_voice_outbox
             ADD COLUMN IF NOT EXISTS source_run_id uuid REFERENCES runs (id)
                 ON DELETE CASCADE;
+        -- Immutable lineage copied from the source event at insert (ChannelRouteSchema). The
+        -- binding is a soft reference: closing it fences a queued reply, it does not erase the row.
+        ALTER TABLE channel_voice_outbox ADD COLUMN IF NOT EXISTS route_generation bigint;
+        ALTER TABLE channel_voice_outbox ADD COLUMN IF NOT EXISTS connection_generation bigint;
         UPDATE channel_voice_outbox o
         SET source_run_id=e.run_id
         FROM channel_inbound_events e
@@ -5317,26 +5343,23 @@ internal sealed class DatabaseInitializer(
                 outcome IN ('sending', 'sent', 'retryable', 'indeterminate', 'rejected', 'failed'));
 
         CREATE TABLE IF NOT EXISTS channel_account_runtime (
-            account_id uuid NOT NULL,
-            owner_user_id uuid NOT NULL,
+            account_id uuid PRIMARY KEY REFERENCES channel_accounts (id) ON DELETE CASCADE,
             status text NOT NULL CHECK (
                 status IN ('stopped', 'starting', 'ready', 'reconnecting', 'error')),
             bot_id text,
             bot_display_name text,
             last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
             connected_at timestamp with time zone,
-            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            PRIMARY KEY (account_id, owner_user_id),
-            FOREIGN KEY (account_id, owner_user_id)
-                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
         -- Provider topology firehoses are normalized into a small durable queue.
         -- Applying one event only changes native route availability; configured
-        -- bindings and canonical conversations remain recoverable.
+        -- bindings and canonical conversations remain recoverable. An event describes the
+        -- connection, not an owner, and holds only opaque native IDs: the row is its own global
+        -- receipt, and applying it visits each owner with a route on the connection.
         CREATE TABLE IF NOT EXISTS channel_topology_events (
             id uuid PRIMARY KEY,
-            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             account_id uuid NOT NULL,
             event_key text NOT NULL CHECK (
                 event_key=btrim(event_key) AND char_length(event_key) BETWEEN 1 AND 500),
@@ -5364,9 +5387,8 @@ internal sealed class DatabaseInitializer(
             occurred_at timestamp with time zone,
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            FOREIGN KEY (account_id, owner_user_id)
-                REFERENCES channel_accounts (id, owner_user_id) ON DELETE CASCADE,
-            UNIQUE (owner_user_id, account_id, event_key),
+            FOREIGN KEY (account_id) REFERENCES channel_accounts (id),
+            UNIQUE (account_id, event_key),
             CHECK (updated_at >= created_at)
         );
         UPDATE channel_topology_events
@@ -5402,7 +5424,7 @@ internal sealed class DatabaseInitializer(
             ON channel_topology_events (available_at, created_at, id)
             WHERE status IN ('received','processing');
         CREATE INDEX IF NOT EXISTS channel_topology_events_account_failed_idx
-            ON channel_topology_events (owner_user_id, account_id)
+            ON channel_topology_events (account_id)
             WHERE status='failed';
 
         CREATE TABLE IF NOT EXISTS tool_media_previews (
@@ -6115,6 +6137,8 @@ internal sealed class DatabaseInitializer(
             await sourceGenerations.ExecuteNonQueryAsync(cancellationToken);
         await using (var nativeAvailability = new NpgsqlCommand(ChannelNativeAvailabilitySchema.Sql, connection, transaction))
             await nativeAvailability.ExecuteNonQueryAsync(cancellationToken);
+        await using (var channelRoutes = new NpgsqlCommand(ChannelRouteSchema.Sql, connection, transaction))
+            await channelRoutes.ExecuteNonQueryAsync(cancellationToken);
         await using (var attachmentRetirements = new NpgsqlCommand(ManagedAttachmentRetirements.SchemaSql, connection, transaction))
             await attachmentRetirements.ExecuteNonQueryAsync(cancellationToken);
         await using (var startupIndexes = new NpgsqlCommand(StartupIndexSchema.Sql, connection, transaction))
