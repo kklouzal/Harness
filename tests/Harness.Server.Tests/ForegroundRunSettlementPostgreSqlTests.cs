@@ -1,9 +1,56 @@
+using Npgsql;
 using Xunit;
 
 namespace Harness.Server.Tests;
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
+    // A context capture is deliberately not awaited, so it can still be inserting as the native turn settles. Its
+    // foreign keys take key-share on the conversation and then the run; settling must not need the opposite order.
+    [PostgreSqlFact]
+    public async Task ARunSettlingBesideAnInFlightContextCaptureNeitherWaitsNorDeadlocks()
+    {
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        await using var capture = new NpgsqlConnection(fixture.ConnectionString);
+        await capture.OpenAsync(token);
+        await using var captureTransaction = await capture.BeginTransactionAsync(token);
+        Task KeyShare(string table, Guid id)
+        {
+            var command = new NpgsqlCommand($"SELECT 1 FROM {table} WHERE id=@id FOR KEY SHARE", capture, captureTransaction);
+            command.Parameters.AddWithValue("id", id);
+            return command.ExecuteScalarAsync(token);
+        }
+        Task? settling = null;
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var executor = new DelegateTurnExecutor(async (_, _, _) =>
+            {
+                await KeyShare("conversations", fixture.ConversationId);
+                return new HarnessTurnResult("thread", "turn", "Finished", null, [],
+                    new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
+            });
+            using var client = new HttpClient(new StubHandler(_ => throw new InvalidOperationException("Unexpected remote request")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            settling = ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
+            // The capture still holds the conversation, so a settlement that needs it can only be waiting.
+            await settling.WaitAsync(TimeSpan.FromSeconds(30), token);
+            await KeyShare("runs", fixture.RunId);
+            await captureTransaction.CommitAsync(token);
+            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+        }
+        finally
+        {
+            await capture.CloseAsync();
+            // A failure above must report itself, not a deletion racing the run it left settling.
+            if (settling is not null) await Task.WhenAny(settling, Task.Delay(TimeSpan.FromSeconds(30), CancellationToken.None));
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task DecodedNulInUnsupportedFileKeyReturnsPersistedToolFailureInsteadOfBreakingRun()
     {
