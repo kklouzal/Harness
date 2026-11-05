@@ -316,12 +316,14 @@ public sealed class ProviderModelEndpointTests
             Assert.True(RefreshFailed(view));
             using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
             var read = await response.Content.ReadAsStringAsync();
-            var text = view + read;
             using var body = JsonDocument.Parse(read);
 
             Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
-            Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
-            Assert.DoesNotContain("malformed", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("sensitive", read, StringComparison.Ordinal);
+            Assert.DoesNotContain("malformed", read, StringComparison.Ordinal);
+            // The panel also lists every shared provider, whose names in this shared schema come from other tests' fixtures.
+            Assert.DoesNotContain("sensitive", view, StringComparison.Ordinal);
+            Assert.DoesNotContain("malformed upstream", view, StringComparison.Ordinal);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }

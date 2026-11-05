@@ -1225,7 +1225,8 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     {
         var worker = await WorkerAsync();
         worker.SetClaudeSignedIn();
-        var provider = Provider(ProviderTypes.ClaudeCode, worker.Owner);
+        // Outlasts the erase's wait for the fence, so the turn is still the one holding it when that wait ends.
+        var provider = Provider(ProviderTypes.ClaudeCode, worker.Owner) with { RequestTimeout = TimeSpan.FromMinutes(5) };
         var call = TurnCall(provider);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var caller = CancellationTokenSource.CreateLinkedTokenSource(Token);
