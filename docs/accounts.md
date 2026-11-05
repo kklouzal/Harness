@@ -17,6 +17,19 @@ works and what to do when it does not finish.
 Logging out, a password change and a lockout are different: they end browser sessions and the sign-ins those sessions started, and
 leave the account's cron, jobs and devices running.
 
+## Forgotten passwords
+
+With SMTP saved under Settings → Accounts → Mail, a person whose recovery email is verified can request a reset link from the sign-in page. The link is single-use and valid for 30 minutes. Using it ends that account's sessions and does not sign the browser in.
+
+Without SMTP, or without a verified address, recovery is the deployment operator's. Administrators cannot issue a reset for someone else, so an Administrator cannot take over another account (spec 5.3, owner decision OD13). The operator copies the account ID from that account's row in Settings → Accounts, then runs:
+
+```bash
+kubectl -n harness exec deploy/harness-server -c server -- \
+  dotnet /app/Harness.Server.dll --recover-account --target <account-id>
+```
+
+It ends the account's sessions, revokes its old password and outstanding links, records an audit event, and prints a one-time link valid for an hour. Pass the link to its owner over a channel you trust. Each owner changes their own password on their Account page.
+
 ## Settlement
 
 The account's state, the end of its sessions and a row in `account_lifecycle_settlements` commit together, so the account is denied from

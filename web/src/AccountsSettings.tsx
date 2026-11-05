@@ -153,6 +153,8 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
       <small className="muted">{account.role}{self ? ' · you' : ''}{account.activatedAt ? ` · activated ${when(account.activatedAt)}` : ` · created ${when(account.createdAt)}`}</small>
     </summary>
     <div className="accounts-row-body">
+      {/* What the deployment operator's --recover-account names, when no other recovery method is left (spec 5.3). */}
+      <p className="muted">Account ID <code className="accounts-row-id">{account.id}</code></p>
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="workspace-success" role="status">{notice}</p>}
       {account.settlement && account.settlement.phase !== 'settled' && <p className="muted" role="status">
