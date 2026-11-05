@@ -187,9 +187,11 @@ internal static class ProviderScopeMigration
         CREATE OR REPLACE FUNCTION harness_validate_conversation_provider() RETURNS trigger
             LANGUAGE plpgsql AS $function$
         BEGIN
-            IF NEW.provider_id IS NOT NULL AND NOT EXISTS (
-                SELECT 1 FROM providers p WHERE p.id=NEW.provider_id AND p.retiring_at IS NULL
-                    AND (p.owner_user_id IS NULL OR p.owner_user_id=NEW.owner_user_id)) THEN
+            IF NEW.provider_id IS NOT NULL AND (TG_OP='INSERT' OR NEW.provider_id IS DISTINCT FROM OLD.provider_id
+                    OR NEW.owner_user_id IS DISTINCT FROM OLD.owner_user_id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM providers p WHERE p.id=NEW.provider_id AND p.retiring_at IS NULL
+                        AND (p.owner_user_id IS NULL OR p.owner_user_id=NEW.owner_user_id)) THEN
                 PERFORM harness_reject_provider_reference('conversations_provider_fkey');
             END IF;
             RETURN NEW;

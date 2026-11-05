@@ -95,7 +95,7 @@ internal static class FeatureEndpoints
                    p.request_timeout_seconds, p.enabled, p.display_order,
                    p.embedding_dimensions,
                    p.configuration::text,
-                   p.id = harness_effective_chat_provider(@owner),
+                   COALESCE(p.id = harness_effective_chat_provider(@owner), FALSE),
                    COALESCE(p.id = d.effective_compaction_provider_id, FALSE),
                    COALESCE(p.id = d.effective_memory_curator_provider_id, FALSE),
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE),
@@ -514,7 +514,7 @@ internal static class FeatureEndpoints
             connection, transaction);
         command.Parameters.AddWithValue("id", providerId);
         command.Parameters.AddWithValue("role", role);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        RequireInstanceDefaultsRow(await command.ExecuteNonQueryAsync(cancellationToken));
         await scope.CommitAsync(cancellationToken);
         afterCommit?.Invoke();
         return Results.NoContent();
@@ -551,9 +551,15 @@ internal static class FeatureEndpoints
             $"UPDATE provider_defaults SET {column}=NULL, unavailable_default_roles=array_remove(unavailable_default_roles, @role) WHERE owner_user_id IS NULL",
             scope.Connection, scope.Transaction);
         command.Parameters.AddWithValue("role", role);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        RequireInstanceDefaultsRow(await command.ExecuteNonQueryAsync(cancellationToken));
         await scope.CommitAsync(cancellationToken);
         return Results.NoContent();
+    }
+
+    // The migration guarantees this row. Its absence is a broken schema, never a default that was saved.
+    private static void RequireInstanceDefaultsRow(int updated)
+    {
+        if (updated != 1) throw new InvalidOperationException("The instance provider defaults row is missing.");
     }
 
     // A status read is passive, so a native provider answers from last-known metadata and wakes nothing (spec 9.2.4).
