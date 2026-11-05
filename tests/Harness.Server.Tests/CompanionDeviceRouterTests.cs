@@ -187,7 +187,7 @@ public sealed class CompanionDeviceRouterTests
     }
 
     private static AuthenticatedDevice Authenticated(Guid id, DateTimeOffset? notAfter = null) =>
-        new(DeviceRow(id), "aabb", notAfter ?? DateTimeOffset.UtcNow.AddDays(30), 1);
+        new(DeviceRow(id), "aabb", notAfter ?? DateTimeOffset.UtcNow.AddDays(30), 1, WorkFenced: false);
 
     private static async Task<(FakeDevice Device, Task Connection, Guid Session)> ConnectAsync(CompanionDeviceRouter router, Guid id, DateTimeOffset? notAfter = null)
     {
@@ -231,6 +231,75 @@ public sealed class CompanionDeviceRouterTests
             Assert.Equal([DeviceOwner, DeviceOwner], persistence.Owners);
             Assert.IsType<CompanionDeviceDisconnected>(await events.Events.ReadAsync(TestContext.Current.CancellationToken));
         }
+    }
+
+    // Multi-user 15.4: a fence refuses every call that is not stopping work, on any path, and closes the session so
+    // the device cancels what it owns. Its reconnection starts fenced, and lifting the fence restores new work only.
+    [Fact]
+    public async Task AFencedSessionRefusesWorkClosesAndItsReconnectionStartsFenced()
+    {
+        var (router, _) = NewRouter();
+        var id = Guid.NewGuid();
+        var (device, connection, _) = await ConnectAsync(router, id);
+        await using (device)
+        {
+            Assert.False(router.IsFenced(id));
+            router.FenceOwner(Guid.NewGuid(), closeSessions: true);
+            Assert.False(router.IsFenced(id));
+            router.FenceOwner(DeviceOwner, closeSessions: true);
+            await connection.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+            Assert.False(router.IsOnline(id));
+        }
+
+        var (back, reconnected, _) = await ConnectAsync(router, id);
+        await using (back)
+        {
+            Assert.True(router.IsFenced(id));
+            foreach (var method in new[] { CompanionProtocol.Methods.ProcessStart, CompanionProtocol.Methods.ProcessInspect, CompanionProtocol.Methods.CallInspect,
+                CompanionProtocol.Methods.FileStat, CompanionProtocol.Methods.FileWrite, CompanionProtocol.Methods.DesktopCapture, CompanionProtocol.Methods.DesktopPerform,
+                CompanionProtocol.Methods.RecordingStart, CompanionProtocol.Methods.ArtifactFromPath })
+            {
+                var refused = await router.CallAsync(id, new CompanionCall(method), TestContext.Current.CancellationToken);
+                Assert.Equal(NodeErrors.AccountDisabled, refused.Error!.Code);
+                Assert.False(refused.Sent);
+                Assert.False(refused.Error.MayHaveExecuted);
+            }
+            using var content = new MemoryStream([1]);
+            var upload = await router.UploadArtifactAsync(id, "/x", content, 1, new string('a', 64), null, TestContext.Current.CancellationToken);
+            Assert.Equal(NodeErrors.AccountDisabled, upload.Error!.Code);
+            using var sink = new MemoryStream();
+            var read = await router.ReadArtifactRangeAsync(id, "artifact", 0, 16, sink, TestContext.Current.CancellationToken);
+            Assert.Equal(NodeErrors.AccountDisabled, read.Outcome.Error!.Code);
+
+            // Stopping what it was already given still reaches it.
+            var cancel = router.CallAsync(id, new CompanionCall(CompanionProtocol.Methods.ProcessCancel, new CompanionJobParams("job"), TimeSpan.FromMilliseconds(50)), TestContext.Current.CancellationToken);
+            using (var frame = await back.ReceiveAsync("call"))
+                Assert.Equal(CompanionProtocol.Methods.ProcessCancel, frame.RootElement.GetProperty("method").GetString());
+            Assert.True((await cancel).Sent);
+
+            router.UnfenceOwner(DeviceOwner);
+            Assert.False(router.IsFenced(id));
+            var stat = router.CallAsync(id, new CompanionCall(CompanionProtocol.Methods.FileStat, new CompanionStatParams("/x"), TimeSpan.FromMilliseconds(50)), TestContext.Current.CancellationToken);
+            using (var frame = await back.ReceiveAsync("call"))
+                Assert.Equal(CompanionProtocol.Methods.FileStat, frame.RootElement.GetProperty("method").GetString());
+            Assert.True((await stat).Sent);
+        }
+        await reconnected.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+    }
+
+    // A connection admitted with its account already not active needs no callback to be fenced.
+    [Fact]
+    public async Task AConnectionAuthenticatedForAnInactiveAccountStartsFenced()
+    {
+        var (router, _) = NewRouter();
+        var id = Guid.NewGuid();
+        await using var device = new FakeDevice();
+        var connection = router.RunConnectionAsync(device.Server, Authenticated(id) with { WorkFenced = true }, CancellationToken.None);
+        await device.SendHelloAsync();
+        using (await device.ReceiveAsync("welcome"))
+            Assert.True(router.IsFenced(id));
+        await device.Client.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None);
+        await connection.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }
 
     // A55: outside the window, an explicit refusal and no session.

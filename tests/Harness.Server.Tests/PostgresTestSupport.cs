@@ -71,12 +71,33 @@ internal static class PostgresTestSupport
 /// <summary>
 /// A schema of its own for one test class, for what exists once per database: the instance record and
 /// counts across every owner. Classes beside it in the shared database neither see it nor disturb it.
+/// Fixtures seed through <see cref="ConnectionString"/>, as the migration role that owns the tables, and give
+/// application code <see cref="RuntimeConnectionString"/>, the restricted serving role row-level security binds.
+/// That is part of this string rather than <see cref="OwnerDb.TestAssumedRole"/>, a process-wide static that
+/// classes running in parallel would turn on and off under each other.
 /// </summary>
 public sealed class PrivatePostgresSchema : IAsyncLifetime
 {
     private readonly string _name = $"harness_private_{Guid.NewGuid():N}";
 
+    internal const string RuntimeRole = "harness_test_runtime";
+
     internal string ConnectionString { get; private set; } = "";
+    internal string RuntimeConnectionString => $"{ConnectionString};Options=-c role={RuntimeRole}";
+
+    /// <summary>What <see cref="RowLevelSecurity.GrantsSql"/> gives the serving role on public. Run after each migration.</summary>
+    internal async Task GrantRuntimeAsync()
+    {
+        await using var connection = new NpgsqlConnection(ConnectionString);
+        await connection.OpenAsync();
+        await using var grant = new NpgsqlCommand($"""
+            GRANT USAGE ON SCHEMA "{_name}" TO {RuntimeRole};
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "{_name}" TO {RuntimeRole};
+            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{_name}" TO {RuntimeRole};
+            GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "{_name}" TO {RuntimeRole};
+            """, connection);
+        await grant.ExecuteNonQueryAsync();
+    }
 
     public async ValueTask InitializeAsync()
     {

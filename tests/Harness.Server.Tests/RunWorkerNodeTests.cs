@@ -486,6 +486,63 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Empty(rig.Router.Calls);
     }
 
+    // AC55: an account fence and a person's Stop Agent are each their own refusal. Neither falls back to Harness or
+    // another node, and reactivating the account does not lift what the person chose on that computer.
+    [PostgreSqlFact]
+    public async Task AC55AFenceAndALocalStopRefuseWithNoFallbackAndReactivationKeepsTheStop()
+    {
+        await using var rig = await NodeRigAsync();
+        var harness = new RecordingExecRuntime(rig.Workspaces);
+        rig.Router.Presences[rig.Device] = Present(rig.Fixture.UserId, rig.Device, stopped: true);
+        rig.Router.Fenced.Add(rig.Device);
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [(ExecTool.Name, new { command = "pwd", node = "dev-01" })], runtime: harness);
+        var fenced = JsonNode.Parse(results[0].Content)!;
+        Assert.Equal(NodeErrors.AccountDisabled, (string)fenced["code"]!);
+        Assert.False((bool)fenced["retryable"]!);
+
+        rig.Router.Fenced.Clear();
+        await InsertQueuedRunAsync(rig.Fixture, "After reactivation");
+        var next = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var after = await NodeTurnAsync(rig, next, [(ExecTool.Name, new { command = "pwd", node = "dev-01" })], runtime: harness);
+        Assert.Equal(CompanionProtocol.Errors.DeviceStoppedByUser, (string)JsonNode.Parse(after[0].Content)!["code"]!);
+        Assert.Equal(0, harness.CallCount);
+        Assert.Empty(rig.Router.Calls);
+    }
+
+    // AC54: a disabled account's running device job is cancelled from its row, and its output is no longer read.
+    [PostgreSqlFact]
+    public async Task ADisabledAccountsRunningJobIsCancelledFromItsRow()
+    {
+        await using var rig = await NodeRigAsync();
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var session = await InsertSessionAsync(rig, claim.Id, "pty-disabled");
+        var (supervisor, store, _) = JobRig(rig);
+        var cancelled = false;
+        rig.Router.OnCall = (call, _) =>
+        {
+            if (call.Method == CompanionProtocol.Methods.ProcessCancel) cancelled = true;
+            return call.Method == CompanionProtocol.Methods.ProcessInspect
+                ? FakeDeviceRouter.Ok(call, cancelled ? Terminal("cancelled") : Terminal("running"))
+                : FakeDeviceRouter.Ok(call, new { });
+        };
+        using var stop = new CancellationTokenSource();
+        await supervisor.StartAsync(stop.Token);
+        try
+        {
+            await rig.SqlAsync("UPDATE users SET state='disabled' WHERE id=@owner");
+            var finished = await EventuallyAsync(() => store.GetProviderPayloadReadAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, session, rig.Token),
+                read => read.ObservedTerminal, "terminal session");
+            Assert.True(cancelled, "the device was asked to end it");
+            Assert.Equal("cancelled", finished.Status);
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            await supervisor.StopAsync(CancellationToken.None);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task ShellAndCwdAreRefusedOnHarnessAndDesktopToolsNeedADevice()
     {

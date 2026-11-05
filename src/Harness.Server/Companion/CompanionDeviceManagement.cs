@@ -53,6 +53,30 @@ internal sealed class CompanionDeviceManagement(
         return true;
     }
 
+    // Multi-user specification 15.4, once the account's state is committed. The fence takes effect at once; the
+    // device job supervisor then cancels the account's running jobs from their rows. The device keeps its
+    // heartbeat, renewal, updates and self-unregister, none of which is a call this router makes.
+    internal Task AfterAccountDisabledAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        _ = cancellationToken;
+        router.FenceOwner(ownerUserId, closeSessions: true);
+        return Task.CompletedTask;
+    }
+
+    // New work only: nothing a fence refused or cancelled was kept to send again, and a device's own Stop Agent
+    // state is the device's to change.
+    internal void AfterAccountReactivated(Guid ownerUserId) => router.UnfenceOwner(ownerUserId);
+
+    // Revokes every registration and unredeemed setup, which also tells each connected device why it is closed.
+    // Local software stays installed and reports the removal. Safe to repeat until it finishes.
+    internal async Task AfterAccountDeletingAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        router.FenceOwner(ownerUserId, closeSessions: false);
+        while (await devices.ListUnrevokedDeviceIdsAsync(ownerUserId, cancellationToken) is { Count: > 0 } remaining)
+            foreach (var deviceId in remaining)
+                await RevokeAsync(ownerUserId, deviceId, cancellationToken);
+    }
+
     // Harness stores only a hash, so each download carries a fresh secret. Returns the JSON, and
     // never logs it. The caller records the digest of what it streams through ReplaceSetupSecretAsync.
     internal async Task<(byte[] Json, byte[] SecretHash)?> BuildRegistrationAsync(CompanionEnrollment enrollment, CancellationToken cancellationToken)

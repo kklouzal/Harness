@@ -1,7 +1,7 @@
 using System.Security.Cryptography.X509Certificates;
 
 internal sealed record AuthenticatedDevice(
-    CompanionDevice Device, string Serial, DateTimeOffset NotAfter, int IssuerGeneration)
+    CompanionDevice Device, string Serial, DateTimeOffset NotAfter, int IssuerGeneration, bool WorkFenced)
 {
     /// <summary>The account the registration names. Everything this connection does happens under it.</summary>
     internal Guid Owner => Device.OwnerUserId;
@@ -47,9 +47,10 @@ internal sealed class CompanionClientAuthenticator(CompanionDeviceStore devices,
         var deviceId = CompanionCertificates.DeviceIdFromLeaf(leaf)
             ?? throw Refuse(400, CompanionProtocol.Errors.CertificateInvalid, "This certificate does not name exactly one device.");
 
-        var device = await devices.FindDeviceForProofAsync(deviceId, cancellationToken)
+        var target = await devices.FindDeviceForProofAsync(deviceId, cancellationToken)
             ?? throw Refuse(404, CompanionProtocol.Errors.RegistrationRequired, "This device is not registered.");
-        if (device.State == "revoked")
+        var device = target.Device;
+        if (device.State == "revoked" || target.AccountGone)
             throw Refuse(403, CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.");
         if (device.State != "active" || device.SpkiSha256 is null)
             throw Refuse(404, CompanionProtocol.Errors.RegistrationRequired, "This device is not registered.");
@@ -59,7 +60,7 @@ internal sealed class CompanionClientAuthenticator(CompanionDeviceStore devices,
         var serial = CompanionCertificates.Serial(leaf);
         if (!await devices.IsIssuedSerialAsync(device.OwnerUserId, deviceId, serial, cancellationToken))
             throw Refuse(404, CompanionProtocol.Errors.RegistrationRequired, "This certificate is not in the issuance records. Re-enroll this device.");
-        return new AuthenticatedDevice(device, serial, new DateTimeOffset(leaf.NotAfter.ToUniversalTime()), generation.Value);
+        return new AuthenticatedDevice(device, serial, new DateTimeOffset(leaf.NotAfter.ToUniversalTime()), generation.Value, target.WorkFenced);
     }
 
     private static CompanionRefusal Refuse(int status, string code, string message) => new(status, code, message);

@@ -67,6 +67,13 @@ internal sealed class CompanionDeviceSession
     private const int ReceiveBufferBytes = (int)(CompanionProtocol.ArtifactChunkBytes + CompanionProtocol.ArtifactHeaderBytes);
     private const int ControlQueueCapacity = 256;
 
+    // What may still reach a fenced device: the calls that stop work it was already given, and none that
+    // show its output. An inspection refused here leaves that work's outcome honestly unknown.
+    private static readonly IReadOnlySet<string> AllowedWhileFenced = new HashSet<string>(StringComparer.Ordinal)
+    {
+        CompanionProtocol.Methods.ProcessCancel, CompanionProtocol.Methods.DesktopRelease, CompanionProtocol.Methods.RecordingStop
+    };
+
     private readonly WebSocket _socket;
     private readonly DateTimeOffset _credentialNotAfter;
     private readonly ICompanionRouterPersistence _persistence;
@@ -94,6 +101,7 @@ internal sealed class CompanionDeviceSession
     private long _outboundUnacknowledged;
     private long _inboundBuffered;
     private int _closeRequested;
+    private int _fenced;
     private WebSocketCloseStatus _closeStatus = WebSocketCloseStatus.NormalClosure;
     private string _closeReason = "closed";
 
@@ -138,6 +146,16 @@ internal sealed class CompanionDeviceSession
     internal void SendWelcome(CompanionWelcomeFrame welcome) => TryQueueControl(CompanionFrames.Encode("welcome", welcome));
 
     private bool TryQueueControl(byte[] message) => _control.Writer.TryWrite(message);
+
+    internal bool Fenced => Volatile.Read(ref _fenced) == 1;
+
+    internal void Fence(bool closeSession)
+    {
+        if (Interlocked.Exchange(ref _fenced, 1) == 0 && closeSession)
+            RequestClose(null, WebSocketCloseStatus.PolicyViolation, NodeErrors.AccountDisabled);
+    }
+
+    internal void Unfence() => Volatile.Write(ref _fenced, 0);
 
     internal void RequestClose(CompanionRefusedFrame? refused, WebSocketCloseStatus status, string reason)
     {
@@ -501,6 +519,8 @@ internal sealed class CompanionDeviceSession
     internal async Task<CompanionCallOutcome> CallAsync(CompanionCall call, CancellationToken cancellationToken)
     {
         var callId = call.CallId ?? Guid.NewGuid();
+        if (Fenced && !AllowedWhileFenced.Contains(call.Method))
+            return Refused(callId, NodeErrors.AccountDisabled, "The account that owns this device is disabled.", retryable: false);
         var effectful = CompanionProtocol.EffectfulMethods.Contains(call.Method);
         var timeout = call.Timeout ?? TimeSpan.FromMilliseconds(CompanionProtocol.RpcTimeoutDefaultMs);
         if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromMilliseconds(CompanionProtocol.RpcTimeoutMaxMs))

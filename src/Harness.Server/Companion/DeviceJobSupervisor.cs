@@ -35,6 +35,7 @@ internal sealed class DeviceJobSupervisor(
     private readonly NodeToolOptions _options = options ?? new();
     private readonly ConcurrentDictionary<Guid, Task> _following = new();
     private readonly ConcurrentDictionary<Guid, byte> _endedWithRun = new();
+    private readonly ConcurrentDictionary<Guid, byte> _fenced = new();
     private readonly SemaphoreSlim _attached = new(0);
 
     private sealed record DeviceJob(Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command, Guid DeviceId, string? DeviceJobId, Guid ToolExecutionId, int TimeoutSeconds,
@@ -45,8 +46,8 @@ internal sealed class DeviceJobSupervisor(
         string timeoutPolicy, int timeoutSeconds, bool steerOnComplete, (int Rows, int Columns)? terminal, CancellationToken token)
     {
         var id = Guid.NewGuid();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var scope = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, token);
+        var connection = scope.Connection;
         await using var insert = new NpgsqlCommand("""
             INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command,
                 timeout_policy, timeout_seconds, steer_on_complete, status, started_at, process_settled_at, device_id, stdout_path, stderr_path, pty_rows, pty_columns)
@@ -74,14 +75,15 @@ internal sealed class DeviceJobSupervisor(
 
     internal async Task AttachAsync(Guid ownerId, Guid jobId, string deviceJobId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var update = new NpgsqlCommand(
-            "UPDATE exec_jobs SET device_job_id=@device_job WHERE id=@id AND owner_user_id=@owner AND device_id IS NOT NULL;", connection);
-        update.Parameters.AddWithValue("device_job", deviceJobId);
-        update.Parameters.AddWithValue("id", jobId);
-        update.Parameters.AddWithValue("owner", ownerId);
-        await update.ExecuteNonQueryAsync(token);
+        await using (var scope = await OwnerDb.ScopeAsync(_connectionString, ownerId, token))
+        await using (var update = new NpgsqlCommand(
+            "UPDATE exec_jobs SET device_job_id=@device_job WHERE id=@id AND owner_user_id=@owner AND device_id IS NOT NULL;", scope.Connection, scope.Transaction))
+        {
+            update.Parameters.AddWithValue("device_job", deviceJobId);
+            update.Parameters.AddWithValue("id", jobId);
+            update.Parameters.AddWithValue("owner", ownerId);
+            await update.ExecuteNonQueryAsync(token);
+        }
         _attached.Release();
     }
 
@@ -93,8 +95,8 @@ internal sealed class DeviceJobSupervisor(
 
     internal async Task ResizeTerminalAsync(Guid ownerId, Guid sessionId, int rows, int columns, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var scope = await OwnerDb.ScopeAsync(_connectionString, ownerId, token);
+        var connection = scope.Connection;
         await using var update = new NpgsqlCommand(
             "UPDATE exec_jobs SET pty_rows=@rows, pty_columns=@columns WHERE id=@id AND owner_user_id=@owner AND pty_rows IS NOT NULL;", connection);
         update.Parameters.AddWithValue("rows", rows);
@@ -112,8 +114,8 @@ internal sealed class DeviceJobSupervisor(
     {
         if (outcome.Error?.MayHaveExecuted != true && outcome.Status != "unknown")
         {
-            await using var connection = new NpgsqlConnection(_connectionString);
-            await connection.OpenAsync(token);
+            await using var scope = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, token);
+            var connection = scope.Connection;
             await using var delete = new NpgsqlCommand("DELETE FROM exec_jobs WHERE id=@id AND owner_user_id=@owner AND device_job_id IS NULL;", connection);
             delete.Parameters.AddWithValue("id", jobId);
             delete.Parameters.AddWithValue("owner", claim.OwnerUserId);
@@ -133,17 +135,7 @@ internal sealed class DeviceJobSupervisor(
             {
                 try
                 {
-                    foreach (var job in await ReadRunningAsync(stoppingToken))
-                    {
-                        if (_following.TryAdd(job.Id, Task.CompletedTask))
-                            _following[job.Id] = FollowObservedAsync(job, stoppingToken);
-                        // What keeps a session from outliving what could reach it: the run closes its own
-                        // sessions, within a bounded time, and a run that could not, or a previous server
-                        // lifetime's, leaves them here. An unreachable device cancels its own on disconnect.
-                        if (job is { Interactive: true, RunActive: false } && !HostStopping && _following.TryGetValue(job.Id, out var following)
-                            && !following.IsCompleted && _endedWithRun.TryAdd(job.Id, 0))
-                            cancellationCoordinator.Cancel(job.Id);
-                    }
+                    await ScanAsync(stoppingToken);
                 }
                 catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException)
                 {
@@ -151,7 +143,7 @@ internal sealed class DeviceJobSupervisor(
                     logger.LogWarning(exception, "Could not read running device jobs; trying again");
                 }
                 foreach (var (id, task) in _following)
-                    if (task.IsCompleted) _following.TryRemove(id, out _);
+                    if (task.IsCompleted && _following.TryRemove(id, out _)) _fenced.TryRemove(id, out _);
                 await _attached.WaitAsync(ScanInterval, stoppingToken);
             }
         }
@@ -164,35 +156,81 @@ internal sealed class DeviceJobSupervisor(
         }
     }
 
+    // One pass over every account, because a job outlives its account's state: it is followed until it settles.
+    // The account's durable state also decides its device fence here, within this pass's interval, so a change
+    // this process was never told about, or that came before it started, still takes effect (spec 15.4).
+    internal async Task ScanAsync(CancellationToken token)
+    {
+        foreach (var (owner, active) in await ReadAccountsAsync(token))
+        {
+            if (active) router.UnfenceOwner(owner);
+            else router.FenceOwner(owner, closeSessions: true);
+            foreach (var job in await ReadRunningAsync(owner, token))
+            {
+                if (_following.TryAdd(job.Id, Task.CompletedTask))
+                    _following[job.Id] = FollowObservedAsync(job, token);
+                if (HostStopping || !_following.TryGetValue(job.Id, out var following) || following.IsCompleted) continue;
+                // What keeps a session from outliving what could reach it: the run closes its own
+                // sessions, within a bounded time, and a run that could not, or a previous server
+                // lifetime's, leaves them here. An unreachable device cancels its own on disconnect.
+                if (job is { Interactive: true, RunActive: false } && _endedWithRun.TryAdd(job.Id, 0))
+                    cancellationCoordinator.Cancel(job.Id);
+                // A disabled account's admitted work ends here, and is never started again.
+                else if (!active && _fenced.TryAdd(job.Id, 0))
+                    cancellationCoordinator.Cancel(job.Id);
+            }
+        }
+    }
+
+    private async Task<IReadOnlyList<(Guid Owner, bool Active)>> ReadAccountsAsync(CancellationToken token)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, token);
+        await using var command = new NpgsqlCommand($"SELECT id, state = '{AccountStates.Active}' FROM users ORDER BY id", connection);
+        var accounts = new List<(Guid, bool)>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token)) accounts.Add((reader.GetGuid(0), reader.GetBoolean(1)));
+        return accounts;
+    }
+
     // What a previous server lifetime left: no call in flight has a sender now, and a row whose start
     // never got its handle cannot be followed. Both become unknown, and neither is ever repeated. The
     // connection that carried them is gone too, and a device cancels owned jobs when that happens (12.3).
     internal async Task SettleCrashWindowAsync(CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using (var calls = new NpgsqlCommand(
-            "UPDATE companion_device_calls SET state='unknown', completed_at=clock_timestamp() WHERE state='started';", connection))
-            await calls.ExecuteNonQueryAsync(token);
-        var orphans = new List<(Guid Id, Guid Owner, Guid Conversation)>();
-        await using (var read = new NpgsqlCommand(
-            "SELECT id, owner_user_id, conversation_id FROM exec_jobs WHERE device_id IS NOT NULL AND status='running' AND device_job_id IS NULL;", connection))
-        await using (var reader = await read.ExecuteReaderAsync(token))
-            while (await reader.ReadAsync(token)) orphans.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
-        foreach (var (id, owner, conversation) in orphans)
-            await CompleteAsync(id, owner, conversation, "", "interrupted", null,
-                "The server restarted while this command was being started; it may or may not have run. Inspect the device before repeating it. No command was replayed.", 0, 0, token);
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, token))
+        {
+            var orphans = new List<(Guid Id, Guid Conversation)>();
+            await using (var scope = await OwnerDb.ScopeAsync(_connectionString, owner, token))
+            {
+                await using (var calls = new NpgsqlCommand(
+                    "UPDATE companion_device_calls SET state='unknown', completed_at=clock_timestamp() WHERE owner_user_id=@owner AND state='started';",
+                    scope.Connection, scope.Transaction))
+                {
+                    calls.Parameters.AddWithValue("owner", owner);
+                    await calls.ExecuteNonQueryAsync(token);
+                }
+                await using var read = new NpgsqlCommand(
+                    "SELECT id, conversation_id FROM exec_jobs WHERE owner_user_id=@owner AND device_id IS NOT NULL AND status='running' AND device_job_id IS NULL;",
+                    scope.Connection, scope.Transaction);
+                read.Parameters.AddWithValue("owner", owner);
+                await using var reader = await read.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) orphans.Add((reader.GetGuid(0), reader.GetGuid(1)));
+            }
+            foreach (var (id, conversation) in orphans)
+                await CompleteAsync(id, owner, conversation, "", "interrupted", null,
+                    "The server restarted while this command was being started; it may or may not have run. Inspect the device before repeating it. No command was replayed.", 0, 0, token);
+        }
     }
 
-    private async Task<IReadOnlyList<DeviceJob>> ReadRunningAsync(CancellationToken token)
+    private async Task<IReadOnlyList<DeviceJob>> ReadRunningAsync(Guid owner, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var scope = await OwnerDb.ScopeAsync(_connectionString, owner, token);
         await using var command = new NpgsqlCommand("""
             SELECT job.id, job.owner_user_id, job.agent_id, job.conversation_id, job.command, job.device_id, job.device_job_id, job.tool_execution_id, job.timeout_seconds,
                    job.pty_rows IS NOT NULL, EXISTS (SELECT 1 FROM runs run WHERE run.id=job.originating_run_id AND run.status='running')
-            FROM exec_jobs job WHERE job.device_id IS NOT NULL AND job.status='running' AND job.device_job_id IS NOT NULL;
-            """, connection);
+            FROM exec_jobs job WHERE job.owner_user_id=@owner AND job.device_id IS NOT NULL AND job.status='running' AND job.device_job_id IS NOT NULL;
+            """, scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("owner", owner);
         var jobs = new List<DeviceJob>();
         await using var reader = await command.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))
@@ -297,8 +335,8 @@ internal sealed class DeviceJobSupervisor(
     {
         try
         {
-            await using var connection = new NpgsqlConnection(_connectionString);
-            await connection.OpenAsync(token);
+            await using var scope = await OwnerDb.ScopeAsync(_connectionString, job.OwnerId, token);
+            var connection = scope.Connection;
             await using var update = new NpgsqlCommand("UPDATE exec_jobs SET stdout_bytes=@bytes WHERE id=@id AND owner_user_id=@owner AND status='running';", connection);
             update.Parameters.AddWithValue("bytes", bytes);
             update.Parameters.AddWithValue("id", job.Id);
@@ -352,9 +390,8 @@ internal sealed class DeviceJobSupervisor(
     private async Task CompleteAsync(Guid jobId, Guid ownerId, Guid conversationId, string commandText, string status, int? exitCode, string? error,
         long stdoutBytes, long stderrBytes, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var work = await OwnerDb.BeginAsync(_connectionString, ownerId, token);
+        var (connection, transaction) = (work.Connection, work.Transaction);
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status=CASE WHEN status='cancelled' THEN status ELSE @status END,
                 completed_at=GREATEST(completed_at, clock_timestamp(), started_at),
@@ -394,7 +431,7 @@ internal sealed class DeviceJobSupervisor(
         if (finalStatus is not null && conversationWakeStore is not null && (!interactive || finalStatus == "interrupted"))
             await conversationWakeStore.EnqueueExecCompletionAsync(connection, transaction, jobId, ownerId, conversationId, finalCommand, finalStatus,
                 completedAt, finalExit, finalError, stdoutBytes, stderrBytes, token);
-        await transaction.CommitAsync(token);
+        await work.CommitAsync(token);
         wakeSignal.SignalCompleted(jobId);
         conversationWakeSignal?.Signal();
         deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
