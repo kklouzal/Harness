@@ -1,12 +1,14 @@
-// Node24, repository-root cwd; requires the existing NGINX executable (no install).
+// Node24, repository-root cwd; requires the existing NGINX executable and OpenSSL (no install).
 // Uses only ephemeral loopback listeners and an owned temporary directory. Tests the
 // checked-in web proxy's compression contract, not a production deployment:
 // precompressed static assets, on-the-fly API JSON, and uncompressed incremental SSE.
+// Over HTTPS with a throwaway certificate: on port 80 every page redirects (deploy/nginx.conf).
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -53,7 +55,7 @@ const deadline = AbortSignal.timeout(60_000);
 
 function get(port, pathname, headers = {}) {
   return new Promise((resolve, reject) => {
-    const request = http.get({ host: '127.0.0.1', port, path: pathname, headers, signal: deadline }, async response => {
+    const request = https.get({ host: '127.0.0.1', port, path: pathname, headers, rejectUnauthorized: false, signal: deadline }, async response => {
       const chunks = [];
       try {
         for await (const chunk of response) chunks.push(chunk);
@@ -78,14 +80,22 @@ try {
   const rendered = spawnSync('sh', [path.join(repository, 'deploy/nginx-proxy-key.sh'), proxyKeyConfiguration],
     { env: { PATH: process.env.PATH, HARNESS_PROXY_KEY: 'k'.repeat(64) }, encoding: 'utf8' });
   assert.equal(rendered.status, 0, rendered.stderr);
+  const certificate = path.join(temporary, 'tls.crt');
+  const certificateKey = path.join(temporary, 'tls.key');
+  const generated = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes',
+    '-subj', '/CN=localhost', '-days', '1', '-keyout', certificateKey, '-out', certificate], { encoding: 'utf8' });
+  assert.equal(generated.status, 0, generated.stderr);
+  const activeTls = path.join(temporary, 'tls-active.conf');
+  await writeFile(activeTls, `ssl_certificate ${certificate};\nssl_certificate_key ${certificateKey};\n`);
   const configuration = source
-    .replace(/^\s*(listen 8443 ssl|http2 on|ssl_protocols [^;]+|include \/run\/harness-tls\/tls-active\.conf);$/gm, '')
-    .replace('listen 80;', `listen 127.0.0.1:${port};`)
+    .replace('listen 80;', '')
+    .replace('listen 8443 ssl;', `listen 127.0.0.1:${port} ssl;`)
+    .replace('/run/harness-tls/tls-active.conf', activeTls)
     .replace('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
     .replace('/run/harness-proxy-key.conf', proxyKeyConfiguration)
     .replaceAll('/etc/nginx/snippets/harness-security-headers.conf', path.join(repository, 'deploy/nginx-security-headers.conf'))
     .replace('/usr/share/nginx/html', html);
-  assert.ok(configuration.includes(`listen 127.0.0.1:${port};`));
+  assert.ok(configuration.includes(`listen 127.0.0.1:${port} ssl;`));
   const configPath = path.join(temporary, 'nginx.conf');
   await writeFile(configPath, `daemon off;\nmaster_process off;\npid ${temporary}/nginx.pid;\n` +
     `error_log stderr;\nevents { worker_connections 32; }\nhttp { access_log off; include ${'/etc/nginx/mime.types'}; ` +
@@ -128,7 +138,7 @@ try {
 
   // SSE stays uncompressed and incremental: the first frame arrives before the stream ends.
   await new Promise((resolve, reject) => {
-    const request = http.get({ host: '127.0.0.1', port, path: '/api/events', headers: { 'Accept-Encoding': 'gzip' }, signal: deadline },
+    const request = https.get({ host: '127.0.0.1', port, path: '/api/events', headers: { 'Accept-Encoding': 'gzip' }, rejectUnauthorized: false, signal: deadline },
       response => {
         try {
           assert.equal(response.headers['content-encoding'], undefined, 'text/event-stream must not be compressed');

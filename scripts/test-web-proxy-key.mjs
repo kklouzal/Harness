@@ -195,9 +195,9 @@ try {
     socket.once('secureConnect', () => { socket.destroy(); resolve(); });
     socket.once('error', reject);
   }), 'the TLS listener must reject handshakes before a certificate exists');
-  // Static paths are not proxied, so the key goes nowhere else.
+  // Static paths are not proxied, so the key goes nowhere else. Pages exist only at the HTTPS origin.
   const before = seen.length;
-  assert.equal(await raw(port, '/index.html', []), 404);
+  assert.equal(await raw(port, '/index.html', []), 308);
   assert.equal(seen.length, before, 'a non-API path reached the upstream');
   assert.equal(exited, undefined, 'NGINX exited during the test');
   console.log(`Web proxy key: ${cases.length} client header variants each reached the upstream as exactly the configured key; ` +
