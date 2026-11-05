@@ -196,6 +196,8 @@ public sealed class AccountSessionPostgreSqlTests
         Assert.Contains("samesite=lax", cookie, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("path=/", cookie, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("domain=", cookie, StringComparison.OrdinalIgnoreCase);
+        // Persistent until the absolute deadline: a real browser showed a session cookie, which a browser restart ended.
+        Assert.Contains("expires=", cookie, StringComparison.OrdinalIgnoreCase);
     }
 
     // Found in staging: TLS ends at NGINX, so the server's connection is plain, and antiforgery refused every session route with a 500.

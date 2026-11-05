@@ -111,7 +111,8 @@ internal static class AccountEndpoints
         context.Request.Headers.Remove("Cookie");
         var sessionContext = Guid.NewGuid();
         var principal = AccountPrincipal.Create(account, sessionContext);
-        await context.SignInAsync(AccountAuthentication.Scheme, principal);
+        // The cookie handler reads this before the session store runs, so setting it there alone left a cookie that ends with the browser.
+        await context.SignInAsync(AccountAuthentication.Scheme, principal, new AuthenticationProperties { IsPersistent = true });
         context.User = principal;
         await store.AuditAsync(account.Id, "session.login", account.Id, "session", "applied", null, context.RequestAborted);
         var tokens = antiforgery.GetAndStoreTokens(context);
