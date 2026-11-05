@@ -1,0 +1,228 @@
+# Where each user's agent commands and native providers run: one on-demand Pod per owner, created only
+# by the Harness server (docs/execution.md#owner-pods). Direct hostPath mounts rule out the Baseline and
+# Restricted Pod Security levels, so this namespace is not labeled as either. Isolation comes from the
+# admission policy below, which pins the exact Pod template, and from the network policy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: harness-execution
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/part-of: harness
+    app.kubernetes.io/component: execution
+    pod-security.kubernetes.io/enforce: privileged
+---
+# The server's whole authority here: Pod lifecycle and per-owner network policies. No pods/exec, attach,
+# ephemeral containers, Secrets, namespaces or roles. Its TLS authority stays a separate Role in `harness`.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: harness-owner-runtimes
+  namespace: harness-execution
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/part-of: harness
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "delete"]
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
+    verbs: ["create", "get", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: harness-owner-runtimes
+  namespace: harness-execution
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/part-of: harness
+subjects:
+  - kind: ServiceAccount
+    name: harness-server
+    namespace: harness
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: harness-owner-runtimes
+---
+# Pins what can run here to the fixed template. Kubernetes RBAC cannot filter Pod creation by content, so
+# this is what stops a compromised server from mounting another owner's tree or a wider host path. Any
+# change to OwnerPodTemplate.cs needs one here; AC46's tests run allowed and rejected specifications.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: harness-owner-pods
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/part-of: harness
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: harness-execution
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods", "pods/ephemeralcontainers"]
+  variables:
+    - name: uuid
+      expression: "'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'"
+    - name: owner
+      expression: "has(object.metadata.labels) && 'harness.kklouzal.com/owner' in object.metadata.labels ? object.metadata.labels['harness.kklouzal.com/owner'] : ''"
+    - name: generation
+      expression: "has(object.metadata.labels) && 'harness.kklouzal.com/generation' in object.metadata.labels ? object.metadata.labels['harness.kklouzal.com/generation'] : ''"
+    - name: execImage
+      expression: "'harness-exec-runtime:IMAGE_TAG'"
+    - name: nativeImage
+      expression: "'harness-native-worker:IMAGE_TAG'"
+    - name: hostVolumes
+      expression: "object.spec.volumes.filter(v, has(v.hostPath))"
+    - name: expectedHostPaths
+      expression: >-
+        {
+          'workspaces': '/srv/harness/workspaces/users/' + variables.owner,
+          'tools': '/srv/harness/tools',
+          'exec-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/exec',
+          'native-home': '/srv/harness/native/' + variables.owner,
+          'native-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/native'
+        }
+    - name: memoryVolumes
+      expression: "['exec-tmp', 'exec-shm', 'native-tmp', 'native-shm']"
+    - name: execContainer
+      expression: "object.spec.containers.filter(c, c.name == 'exec')"
+    - name: nativeContainer
+      expression: "object.spec.containers.filter(c, c.name == 'native')"
+  validations:
+    - expression: "request.userInfo.username == 'system:serviceaccount:harness:harness-server'"
+      message: Only the Harness server creates owner Pods.
+    - expression: "request.subResource == '' && request.operation == 'CREATE'"
+      message: Owner Pods are immutable, with no ephemeral containers.
+    - expression: "variables.owner.matches('^' + variables.uuid + '$') && variables.generation.matches('^' + variables.uuid + '$')"
+      message: Owner and generation labels must be UUIDs.
+    - expression: "object.spec.restartPolicy == 'Never' && object.spec.automountServiceAccountToken == false && object.spec.enableServiceLinks == false"
+      message: Owner Pods do not restart and have no API token.
+    - expression: "object.spec.shareProcessNamespace == false && object.spec.hostNetwork == false && object.spec.hostPID == false && object.spec.hostIPC == false"
+      message: Owner Pods use separate process namespaces and no host namespaces.
+    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'STORAGE_NODE'"
+      message: Owner Pods run on the storage node.
+    - expression: "object.spec.containers.size() == 2 && variables.execContainer.size() == 1 && variables.nativeContainer.size() == 1"
+      message: An owner Pod has exactly the execution and native-worker containers.
+    - expression: "variables.execContainer[0].image == variables.execImage && variables.nativeContainer[0].image == variables.nativeImage"
+      message: Only the approved image pair may run.
+    - expression: "!has(object.spec.ephemeralContainers)"
+      message: Ephemeral containers are not allowed.
+    - expression: >-
+        object.spec.initContainers.size() == 1
+        && object.spec.initContainers[0].name == 'prepare-owner-root'
+        && object.spec.initContainers[0].image == variables.execImage
+        && !has(object.spec.initContainers[0].restartPolicy)
+        && object.spec.initContainers[0].command == ['/bin/sh', '-ceu', 'chown root:1654 /workspaces && chmod 1770 /workspaces']
+        && object.spec.initContainers[0].securityContext.capabilities.add.all(c, c in ['CHOWN', 'FOWNER'])
+        && object.spec.initContainers[0].securityContext.allowPrivilegeEscalation == false
+        && !has(object.spec.initContainers[0].securityContext.privileged)
+        && object.spec.initContainers[0].volumeMounts.size() == 1
+        && object.spec.initContainers[0].volumeMounts[0].name == 'workspaces'
+      message: Only the fixed initializer may run as root.
+    - expression: >-
+        object.spec.containers.all(c,
+          c.securityContext.runAsUser == 1654 && c.securityContext.runAsNonRoot == true
+          && c.securityContext.allowPrivilegeEscalation == false && c.securityContext.readOnlyRootFilesystem == true
+          && c.securityContext.capabilities.drop == ['ALL'] && !has(c.securityContext.capabilities.add)
+          && !has(c.securityContext.privileged) && c.securityContext.seccompProfile.type == 'RuntimeDefault')
+      message: Regular containers are unprivileged.
+    - expression: >-
+        variables.hostVolumes.size() == size(variables.expectedHostPaths)
+        && variables.hostVolumes.all(v, v.name in variables.expectedHostPaths
+          && v.hostPath.path == variables.expectedHostPaths[v.name] && v.hostPath.type == 'Directory')
+      message: Host paths must be exactly this owner's leaves.
+    - expression: >-
+        object.spec.volumes.all(v, has(v.hostPath) || (v.name in variables.memoryVolumes && has(v.emptyDir) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit)))
+      message: The only other volumes are bounded memory scratch.
+    - expression: >-
+        variables.execContainer[0].volumeMounts.all(m, m.name in ['workspaces', 'tools', 'exec-control', 'exec-tmp', 'exec-shm'])
+        && variables.nativeContainer[0].volumeMounts.all(m, m.name in ['native-home', 'native-control', 'native-tmp', 'native-shm'])
+      message: Each component mounts only its own state.
+    - expression: "variables.execContainer[0].volumeMounts.exists(m, m.name == 'tools' && m.readOnly == true)"
+      message: Shared tools are read-only.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: harness-owner-pods
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/part-of: harness
+spec:
+  policyName: harness-owner-pods
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: harness-execution
+---
+# Internet-only by default (spec 14.3). Selecting every Pod here turns on default deny in both directions:
+# no ingress at all, DNS plus public addresses out. A CIDR rule does not match Cilium-managed endpoints,
+# so an allowlist can never open another Pod. The per-account allowlist is one more policy object per
+# owner, which can only add ranges; the deny rules below outrank it.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: harness-owner-pods
+  namespace: harness-execution
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/part-of: harness
+spec:
+  description: Owner Pods reach DNS and the public Internet only, unless an Administrator allows more for an account.
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: harness-server
+  enableDefaultDeny:
+    ingress: true
+    egress: true
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+    - toCIDRSet:
+        - cidr: 0.0.0.0/0
+          except:
+            - 0.0.0.0/8
+            - 10.0.0.0/8
+            - 100.64.0.0/10
+            - 127.0.0.0/8
+            - 169.254.0.0/16
+            - 172.16.0.0/12
+            - 192.0.0.0/24
+            - 192.168.0.0/16
+            - 198.18.0.0/15
+            - 224.0.0.0/4
+            - 240.0.0.0/4
+  egressDeny:
+    # The API server and every node, including kubelets and NodePorts.
+    - toEntities:
+        - host
+        - remote-node
+        - kube-apiserver
+    # Harness front doors, PostgreSQL and the ingress controller by their load-balancer addresses, the nodes
+    # by address, and metadata endpoints. These hold whatever an account's allowlist says.
+    - toCIDR:
+        - 172.16.8.17/32
+        - 172.16.8.18/32
+        - 172.16.8.19/32
+        - 172.16.8.20/32
+        - 172.16.0.10/32
+        - 172.16.0.11/32
+        - 172.16.0.12/32
+        - 169.254.169.254/32
