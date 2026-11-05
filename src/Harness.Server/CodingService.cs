@@ -291,9 +291,11 @@ internal sealed class CodingService(
 
     /// <summary>
     /// Remote project setup (docs/remote-storage.md), before any git: store the SMB credential,
-    /// mount the share, probe git compatibility as the workspace user (a refusal stops the
-    /// creation with its reason), and require an empty share directory, so Harness never adopts or
-    /// overwrites existing files. Returns the report whose git config the repository then uses.
+    /// mount the share (only within the owner's approved roots, which the project row's insertion
+    /// already checked), require an empty share directory, so Harness never adopts or overwrites
+    /// existing files and the probe never writes into someone's content, then probe git
+    /// compatibility as the workspace user (a refusal stops the creation with its reason).
+    /// Returns the report whose git config the repository then uses.
     /// The report is recorded only after the emptiness check: a recorded report on a project that is
     /// still <c>creating</c> is the proof that what its layout names on the share is Harness's own
     /// (<see cref="RemoveCreatedShareContentAsync"/>).
@@ -305,9 +307,6 @@ internal sealed class CodingService(
             await storageCredentials!.UpdateAsync(projectId,
                 new("replace", credential.Username, credential.Password, credential.Domain), cancellationToken);
         await projectStorage!.EnsureMountedAsync(ownerUserId, projectId, storage, cancellationToken);
-        var report = await projectStorage.CheckGitCompatibilityAsync(ownerUserId, projectId, cancellationToken);
-        if (!report.Supported)
-            throw new CodingConflictException($"The share cannot hold a git project: {report.RefusalReason}");
         using (var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
                    ExecutionRootLayout.ProjectSegments(projectId)))
         {
@@ -317,6 +316,9 @@ internal sealed class CodingService(
                     $"The share directory is not empty ({string.Join(", ", existing.Select(entry => TextBounds.BoundDiagnostic(entry, 80)))}); " +
                     "create the project on an empty export, share or subdirectory. Harness never adopts or overwrites existing files.");
         }
+        var report = await projectStorage.CheckGitCompatibilityAsync(ownerUserId, projectId, cancellationToken);
+        if (!report.Supported)
+            throw new CodingConflictException($"The share cannot hold a git project: {report.RefusalReason}");
         await Store.SetStorageCompatibilityAsync(ownerUserId, projectId, report, cancellationToken);
         return report;
     }
@@ -448,7 +450,7 @@ internal sealed class CodingService(
         // The rows are gone: a cancelled request must not leave the password file behind (local,
         // bounded work under the store's gate).
         await storageCredentials.RemoveAsync(projectId, CancellationToken.None);
-        projectStorage.Forget(projectId);
+        projectStorage.Forget(ownerUserId, projectId);
         return true;
 
         async Task UnmountAsync(CancellationToken token)
@@ -469,9 +471,9 @@ internal sealed class CodingService(
     internal async Task<SmbCredentialView> UpdateStorageCredentialAsync(CodingProject project, SmbCredentialUpdate update,
         CancellationToken cancellationToken)
     {
-        ValidateStorageCredentialUpdate(project, update);
+        await ValidateStorageCredentialUpdateAsync(project, update, cancellationToken);
         var view = await storageCredentials!.UpdateAsync(project.Id, update, cancellationToken);
-        if (update.Action == "replace" && !await projectStorage!.IsAvailableAsync(project.Id, cancellationToken))
+        if (update.Action == "replace" && !await projectStorage!.IsAvailableAsync(project.OwnerUserId, project.Id, cancellationToken))
             try { await projectStorage.EnsureMountedAsync(project.OwnerUserId, project.Id, project.Storage!, cancellationToken); }
             catch (ProjectStorageOfflineException) { } // The status reports why; the credential is saved.
         return view;
@@ -479,15 +481,17 @@ internal sealed class CodingService(
 
     /// <summary>
     /// The request-level checks of <see cref="UpdateStorageCredentialAsync"/>, without side effects,
-    /// so the settings endpoint refuses an invalid credential before it saves anything else.
+    /// so the settings endpoint refuses an invalid credential before it saves anything else. A
+    /// project outside its owner's approved remote roots takes no new credential (spec 12.3).
     /// </summary>
-    internal void ValidateStorageCredentialUpdate(CodingProject project, SmbCredentialUpdate update)
+    internal async Task ValidateStorageCredentialUpdateAsync(CodingProject project, SmbCredentialUpdate update, CancellationToken cancellationToken)
     {
         if (project.Storage?.Kind != "smb" || projectStorage is null || storageCredentials is null)
             throw new ArgumentException("storageCredential applies only to a project on an SMB share.");
         if (update.Action == "remove")
             throw new ArgumentException("An SMB project needs its credential; replace it instead of removing it.");
         ProjectStorageCredentialStore.Validate(update);
+        await projectStorage.RequireApprovedAsync(project.OwnerUserId, project.Storage, cancellationToken);
     }
 
     /// <summary>
@@ -536,7 +540,7 @@ internal sealed class CodingService(
     {
         if (!CodingSchema.IsValidDefaultBranch(newName))
             throw new ArgumentException("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
-        await engine.RequireProjectTreeAsync(projectId, cancellationToken);
+        await engine.RequireProjectTreeAsync(ownerUserId, projectId, cancellationToken);
         using var lane = await gates.EnterAsync(projectId, cancellationToken);
         string current;
         await using (var claim = await Store.BeginAsync(ownerUserId, cancellationToken))
@@ -706,7 +710,7 @@ internal sealed class CodingService(
         if (branch.WorktreeState == "present") return branch;
         if (branch.WorktreeState is "removed" or "removing") throw CodingWorktreeUnavailableException.Removed();
         // An offline share is refused as such, not recorded as a worktree creation failure.
-        await engine.RequireProjectTreeAsync(branch.ProjectId, cancellationToken);
+        await engine.RequireProjectTreeAsync(branch.OwnerUserId, branch.ProjectId, cancellationToken);
         // A worktree being cleaned (CodingMaintenance.ReclaimAsync) is settled when its lane is free.
         using var lease = await gates.EnterAsync(branch.ConversationId, cancellationToken);
         var current = await Store.GetBranchAsync(branch.OwnerUserId, branch.ConversationId, cancellationToken) ?? branch;

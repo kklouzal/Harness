@@ -13,6 +13,7 @@ works and what to do when it does not finish.
 | Change role to Administrator | Sessions end. | Nothing resumes by itself; suspended bindings stay closed until the owner reopens them. |
 | Reactivate | A fresh login is required. | New work only. What was cancelled stays cancelled, and no ambiguous effect is replayed. |
 | Delete | As disable, and irreversible. | Settles as disable, then removes everything the account owns. |
+| Assign remote roots | Nothing changes. | Where the account may create projects on NFS or SMB ([Approved roots](remote-storage.md#approved-roots)). A removed root stops new mounts at once, and the storage monitor unmounts the projects it covered within one probe interval; their files stay on the share. |
 
 Logging out, a password change and a lockout are different: they end browser sessions and the sign-ins those sessions started, and
 leave the account's cron, jobs and devices running.

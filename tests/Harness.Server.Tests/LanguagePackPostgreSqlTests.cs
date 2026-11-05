@@ -380,7 +380,7 @@ public sealed class LanguagePackPostgreSqlTests
                 Assert.Contains("build/", text);
                 Assert.Contains("*.o", text);
             }
-            var stored = await factory.Services.GetRequiredService<CodingStore>().GetLanguageSettingsAsync(projectId, token);
+            var stored = await factory.Services.GetRequiredService<CodingStore>().GetLanguageSettingsAsync(user.Id, projectId, token);
             Assert.Equal(["fake"], stored!.Packs);
             Assert.True(stored.FormatOnEdit);
 

@@ -175,9 +175,10 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
     }
 
     /// <summary>The <c>diagnostics</c> tool with <c>scope: "project"</c>: the cached results, never blocking on an analysis.</summary>
-    internal async Task<(string Content, bool Success)> ToolAsync(Guid ownerUserId, ExecRootDescriptor root, string workspace,
+    internal async Task<(string Content, bool Success)> ToolAsync(ExecRootDescriptor root, string workspace,
         LanguageTools.DiagnosticsArguments arguments, CancellationToken cancellationToken)
     {
+        var ownerUserId = root.OwnerUserId;
         if (root.Kind != ExecRootDescriptor.WorktreeKind || root.ConversationId is not { } worktree)
             return Receipt(LanguageStatus.Unsupported, "Project scope is available in coding conversations only; use diagnostics with a path here.");
         if (languageTools.Installed.Count == 0)

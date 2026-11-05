@@ -1,7 +1,8 @@
 # Remote project storage
 
 A coding project lives on the workspace disk by default. A project can instead live on a remote
-**NFS** or **SMB** share that the user defines per project (GAP report section 4.8): the whole
+**NFS** or **SMB** share that the user defines per project, within a root an Administrator approved
+for that account ([Approved roots](#approved-roots); GAP report section 4.8): the whole
 project then lives there, including `repo.git`, worktrees, plans, caches and per-worktree
 dependency directories. This guide is the contract for that storage: the layout, the privileged
 storage-mount helper, the server-side service the projects store uses, the failure contract with
@@ -200,6 +201,57 @@ networks and the node addresses (a NAS) are allowed.
   recognised as the same mount.
 - The helper is authoritative: the server's check only gives early field errors.
 
+## Approved roots
+
+Every mount comes from the same node, so the share authorizes the machine, not the account: NFS with
+AUTH_SYS trusts the node, and an SMB credential is only as private as the share's own ACLs. Without
+approval any User could name another account's export and see its files in their execution
+container (spec 12.3). So an Administrator assigns each account its **remote roots** in Settings →
+Accounts (`PUT /api/admin/accounts/{id}/remote-roots`, audited, with fresh authentication), and a
+User reads their own (`GET /api/account/remote-roots`), which the project form shows.
+
+A root is a kind (`nfs` or `smb`), a server, an export or share, and a subdirectory prefix (empty for
+all of it), canonicalized by the same grammar as project settings (`RemoteStorageValidation.Locate`).
+They live in `account_remote_roots`, account metadata without private content, removed with the
+account.
+
+- **A project must be within one of its owner's roots**: the same kind and server, and for NFS its
+  path (export and subdirectory joined: NFS names one path, however it is split) equal to or below
+  the root's on a `/` boundary; for SMB the same share and a subdirectory equal to or below the
+  root's. Compared exactly, so a differently cased path is refused rather than assumed equal.
+- **Two accounts' roots never overlap**: the same kind and server with one path containing the
+  other is refused (`409 remote_root_overlap`), compared without case since the server may ignore it.
+  Assignments take one advisory lock, so two concurrent ones cannot both pass. A root may contain
+  another root of the same account.
+- **Server identity is the canonical name** (lowercase hostname, canonical address, an IPv4-mapped
+  IPv6 literal read as IPv4), not a resolved address. The helper resolves a hostname at each mount
+  in the node's network, so an address the server resolved at assignment would be another
+  resolver's answer at another time. A project must name its server exactly as approved, so a User
+  cannot reach a root through an alias; two names of one server (`nas.lan` and its address) are
+  the Administrator's to keep apart, by approving each server under one name. The same goes for one
+  directory exported both by NFS and SMB, or by two exports or shares: Harness cannot see a server's
+  internal mapping, so overlap is judged per kind, export and share.
+
+Where it is checked: project creation refuses a location outside the owner's roots in the transaction
+that stores the row, which share-locks the account row against a concurrent assignment, so nothing
+is mounted, probed or stored (`400`, field `server`, `export`, `share` or `subdirectory`). Every
+mount checks again (`ProjectStorage`): creation, discarding an unfinished creation, a credential
+change (refused before anything is saved) and the monitor's remounts. When a root is withdrawn,
+the next monitor pass (one probe interval, 10 s by default) unmounts every project it no longer
+covers without probing it, force-detaching a busy share as the stall path does; the unmount reaches
+the owner's execution container through mount propagation. Such a project stays offline with that
+reason, refuses all tree access, and is not mounted again until a root covers it; its files stay
+on the share and deleting it works as for any offline project. A share mounted between the check
+and a withdrawal that commits during the mount is unmounted by the same pass. Stored settings that
+cannot be read cannot be judged, so such a project is treated the same way.
+
+The upgrade that introduced approvals made each existing remote project's exact location an approved
+root of its owner, once (`harness_schema_migrations` `2026-11-05-remote-roots-from-projects`), so
+existing projects kept working. Remote projects of two accounts on overlapping locations stop that
+migration with both projects named (spec 19.1): Harness cannot decide whose the files are, and
+approving both would keep the exposure. Delete or recreate one of each pair on its own location with
+the previous release, then migrate again.
+
 ## Projects integration
 
 The projects module stores `storage_kind` (`local`, `nfs`, `smb`), the non-secret settings
@@ -209,10 +261,11 @@ is in [HTTP and event API](api.md#coding-projects) (`storage` on `POST /api/proj
 `storageCredential` on `PUT`, `location` on `GET .../storage`).
 
 **Creation** (`CodingService.CreateProjectAsync`): the settings are validated before anything is
-created; after the row is inserted, the SMB credential is stored, the share is mounted
-(`EnsureMountedAsync`), git compatibility is probed as uid 1654 (an unsupported share refuses the
-creation with the probe's reason), and the share directory must be empty (Harness never adopts or
-overwrites existing files). Only then does git run: `init --bare`, then the probed
+created, and the row is inserted only within the owner's [approved roots](#approved-roots); then the
+SMB credential is stored, the share is mounted (`EnsureMountedAsync`), the share directory must be
+empty (Harness never adopts or overwrites existing files, and the probe never writes beside someone's
+content), and git compatibility is probed as uid 1654 (an unsupported share refuses the creation with
+the probe's reason). Only then does git run: `init --bare`, then the probed
 `core.symlinks`/`core.filemode`/`core.ignorecase` are set in `repo.git/config`, which every
 worktree shares. Import and clone work on a share as on local storage. The compatibility report
 is recorded only after the emptiness check, and it is what proves the share's project entries are
@@ -221,13 +274,14 @@ coding maintenance pass discards it after an hour), removes exactly what the pro
 creates (`repo.git`, `worktrees`, `caches`; `ExecutionRootLayout.ProjectEntries`), mounting the share with the
 stored credential first when needed, then unmounts, so a retry on the same share starts empty. When
 the share cannot be reached for that, the project stays `creating` and the maintenance pass retries.
-A creation refused before the emptiness check passed (a non-empty or incompatible share) leaves the
+A creation refused before its report is recorded (a non-empty or incompatible share) leaves the
 share exactly as it was.
 
 **Storage is fixed at creation.** Moving a repository with its worktrees, caches and checkpoint
 refs between storages is not done in place; `PUT` with a different `storage` is refused with
 `storage_change_unsupported` (create a new project by import or clone, then delete the old one).
-The SMB credential can be replaced; an offline project is remounted with it at once.
+The SMB credential can be replaced while the project is within its owner's approved roots; an
+offline project is remounted with it at once.
 
 **Deletion** never walks a remote project directory (it is a mount point; `DeleteTree` would walk
 into the share): with no conversations left, the share is unmounted (a failed unmount refuses the
@@ -258,8 +312,8 @@ probe interval, remounts them after restarts and node reboots, and force-detache
 A failure of one project (an unreadable credential, settings that no longer validate, a helper
 refusal) makes that project offline with its reason and backoff, never the whole pass. Stored
 settings that cannot be read do not fail the listing either: that project alone is reported offline
-("stored storage settings could not be read") and is not mounted, while a share already mounted for
-it is still probed and force-detached when it stalls. A project
+("stored storage settings could not be read") and is not mounted, and a share already mounted for it
+is unmounted, since its location cannot be checked against the approved roots. A project
 whose mount point is being removed (deletion, failed setup) is not remounted by a pass that listed
 it earlier; if it still exists two minutes later (its deletion was refused), monitoring resumes.
 Concurrent availability checks of one project share a single helper probe, and a probe the helper

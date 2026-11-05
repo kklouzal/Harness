@@ -435,7 +435,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         string serverAdministration, string branch, string defaultBranch, string? recordedMain, string? syncOperation,
         CancellationToken token)
     {
-        if (root.ProjectId is { } project) await RequireProjectTreeAsync(project, token);
+        if (root.ProjectId is { } project) await RequireProjectTreeAsync(root.OwnerUserId, project, token);
         var violations = new List<GitInvariantViolation>();
         var markers = OperationMarkers.Where(marker => Path.Exists(Path.Combine(serverAdministration, marker))).ToArray();
         if (syncOperation is null && markers.Length > 0)
@@ -494,7 +494,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
 
     internal async Task AbortSyncAsync(ExecRootDescriptor root, string serverAdministration, bool merge, CancellationToken token)
     {
-        if (root.ProjectId is { } project) await RequireProjectTreeAsync(project, token);
+        if (root.ProjectId is { } project) await RequireProjectTreeAsync(root.OwnerUserId, project, token);
         if (!SyncInProgress(serverAdministration, merge)) return;
         await RequireAsync(root, merge ? ["merge", "--abort"] : ["rebase", "--abort"], token: token, timeout: MaintenanceTimeout);
     }
@@ -591,13 +591,13 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         IReadOnlyDictionary<string, string>? environment = null, ReadOnlyMemory<byte> stdin = default,
         CancellationToken token = default, TimeSpan? timeout = null)
     {
-        if (root.ProjectId is { } project) await RequireProjectTreeAsync(project, token);
+        if (root.ProjectId is { } project) await RequireProjectTreeAsync(root.OwnerUserId, project, token);
         return await git.RunAsync(root, arguments, environment, stdin, timeout ?? OperationTimeout, token);
     }
 
     /// <summary>The storage gate for server-side access to a project's tree outside git (see <see cref="IProjectTreeGate"/>).</summary>
-    internal Task RequireProjectTreeAsync(Guid projectId, CancellationToken token) =>
-        projectTrees?.RequireTreeAvailableAsync(projectId, token) ?? Task.CompletedTask;
+    internal Task RequireProjectTreeAsync(Guid ownerUserId, Guid projectId, CancellationToken token) =>
+        projectTrees?.RequireTreeAvailableAsync(ownerUserId, projectId, token) ?? Task.CompletedTask;
 
     private async Task RequireAsync(ExecRootDescriptor root, IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, string>? environment = null, ReadOnlyMemory<byte> stdin = default,

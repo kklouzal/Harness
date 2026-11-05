@@ -925,7 +925,7 @@ public sealed class UpstreamPostgreSqlTests
             token = Token
         }, HttpStatusCode.ServiceUnavailable);
         Assert.Equal("storage_offline", offline.GetProperty("code").GetString());
-        Assert.Contains(harness.ProjectId, storage.Checked);
+        Assert.Contains((harness.Owner.Id, harness.ProjectId), storage.Checked);
         using (var view = await harness.Client.GetAsync($"/api/projects/{harness.ProjectId}/upstream",
                    TestContext.Current.CancellationToken))
             Assert.False((await Json(view)).GetProperty("configured").GetBoolean());
@@ -937,11 +937,11 @@ public sealed class UpstreamPostgreSqlTests
     private sealed class SwitchableTreeGate : IProjectTreeGate
     {
         internal volatile bool Offline;
-        internal System.Collections.Concurrent.ConcurrentBag<Guid> Checked { get; } = [];
+        internal System.Collections.Concurrent.ConcurrentBag<(Guid Owner, Guid Project)> Checked { get; } = [];
 
-        public Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken)
+        public Task RequireTreeAvailableAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
         {
-            Checked.Add(projectId);
+            Checked.Add((ownerUserId, projectId));
             return Offline ? throw new ProjectStorageOfflineException(projectId, "The share is not mounted.") : Task.CompletedTask;
         }
     }

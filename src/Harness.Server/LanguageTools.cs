@@ -244,9 +244,9 @@ internal sealed record LanguageEditBaseline(string Path, InstalledLanguagePack P
 /// client of the sidecar's <c>/v1/language/*</c> endpoints. Nothing here fails or blocks an edit
 /// beyond its bounds: every problem becomes an explicit status in the result.
 /// </summary>
-/// <param name="projectSettings">A coding project's language settings by project id (the projects store).</param>
+/// <param name="projectSettings">A coding project's language settings by owner and project id (the projects store).</param>
 internal sealed class LanguageToolService(ILanguagePackSource packs, IOwnerRuntimes owners,
-    Func<Guid, CancellationToken, Task<ProjectLanguageSettings?>>? projectSettings = null)
+    Func<Guid, Guid, CancellationToken, Task<ProjectLanguageSettings?>>? projectSettings = null)
 {
     internal static readonly TimeSpan EditDiagnosticsWait = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan ToolDiagnosticsWait = TimeSpan.FromSeconds(10);
@@ -261,7 +261,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IOwnerRunti
 
     /// <summary>A coding worktree's project settings; null for agent roots and unset settings.</summary>
     internal async Task<ProjectLanguageSettings?> SettingsAsync(ExecRootDescriptor root, CancellationToken cancellationToken) =>
-        root.ProjectId is { } project && projectSettings is not null ? await projectSettings(project, cancellationToken) : null;
+        root.ProjectId is { } project && projectSettings is not null ? await projectSettings(root.OwnerUserId, project, cancellationToken) : null;
 
     /// <summary>Installed packs that apply in a root: the project's selection, else all of them.</summary>
     internal IReadOnlyList<InstalledLanguagePack> Applicable(ProjectLanguageSettings? settings) =>

@@ -82,7 +82,7 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
         {
             if (await codingRoots.FindCodingConversationAsync(ownerUserId, current, cancellationToken) is { } binding)
             {
-                if (projectTrees is not null) await projectTrees.RequireTreeAvailableAsync(binding.ProjectId, cancellationToken);
+                if (projectTrees is not null) await projectTrees.RequireTreeAvailableAsync(ownerUserId, binding.ProjectId, cancellationToken);
                 return Worktree(ownerUserId, agentId, binding);
             }
             if (depth == MaximumSubagentDepth)

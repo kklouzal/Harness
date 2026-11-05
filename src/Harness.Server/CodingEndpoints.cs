@@ -303,7 +303,7 @@ internal static class CodingEndpoints
         }
         // The credential is checked before the row is saved, so a refused credential changes nothing.
         if (request.StorageCredential is { Action: not "keep" } credentialUpdate)
-            service.ValidateStorageCredentialUpdate(current, credentialUpdate);
+            await service.ValidateStorageCredentialUpdateAsync(current, credentialUpdate, cancellationToken);
         var project = await service.Store.UpdateProjectAsync(identity.User.Id, projectId, request.Revision.Value, name,
             request.DefaultAgentId, request.DefaultProviderId, model, quota, cancellationToken, language);
         if (project is null) return Results.NotFound();
@@ -691,7 +691,7 @@ internal static class CodingEndpoints
         if (branch is null || !branch.ConversationExists || branch.ProjectId != projectId)
             return (null, Results.NotFound(new { error = "The coding conversation was not found in this project." }));
         // The storage gate for server-side tree access outside git: an offline share is 503.
-        await service.Engine.RequireProjectTreeAsync(projectId, cancellationToken);
+        await service.Engine.RequireProjectTreeAsync(owner, projectId, cancellationToken);
         if (branch.WorktreeState == "present") return (service.Worktree(branch).ServerPath, null);
         return (null, branch.WorktreeState is "removed" or "removing"
             ? Results.Conflict(new
@@ -952,7 +952,7 @@ internal static class CodingEndpoints
     {
         if (project.Storage is not { } storage)
             return new { kind = "local", state = ProjectStorageStatus.Online, reason = (string?)null, differences = Array.Empty<string>() };
-        if (refresh) await projectStorage.IsAvailableAsync(project.Id, cancellationToken);
+        if (refresh) await projectStorage.IsAvailableAsync(project.OwnerUserId, project.Id, cancellationToken);
         var status = projectStorage.GetStatus(project.Id);
         var credential = storage.Kind == "smb" ? await credentials.GetViewAsync(project.Id, cancellationToken) : null;
         return new

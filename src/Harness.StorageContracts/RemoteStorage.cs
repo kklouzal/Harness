@@ -64,6 +64,17 @@ public sealed record ValidatedRemoteStorage(
     public override string ToString() => $"ValidatedRemoteStorage {{ {Identity}, Credential = {(Credential is null ? "none" : "[redacted]")} }}";
 }
 
+/// <summary>
+/// Where remote storage points, in canonical form (<see cref="RemoteStorageValidation.Locate"/>): the server as
+/// <see cref="RemoteStorageValidation.NormalizeServer"/> returns it, the NFS export or SMB share, and the
+/// subdirectory below it (empty for none). Mount options and credentials are not part of a location.
+/// </summary>
+public sealed record RemoteStorageLocation(RemoteStorageKind Kind, string Server, string Location, string Subdirectory)
+{
+    /// <summary>The path below the server: for NFS the export and subdirectory joined, for SMB the share and subdirectory.</summary>
+    public string Path => Subdirectory.Length == 0 ? Location : Location == "/" ? "/" + Subdirectory : $"{Location}/{Subdirectory}";
+}
+
 /// <summary>A field-specific validation failure; <see cref="Exception.Message"/> is safe to show.</summary>
 public sealed class RemoteStorageValidationException(string field, string message) : ArgumentException(message)
 {
@@ -128,13 +139,12 @@ public static class RemoteStorageValidation
         IReadOnlyList<IPNetwork>? deniedNetworks = null, IReadOnlySet<IPAddress>? nodeAddresses = null)
     {
         if (settings is null) throw new RemoteStorageValidationException("settings", "Remote storage settings are required.");
-        var kind = ParseKind(settings.Kind);
-        var server = NormalizeServer(settings.Server, out var ipv6);
+        var location = Locate(settings.Kind, settings.Server, settings.Export, settings.Share, settings.Subdirectory);
+        var (kind, server) = (location.Kind, location.Server);
         if (IPAddress.TryParse(server, out var literal)
             && RemoteStorageAddressPolicy.Refusal(literal, deniedNetworks ?? RemoteStorageAddressPolicy.DefaultDeniedNetworks,
                 nodeAddresses) is { } refused)
             throw new RemoteStorageValidationException("server", refused);
-        var subdirectory = settings.Subdirectory is null ? null : ValidateRelativePath(settings.Subdirectory, "subdirectory");
         var options = settings.Options ?? [];
         if (options.Count > MaximumOptions)
             throw new RemoteStorageValidationException("options", $"At most {MaximumOptions} mount options are allowed.");
@@ -148,24 +158,37 @@ public static class RemoteStorageValidation
 
         if (kind == RemoteStorageKind.Nfs)
         {
-            if (settings.Share is not null)
-                throw new RemoteStorageValidationException("share", "An NFS project has an export path, not a share name.");
             if (credential is not null)
                 throw new RemoteStorageValidationException("credential", "NFS mounts use no stored credential (AUTH_SYS as uid 1654).");
-            var export = ValidateExport(settings.Export);
-            var path = subdirectory is null ? export : export == "/" ? "/" + subdirectory : $"{export}/{subdirectory}";
-            var host = ipv6 ? $"[{server}]" : server;
-            return new(kind, server, $"{host}:{path}", NfsOptions(parsed), null, path);
+            var host = server.Contains(':') ? $"[{server}]" : server;
+            return new(kind, server, $"{host}:{location.Path}", NfsOptions(parsed), null, location.Path);
         }
 
-        if (settings.Export is not null)
-            throw new RemoteStorageValidationException("export", "An SMB project has a share name, not an export path.");
+        var validatedCredential = ValidateCredential(credential);
+        return new(kind, server, $"//{server}/{location.Path}", SmbOptions(parsed), validatedCredential, location.Path);
+    }
+
+    /// <summary>
+    /// Checks and canonicalizes where storage points, by the same grammar as <see cref="Validate"/>: the kind, the server,
+    /// the export (NFS) or share (SMB), and an optional subdirectory (null for none). The one source of a location's identity
+    /// for project settings and the roots an Administrator approves.
+    /// </summary>
+    public static RemoteStorageLocation Locate(string? kind, string? server, string? export, string? share, string? subdirectory)
+    {
+        var parsed = ParseKind(kind);
+        var host = NormalizeServer(server, out var ipv6);
+        var below = subdirectory is null ? "" : ValidateRelativePath(subdirectory, "subdirectory");
+        if (parsed == RemoteStorageKind.Nfs)
+        {
+            if (share is not null)
+                throw new RemoteStorageValidationException("share", "An NFS location has an export path, not a share name.");
+            return new(parsed, host, ValidateExport(export), below);
+        }
+        if (export is not null)
+            throw new RemoteStorageValidationException("export", "An SMB location has a share name, not an export path.");
         if (ipv6)
             throw new RemoteStorageValidationException("server", "Use a hostname or IPv4 address for an SMB server; IPv6 literals are not supported for SMB.");
-        var share = ValidateShare(settings.Share);
-        var validatedCredential = ValidateCredential(credential);
-        var sharePath = subdirectory is null ? share : $"{share}/{subdirectory}";
-        return new(kind, server, $"//{server}/{sharePath}", SmbOptions(parsed), validatedCredential, sharePath);
+        return new(parsed, host, ValidateShare(share), below);
     }
 
     public static SmbCredential ValidateCredential(SmbCredential? credential)

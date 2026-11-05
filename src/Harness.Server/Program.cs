@@ -85,6 +85,8 @@ builder.Services.AddSingleton(sp => ProjectStorageSettings.FromConfiguration(sp.
 builder.Services.AddSingleton<IStorageHelper>(sp => new StorageHelperClient(sp.GetRequiredService<ProjectStorageSettings>()));
 builder.Services.AddSingleton<ProjectStorageCredentialStore>();
 builder.Services.AddSingleton<IRemoteProjectSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<RemoteRootStore>();
+builder.Services.AddSingleton<IRemoteRootApprovals>(sp => sp.GetRequiredService<RemoteRootStore>());
 builder.Services.AddSingleton<ProjectStorage>();
 builder.Services.AddSingleton<IProjectTreeGate>(sp => sp.GetRequiredService<ProjectStorage>());
 builder.Services.AddHostedService<ProjectStorageMonitor>();
@@ -691,6 +693,7 @@ app.MapMemoryWiki();
 app.MapContextInjections();
 app.MapStorageGovernance();
 app.MapCoding();
+app.MapRemoteRoots();
 app.MapProviderAuthentication();
 app.MapCodexAuthenticationDiagnostics();
 app.MapChannelManagement();

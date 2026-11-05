@@ -115,6 +115,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Remote storage fixture"));
+        await ApproveAsync(owner.Id, ("nfs", "nas.lan", "/exports/code", ""), ("smb", "files.lan", "code", ""), ("smb", "files.lan", "users", ""));
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-remote-" + Guid.NewGuid().ToString("N"));
         var workspaces = Path.Combine(root, "workspaces");
         var credentials = Path.Combine(root, "credentials");
@@ -142,6 +143,29 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             Helper = helper,
             Credentials = credentials
         };
+    }
+
+    // The fixture's approved roots, seeded as rows: test owners of this class reuse the same share names one after another,
+    // and the disjointness of assignments is RemoteRootPostgreSqlTests' subject.
+    private static async Task ApproveAsync(Guid owner, params (string Kind, string Server, string Location, string Subdirectory)[] roots)
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync(Token);
+        await using var clear = new NpgsqlCommand("DELETE FROM account_remote_roots WHERE user_id = @owner;", connection);
+        clear.Parameters.AddWithValue("owner", owner);
+        await clear.ExecuteNonQueryAsync(Token);
+        foreach (var (kind, server, location, subdirectory) in roots)
+        {
+            await using var insert = new NpgsqlCommand(
+                "INSERT INTO account_remote_roots (user_id, kind, server, location, subdirectory) VALUES (@owner, @kind, @server, @location, @subdirectory);",
+                connection);
+            insert.Parameters.AddWithValue("owner", owner);
+            insert.Parameters.AddWithValue("kind", kind);
+            insert.Parameters.AddWithValue("server", server);
+            insert.Parameters.AddWithValue("location", location);
+            insert.Parameters.AddWithValue("subdirectory", subdirectory);
+            await insert.ExecuteNonQueryAsync(Token);
+        }
     }
 
     private static void SkipWithoutGit() =>
@@ -250,6 +274,94 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             Assert.Equal(HttpStatusCode.OK, same.StatusCode);
     }
 
+    // Spec 12.3: NFS authorizes the node, so a project outside the owner's approved roots would put another account's
+    // files in this owner's execution container. It is refused when the row would be stored, before any helper call.
+    [PostgreSqlFact]
+    public async Task AProjectOutsideTheOwnersApprovedRootsIsRefusedBeforeAnyHelperCallAndAnApprovedOneWorks()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-unapproved");
+        var agent = await CreateAgentAsync(harness.Client);
+
+        async Task RefusedAsync(object storage, string field, string text)
+        {
+            using var refused = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Foreign", defaultAgentId = agent, storage }, Token);
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            var body = await Json(refused);
+            Assert.Equal($"storage.{field}", body.GetProperty("field").GetString());
+            Assert.Contains(text, body.GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+        await RefusedAsync(new { kind = "nfs", server = "nas.lan", export = "/exports/alice" }, "export", "Approved: nas.lan:/exports/code");
+        await RefusedAsync(new { kind = "nfs", server = "nas.lan", export = "/exports/codebase" }, "export", "not within a remote root");
+        await RefusedAsync(new { kind = "nfs", server = "10.20.30.40", export = "/exports/code" }, "server", "not within a remote root");
+        await RefusedAsync(new { kind = "smb", server = "files.lan", share = "private", credential = new { username = "harness", password = "pw" } },
+            "share", "not within a remote root");
+        Assert.Empty(harness.Helper.Calls);
+        Assert.Empty(await harness.Get<CodingStore>().ListProjectsAsync(harness.Owner.Id, Token));
+        Assert.True(!Directory.Exists(harness.Credentials) || !Directory.EnumerateFiles(harness.Credentials, "*", SearchOption.AllDirectories).Any());
+
+        // Within an approved root: created as before.
+        using (var created = await harness.Client.PostAsJsonAsync("/api/projects", new
+        {
+            name = "Team",
+            defaultAgentId = agent,
+            storage = new { kind = "nfs", server = "nas.lan", export = "/exports/code", subdirectory = "team" }
+        }, Token))
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        Assert.Equal("mount nas.lan:/exports/code/team", harness.Helper.Calls[0]);
+
+        // With no root at all, the refusal says who can fix it.
+        await ApproveAsync(harness.Owner.Id);
+        harness.Helper.Calls.Clear();
+        await RefusedAsync(new { kind = "nfs", server = "nas.lan", export = "/exports/code" }, "server", "An Administrator must assign you a remote root");
+        Assert.Empty(harness.Helper.Calls);
+    }
+
+    // Withdrawing a root stops every future mount: a credential change is refused before anything is saved, and the
+    // monitor unmounts the share at its next pass (without probing it) and leaves it unmounted.
+    [PostgreSqlFact]
+    public async Task AWithdrawnRootRefusesCredentialChangesAndTheMonitorUnmountsTheShare()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-withdrawn");
+        var agent = await CreateAgentAsync(harness.Client);
+        using var created = await harness.Client.PostAsJsonAsync("/api/projects", new
+        {
+            name = "Smb",
+            defaultAgentId = agent,
+            storage = new { kind = "smb", server = "files.lan", share = "code", credential = new { username = "harness", password = "pw" } }
+        }, Token);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var project = (await Json(created)).GetProperty("project");
+        var id = project.GetProperty("id").GetGuid();
+
+        await ApproveAsync(harness.Owner.Id, ("nfs", "nas.lan", "/exports/code", ""));
+        harness.Helper.Calls.Clear();
+        using (var refused = await harness.Client.PutAsJsonAsync($"/api/projects/{id}", new
+        {
+            revision = project.GetProperty("revision").GetInt64(),
+            name = "Renamed",
+            storageCredential = new { action = "replace", username = "harness", password = "next" }
+        }, Token))
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Equal(new SmbCredential("harness", "pw"), await harness.Get<ProjectStorageCredentialStore>().ReadAsync(id, Token));
+        Assert.Equal("Smb", (await harness.Get<CodingStore>().GetProjectAsync(harness.Owner.Id, id, Token))!.Name);
+
+        var storage = harness.Get<ProjectStorage>();
+        var listed = (await harness.Get<CodingStore>().ListAsync(Token)).Where(remote => remote.ProjectId == id).ToArray();
+        await storage.MonitorAsync(listed, Token);
+        Assert.Equal(["unmount force=False removeMountPoint=False"], harness.Helper.Calls);
+        Assert.False(Directory.Exists(Path.Combine(harness.Helper.Target(id), "repo.git")));
+        Assert.Equal(RemoteRoots.NotApprovedReason, storage.GetStatus(id).Reason);
+        harness.Clock.Now += TimeSpan.FromMinutes(10);
+        await storage.MonitorAsync(listed, Token);
+        Assert.DoesNotContain(harness.Helper.Calls, call => call.StartsWith("mount", StringComparison.Ordinal));
+        await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            harness.Get<CodingService>().Engine.RequireProjectTreeAsync(harness.Owner.Id, id, Token));
+        // The repository is still on the share, untouched.
+        Assert.True(Directory.Exists(Path.Combine(harness.Helper.Share(id), "repo.git")));
+    }
+
     [PostgreSqlFact]
     public async Task IncompatibleOrNonEmptySharesAreRefusedAndExistingContentIsKept()
     {
@@ -273,6 +385,8 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             Assert.Equal(HttpStatusCode.Conflict, occupied.StatusCode);
             Assert.Contains("not empty", (await Json(occupied)).GetProperty("error").GetString(), StringComparison.Ordinal);
         }
+        // Emptiness is checked before the probe, which would otherwise write its directory beside the user's files.
+        Assert.DoesNotContain("compatibility", harness.Helper.Calls);
         Assert.Empty(await harness.Get<CodingStore>().ListProjectsAsync(harness.Owner.Id, Token));
         // The user's file is still on the share, untouched by the failed creation.
         var share = Assert.Single(Directory.GetDirectories(Path.Combine(harness.Root, "shares"),
@@ -646,7 +760,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         Assert.NotNull(listed[ids[1]].Settings);
         Assert.Null(listed[ids[1]].SettingsError);
         // The tree gate still knows the damaged project is remote (and so never treats it as local).
-        var found = await store.FindAsync(ids[0], Token);
+        var found = await store.FindAsync(harness.Owner.Id, ids[0], Token);
         Assert.NotNull(found);
         Assert.NotNull(found.SettingsError);
     }

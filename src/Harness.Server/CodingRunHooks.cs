@@ -171,7 +171,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                 scope = "project",
                 error = "Project diagnostics are unavailable in this runtime."
             }), false))
-            : diagnostics.ToolAsync(claim.OwnerUserId, root.Descriptor, root.ServerPath, arguments, cancellationToken);
+            : diagnostics.ToolAsync(root.Descriptor, root.ServerPath, arguments, cancellationToken);
 
     private async Task<string> AgentNameAsync(CancellationToken cancellationToken) =>
         _agentName ??= await service.AgentNameAsync(claim.OwnerUserId, Worktree.Branch.AgentId, cancellationToken);
