@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Sockets;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
@@ -733,5 +734,233 @@ public sealed class AccountSessionPostgreSqlTests
         Assert.Equal(AccountStates.Pending, (await fixture.Factory.Services.GetRequiredService<AccountStore>().GetAsync(accountId, CancellationToken.None))!.State);
         using var reissued = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{accountId}/invitation");
         Assert.Equal(HttpStatusCode.OK, reissued.StatusCode);
+    }
+
+    // A real path to the database that a test can cut: every byte goes over real sockets, so what a request meets when this
+    // closes is what it meets when the database host goes away.
+    private sealed class DatabaseLink : IAsyncDisposable
+    {
+        private TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly string _host;
+        private readonly int _port;
+        private readonly List<TcpClient> _open = [];
+        private CancellationTokenSource _stop = new();
+        private readonly int _boundPort;
+
+        internal DatabaseLink(string connectionString)
+        {
+            var builder = new NpgsqlConnectionStringBuilder(connectionString);
+            (_host, _port) = (builder.Host!, builder.Port);
+            _listener.Start();
+            _boundPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            builder.Host = "127.0.0.1";
+            builder.Port = _boundPort;
+            ConnectionString = builder.ConnectionString;
+            _ = AcceptAsync(_listener, _stop.Token);
+        }
+
+        internal string ConnectionString { get; }
+
+        private async Task AcceptAsync(TcpListener listener, CancellationToken token)
+        {
+            try
+            {
+                while (true)
+                {
+                    var inbound = await listener.AcceptTcpClientAsync(token);
+                    var outbound = new TcpClient();
+                    await outbound.ConnectAsync(_host, _port, token);
+                    lock (_open) { _open.Add(inbound); _open.Add(outbound); }
+                    _ = PumpAsync(inbound, outbound, token);
+                    _ = PumpAsync(outbound, inbound, token);
+                }
+            }
+            catch (Exception failure) when (failure is OperationCanceledException or SocketException or ObjectDisposedException) { }
+        }
+
+        private static async Task PumpAsync(TcpClient from, TcpClient to, CancellationToken token)
+        {
+            try { await from.GetStream().CopyToAsync(to.GetStream(), token); }
+            catch (Exception failure) when (failure is OperationCanceledException or IOException or ObjectDisposedException or InvalidOperationException) { }
+            finally { from.Close(); to.Close(); }
+        }
+
+        /// <summary>Connections break and new ones are refused.</summary>
+        internal async Task CutAsync()
+        {
+            await _stop.CancelAsync();
+            _listener.Stop();
+            lock (_open)
+            {
+                foreach (var client in _open) client.Close();
+                _open.Clear();
+            }
+        }
+
+        /// <summary>The same address answers again.</summary>
+        internal void Restore()
+        {
+            _stop = new CancellationTokenSource();
+            _listener = new TcpListener(IPAddress.Loopback, _boundPort);
+            _listener.Start();
+            _ = AcceptAsync(_listener, _stop.Token);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await CutAsync();
+            _listener.Dispose();
+        }
+    }
+
+    private static async Task AssertRefusedAsync(HttpResponseMessage response, params string[] secrets)
+    {
+        Assert.False(response.IsSuccessStatusCode, $"{response.RequestMessage?.RequestUri} answered {response.StatusCode}");
+        var body = await response.Content.ReadAsStringAsync();
+        foreach (var secret in secrets) Assert.DoesNotContain(secret, body, StringComparison.OrdinalIgnoreCase);
+        // A failure is a failure: no driver text, host or stack reaches a client.
+        Assert.DoesNotContain("Npgsql", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("127.0.0.1", body, StringComparison.Ordinal);
+    }
+
+    // AC74: with a valid session in hand and the database gone, nothing protected answers. Not as that owner from anything remembered,
+    // not as anyone else, and not by treating the caller as signed out and carrying on. It recovers by itself when the database does.
+    [PostgreSqlFact]
+    public async Task AC74_ADatabaseThatGoesAwayDeniesEveryProtectedOperationWithNoOwnerFallback()
+    {
+        var shared = PostgreSqlFactAttribute.ConnectionString!;
+        await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(shared, "unused", "unused"));
+        await using var link = new DatabaseLink(shared);
+        await using var fixture = new Fixture { ConnectionString = shared, Factory = new RealSessionFactory(link.ConnectionString) };
+        var (_, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+        var (_, userName) = await fixture.AccountAsync();
+        using var admin = await fixture.LoggedInAsync(adminName);
+        using var user = await fixture.LoggedInAsync(userName);
+        using var fresh = fixture.Factory.NewBrowser();
+        await fresh.StateAsync();
+        using (var working = await user.SendAsync(HttpMethod.Get, "/api/agents")) Assert.Equal(HttpStatusCode.OK, working.StatusCode);
+
+        await link.CutAsync();
+
+        foreach (var browser in new[] { user, admin })
+            foreach (var (method, path) in new[]
+            {
+                (HttpMethod.Get, "/api/me"), (HttpMethod.Get, "/api/agents"), (HttpMethod.Get, "/api/projects"), (HttpMethod.Get, "/api/client/bootstrap"),
+                (HttpMethod.Get, "/api/account/sessions"), (HttpMethod.Get, "/api/admin/accounts"), (HttpMethod.Get, "/api/settings"), (HttpMethod.Get, "/api/providers"),
+                (HttpMethod.Post, "/api/agents"), (HttpMethod.Post, "/api/auth/reauthenticate")
+            })
+            {
+                using var refused = await browser.SendAsync(method, path, method == HttpMethod.Post ? new { name = "Refused", systemPrompt = "x", password = Password } : null);
+                await AssertRefusedAsync(refused, adminName, userName);
+            }
+        // Where a session cannot be read, the page's first request must not report one.
+        using (var state = await user.Client.GetAsync("/api/auth/state"))
+            if (state.IsSuccessStatusCode) Assert.False((await state.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("authenticated").GetBoolean());
+        // No session to begin with: the same refusal an open database gives, and no way to get one.
+        using (var anonymous = await fresh.SendAsync(HttpMethod.Get, "/api/agents")) Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        using (var login = await fresh.SendAsync(HttpMethod.Post, "/api/auth/login", new { username = userName, password = Password }))
+        {
+            await AssertRefusedAsync(login, userName);
+            Assert.DoesNotContain(login.Headers.TryGetValues("Set-Cookie", out var cookies) ? cookies : [], cookie => cookie.StartsWith(AccountAuthentication.CookieName + "=", StringComparison.Ordinal));
+        }
+        using var client = fixture.Factory.NewBrowser().Client;
+        using (var ready = await client.GetAsync("/api/health/ready")) Assert.Equal(HttpStatusCode.ServiceUnavailable, ready.StatusCode);
+        using (var live = await client.GetAsync("/api/health/live")) Assert.Equal(HttpStatusCode.OK, live.StatusCode);
+
+        // Nothing it refused was remembered against anyone.
+        link.Restore();
+        // A connection that broke with the link can still be handed out once: each such request fails too, and the pool then replaces it.
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (true)
+        {
+            using var back = await user.SendAsync(HttpMethod.Get, "/api/me");
+            if (back.IsSuccessStatusCode)
+            {
+                Assert.Equal(userName, (await back.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("username").GetString());
+                break;
+            }
+            await AssertRefusedAsync(back, userName);
+            Assert.True(DateTime.UtcNow < deadline, "The server did not recover with the database.");
+            await Task.Delay(200);
+        }
+    }
+
+    // AC74: the database answers, but this one check cannot be made. A real refusal from PostgreSQL on the session table, with
+    // every other table readable: no route may go on to serve the caller from what it can still read.
+    [PostgreSqlFact]
+    public async Task AC74_WhenSessionValidationAloneIsRefusedNothingProtectedAnswers()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "unused"));
+        await schema.GrantRuntimeAsync();
+        await using var fixture = new Fixture { ConnectionString = schema.ConnectionString, Factory = new RealSessionFactory(schema.ConnectionString) };
+        var (_, name) = await fixture.AccountAsync();
+        using var browser = await fixture.LoggedInAsync(name);
+        using (var working = await browser.SendAsync(HttpMethod.Get, "/api/agents")) Assert.Equal(HttpStatusCode.OK, working.StatusCode);
+
+        async Task AlterAsync(string sql)
+        {
+            await using var connection = new NpgsqlConnection(schema.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(sql, connection);
+            await command.ExecuteNonQueryAsync();
+        }
+        await AlterAsync($"REVOKE ALL ON user_sessions FROM {PrivatePostgresSchema.RuntimeRole}");
+        foreach (var (method, path) in new[] { (HttpMethod.Get, "/api/me"), (HttpMethod.Get, "/api/agents"), (HttpMethod.Get, "/api/client/bootstrap"), (HttpMethod.Post, "/api/agents") })
+        {
+            using var refused = await browser.SendAsync(method, path, method == HttpMethod.Post ? new { name = "Refused", systemPrompt = "x" } : null);
+            await AssertRefusedAsync(refused, name);
+        }
+        await AlterAsync($"GRANT SELECT, INSERT, UPDATE, DELETE ON user_sessions TO {PrivatePostgresSchema.RuntimeRole}");
+        using var back = await browser.SendAsync(HttpMethod.Get, "/api/me");
+        Assert.Equal(HttpStatusCode.OK, back.StatusCode);
+    }
+
+    // AC74, AC12: a recheck that cannot reach the database closes what is live inside its bound. Cached permission does not extend it.
+    [Fact]
+    public async Task AC74_AFailedRecheckClosesLiveStreamsWithinItsBound()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var closed = new TcpListener(IPAddress.Loopback, 0);
+        closed.Start();
+        var port = ((IPEndPoint)closed.LocalEndpoint).Port;
+        closed.Stop();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = $"Host=127.0.0.1;Port={port};Database=none;Username=none;Password=none;Timeout=1;Pooling=false"
+        }).Build();
+        var registry = new AccountAuthorityRegistry();
+        var stream = registry.Register(Guid.NewGuid(), Guid.NewGuid());
+        var other = registry.Register(Guid.NewGuid(), Guid.NewGuid());
+        using var monitor = new AccountAuthorityMonitor(configuration, registry, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<AccountAuthorityMonitor>.Instance);
+        await monitor.StartAsync(token);
+        try
+        {
+            // Spec 16.2: at most five seconds apart, with its own failure bounded inside that.
+            var closedAt = new TaskCompletionSource();
+            using var first = stream.Cancellation.Token.Register(() => closedAt.TrySetResult());
+            var otherClosed = new TaskCompletionSource();
+            using var second = other.Cancellation.Token.Register(() => otherClosed.TrySetResult());
+            await Task.WhenAll(closedAt.Task, otherClosed.Task).WaitAsync(TimeSpan.FromSeconds(10), token);
+        }
+        finally { await monitor.StopAsync(CancellationToken.None); }
+    }
+
+    // AC74: execution is a protected operation too. With no database to read the account from, no Pod starts for anyone.
+    [Fact]
+    public async Task AC74_NoExecutionStartsWithoutADatabaseToProveTheAccount()
+    {
+        using var closed = new TcpListener(IPAddress.Loopback, 0);
+        closed.Start();
+        var port = ((IPEndPoint)closed.LocalEndpoint).Port;
+        closed.Stop();
+        await using var rig = new OwnerRuntimeCoordinatorPostgreSqlTests.WorkRig(
+            $"Host=127.0.0.1;Port={port};Database=none;Username=none;Password=none;Timeout=1;Pooling=false", new NoopExecRuntime());
+        await rig.StartAsync();
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            rig.Coordinator.AcquireAsync(Guid.NewGuid(), OwnerRuntimePurpose.Run, TestContext.Current.CancellationToken));
+        Assert.Equal(0, rig.Pods.Creates);
+        Assert.Empty(rig.Pods.Pods);
     }
 }
