@@ -163,7 +163,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await using var factory = CommandFactory(connectionString, owner, root);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
-            var workspace = Path.Combine(root, conversation.AgentId.ToString("D"));
+            var workspace = Path.Combine(root, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), conversation.AgentId.ToString("D"));
             WriteTemplate(root, owner.Id, conversation.AgentId, ".harness/commands", "deploy.md",
                 "---\ndescription: Deploy\n---\nDeploy $1 using $2.\nState: !`echo run >> runs.txt; wc -l < runs.txt; printf '%s|' \"$@\"`");
             WriteTemplate(root, owner.Id, conversation.AgentId, ".harness/commands", "denied.md", "Never !`forbidden thing`");
@@ -292,7 +292,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await using var factory = CommandFactory(connectionString, owner, root);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
-            var workspace = Path.Combine(root, conversation.AgentId.ToString("D"));
+            var workspace = Path.Combine(root, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), conversation.AgentId.ToString("D"));
             WriteTemplate(root, owner.Id, conversation.AgentId, ".harness/commands", "mark.md", "Mark !`echo ran > child-marker.txt`");
             WriteTemplate(root, owner.Id, conversation.AgentId, ".harness/commands", "elsewhere.md",
                 "---\nsubagent: true\n---\nExplore $ARGUMENTS");
