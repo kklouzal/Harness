@@ -108,6 +108,7 @@ export class AccountSessionController {
   private session: AccountSession | null = null
   private generation = 0
   private refusedContext: string | null = null
+  private readonly reauthenticationWaiters: ((confirmed: boolean) => void)[] = []
   /** The account last shown here, until the next state says whether its notifications should go too. */
   private endedAccount: string | null = null
   private tokenRefresh: Promise<void> | null = null
@@ -132,6 +133,7 @@ export class AccountSessionController {
   /** Authenticate first: nothing private exists until this settles on a session. */
   start(): Promise<void> {
     this.environment.transport.setRefusalListener((refusal, binding) => this.onRefusal(refusal, binding))
+    this.environment.transport.setReauthenticator(() => this.requestReauthentication())
     this.environment.channel.subscribe((change) => this.onOtherTab(change))
     return this.revalidate()
   }
@@ -146,7 +148,26 @@ export class AccountSessionController {
   }
 
   dismissReauthentication(): void {
+    this.settleReauthentication(false)
+  }
+
+  /** The person confirmed their password in the dialog: every action waiting on it is sent again. */
+  completeReauthentication(): void {
+    this.settleReauthentication(true)
+  }
+
+  /** One dialog for every action waiting on a password confirmation at the same time. */
+  private requestReauthentication(): Promise<boolean> {
+    return new Promise((resolve) => {
+      this.reauthenticationWaiters.push(resolve)
+      if (this.reauthenticationWaiters.length === 1) this.publish({ reauthentication: true })
+    })
+  }
+
+  private settleReauthentication(confirmed: boolean): void {
+    const waiters = this.reauthenticationWaiters.splice(0)
     this.publish({ reauthentication: false })
+    for (const resolve of waiters) resolve(confirmed)
   }
 
   /**
@@ -222,6 +243,7 @@ export class AccountSessionController {
     if (!ended) return
     this.endedAccount = ended.user.id
     this.environment.commitNow(() => this.publish({ view: { phase: 'loading' }, reauthentication: false }))
+    for (const resolve of this.reauthenticationWaiters.splice(0)) resolve(false)
     try { removeSessionPrivateState(this.environment.privateStorage(), ended.scope) } catch { /* Blocked storage holds nothing to remove. */ }
     this.environment.clearApplicationRoute()
   }

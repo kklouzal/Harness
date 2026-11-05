@@ -197,6 +197,23 @@ test('fresh-authentication refusal raises the prompt and nothing else', async ()
   assert.equal(controller.getSnapshot().reauthentication, false)
 })
 
+test('actions waiting on a password share one prompt, and confirming, cancelling or ending the session answers them all', async () => {
+  const { controller, transport } = fixture(signedIn('alice', 'c1'))
+  await controller.start()
+  const ask = () => (transport as unknown as { reauthenticator: () => Promise<boolean> }).reauthenticator()
+  const first = [ask(), ask()]
+  assert.equal(controller.getSnapshot().reauthentication, true)
+  controller.completeReauthentication()
+  assert.deepEqual(await Promise.all(first), [true, true])
+  assert.equal(controller.getSnapshot().reauthentication, false)
+  const second = ask()
+  controller.dismissReauthentication()
+  assert.equal(await second, false)
+  const third = ask()
+  await controller.signOut()
+  assert.equal(await third, false)
+})
+
 test('sign-out retires delivery while authenticated, then ends everything and tells other tabs', async () => {
   const { controller, transport, state, log, posted, storage } = fixture(signedIn('alice', 'c1'))
   await controller.start()

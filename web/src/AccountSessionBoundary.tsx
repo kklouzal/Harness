@@ -26,7 +26,7 @@ export function AccountSessionBoundary({ controller }: { controller: AccountSess
   if (view.phase === 'signed-out') return <LoginScreen controller={controller} emailRecovery={view.emailRecovery} notice={view.notice} />
   return <div className="account-session" hidden={view.suspended}>
     <SignedInApplication controller={controller} key={sessionKey(view.session)} session={view.session} suspended={view.suspended} />
-    {reauthentication && !view.suspended && <ReauthenticationDialog close={() => controller.dismissReauthentication()} username={view.session.user.username} />}
+    {reauthentication && !view.suspended && <ReauthenticationDialog cancel={() => controller.dismissReauthentication()} confirmed={() => controller.completeReauthentication()} username={view.session.user.username} />}
   </div>
 }
 
@@ -36,12 +36,14 @@ function SignedInApplication({ session, controller, suspended }: { session: Acco
   return <AccountSessionContext.Provider value={value}><App session={session} /></AccountSessionContext.Provider>
 }
 
-/** A sensitive action was refused for lack of a recent password check. It is never replayed: the person repeats it. */
-function ReauthenticationDialog({ close, username }: { close: () => void; username: string }) {
+/**
+ * A sensitive action needs a password confirmed in the last five minutes. Confirm checks it and the action runs, since the
+ * server refused it before it did anything; Cancel leaves it undone.
+ */
+function ReauthenticationDialog({ cancel, confirmed, username }: { cancel: () => void; confirmed: () => void; username: string }) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [confirmed, setConfirmed] = useState(false)
   async function submit(event: FormEvent) {
     event.preventDefault()
     setBusy(true)
@@ -49,27 +51,24 @@ function ReauthenticationDialog({ close, username }: { close: () => void; userna
     try {
       await api<void>('/api/auth/reauthenticate', jsonRequest({ password }))
       setPassword('')
-      setConfirmed(true)
+      confirmed()
     } catch (failure) {
       setError(failureText(failure, 'Your password could not be confirmed.'))
-    } finally {
       setBusy(false)
     }
   }
-  return <Dialog busy={busy} onClose={close} size="small" title="Confirm your password"
-    description={confirmed ? undefined : 'This action changes something sensitive, so it needs your password from the last five minutes.'}>
-    {confirmed
-      ? <>
-        <p className="workspace-success" role="status">Password confirmed. Close this and repeat your action.</p>
-        <div className="form-actions"><button data-autofocus onClick={close} type="button">Close</button></div>
-      </>
-      : <form onSubmit={(event) => void submit(event)}>
-        <input autoComplete="username" hidden readOnly type="text" value={username} />
-        <label>Password
-          <input autoComplete="current-password" data-autofocus disabled={busy} onChange={(event) => setPassword(event.target.value)} required type="password" value={password} />
-        </label>
-        {error && <p className="error" role="alert">{error}</p>}
-        <div className="form-actions"><button disabled={busy || password.length === 0} type="submit">{busy ? 'Confirming…' : 'Confirm'}</button></div>
-      </form>}
+  return <Dialog busy={busy} onClose={cancel} size="small" title="Confirm your password"
+    description="This action changes something sensitive. Enter your password to continue.">
+    <form onSubmit={(event) => void submit(event)}>
+      <input autoComplete="username" hidden readOnly type="text" value={username} />
+      <label>Password
+        <input autoComplete="current-password" data-autofocus disabled={busy} onChange={(event) => setPassword(event.target.value)} required type="password" value={password} />
+      </label>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="form-actions">
+        <button disabled={busy || password.length === 0} type="submit">{busy ? 'Confirming…' : 'Confirm'}</button>
+        <button className="secondary-button" disabled={busy} onClick={cancel} type="button">Cancel</button>
+      </div>
+    </form>
   </Dialog>
 }

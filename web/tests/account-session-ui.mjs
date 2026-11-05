@@ -425,7 +425,7 @@ try {
     await shown(first, accounts.alice).waitFor()
   })
 
-  await check('an administrator creates an account: fresh authentication prompts, the action is not replayed, the link shows once', async () => {
+  await check('an administrator creates an account: a wrong password is refused, Cancel leaves it undone, Confirm runs it, the link shows once', async () => {
     await second.close()
     await first.goto(`${origin}/#/settings`)
     await first.getByRole('button', { name: /^Accounts/ }).click()
@@ -438,12 +438,18 @@ try {
     await prompt.getByLabel('Password').fill('wrong')
     await prompt.getByRole('button', { name: 'Confirm', exact: true }).click()
     await prompt.getByRole('alert').waitFor()
+    const creations = () => server.log.filter((entry) => entry.pathname === '/api/admin/accounts' && entry.method === 'POST').length
+    assert.equal(creations(), 1, 'A wrong password sends nothing more')
+    await prompt.getByRole('button', { name: 'Cancel', exact: true }).click()
+    await prompt.waitFor({ state: 'detached' })
+    await first.getByText('Cancelled. Nothing was changed.').waitFor()
+    assert.equal(creations(), 1, 'Cancel leaves the action undone')
+    await first.getByRole('button', { name: 'Create account' }).click()
+    await prompt.waitFor()
     await prompt.getByLabel('Password').fill(accounts.alice.password)
     await prompt.getByRole('button', { name: 'Confirm', exact: true }).click()
-    await prompt.getByText('Password confirmed. Close this and repeat your action.').waitFor()
-    assert.equal(server.log.filter((entry) => entry.pathname === '/api/admin/accounts' && entry.method === 'POST').length, 1, 'Not retried by itself')
-    await prompt.getByRole('button', { name: 'Close', exact: true }).click()
-    await first.getByRole('button', { name: 'Create account' }).click()
+    await prompt.waitFor({ state: 'detached' })
+    assert.equal(creations(), 3, 'Confirm runs the refused request once more, without a second click')
     const link = first.getByRole('textbox', { name: 'Activation link for carol' })
     await link.waitFor()
     assert.equal(await link.inputValue(), 'https://harness.example/#/activate/one-time-capability')

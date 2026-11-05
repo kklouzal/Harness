@@ -35,6 +35,16 @@ export type SessionBinding = SessionIdentity & Readonly<{ signal: AbortSignal }>
 export type SessionRefusal = 'authentication_required' | 'session_context_mismatch' | 'antiforgery_failed' | 'fresh_authentication_required'
 
 export type SessionRefusalListener = (refusal: SessionRefusal, binding: SessionBinding | null) => void
+/** Asks the person to confirm their password for an action the server refused as stale; true once it is confirmed. */
+export type Reauthenticator = () => Promise<boolean>
+
+/** The person cancelled the password confirmation an action needed. The server refused it before it did anything. */
+export class ReauthenticationCancelledError extends Error {
+  constructor() {
+    super('Cancelled. Nothing was changed.')
+    this.name = 'ReauthenticationCancelledError'
+  }
+}
 
 const refusals: ReadonlyMap<number, SessionRefusal> = new Map([
   [401, 'authentication_required'],
@@ -55,6 +65,7 @@ export class SessionTransport {
   private binding: (SessionBinding & { abort: AbortController }) | null = null
   private antiforgeryToken: string | null = null
   private listener: SessionRefusalListener | null = null
+  private reauthenticator: Reauthenticator | null = null
   private suspended: { resume: () => void; settled: Promise<void> } | null = null
   private readonly suspendListeners = new Set<() => void>()
   private readonly fetcher: () => typeof fetch
@@ -65,6 +76,10 @@ export class SessionTransport {
 
   setRefusalListener(listener: SessionRefusalListener | null): void {
     this.listener = listener
+  }
+
+  setReauthenticator(reauthenticator: Reauthenticator | null): void {
+    this.reauthenticator = reauthenticator
   }
 
   setAntiforgeryToken(token: string): void {
@@ -131,7 +146,8 @@ export class SessionTransport {
    * the session that opened it, so a reconnect is refused rather than silently adopting whoever is signed in now.
    * The links between the signals last exactly as long as `read`.
    */
-  async exchange<T>(path: string, init: RequestInit, read: (response: Response) => Promise<T>, binding: SessionBinding | null = this.binding): Promise<T> {
+  async exchange<T>(path: string, init: RequestInit, read: (response: Response) => Promise<T>, binding: SessionBinding | null = this.binding,
+    retried = false): Promise<T> {
     if (!path.startsWith('/api/')) return read(await this.fetcher()(path, init))
     const contextFree = contextFreeRoutes.has(routeOf(path))
     if (!contextFree) {
@@ -149,7 +165,15 @@ export class SessionTransport {
         void response.body?.cancel().catch(() => undefined)
         throw new SessionEndedError()
       }
-      if (!response.ok) await this.report(response, owner)
+      if (!response.ok) {
+        const refusal = await this.report(response, owner, replayable(init.body) && this.reauthenticator !== null && !retried)
+        if (refusal === 'fresh_authentication_required') {
+          // The server refuses before the action runs, so the same request is sent again once the password is confirmed.
+          void response.body?.cancel().catch(() => undefined)
+          if (!(await this.reauthenticator!())) throw new ReauthenticationCancelledError()
+          return await this.exchange(path, init, read, binding, true)
+        }
+      }
       const value = await read(response)
       if (owner && this.binding !== owner) throw new SessionEndedError()
       return value
@@ -158,12 +182,16 @@ export class SessionTransport {
     }
   }
 
-  private async report(response: Response, binding: SessionBinding | null): Promise<void> {
+  /** Reports a session refusal to the owner, except a stale password that `confirmInPlace` will put to the person here. */
+  private async report(response: Response, binding: SessionBinding | null, confirmInPlace: boolean): Promise<SessionRefusal | null> {
     const refusal = refusals.get(response.status)
-    if (!refusal) return
+    if (!refusal) return null
     let code: unknown = null
-    try { code = ((await response.clone().json()) as { code?: unknown }).code } catch { return }
-    if (code === refusal) this.listener?.(refusal, binding)
+    try { code = ((await response.clone().json()) as { code?: unknown }).code } catch { return null }
+    if (code !== refusal) return null
+    if (refusal === 'fresh_authentication_required' && confirmInPlace && binding) return refusal
+    this.listener?.(refusal, binding)
+    return null
   }
 
   /** A URL for a browser-driven request (`<img>`, `<video>`, `<a download>`) that cannot send headers. */
@@ -172,6 +200,12 @@ export class SessionTransport {
     const separator = path.includes('?') ? '&' : '?'
     return `${path}${separator}${SESSION_CONTEXT_QUERY}=${encodeURIComponent(this.binding.sessionContext)}`
   }
+}
+
+/** A body that can be sent a second time unchanged: none, text, or a value the platform copies. A stream cannot. */
+function replayable(body: BodyInit | null | undefined): boolean {
+  return body === undefined || body === null || typeof body === 'string' || body instanceof URLSearchParams
+    || body instanceof FormData || body instanceof Blob || body instanceof ArrayBuffer || ArrayBuffer.isView(body)
 }
 
 /** The declared browser targets predate AbortSignal.any, and a long-lived signal must not retain a listener per request. */

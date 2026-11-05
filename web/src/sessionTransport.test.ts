@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { SessionEndedError, SessionTransport, type SessionRefusal } from './sessionTransport.ts'
+import { ReauthenticationCancelledError, SessionEndedError, SessionTransport, type SessionRefusal } from './sessionTransport.ts'
 
 const alice = { sessionContext: 'aaaaaaaa-0000-4000-8000-000000000001', userId: 'alice' }
 const bob = { sessionContext: 'bbbbbbbb-0000-4000-8000-000000000002', userId: 'bob' }
@@ -167,4 +167,45 @@ test('a browser-driven URL gets the session context exactly once and stays well 
   transport.bind(alice)
   assert.equal(transport.resourceUrl('/api/attachments/1/preview'), `/api/attachments/1/preview?sessionContext=${alice.sessionContext}`)
   assert.equal(transport.resourceUrl('/api/attachments/1/content?download=true'), `/api/attachments/1/content?download=true&sessionContext=${alice.sessionContext}`)
+})
+
+test('a stale-password refusal asks for the password, then sends the same request once more', async () => {
+  const replies = [Response.json({ code: 'fresh_authentication_required' }, { status: 403 }), Response.json({ ok: true })]
+  const { transport, requests, refused } = fixture(() => replies.shift()!)
+  let asked = 0
+  transport.setReauthenticator(async () => { asked++; return true })
+  transport.bind(alice)
+  const response = await send(transport, '/api/admin/accounts/x', { method: 'DELETE', body: '{"a":1}' })
+  assert.equal(response.status, 200)
+  assert.equal(asked, 1)
+  assert.deepEqual(requests.map((request) => [request.init.method, request.init.body]), [['DELETE', '{"a":1}'], ['DELETE', '{"a":1}']])
+  assert.deepEqual(refused, [], 'Confirmed in place, so the owner is not told')
+})
+
+test('cancelling the password confirmation sends nothing more and says nothing changed', async () => {
+  const { transport, requests } = fixture(() => Response.json({ code: 'fresh_authentication_required' }, { status: 403 }))
+  transport.setReauthenticator(async () => false)
+  transport.bind(alice)
+  await assert.rejects(send(transport, '/api/https', { method: 'DELETE' }), (error) => error instanceof ReauthenticationCancelledError
+    && error.message === 'Cancelled. Nothing was changed.')
+  assert.equal(requests.length, 1)
+})
+
+test('a second stale-password refusal is not confirmed again, and a body that cannot be resent is never retried', async () => {
+  const twice = fixture(() => Response.json({ code: 'fresh_authentication_required' }, { status: 403 }))
+  let asked = 0
+  twice.transport.setReauthenticator(async () => { asked++; return true })
+  twice.transport.bind(alice)
+  assert.equal((await send(twice.transport, '/api/x', { method: 'POST' })).status, 403)
+  assert.equal(asked, 1)
+  assert.equal(twice.requests.length, 2)
+  assert.deepEqual(twice.refused, [{ refusal: 'fresh_authentication_required', context: alice.sessionContext }])
+
+  const stream = fixture(() => Response.json({ code: 'fresh_authentication_required' }, { status: 403 }))
+  stream.transport.setReauthenticator(async () => { throw new Error('must not be asked') })
+  stream.transport.bind(alice)
+  const body = new ReadableStream({ start(controller) { controller.close() } })
+  assert.equal((await send(stream.transport, '/api/x', { method: 'POST', body, duplex: 'half' } as RequestInit)).status, 403)
+  assert.equal(stream.requests.length, 1)
+  assert.deepEqual(stream.refused, [{ refusal: 'fresh_authentication_required', context: alice.sessionContext }])
 })
