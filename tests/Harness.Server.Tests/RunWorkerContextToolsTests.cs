@@ -6,7 +6,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Compaction's summarizer is an instance default (spec 9.1), which only this collection's schema has.
+// Compaction's summarizer is an instance default (spec 9.2.1), which only this collection's schema has.
 [Collection(InstanceScope.Name)]
 public sealed partial class RunWorkerContextToolsTests
 {
