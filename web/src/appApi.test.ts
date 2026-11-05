@@ -33,6 +33,14 @@ test('unreadable successful JSON retains acknowledgement status without becoming
   assert.equal(acknowledgements, 1)
 })
 
+test('an accepted request with no body resolves, and one with a body is still read', async t => {
+  const fetches = [new Response(null, { status: 202 }), new Response('{"state":"deleting"}', { status: 202 }), new Response('{', { status: 202 })]
+  t.mock.method(globalThis, 'fetch', async () => fetches.shift()!)
+  assert.equal(await api('/fixture', { method: 'DELETE' }), undefined)
+  assert.deepEqual(await api('/fixture', { method: 'DELETE' }), { state: 'deleting' })
+  await assert.rejects(api('/fixture', { method: 'DELETE' }), error => error instanceof AcknowledgedResponseError && error.status === 202)
+})
+
 test('successful GET body failure describes HTTP acknowledgement without claiming a write', async t => {
   t.mock.method(globalThis, 'fetch', async () => new Response('{', { status: 200 }))
   await assert.rejects(api('/fixture'), error => error instanceof AcknowledgedResponseError && error.status === 200)

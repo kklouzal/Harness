@@ -57,6 +57,12 @@ export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: 
     onAcknowledged?.({ status: response.status, location: response.headers.get('Location') })
     if (response.status === 204) return undefined as T
     try {
+      // 202 says the work was accepted and continues; the server sends it with no body where there is nothing to report
+      // yet (account deletion, a reset request, a fenced provider removal). An empty 202 is that answer, not a lost one.
+      if (response.status === 202) {
+        const text = await response.text()
+        return (text.length === 0 ? undefined : JSON.parse(text)) as T
+      }
       return await response.json() as T
     } catch (cause) {
       throw new AcknowledgedResponseError(response.status, cause, response.headers.get('Location'))
