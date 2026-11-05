@@ -67,25 +67,11 @@ internal sealed record UserNotification(
     string AgentName,
     DateTime CreatedAt)
 {
+    // Identifiers only (spec 17.3): the OS and the push service hold whatever is sent, so no conversation or agent
+    // name leaves here. The worker shows fixed text and the page resolves the rest after authorizing the account.
     internal object PushPayload() => new
     {
         kind = Kind,
-        title = Kind switch
-        {
-            "needs_input" => $"{AgentName} needs your input",
-            "needs_input_reminder" => $"{AgentName} is still waiting",
-            "turn_failed" => $"Turn failed · {ConversationTitle}",
-            "turn_cancelled" => $"Turn cancelled · {ConversationTitle}",
-            _ => $"Turn complete · {ConversationTitle}"
-        },
-        body = Kind switch
-        {
-            "needs_input" => $"Open {ConversationTitle} to answer the question.",
-            "needs_input_reminder" => $"A question in {ConversationTitle} has waited 15 minutes.",
-            "turn_failed" => $"{AgentName} could not complete the turn.",
-            "turn_cancelled" => $"{AgentName}'s turn was cancelled.",
-            _ => $"{AgentName} finished responding."
-        },
         tag = Kind.StartsWith("needs_input", StringComparison.Ordinal)
             ? $"harness-question-{QuestionExecutionId:N}"
             : $"harness-run-{RunId:N}",

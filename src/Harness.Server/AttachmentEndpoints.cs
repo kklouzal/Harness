@@ -394,7 +394,7 @@ internal static class AttachmentEndpoints
         if (!AttachmentMedia.CanPreview(kind, mediaType)) return Results.NotFound();
         response.Headers.XContentTypeOptions = "nosniff";
         response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
-        response.Headers.CacheControl = "private, max-age=31536000, immutable";
+        response.Headers.CacheControl = "no-store";
         var entityTag = new Microsoft.Net.Http.Headers.EntityTagHeaderValue(
             $"\"{reader.GetString(3)}\"");
         return Results.File(reader.GetFieldValue<byte[]>(0), mediaType!,

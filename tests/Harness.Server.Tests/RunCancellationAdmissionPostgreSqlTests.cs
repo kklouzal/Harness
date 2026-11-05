@@ -3,12 +3,13 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class RunCancellationAdmissionPostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task RegistrationChecksDurableCancellationBeforeExecution()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cancellation-admission-{Guid.NewGuid():N}", "Cancellation owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -29,7 +30,7 @@ public sealed class RunCancellationAdmissionPostgreSqlTests
                     SELECT @conversation, @owner, @agent, 'Cancellation test', p.id, p.model
                     FROM provider_defaults defaults
                     JOIN providers p ON p.id=defaults.default_chat_provider_id
-                    WHERE defaults.owner_user_id=@owner;
+                    WHERE defaults.owner_user_id IS NULL;
                     INSERT INTO runs (id, owner_user_id, conversation_id, status, request_id)
                     VALUES (@run, @owner, @conversation, 'queued', 'cancellation-test');
                     """, connection);

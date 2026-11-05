@@ -36,7 +36,7 @@ internal sealed class ToolPairCompactionMaintenance(
         if (asOf.Kind != DateTimeKind.Utc)
             throw new ArgumentException("The maintenance timestamp must be UTC.", nameof(asOf));
         ArgumentNullException.ThrowIfNull(contextProvider);
-        if (contextProvider.OwnerUserId != ownerUserId)
+        if (!contextProvider.VisibleTo(ownerUserId))
             throw new ArgumentException(
                 "The context provider snapshot must belong to the conversation owner.",
                 nameof(contextProvider));

@@ -399,7 +399,7 @@ internal sealed class ConversationWakeStore(
                    AND conversation.owner_user_id=wake.owner_user_id
                 INNER JOIN providers provider
                     ON provider.id=conversation.provider_id
-                   AND provider.owner_user_id=conversation.owner_user_id
+                   AND (provider.owner_user_id IS NULL OR provider.owner_user_id=conversation.owner_user_id)
                 LEFT JOIN active
                     ON active.conversation_id=wake.conversation_id
                    AND active.owner_user_id=wake.owner_user_id
@@ -447,7 +447,7 @@ internal sealed class ConversationWakeStore(
                AND conversation.owner_user_id=wake.owner_user_id
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
-               AND provider.owner_user_id=conversation.owner_user_id
+               AND (provider.owner_user_id IS NULL OR provider.owner_user_id=conversation.owner_user_id)
                AND provider.enabled
             LEFT JOIN active
                 ON active.conversation_id=wake.conversation_id
@@ -670,7 +670,7 @@ internal sealed class ConversationWakeStore(
             FROM conversations conversation
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
-               AND provider.owner_user_id=conversation.owner_user_id
+               AND (provider.owner_user_id IS NULL OR provider.owner_user_id=conversation.owner_user_id)
             WHERE conversation.id=@conversation_id
               AND conversation.owner_user_id=@owner_user_id
               AND provider.enabled
@@ -777,7 +777,7 @@ internal sealed class ConversationWakeStore(
             FROM conversations conversation
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
-               AND provider.owner_user_id=conversation.owner_user_id
+               AND (provider.owner_user_id IS NULL OR provider.owner_user_id=conversation.owner_user_id)
             WHERE conversation.id=@conversation_id
               AND conversation.owner_user_id=@owner_user_id
               AND provider.enabled;
@@ -971,7 +971,7 @@ internal sealed class ConversationWakeStore(
                AND conversation.owner_user_id=wake.owner_user_id
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
-               AND provider.owner_user_id=conversation.owner_user_id
+               AND (provider.owner_user_id IS NULL OR provider.owner_user_id=conversation.owner_user_id)
             WHERE wake.owner_user_id=@owner AND wake.delivered_at IS NULL AND provider.enabled
               AND {{AutonomousWakeSql}}
               AND NOT {{CodingStore.PendingRewindSql("wake.conversation_id")}};

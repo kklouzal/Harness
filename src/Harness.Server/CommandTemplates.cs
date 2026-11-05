@@ -230,21 +230,52 @@ internal static partial class CommandTemplateParser
 
 internal sealed class CommandTemplateStore(IConfiguration configuration)
 {
-    internal const int MaximumPerOwner = 200;
+    internal const int MaximumTemplates = 200;
 
+    // Instance configuration (spec 9.1): available to every authorized conversation, and running under the requesting
+    // owner's scope. The creator is attribution only, so removing that account leaves the template in place.
     internal static readonly string SchemaSql = $$"""
         CREATE TABLE IF NOT EXISTS command_templates (
             id uuid PRIMARY KEY,
-            owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_by_user_id uuid,
             name text NOT NULL CHECK (name ~ '^[a-z0-9][a-z0-9_-]{0,31}$'),
             content text NOT NULL CHECK (octet_length(content) BETWEEN 1 AND {{CommandTemplateParser.MaximumBytes}}),
             revision integer NOT NULL DEFAULT 1 CHECK (revision >= 1),
             created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-            UNIQUE (owner_user_id, name),
+            CONSTRAINT command_templates_name_key UNIQUE (name),
             CHECK (updated_at >= created_at)
         );
         """;
+
+    /// <summary>Converts per-owner templates to the instance list, refusing when two accounts gave one name different content.</summary>
+    internal static async Task MigrateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using (var schema = new NpgsqlCommand(SchemaSql, connection, transaction))
+            await schema.ExecuteNonQueryAsync(cancellationToken);
+        await using (var legacy = new NpgsqlCommand("""
+            SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='command_templates'::regclass AND attname='owner_user_id' AND NOT attisdropped)
+            """, connection, transaction))
+            if (await legacy.ExecuteScalarAsync(cancellationToken) is not true) return;
+        var conflicts = new List<string>();
+        await using (var conflict = new NpgsqlCommand("""
+            SELECT 'Command template "' || name || '" has different content for ' || count(DISTINCT owner_user_id) || ' accounts ('
+                || string_agg(DISTINCT owner_user_id::text, ', ') || ')'
+            FROM command_templates GROUP BY name HAVING count(DISTINCT content) > 1 ORDER BY name
+            """, connection, transaction))
+        await using (var reader = await conflict.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) conflicts.Add(reader.GetString(0));
+        if (conflicts.Count > 0) throw new InstanceScopeConflictException(conflicts);
+        await using var convert = new NpgsqlCommand("""
+            ALTER TABLE command_templates ADD COLUMN IF NOT EXISTS created_by_user_id uuid;
+            UPDATE command_templates SET created_by_user_id=owner_user_id;
+            DELETE FROM command_templates t USING command_templates kept
+            WHERE t.name=kept.name AND (kept.created_at, kept.id) < (t.created_at, t.id);
+            ALTER TABLE command_templates DROP COLUMN owner_user_id;
+            ALTER TABLE command_templates ADD CONSTRAINT command_templates_name_key UNIQUE (name);
+            """, connection, transaction);
+        await convert.ExecuteNonQueryAsync(cancellationToken);
+    }
 
     internal sealed record StoredTemplate(
         Guid Id, string Name, string Content, int Revision, DateTime CreatedAt, DateTime UpdatedAt);
@@ -254,14 +285,13 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    internal async Task<IReadOnlyList<StoredTemplate>> ListAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<StoredTemplate>> ListAsync(CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT id, name, content, revision, created_at, updated_at
-            FROM command_templates WHERE owner_user_id=@owner ORDER BY name;
+            FROM command_templates ORDER BY name;
             """, connection);
-        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var templates = new List<StoredTemplate>();
         while (await reader.ReadAsync(cancellationToken)) templates.Add(Read(reader));
@@ -269,26 +299,24 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
     }
 
     internal async Task<(WriteStatus Status, StoredTemplate? Template)> CreateAsync(
-        Guid ownerUserId, string name, string content, CancellationToken cancellationToken)
+        Guid creatorUserId, string name, string content, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockOwnerAsync(connection, transaction, ownerUserId, cancellationToken);
-        await using (var count = new NpgsqlCommand(
-            "SELECT count(*) FROM command_templates WHERE owner_user_id=@owner", connection, transaction))
+        await LockInstanceAsync(connection, transaction, cancellationToken);
+        await using (var count = new NpgsqlCommand("SELECT count(*) FROM command_templates", connection, transaction))
         {
-            count.Parameters.AddWithValue("owner", ownerUserId);
-            if ((long)(await count.ExecuteScalarAsync(cancellationToken))! >= MaximumPerOwner)
+            if ((long)(await count.ExecuteScalarAsync(cancellationToken))! >= MaximumTemplates)
                 return (WriteStatus.Limit, null);
         }
         await using var insert = new NpgsqlCommand("""
-            INSERT INTO command_templates (id, owner_user_id, name, content)
-            VALUES (@id, @owner, @name, @content)
-            ON CONFLICT (owner_user_id, name) DO NOTHING
+            INSERT INTO command_templates (id, created_by_user_id, name, content)
+            VALUES (@id, @creator, @name, @content)
+            ON CONFLICT (name) DO NOTHING
             RETURNING id, name, content, revision, created_at, updated_at;
             """, connection, transaction);
         insert.Parameters.AddWithValue("id", Guid.NewGuid());
-        insert.Parameters.AddWithValue("owner", ownerUserId);
+        insert.Parameters.AddWithValue("creator", creatorUserId);
         insert.Parameters.AddWithValue("name", name);
         insert.Parameters.AddWithValue("content", content);
         StoredTemplate? created = null;
@@ -300,20 +328,19 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
     }
 
     internal async Task<(WriteStatus Status, StoredTemplate? Template)> UpdateAsync(
-        Guid ownerUserId, Guid id, string name, string content, int expectedRevision,
+        Guid id, string name, string content, int expectedRevision,
         CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockOwnerAsync(connection, transaction, ownerUserId, cancellationToken);
-        var revision = await LockRevisionAsync(connection, transaction, ownerUserId, id, cancellationToken);
+        await LockInstanceAsync(connection, transaction, cancellationToken);
+        var revision = await LockRevisionAsync(connection, transaction, id, cancellationToken);
         if (revision is null) return (WriteStatus.NotFound, null);
         if (revision != expectedRevision) return (WriteStatus.Stale, null);
         await using (var conflict = new NpgsqlCommand(
-            "SELECT EXISTS(SELECT 1 FROM command_templates WHERE owner_user_id=@owner AND name=@name AND id<>@id)",
+            "SELECT EXISTS(SELECT 1 FROM command_templates WHERE name=@name AND id<>@id)",
             connection, transaction))
         {
-            conflict.Parameters.AddWithValue("owner", ownerUserId);
             conflict.Parameters.AddWithValue("name", name);
             conflict.Parameters.AddWithValue("id", id);
             if ((bool)(await conflict.ExecuteScalarAsync(cancellationToken))!) return (WriteStatus.Conflict, null);
@@ -321,11 +348,10 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
         await using var update = new NpgsqlCommand("""
             UPDATE command_templates
             SET name=@name, content=@content, revision=revision + 1, updated_at=clock_timestamp()
-            WHERE id=@id AND owner_user_id=@owner
+            WHERE id=@id
             RETURNING id, name, content, revision, created_at, updated_at;
             """, connection, transaction);
         update.Parameters.AddWithValue("id", id);
-        update.Parameters.AddWithValue("owner", ownerUserId);
         update.Parameters.AddWithValue("name", name);
         update.Parameters.AddWithValue("content", content);
         StoredTemplate updated;
@@ -339,42 +365,39 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
     }
 
     internal async Task<WriteStatus> DeleteAsync(
-        Guid ownerUserId, Guid id, int expectedRevision, CancellationToken cancellationToken)
+        Guid id, int expectedRevision, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var revision = await LockRevisionAsync(connection, transaction, ownerUserId, id, cancellationToken);
+        var revision = await LockRevisionAsync(connection, transaction, id, cancellationToken);
         if (revision is null) return WriteStatus.NotFound;
         if (revision != expectedRevision) return WriteStatus.Stale;
         await using var delete = new NpgsqlCommand(
-            "DELETE FROM command_templates WHERE id=@id AND owner_user_id=@owner", connection, transaction);
+            "DELETE FROM command_templates WHERE id=@id", connection, transaction);
         delete.Parameters.AddWithValue("id", id);
-        delete.Parameters.AddWithValue("owner", ownerUserId);
         await delete.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return WriteStatus.Written;
     }
 
     private static async Task<int?> LockRevisionAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid id,
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id,
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand(
-            "SELECT revision FROM command_templates WHERE id=@id AND owner_user_id=@owner FOR UPDATE",
+            "SELECT revision FROM command_templates WHERE id=@id FOR UPDATE",
             connection, transaction);
         command.Parameters.AddWithValue("id", id);
-        command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) as int?;
     }
 
-    // Creation counts and name changes are serialized per owner.
-    private static async Task LockOwnerAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+    // Creation counts and name changes are serialized for the instance.
+    private static async Task LockInstanceAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction,
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand(
-            "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction);
-        command.Parameters.AddWithValue("owner", ownerUserId);
+            "SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", connection, transaction);
         await command.ExecuteScalarAsync(cancellationToken);
     }
 
@@ -477,7 +500,7 @@ internal sealed class CommandTemplateCatalog(
                 effective.Add(template.Name, template);
         }
 
-        foreach (var stored in await store.ListAsync(route.OwnerUserId, cancellationToken))
+        foreach (var stored in await store.ListAsync(cancellationToken))
             Offer(CommandTemplateParser.Parse(stored.Name, CommandSources.Global, null, stored.Id, stored.Content),
                 CommandSources.Global, null, stored.Name);
 

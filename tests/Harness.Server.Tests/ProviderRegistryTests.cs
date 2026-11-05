@@ -9,12 +9,13 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class ProviderRegistryTests
 {
     [PostgreSqlFact]
     public async Task MissingEnabledIsRejectedForCreateAndUpdateWithoutChangingRegistry()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "provider-required-enabled");
         try
         {
@@ -245,7 +246,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task InitializeAsync_ReplacesOnlyHarnessProviderTransportChecks_AndIsStructurallyIdempotent()
     {
-        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var administrativeConnectionString = InstanceScope.ConnectionString!;
         var schema = $"provider_transport_migration_{Guid.NewGuid():N}";
         var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
         {
@@ -330,7 +331,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task InitializeAsync_WidensLegacyRequestTimeoutBounds_AndIsStructurallyIdempotent()
     {
-        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var administrativeConnectionString = InstanceScope.ConnectionString!;
         var schema = $"provider_timeout_migration_{Guid.NewGuid():N}";
         var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
         {
@@ -435,7 +436,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task ProviderTransportAndSnapshotConstraints_AreProviderNeutralAndBounded()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "provider-transport-constraints");
         try
         {
@@ -570,7 +571,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Bootstrap_ImportsCompleteConfigurationsOnly_DeduplicatesCompaction_AndPreservesEditsOnRestart()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var users = new List<Guid>();
         try
         {
@@ -583,7 +584,7 @@ public sealed class ProviderRegistryTests
                 Assert.Equal(0L, await ScalarLongAsync(connection,
                     "SELECT count(*) FROM providers WHERE owner_user_id=@owner", empty.Id));
                 Assert.Equal(0L, await ScalarLongAsync(connection,
-                    "SELECT count(*) FROM provider_defaults WHERE owner_user_id=@owner", empty.Id));
+                    "SELECT count(*) FROM provider_defaults WHERE owner_user_id IS NULL", empty.Id));
                 Assert.Equal(1L, await ScalarLongAsync(connection, "SELECT count(*) FROM runtime_settings"));
                 Assert.Equal(3L, await ScalarLongAsync(connection,
                     "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('providers','provider_defaults','provider_registry_imports')"));
@@ -657,7 +658,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Bootstrap_ImportsSectionsIndependentlyAndPreservesAnExistingChatDefault()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var identityKey = $"provider-independent-{Guid.NewGuid():N}";
         var owner = await TestDatabase.InitializeAsync(
             Configuration(connectionString, identityKey, "Independent imports"));
@@ -741,7 +742,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Bootstrap_ReusesMatchingImportedProviderForEmbeddings_Idempotently()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var users = new List<Guid>();
         try
         {
@@ -792,7 +793,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task BootstrapNeverReusesMatchingTensorFoldChatForUnsupportedEmbeddings()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var identityKey = $"provider-tensorfold-no-embedding-reuse-{Guid.NewGuid():N}";
         var owner = await TestDatabase.InitializeAsync(Configuration(connectionString, identityKey,
             "TensorFold reuse isolation", ("LlamaCpp:BaseUrl", "https://shared.invalid/root"),
@@ -835,7 +836,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Bootstrap_DoesNotOverwriteExistingEmbeddingDefaultOrIncompatibleDimensions()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var users = new List<Guid>();
         try
         {
@@ -898,7 +899,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task TensorFoldRegistryRoundTripsConfigurationAndRejectsUnsupportedEmbeddingPurpose()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "tensorfold-registry-owner");
         try
         {
@@ -977,7 +978,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task ProviderContract_NormalizesValues_RejectsInvalidAndDuplicateConfigurations_AndListsInStableOrder()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "normalize-owner");
         try
         {
@@ -1106,7 +1107,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task ProviderEndpoints_AreOwnershipScoped_EnforceDefaultsReferencesAndCompleteReordering()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "endpoint-owner");
         var other = await InitializeConfiguredAsync(connectionString, "endpoint-other");
         try
@@ -1189,7 +1190,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task ProviderPurposeValidation_AcceptsCodexForChat_ButRejectsUnsupportedBackgroundPurposesWithoutMutation()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "codex-default-capability-owner");
         try
         {
@@ -1225,7 +1226,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task SkillDefaultMigrationSeedsOnceAndEnforcesOwner()
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync();
         await using var transaction = await connection.BeginTransactionAsync();
         // Transaction-local tables shadow production names without altering shared test schema.
@@ -1244,14 +1245,14 @@ public sealed class ProviderRegistryTests
         await setup.ExecuteNonQueryAsync();
         await using var migrate = new NpgsqlCommand(DatabaseInitializer.SkillLearningProviderMigrationSql, connection, transaction);
         await migrate.ExecuteNonQueryAsync();
-        await using var selected = new NpgsqlCommand("SELECT default_skill_learning_provider_id FROM provider_defaults WHERE owner_user_id=@owner", connection, transaction);
+        await using var selected = new NpgsqlCommand("SELECT default_skill_learning_provider_id FROM provider_defaults WHERE owner_user_id IS NULL", connection, transaction);
         selected.Parameters.AddWithValue("owner", owner);
         Assert.Equal(provider, await selected.ExecuteScalarAsync());
         await using var clear = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=NULL", connection, transaction);
         await clear.ExecuteNonQueryAsync();
         await migrate.ExecuteNonQueryAsync();
         Assert.Equal(DBNull.Value, await selected.ExecuteScalarAsync());
-        await using var crossOwner = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=@provider WHERE owner_user_id=@other", connection, transaction);
+        await using var crossOwner = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=@provider WHERE owner_user_id IS NULL", connection, transaction);
         crossOwner.Parameters.AddWithValue("provider", provider);
         crossOwner.Parameters.AddWithValue("other", other);
         var error = await Assert.ThrowsAsync<PostgresException>(() => crossOwner.ExecuteNonQueryAsync());
@@ -1262,7 +1263,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task SkillDefaultIsIndependentOwnedGuardedAndClearingSurvivesInitialization()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var identity = $"skill-provider-{Guid.NewGuid():N}";
         var configuration = Configuration(connectionString, identity, "skill-provider",
             ("LlamaCpp:BaseUrl", "https://skill-provider.invalid"), ("LlamaCpp:Model", "original"));
@@ -1305,7 +1306,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task SpeechDefaults_AreIndependentCapabilityCheckedAndReadableByCore()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "speech-default-owner");
         try
         {
@@ -1384,7 +1385,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task ImageGenerationDefault_IsOptionalOwnerScopedAndCapabilityChecked()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "image-default-owner");
         CurrentUser? otherOwner = null;
         try
@@ -1410,7 +1411,7 @@ public sealed class ProviderRegistryTests
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand("""
                     UPDATE provider_defaults SET default_image_generation_provider_id=@provider
-                    WHERE owner_user_id=@owner
+                    WHERE owner_user_id IS NULL
                     """, connection);
                 command.Parameters.AddWithValue("provider", image.Id);
                 command.Parameters.AddWithValue("owner", otherOwner.Id);
@@ -1476,7 +1477,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task MemoryCuratorDefault_RegistryFallsBackFromExplicitToCompactionToChat()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "curator-fallback-owner");
         try
         {
@@ -1522,7 +1523,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Conversations_ExposeAndSwitchProviders_WhileTurnsSnapshotImmutableProviderConfiguration()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "conversation-owner");
         var other = await InitializeConfiguredAsync(connectionString, "conversation-other");
         try
@@ -1620,7 +1621,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task ConversationProviderSwitch_ClearsCodexThreadOnlyWhenProviderChanges()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "conversation-thread-provider");
         try
         {
@@ -1684,7 +1685,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task ConversationProviderSelection_ValidatesCatalogAndSnapshotsModelAndReasoning()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "conversation-selection-owner");
         var other = await InitializeConfiguredAsync(connectionString, "conversation-selection-other");
         var catalog = new SelectionCodexAccountService();
@@ -1797,7 +1798,7 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task InitializeAsync_BackfillsLegacyProviderReferencesAndSnapshots_AndIsIdempotent()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var identityKey = $"provider-migration-{Guid.NewGuid():N}";
         var configuration = Configuration(
             connectionString,
@@ -2054,7 +2055,7 @@ public sealed class ProviderRegistryTests
     {
         await using var command = new NpgsqlCommand("""
             SELECT default_chat_provider_id, default_compaction_provider_id, default_embedding_provider_id
-            FROM provider_defaults WHERE owner_user_id=@owner
+            FROM provider_defaults WHERE owner_user_id IS NULL
             """, connection);
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync();

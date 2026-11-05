@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class GoalLedgerPendingWorkerTests
 {
     [Fact]
@@ -47,7 +48,7 @@ public sealed class GoalLedgerPendingWorkerTests
     [PostgreSqlFact]
     public async Task SelectedBackgroundWorkDefersWhenForegroundQueuesBeforeAdmission()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"goal-defer-{Guid.NewGuid():N}", "Goal defer owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
@@ -108,7 +109,7 @@ public sealed class GoalLedgerPendingWorkerTests
     [PostgreSqlFact]
     public async Task FailureSettlementIsAtomicAndDoesNotHoldCancelledOrChangedWork()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"goal-drain-{Guid.NewGuid():N}", "Goal Drain User");
         var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
@@ -209,13 +210,13 @@ public sealed class GoalLedgerPendingWorkerTests
 
             // Presentation changes do not justify another provider request; execution changes do.
             await Mutate("UPDATE goal_ledgers SET dirty_generation=dirty_generation+1 WHERE scope_id=@scope");
-            await Mutate("UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id=@owner");
+            await Mutate("UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id IS NULL");
             await Mutate("UPDATE goal_ledgers SET failed_generation=dirty_generation WHERE scope_id=@scope");
             var held = await Read("failed_generation");
-            await Mutate("UPDATE providers SET name=name||' renamed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
+            await Mutate("UPDATE providers SET name=name||' renamed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)");
             Assert.Equal(held, await Read("dirty_generation"));
             await Assert.ThrowsAsync<GoalLedgerAdmissionHeldException>(() => Begin());
-            await Mutate("UPDATE providers SET model=model||'-changed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
+            await Mutate("UPDATE providers SET model=model||'-changed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)");
             Assert.Equal(held + 1, await Read("dirty_generation"));
             source = await Begin();
             await store.FailAsync(source, owner.Id, conversation.Id, "cancelled after provider change", token, holdGeneration: false);

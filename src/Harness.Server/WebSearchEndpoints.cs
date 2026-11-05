@@ -6,7 +6,7 @@ internal static class WebSearchEndpoints
     internal static IEndpointRouteBuilder MapWebSearch(this IEndpointRouteBuilder app)
     {
         app.MapGet("/api/web-search/settings", async (HttpContext context, CurrentIdentity identity, WebSearchService service, CancellationToken token) =>
-            await HandleAsync(context, () => service.SettingsAsync(identity.User.Id, token)));
+            await HandleAsync(context, () => service.SettingsAsync(identity.User.Id, token))).RequireAdministrator();
         app.MapPut("/api/web-search/settings", async (HttpContext context, CurrentIdentity identity, WebSearchService service, CancellationToken token) =>
             await HandleAsync(context, async () =>
             {
@@ -21,14 +21,14 @@ internal static class WebSearchEndpoints
                     value.TryGetProperty("keyAction", out var action) ? action.GetString()! : "keep",
                     value.TryGetProperty("apiKey", out var key) && key.ValueKind != JsonValueKind.Null ? key.GetString() : null);
                 return await service.UpdateAsync(identity.User.Id, request, token);
-            }));
+            })).RequireAdministrator();
         app.MapPost("/api/web-search/test", async (HttpContext context, CurrentIdentity identity, WebSearchService service, CancellationToken token) =>
             await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
                 if (!Fields(body.RootElement, ["expectedRevision"]).Contains("expectedRevision")) throw Invalid();
                 return await service.TestAsync(identity.User.Id, body.RootElement.GetProperty("expectedRevision").GetGuid(), token);
-            }));
+            })).RequireAdministrator();
         return app;
     }
     private static async Task<IResult> HandleAsync(HttpContext context, Func<Task<WebSearchSettingsResponse>> operation)

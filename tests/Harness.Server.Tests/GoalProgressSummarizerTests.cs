@@ -46,7 +46,7 @@ public sealed class GoalProgressSummarizerTests
         var adapter = new SummaryAdapter { Text = new string('x', length - " Verification is still incomplete.".Length) + " Verification is still incomplete." };
         var registry = new SummaryRegistry(adapter.Provider);
         var service = new GoalProgressSummarizer(registry, new([adapter]));
-        var provider = await service.ResolveAsync(adapter.Provider.OwnerUserId, TestContext.Current.CancellationToken);
+        var provider = await service.ResolveAsync(adapter.Provider.OwnerUserId!.Value, TestContext.Current.CancellationToken);
         Assert.Same(adapter.Provider, provider);
         var result = await service.CompleteAsync(provider!, Selection(), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
         Assert.Equal("summarized", result.Result.Status);
@@ -123,7 +123,7 @@ public sealed class GoalProgressSummarizerTests
         {
             var registry = new SummaryRegistry(provider);
             var service = new GoalProgressSummarizer(registry, new([adapter]));
-            Assert.Null(await service.ResolveAsync(adapter.Provider.OwnerUserId, TestContext.Current.CancellationToken));
+            Assert.Null(await service.ResolveAsync(adapter.Provider.OwnerUserId!.Value, TestContext.Current.CancellationToken));
             Assert.Equal(1, registry.CompactionResolutions);
         }
         Assert.Equal(0, adapter.Calls);

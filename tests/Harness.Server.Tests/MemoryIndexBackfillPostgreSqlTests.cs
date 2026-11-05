@@ -3,12 +3,8 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-[CollectionDefinition("Memory index backfill sweep", DisableParallelization = true)]
-public sealed class MemoryIndexBackfillSweepCollection;
-
-// The reconciliation sweep's generation covers every owner's default embedding profile, so the test
-// runs alone in its process (no other test creates owners or edits providers meanwhile).
-[Collection("Memory index backfill sweep")]
+// The reconciliation sweep covers every owner and the shared embedding default, so the test has the instance to itself.
+[Collection(InstanceScope.Name)]
 public sealed class MemoryIndexBackfillPostgreSqlTests
 {
     // An idle server no longer rescans every message every pass: a sweep visits each message once in
@@ -17,7 +13,7 @@ public sealed class MemoryIndexBackfillPostgreSqlTests
     [PostgreSqlFact]
     public async Task BackfillSweepsOncePerProfileGenerationInBoundedBatchesAndSkipsHiddenMessages()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString, $"backfill-sweep-{Guid.NewGuid():N}", "Backfill sweep");
         var owner = await TestDatabase.InitializeAsync(configuration);
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
@@ -90,7 +86,7 @@ public sealed class MemoryIndexBackfillPostgreSqlTests
             // A changed default embedding profile starts a new sweep.
             await ExecuteAsync("""
                 UPDATE providers p SET model='backfill-changed-model'
-                FROM provider_defaults d WHERE d.owner_user_id=@owner AND p.id=d.default_embedding_provider_id;
+                FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id;
                 """);
             Assert.True(await store.EnqueueBackfillAsync(token) > 0);
             await SweepAsync();
@@ -104,7 +100,7 @@ public sealed class MemoryIndexBackfillPostgreSqlTests
                     failure_code='attempts_exhausted', last_error='quarantined for the test'
                 WHERE source_message_id=ANY(@visible);
                 UPDATE providers p SET request_timeout_seconds=p.request_timeout_seconds + 1
-                FROM provider_defaults d WHERE d.owner_user_id=@owner AND p.id=d.default_embedding_provider_id;
+                FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id;
                 """);
             Assert.Equal(0, await store.EnqueueBackfillAsync(token));
             await using (var quarantined = new NpgsqlCommand(

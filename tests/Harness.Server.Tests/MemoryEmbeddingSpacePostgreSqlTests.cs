@@ -72,7 +72,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         var store = fixture.Store(handler);
         var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "split source");
         await IndexAsync(fixture, store, source);
-        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        await using (var connection = new NpgsqlConnection(InstanceScope.ConnectionString))
         {
             await connection.OpenAsync();
             await using var chunk = new NpgsqlCommand("""
@@ -105,7 +105,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         // The request timeout cannot change a vector: the index stays current.
         await QueryAsync("""
             UPDATE providers p SET request_timeout_seconds=p.request_timeout_seconds+7
-            FROM provider_defaults d WHERE d.owner_user_id=@owner AND p.id=d.default_embedding_provider_id
+            FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id
             """, fixture.OwnerA);
         await store.EnqueueBackfillAsync(CancellationToken.None);
         Assert.False(await fixture.JobExistsAsync(source));
@@ -116,9 +116,9 @@ public sealed partial class MemoryStorePostgreSqlTests
         await QueryAsync("""
             UPDATE agent_memories m SET embedding_provider_fingerprint=harness_embedding_attempt_fingerprint(p)
             FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
-            WHERE d.owner_user_id=@owner AND m.owner_user_id=@owner
+            WHERE d.owner_user_id IS NULL AND m.owner_user_id=@owner
             """, fixture.OwnerA);
-        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        await using (var connection = new NpgsqlConnection(InstanceScope.ConnectionString))
         {
             await connection.OpenAsync();
             await using var transaction = await connection.BeginTransactionAsync();
@@ -250,7 +250,7 @@ public sealed partial class MemoryStorePostgreSqlTests
 
         Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
         Assert.Equal("operator-edited-model", (string)(await QueryAsync(
-            "SELECT p.model FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id=@owner",
+            "SELECT p.model FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id IS NULL",
             fixture.OwnerA))!);
     }
 
@@ -272,7 +272,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         {
             var page = await guard.NextOwnerPageAsync(CancellationToken.None);
             Assert.InRange(page.Count, 1, 1);
-            if (!visited.Add(page[0].Provider.OwnerUserId)) break;
+            if (!visited.Add(page[0].Owner)) break;
         }
         Assert.Contains(fixture.OwnerA, visited);
         Assert.Contains(fixture.OwnerB, visited);
@@ -294,19 +294,19 @@ public sealed partial class MemoryStorePostgreSqlTests
         var catalog = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(context, status, transport, embeddings),
             new VllmProviderAdapter(context, status, transport, embeddings)]);
-        return new EmbeddingSpaceGuard(PostgreSqlFactAttribute.ConnectionString!, catalog,
+        return new EmbeddingSpaceGuard(InstanceScope.ConnectionString!, catalog,
             NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System)
         { OwnersPerPass = ownersPerPass };
     }
 
     private static async Task<(int Generation, int Dimensions, string? ConfiguredDimensions)> ReadEmbeddingSpaceAsync(Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
             SELECT p.embedding_space_generation, p.embedding_dimensions, p.configuration->>'embeddingDimensions'
             FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
-            WHERE d.owner_user_id=@owner
+            WHERE d.owner_user_id IS NULL
             """, connection);
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync();
@@ -316,7 +316,7 @@ public sealed partial class MemoryStorePostgreSqlTests
 
     private static async Task<(string? Kind, string? Code, bool Quarantined)> ReadIndexFailureAsync(Guid sourceId)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(
             "SELECT failure_kind, failure_code, quarantined_at IS NOT NULL FROM memory_index_jobs WHERE source_message_id=@id",
@@ -329,18 +329,18 @@ public sealed partial class MemoryStorePostgreSqlTests
 
     private static async Task AssertFingerprintFormulasAgreeAsync(Guid owner)
     {
-        var configuration = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!, "ignored", "Ignored");
+        var configuration = PostgresTestSupport.Configuration(InstanceScope.ConnectionString!, "ignored", "Ignored");
         var provider = Assert.IsType<ProviderConfig>(
             await new ProviderRegistryStore(configuration).GetDefaultEmbeddingAsync(owner, CancellationToken.None));
         Assert.True(provider.EmbeddingSpaceGeneration > 0);
         Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await QueryAsync(
-            "SELECT harness_embedding_profile_fingerprint(p) FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id=@owner",
+            "SELECT harness_embedding_profile_fingerprint(p) FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id IS NULL",
             owner))!);
     }
 
     private static async Task<object?> QueryAsync(string sql, Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, owner);

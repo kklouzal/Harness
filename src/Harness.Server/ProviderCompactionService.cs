@@ -77,7 +77,7 @@ internal sealed class ProviderCompactionService
         var provider = await _providerRegistry.GetDefaultCompactionAsync(
             ownerUserId,
             cancellationToken);
-        if (provider is null || provider.OwnerUserId != ownerUserId || !provider.Enabled
+        if (provider is null || !provider.VisibleTo(ownerUserId) || !provider.Enabled
             || !_providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 provider.Type, out _)
             || !_providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(

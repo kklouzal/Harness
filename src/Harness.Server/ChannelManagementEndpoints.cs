@@ -1746,10 +1746,9 @@ internal static partial class ChannelManagementEndpoints
             SELECT @id, @owner_user_id, @agent_id, @title, provider.id,
                    CASE WHEN project.default_provider_id IS NULL THEN NULL ELSE project.default_model END
             FROM projects project
-            LEFT JOIN provider_defaults defaults ON defaults.owner_user_id = project.owner_user_id
             INNER JOIN providers provider
-                ON provider.id = COALESCE(project.default_provider_id, defaults.default_chat_provider_id)
-               AND provider.owner_user_id = project.owner_user_id
+                ON provider.id = COALESCE(project.default_provider_id, harness_effective_chat_provider(project.owner_user_id))
+               AND (provider.owner_user_id IS NULL OR provider.owner_user_id = project.owner_user_id)
             WHERE project.id = @project_id AND project.owner_user_id = @owner_user_id
               AND provider.enabled
             RETURNING id;
@@ -1800,7 +1799,7 @@ internal static partial class ChannelManagementEndpoints
                    p.id, @selected_model, @reasoning_effort
             FROM providers p
             WHERE p.id = @provider_id
-              AND p.owner_user_id = @owner_user_id
+              AND (p.owner_user_id IS NULL OR p.owner_user_id = @owner_user_id)
               AND p.enabled
               AND p.type = @provider_type
               AND p.base_url IS NOT DISTINCT FROM @provider_base_url
@@ -1856,7 +1855,7 @@ internal static partial class ChannelManagementEndpoints
             WHERE c.id = @conversation_id
               AND c.owner_user_id = @owner_user_id
               AND p.id = @provider_id
-              AND p.owner_user_id = @owner_user_id
+              AND (p.owner_user_id IS NULL OR p.owner_user_id = @owner_user_id)
               AND p.enabled
               AND p.type = @provider_type
               AND p.base_url IS NOT DISTINCT FROM @provider_base_url
@@ -2030,7 +2029,7 @@ internal static partial class ChannelManagementEndpoints
             INNER JOIN conversations c
                 ON c.id = b.conversation_id AND c.owner_user_id = b.owner_user_id
             INNER JOIN providers p
-                ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+                ON p.id = c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN projects project
                 ON project.id = b.project_id AND project.owner_user_id = b.owner_user_id
             WHERE b.owner_user_id = @owner_user_id

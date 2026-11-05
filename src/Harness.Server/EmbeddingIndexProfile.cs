@@ -42,11 +42,11 @@ internal static class EmbeddingIndexProfile
     {
         await using var current = new NpgsqlCommand("""
             SELECT p.id FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
-                AND p.owner_user_id=d.owner_user_id AND p.enabled
-            WHERE d.owner_user_id=@owner AND harness_embedding_profile_fingerprint(p)=@fingerprint
+                AND p.owner_user_id IS NULL AND p.enabled
+            WHERE d.owner_user_id IS NULL AND harness_embedding_profile_fingerprint(p)=@fingerprint
             FOR SHARE OF p,d;
             """, connection, transaction);
-        current.Parameters.AddWithValue("owner", owner); current.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+        current.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
         return await current.ExecuteScalarAsync(token) is Guid;
     }
 }

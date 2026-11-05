@@ -67,7 +67,7 @@ internal sealed class RunSteeringService(
             INNER JOIN conversations c
               ON c.id=r.conversation_id AND c.owner_user_id=r.owner_user_id
             INNER JOIN providers p
-              ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+              ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE r.id=@run AND r.owner_user_id=@owner
             FOR UPDATE OF r;
             """;

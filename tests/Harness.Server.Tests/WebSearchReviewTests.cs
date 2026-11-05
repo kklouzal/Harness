@@ -169,7 +169,7 @@ public sealed class WebSearchReviewTests
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         var order = new List<string>();
-        var publication = Task.Run(async () => await f.Store.ReadAndUseAsync(f.Owner, config =>
+        var publication = Task.Run(async () => await f.Store.ReadAndUseAsync(config =>
         {
             Assert.Equal(saved.Settings.Revision, config.Revision);
             entered.TrySetResult();
@@ -181,14 +181,14 @@ public sealed class WebSearchReviewTests
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), f.Token);
-            change = f.Store.UpdateAsync(f.Owner, new(saved.Settings.Revision, false, "moderate", "US", "en"), f.Token,
+            change = f.Store.UpdateAsync(new(saved.Settings.Revision, false, "moderate", "US", "en"), f.Token,
                 () => order.Add("invalidated after commit"));
             Assert.False(change.IsCompleted);
             release.Set();
             await publication;
             var current = await change;
             Assert.Equal(new[] { "published old revision", "invalidated after commit" }, order);
-            Assert.Equal(current.Revision, (await f.Store.ReadAsync(f.Owner, f.Token)).Revision);
+            Assert.Equal(current.Revision, (await f.Store.ReadAsync(f.Token)).Revision);
             Assert.False(current.Enabled);
         }
         finally
@@ -207,8 +207,7 @@ public sealed class WebSearchReviewTests
         var committed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         var invalidated = false;
-        var changing = Task.Run(async () => await f.Store.UpdateAsync(f.Owner,
-            new(saved.Settings.Revision, false, "strict", "GB", "en"), f.Token, () =>
+        var changing = Task.Run(async () => await f.Store.UpdateAsync(new(saved.Settings.Revision, false, "strict", "GB", "en"), f.Token, () =>
             {
                 committed.TrySetResult();
                 Assert.True(release.Wait(TimeSpan.FromSeconds(10), f.Token));
@@ -218,7 +217,7 @@ public sealed class WebSearchReviewTests
         try
         {
             await committed.Task.WaitAsync(TimeSpan.FromSeconds(5), f.Token);
-            reading = f.Store.ReadAndUseAsync(f.Owner, config =>
+            reading = f.Store.ReadAndUseAsync(config =>
             {
                 Assert.True(invalidated);
                 return config.Revision;
@@ -241,9 +240,9 @@ public sealed class WebSearchReviewTests
         using var f = new WebSearchServiceTests.Fixture();
         var saved = await f.Configure();
         var original = new IOException("test-only consumer failure");
-        var failure = await Assert.ThrowsAsync<IOException>(() => f.Store.ReadAndUseAsync<bool>(f.Owner, _ => throw original, f.Token));
+        var failure = await Assert.ThrowsAsync<IOException>(() => f.Store.ReadAndUseAsync<bool>(_ => throw original, f.Token));
         Assert.Same(original, failure);
-        Assert.Equal(saved.Settings.Revision, (await f.Store.ReadAsync(f.Owner, f.Token)).Revision);
+        Assert.Equal(saved.Settings.Revision, (await f.Store.ReadAsync(f.Token)).Revision);
         Assert.True((await f.Service.UpdateAsync(f.Owner, new(saved.Settings.Revision, true, "strict", "US", "en"), f.Token)).Settings.Enabled);
     }
 

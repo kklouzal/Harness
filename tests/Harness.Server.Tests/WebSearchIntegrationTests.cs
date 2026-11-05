@@ -169,8 +169,8 @@ public sealed class WebSearchEndpointTests
                 keyAction = "remove"
             });
             Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
-            Assert.Equal(WebSearchServiceTests.Fixture.Key, (await fixture.Store.ReadAsync(owner.Id, TestContext.Current.CancellationToken)).Key);
-            Assert.Null((await fixture.Store.ReadAsync(Guid.NewGuid(), TestContext.Current.CancellationToken)).Key);
+            Assert.Equal(WebSearchServiceTests.Fixture.Key, (await fixture.Store.ReadAsync(TestContext.Current.CancellationToken)).Key);
+            Assert.Null((await fixture.Store.ReadAsync(TestContext.Current.CancellationToken)).Key);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

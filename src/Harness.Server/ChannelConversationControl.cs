@@ -432,12 +432,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             INSERT INTO conversations (id, owner_user_id, agent_id, title)
             SELECT @id, @owner_user_id, @agent_id, @title
             WHERE EXISTS (
-                SELECT 1
-                FROM provider_defaults d
-                INNER JOIN providers p
-                    ON p.id = d.default_chat_provider_id
-                   AND p.owner_user_id = d.owner_user_id
-                WHERE d.owner_user_id = @owner_user_id
+                SELECT 1 FROM providers p
+                WHERE p.id = harness_effective_chat_provider(@owner_user_id)
                   AND p.enabled)
             RETURNING id;
             """, connection, transaction);
@@ -467,7 +463,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             FROM conversations source
             INNER JOIN providers p
                 ON p.id = source.provider_id
-               AND p.owner_user_id = source.owner_user_id
+               AND (p.owner_user_id IS NULL OR p.owner_user_id=source.owner_user_id)
             WHERE source.id = @source_conversation_id
               AND source.owner_user_id = @owner_user_id
               AND p.enabled

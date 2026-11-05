@@ -9,6 +9,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed partial class MemoryStorePostgreSqlTests
 {
     [PostgreSqlFact]
@@ -325,7 +326,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             await fixture.PrioritizeJobsAsync(sourceId);
             Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
             var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
-            var queue = new MemoryEditQueue(PostgreSqlFactAttribute.ConnectionString!);
+            var queue = new MemoryEditQueue(InstanceScope.ConnectionString!);
             await queue.EnqueueAsync(
                 fixture.OwnerA, fixture.AgentA, MemoryEditAction.Forget,
                 "Forget that Seattle is the current residence.");
@@ -362,7 +363,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             Assert.Equal(sourceId, source.SuppressionId);
             Assert.False(await fixture.MemoryExistsAsync(sourceId));
 
-            var queue = new MemoryEditQueue(PostgreSqlFactAttribute.ConnectionString!);
+            var queue = new MemoryEditQueue(InstanceScope.ConnectionString!);
             await queue.EnqueueAsync(
                 fixture.OwnerA, fixture.AgentA, MemoryEditAction.Forget,
                 "Forget that Tucson is the current residence.");
@@ -435,7 +436,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         try
         {
             await entered.Task.WaitAsync(token);
-            await using var replacement = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+            await using var replacement = new NpgsqlConnection(InstanceScope.ConnectionString!);
             await replacement.OpenAsync(token);
             var newLease = Guid.NewGuid();
             await using (var transaction = await replacement.BeginTransactionAsync(token))
@@ -450,7 +451,7 @@ public sealed partial class MemoryStorePostgreSqlTests
                     Assert.Equal(1, await change.ExecuteNonQueryAsync(token));
                 }
                 release.TrySetResult();
-                await using var monitor = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+                await using var monitor = new NpgsqlConnection(InstanceScope.ConnectionString!);
                 await monitor.OpenAsync(token);
                 await using var blocked = new NpgsqlCommand("""
                     SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE @blocker=ANY(pg_blocking_pids(pid)));
@@ -491,7 +492,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         var handler = new ControlledEmbeddingHandler(_ => Task.FromException<float[]>(
             new HttpRequestException("provider failed\0" + new string((char)0xd800, 1))));
         Assert.True(await fixture.Store(handler).ProcessNextIndexJobAsync(TestContext.Current.CancellationToken));
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT last_error,locked_at,lease_id,attempts FROM memory_index_jobs WHERE source_message_id=@source;
@@ -513,7 +514,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         await using var fixture = await Fixture.CreateAsync();
         var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "source one");
         var pending = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "source two");
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!); await connection.OpenAsync();
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
         await using (var historical = new NpgsqlCommand("UPDATE memory_index_jobs SET attempts=7048 WHERE source_message_id=@source", connection))
         { historical.Parameters.AddWithValue("source", source); await historical.ExecuteNonQueryAsync(); }
         var store = fixture.Store(new ResponseHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
@@ -600,14 +601,14 @@ public sealed partial class MemoryStorePostgreSqlTests
         await fixture.PrioritizeJobsAsync(source); Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
         var found = Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "probe", 10, CancellationToken.None));
         Assert.Equal("chunk source", found.Content); Assert.Equal(1, found.SemanticScore);
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!); await connection.OpenAsync();
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
         await using (var children = new NpgsqlCommand("SELECT count(*) FROM agent_memory_embedding_chunks WHERE source_message_id=@source", connection))
         { children.Parameters.AddWithValue("source", source); Assert.Equal(1L, await children.ExecuteScalarAsync()); }
         await fixture.UpdateMessageAsync(source, "tiny revised"); await fixture.PrioritizeJobsAsync(source);
         Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
         await using (var children = new NpgsqlCommand("SELECT count(*) FROM agent_memory_embedding_chunks WHERE source_message_id=@source", connection))
         { children.Parameters.AddWithValue("source", source); Assert.Equal(0L, await children.ExecuteScalarAsync()); }
-        var configuration = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!, "ignored", "Ignored");
+        var configuration = PostgresTestSupport.Configuration(InstanceScope.ConnectionString!, "ignored", "Ignored");
         var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration).GetDefaultEmbeddingAsync(fixture.OwnerA, CancellationToken.None));
         await using (var identity = new NpgsqlCommand("SELECT harness_embedding_profile_fingerprint(p) FROM providers p WHERE p.id=@id", connection))
         { identity.Parameters.AddWithValue("id", provider.Id); Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await identity.ExecuteScalarAsync())!); }
@@ -631,7 +632,7 @@ public sealed partial class MemoryStorePostgreSqlTests
     {
         await using var fixture = await Fixture.CreateAsync();
         var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "counter boundary");
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!); await connection.OpenAsync();
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
         await using (var boundary = new NpgsqlCommand("UPDATE memory_index_jobs SET attempts=@limit WHERE source_message_id=@source", connection))
         { boundary.Parameters.AddWithValue("limit", ProviderTelemetryContract.MaxJsonSafeInteger); boundary.Parameters.AddWithValue("source", source); await boundary.ExecuteNonQueryAsync(); }
         var handler = new EmbeddingHandler(_ => [1, 0, 0]); var store = fixture.Store(handler);
@@ -710,7 +711,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         {
             await entered.Task.WaitAsync(cancel.Token);
             var nextLease = Guid.NewGuid();
-            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!); await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync(TestContext.Current.CancellationToken);
             await using (var replace = new NpgsqlCommand("UPDATE memory_index_jobs SET locked_at=clock_timestamp(),lease_id=@lease WHERE source_message_id=@source", connection))
             { replace.Parameters.AddWithValue("lease", nextLease); replace.Parameters.AddWithValue("source", source); Assert.Equal(1, await replace.ExecuteNonQueryAsync(TestContext.Current.CancellationToken)); }
             await cancel.CancelAsync(); await Assert.ThrowsAnyAsync<OperationCanceledException>(() => work);
@@ -807,7 +808,7 @@ public sealed partial class MemoryStorePostgreSqlTests
 
         internal static async Task<Fixture> CreateAsync()
         {
-            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var connectionString = InstanceScope.ConnectionString!;
             var ownerA = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, $"memory-a-{Guid.NewGuid():N}", "Memory A"));
             var ownerB = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -855,10 +856,10 @@ public sealed partial class MemoryStorePostgreSqlTests
                 SELECT @id, owner_user_id, 'Replacement embeddings', type, base_url, model,
                        request_timeout_seconds, TRUE, display_order + 100, embedding_dimensions
                 FROM providers
-                WHERE id = (SELECT default_embedding_provider_id FROM provider_defaults WHERE owner_user_id = @owner_id);
+                WHERE id = (SELECT default_embedding_provider_id FROM provider_defaults WHERE owner_user_id IS NULL);
                 UPDATE provider_defaults
                 SET default_embedding_provider_id = @id
-                WHERE owner_user_id = @owner_id;
+                WHERE owner_user_id IS NULL;
                 """, command =>
             {
                 command.Parameters.AddWithValue("id", providerId);
@@ -871,7 +872,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             UPDATE providers p
             SET model = @model, embedding_dimensions = @dimensions
             FROM provider_defaults d
-            WHERE d.owner_user_id = @owner_id
+            WHERE d.owner_user_id IS NULL
               AND p.id = d.default_embedding_provider_id
               AND p.owner_user_id = d.owner_user_id
             """, command =>

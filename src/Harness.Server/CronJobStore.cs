@@ -97,7 +97,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             INNER JOIN conversations c
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
             INNER JOIN providers p
-                ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+                ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN LATERAL (
                 SELECT r.id AS run_id, r.status, r.created_at, r.started_at,
                        r.completed_at, r.error, cr.scheduled_for,
@@ -450,7 +450,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             INNER JOIN conversations c
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
             INNER JOIN providers p
-                ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+                ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN LATERAL (
                 SELECT r.id AS run_id, r.status, r.created_at, r.started_at,
                        r.completed_at, r.error, cr.scheduled_for,
@@ -646,7 +646,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             INNER JOIN conversations c
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
             INNER JOIN providers p
-                ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+                ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE j.owner_user_id=@owner AND (EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
@@ -781,7 +781,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             SELECT p.enabled
             FROM conversations c
             INNER JOIN providers p
-                ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+                ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE c.id=@conversation_id AND c.owner_user_id=@owner_user_id
             FOR UPDATE OF c
             FOR SHARE OF p;
@@ -904,7 +904,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 INNER JOIN conversations c
                     ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
                 INNER JOIN providers p
-                    ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+                    ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
                 WHERE j.owner_user_id=@owner AND ((p.enabled AND j.one_shot_run_id IS NULL
                        AND NOT EXISTS (
                            SELECT 1 FROM conversation_wakes wake
@@ -968,7 +968,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             INNER JOIN conversations c
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
             INNER JOIN providers p
-                ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+                ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN LATERAL (
                 SELECT r.id AS run_id, r.status, r.created_at, r.started_at,
                        r.completed_at, r.error, cr.scheduled_for,
@@ -1037,7 +1037,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             SELECT type, base_url, model, request_timeout_seconds, enabled,
                    configuration::text
             FROM providers
-            WHERE id=@id AND owner_user_id=@owner_user_id
+            WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner_user_id)
             FOR SHARE;
             """, connection, transaction);
         command.Parameters.AddWithValue("id", expected.Id);

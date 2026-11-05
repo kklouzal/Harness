@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class GoalLedgerDynamicWorkerTests
 {
     [PostgreSqlFact]
@@ -118,8 +119,8 @@ public sealed class GoalLedgerDynamicWorkerTests
         internal static async Task<Fixture> CreateAsync(string? providerType = null)
         {
             var schema = "goal_dynamic_" + Guid.NewGuid().ToString("N");
-            var cs = new NpgsqlConnectionStringBuilder(PostgreSqlFactAttribute.ConnectionString!) { SearchPath = schema }.ConnectionString;
-            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+            var cs = new NpgsqlConnectionStringBuilder(InstanceScope.ConnectionString!) { SearchPath = schema }.ConnectionString;
+            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
             await connection.OpenAsync(TestContext.Current.CancellationToken);
             await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", connection))
                 await create.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
@@ -134,7 +135,7 @@ public sealed class GoalLedgerDynamicWorkerTests
                 await isolated.OpenAsync(TestContext.Current.CancellationToken);
                 await using var insert = new NpgsqlCommand("""
                     UPDATE providers SET type=@type WHERE id=@provider;
-                    UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id=@owner;
+                    UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id IS NULL;
                     INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Dynamic worker','Keep goals.');
                     INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Existing pending work');
                     INSERT INTO messages(id,owner_user_id,conversation_id,role,content)
@@ -187,7 +188,7 @@ public sealed class GoalLedgerDynamicWorkerTests
             broadcaster.Dispose();
             await using var pool = new NpgsqlConnection(connectionString);
             NpgsqlConnection.ClearPool(pool);
-            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
             await connection.OpenAsync();
             await using var drop = new NpgsqlCommand($"DROP SCHEMA {schema} CASCADE", connection);
             await drop.ExecuteNonQueryAsync();

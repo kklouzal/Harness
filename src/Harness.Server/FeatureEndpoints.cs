@@ -51,27 +51,32 @@ internal static class FeatureEndpoints
         app.MapPost("/api/runs/{runId:guid}/steer", SteerRunAsync);
         app.MapGet("/api/runs/{runId:guid}/tool-executions", ListToolExecutionsAsync);
         app.MapGet("/api/providers", ListProvidersAsync);
+        app.MapGet("/api/admin/providers", ListSharedProvidersAsync).RequireAdministrator();
         app.MapPost("/api/providers", CreateProviderAsync);
         app.MapPut("/api/providers/{providerId:guid}", UpdateProviderAsync);
         app.MapGet("/api/providers/{providerId:guid}/deletion-preview", ProviderDeletion.PreviewAsync);
         app.MapDelete("/api/providers/{providerId:guid}", ProviderDeletion.DeleteAsync);
         app.MapPut("/api/providers/reorder", ReorderProvidersAsync);
-        app.MapPut("/api/providers/default-chat/{providerId:guid}", SetDefaultChatProviderAsync);
-        app.MapPut("/api/providers/default-skill-learning/{providerId:guid}", SetDefaultSkillLearningProviderAsync);
-        app.MapDelete("/api/providers/default-skill-learning", ClearDefaultSkillLearningProviderAsync);
-        app.MapPut("/api/providers/default-goal-ledger/{providerId:guid}", SetDefaultGoalLedgerProviderAsync);
-        app.MapDelete("/api/providers/default-goal-ledger", ClearDefaultGoalLedgerProviderAsync);
-        app.MapPut("/api/providers/default-compaction/{providerId:guid}", SetDefaultCompactionProviderAsync);
-        app.MapDelete("/api/providers/default-compaction", ClearDefaultCompactionProviderAsync);
-        app.MapPut("/api/providers/default-memory-curator/{providerId:guid}", SetDefaultMemoryCuratorProviderAsync);
-        app.MapDelete("/api/providers/default-memory-curator", ClearDefaultMemoryCuratorProviderAsync);
-        app.MapPut("/api/providers/default-embedding/{providerId:guid}", SetDefaultEmbeddingProviderAsync);
-        app.MapPut("/api/providers/default-speech-to-text/{providerId:guid}", SetDefaultSpeechToTextProviderAsync);
-        app.MapDelete("/api/providers/default-speech-to-text", ClearDefaultSpeechToTextProviderAsync);
-        app.MapPut("/api/providers/default-text-to-speech/{providerId:guid}", SetDefaultTextToSpeechProviderAsync);
-        app.MapDelete("/api/providers/default-text-to-speech", ClearDefaultTextToSpeechProviderAsync);
-        app.MapPut("/api/providers/default-image-generation/{providerId:guid}", SetDefaultImageGenerationProviderAsync);
-        app.MapDelete("/api/providers/default-image-generation", ClearDefaultImageGenerationProviderAsync);
+        // A person's own Chat preference, from the visible union. The instance's default has its own route.
+        app.MapPut("/api/providers/default-chat/{providerId:guid}", SetPersonalChatPreferenceAsync);
+        app.MapDelete("/api/providers/default-chat", ClearPersonalChatPreferenceAsync);
+        app.MapPut("/api/admin/providers/default-chat/{providerId:guid}", SetInstanceDefaultChatProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/admin/providers/default-chat", ClearInstanceDefaultChatProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-skill-learning/{providerId:guid}", SetDefaultSkillLearningProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-skill-learning", ClearDefaultSkillLearningProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-goal-ledger/{providerId:guid}", SetDefaultGoalLedgerProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-goal-ledger", ClearDefaultGoalLedgerProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-compaction/{providerId:guid}", SetDefaultCompactionProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-compaction", ClearDefaultCompactionProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-memory-curator/{providerId:guid}", SetDefaultMemoryCuratorProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-memory-curator", ClearDefaultMemoryCuratorProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-embedding/{providerId:guid}", SetDefaultEmbeddingProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-speech-to-text/{providerId:guid}", SetDefaultSpeechToTextProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-speech-to-text", ClearDefaultSpeechToTextProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-text-to-speech/{providerId:guid}", SetDefaultTextToSpeechProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-text-to-speech", ClearDefaultTextToSpeechProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-image-generation/{providerId:guid}", SetDefaultImageGenerationProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-image-generation", ClearDefaultImageGenerationProviderAsync).RequireAdministrator();
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapPost("/api/providers/model-catalog", DiscoverProviderModelsAsync);
@@ -81,7 +86,51 @@ internal static class FeatureEndpoints
         app.MapPut("/api/conversations/{conversationId:guid}/provider-selection", SelectConversationProviderAsync);
     }
 
+    // The visible union, as every signed-in section consumes it (spec 8.2, 9.1): enabled shared services and the caller's
+    // own native configurations. A shared service's endpoint and configuration stay behind the administrative route.
     private static async Task<IResult> ListProvidersAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order,
+                   p.embedding_dimensions,
+                   p.configuration::text,
+                   p.id = harness_effective_chat_provider(@owner),
+                   COALESCE(p.id = d.effective_compaction_provider_id, FALSE),
+                   COALESCE(p.id = d.effective_memory_curator_provider_id, FALSE),
+                   COALESCE(p.id = d.default_embedding_provider_id, FALSE),
+                   COALESCE(p.id = d.default_speech_to_text_provider_id, FALSE),
+                   COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
+                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
+                   COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
+                   COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
+                   EXISTS (SELECT 1 FROM provider_defaults own WHERE own.owner_user_id = @owner AND own.default_chat_provider_id = p.id)
+            FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id IS NULL
+            WHERE (p.owner_user_id = @owner OR (p.owner_user_id IS NULL AND p.enabled)) AND p.retiring_at IS NULL
+            ORDER BY p.owner_user_id IS NOT NULL, p.display_order, p.id;
+            """;
+        var result = new List<VisibleProviderResponse>();
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var native = !reader.IsDBNull(1);
+            result.Add(new(
+                reader.GetGuid(0), native ? ProviderScope.Personal : ProviderScope.Instance, reader.GetString(2), reader.GetString(3),
+                reader.GetString(5), reader.GetInt32(6), reader.GetBoolean(7), reader.GetInt32(8),
+                reader.IsDBNull(9) ? null : reader.GetInt32(9),
+                native ? ProviderConfiguration.Parse(reader.GetString(10)) : null,
+                reader.GetBoolean(11), reader.GetBoolean(12), reader.GetBoolean(13), reader.GetBoolean(14), reader.GetBoolean(15),
+                reader.GetBoolean(16), reader.GetBoolean(17), reader.GetBoolean(18), reader.GetBoolean(19), reader.GetBoolean(20)));
+        }
+        return Results.Ok(result);
+    }
+
+    // Full detail of the shared catalog, with the instance's defaults, for Settings.
+    private static async Task<IResult> ListSharedProvidersAsync(IConfiguration configuration, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
@@ -96,18 +145,79 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
                    COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
-                   COALESCE(p.id = d.default_skill_learning_provider_id, FALSE)
-            FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
-            WHERE p.owner_user_id = @owner ORDER BY p.display_order, p.id;
+                   COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
+                   p.retiring_at IS NOT NULL
+            FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id IS NULL
+            WHERE p.owner_user_id IS NULL ORDER BY p.display_order, p.id;
             """;
         var result = new List<ProviderResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await using var connection = await SystemDb.OpenAsync(ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres"), cancellationToken);
+        await using (var command = new NpgsqlCommand(sql, connection))
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) result.Add(ReadProviderResponse(reader));
+        await using var unavailable = new NpgsqlCommand("SELECT unavailable_default_roles FROM provider_defaults WHERE owner_user_id IS NULL", connection);
+        return Results.Ok(new SharedProvidersResponse(result, await unavailable.ExecuteScalarAsync(cancellationToken) as string[] ?? []));
+    }
+
+    private static IResult AdministratorRequired() =>
+        Results.Json(new { error = "This requires an Administrator.", code = "administrator_required" }, statusCode: StatusCodes.Status403Forbidden);
+
+    private static bool IsAdministrator(CurrentIdentity identity) => identity.User.Role == AccountRoles.Administrator;
+
+    /// <summary>
+    /// The one write path for a provider record's scope. A shared record is written with no owner context and serializes on
+    /// the instance row; a native one in its owner's transaction, serializing on the owner row as its other private work does.
+    /// </summary>
+    private sealed class ProviderWriteScope : IAsyncDisposable
+    {
+        private readonly IAsyncDisposable _resource;
+        private ProviderWriteScope(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid? owner, IAsyncDisposable resource)
+        {
+            Connection = connection; Transaction = transaction; Owner = owner; _resource = resource;
+        }
+
+        internal NpgsqlConnection Connection { get; }
+        internal NpgsqlTransaction Transaction { get; }
+        internal Guid? Owner { get; }
+
+        internal static async Task<ProviderWriteScope> OpenAsync(string connectionString, Guid? owner, CancellationToken cancellationToken)
+        {
+            if (owner is { } ownerId)
+            {
+                var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerId, cancellationToken);
+                await LockProviderRegistryAsync(ownerDb.Connection, ownerDb.Transaction, ownerId, cancellationToken);
+                return new(ownerDb.Connection, ownerDb.Transaction, owner, ownerDb);
+            }
+            var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+            var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using (var instance = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", connection, transaction))
+                await instance.ExecuteScalarAsync(cancellationToken);
+            return new(connection, transaction, null, connection);
+        }
+
+        internal Task CommitAsync(CancellationToken cancellationToken) => Transaction.CommitAsync(cancellationToken);
+
+        internal NpgsqlParameter OwnerParameter() => new("owner", NpgsqlDbType.Uuid) { Value = (object?)Owner ?? DBNull.Value };
+
+        public async ValueTask DisposeAsync() => await _resource.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Which registry the caller may manage for this record: its own native one, or the shared one when Administrator.
+    /// Another owner's private record answers exactly as an absent one, for an Administrator too (spec 7.2).
+    /// </summary>
+    private static async Task<(IResult? Refusal, Guid? Owner)> AuthorizeProviderManagementAsync(
+        Guid providerId, string connectionString, CurrentIdentity identity, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT owner_user_id FROM providers WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner)", ownerDb.Connection);
+        command.Parameters.AddWithValue("id", providerId);
+        command.Parameters.AddWithValue("owner", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken)) result.Add(ReadProviderResponse(reader));
-        return Results.Ok(result);
+        if (!await reader.ReadAsync(cancellationToken)) return (Results.NotFound(), null);
+        if (!reader.IsDBNull(0)) return (null, reader.GetGuid(0));
+        return (IsAdministrator(identity) ? null : AdministratorRequired(), null);
     }
 
     private static async Task<IResult> CreateProviderAsync(ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
@@ -116,46 +226,48 @@ internal static class FeatureEndpoints
             return Invalid("Provider type is not installed.");
         if (!TryNormalizeProviderRequest(request, descriptor, out var input, out var error))
             return Invalid(error!);
+        // The kind fixes the scope; nothing in the request can choose it.
+        Guid? owner = ProviderScope.IsNative(descriptor.Type) ? currentIdentity.User.Id : null;
+        if (owner is null && !IsAdministrator(currentIdentity)) return AdministratorRequired();
         var id = Guid.NewGuid();
         const string sql = """
             UPDATE providers
             SET display_order = display_order + 1
-            WHERE owner_user_id = @owner AND display_order >= @display_order;
+            WHERE owner_user_id IS NOT DISTINCT FROM @owner AND display_order >= @display_order;
 
-            INSERT INTO providers (id, owner_user_id, name, type, base_url, model,
+            INSERT INTO providers (id, owner_user_id, created_by_user_id, name, type, base_url, model,
                 request_timeout_seconds, enabled, display_order, embedding_dimensions, configuration)
-            VALUES (@id, @owner, @name, @type, @base_url, @model, @timeout,
+            VALUES (@id, @owner, @creator, @name, @type, @base_url, @model, @timeout,
                 @enabled, @display_order, @embedding_dimensions, @configuration::jsonb);
             """;
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        await using var scope = await ProviderWriteScope.OpenAsync(configuration.GetConnectionString("Postgres")!, owner, cancellationToken);
         input = input! with
         {
-            DisplayOrder = await NormalizeProviderOrderAsync(
-                connection, transaction, currentIdentity.User.Id, input.DisplayOrder, false, cancellationToken)
+            DisplayOrder = await NormalizeProviderOrderAsync(scope, input.DisplayOrder, false, cancellationToken)
         };
-        await using var command = ProviderCommand(sql, connection, transaction, id, currentIdentity.User.Id, input);
+        await using var command = ProviderCommand(sql, scope, id, input);
+        command.Parameters.AddWithValue("creator", currentIdentity.User.Id);
         await command.ExecuteNonQueryAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return Results.Created($"/api/providers/{id}", new ProviderResponse(id, currentIdentity.User.Id, input.Name, input.Type,
+        await scope.CommitAsync(cancellationToken);
+        return Results.Created($"/api/providers/{id}", new ProviderResponse(id, owner, input.Name, input.Type,
             input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder,
             input.EmbeddingDimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
-            false, false, false, false, false, false, false, false, false));
+            false, false, false, false, false, false, false, false, false, false));
     }
 
     private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, CancellationToken cancellationToken)
     {
+        var connectionString = configuration.GetConnectionString("Postgres")!;
+        var (refusal, owner) = await AuthorizeProviderManagementAsync(providerId, connectionString, currentIdentity, cancellationToken);
+        if (refusal is not null) return refusal;
         if (!providerPlugins.TryGet(request.Type, out var requestedDescriptor))
             return Invalid("Provider type is not installed.");
         if (!TryNormalizeProviderRequest(
                 request, requestedDescriptor, out var input, out var error))
             return Invalid(error!);
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        await using var scope = await ProviderWriteScope.OpenAsync(connectionString, owner, cancellationToken);
+        var connection = scope.Connection;
+        var transaction = scope.Transaction;
         const string stateSql = """
             SELECT p.display_order, p.type,
                    COALESCE(p.id = d.default_chat_provider_id, FALSE),
@@ -166,10 +278,11 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
                    COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
-                   COALESCE(p.id = d.default_skill_learning_provider_id, FALSE)
+                   COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
+                   p.retiring_at IS NOT NULL
             FROM providers p
-            LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
-            WHERE p.id = @id AND p.owner_user_id = @owner;
+            LEFT JOIN provider_defaults d ON d.owner_user_id IS NOT DISTINCT FROM p.owner_user_id
+            WHERE p.id = @id AND p.owner_user_id IS NOT DISTINCT FROM @owner;
             """;
         int oldOrder;
         string existingType;
@@ -185,7 +298,7 @@ internal static class FeatureEndpoints
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
-            state.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            state.Parameters.Add(scope.OwnerParameter());
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
             oldOrder = reader.GetInt32(0);
@@ -199,6 +312,8 @@ internal static class FeatureEndpoints
             isDefaultGoalLedger = reader.GetBoolean(8);
             isDefaultImageGeneration = reader.GetBoolean(9);
             isDefaultSkillLearning = reader.GetBoolean(10);
+            if (reader.GetBoolean(11))
+                return Results.Conflict(new { error = "This provider is being removed and cannot be changed." });
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
@@ -218,7 +333,7 @@ internal static class FeatureEndpoints
             try
             {
                 var candidate = new ProviderConfig(
-                    providerId, currentIdentity.User.Id, input.Name, input.Type,
+                    providerId, owner, input.Name, input.Type,
                     input.BaseUrl is null ? null : new Uri(input.BaseUrl), input.Model,
                     TimeSpan.FromSeconds(input.RequestTimeoutSeconds), input.Enabled,
                     input.DisplayOrder, input.EmbeddingDimensions, input.ConfigurationJson);
@@ -247,19 +362,18 @@ internal static class FeatureEndpoints
                 error = "The updated provider would no longer support one of its current default purposes."
             });
 
-        var newOrder = await NormalizeProviderOrderAsync(
-            connection, transaction, currentIdentity.User.Id, input.DisplayOrder, true, cancellationToken);
+        var newOrder = await NormalizeProviderOrderAsync(scope, input.DisplayOrder, true, cancellationToken);
         const string moveSql = """
             UPDATE providers SET display_order = display_order - 1
-            WHERE owner_user_id = @owner AND @new_order > @old_order
+            WHERE owner_user_id IS NOT DISTINCT FROM @owner AND @new_order > @old_order
               AND display_order > @old_order AND display_order <= @new_order;
             UPDATE providers SET display_order = display_order + 1
-            WHERE owner_user_id = @owner AND @new_order < @old_order
+            WHERE owner_user_id IS NOT DISTINCT FROM @owner AND @new_order < @old_order
               AND display_order >= @new_order AND display_order < @old_order;
             """;
         await using (var move = new NpgsqlCommand(moveSql, connection, transaction))
         {
-            move.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            move.Parameters.Add(scope.OwnerParameter());
             move.Parameters.AddWithValue("old_order", oldOrder);
             move.Parameters.AddWithValue("new_order", newOrder);
             await move.ExecuteNonQueryAsync(cancellationToken);
@@ -269,11 +383,11 @@ internal static class FeatureEndpoints
             UPDATE providers SET name=@name, type=@type, base_url=@base_url, model=@model,
                 request_timeout_seconds=@timeout, enabled=@enabled, display_order=@display_order,
                 embedding_dimensions=@embedding_dimensions, configuration=@configuration::jsonb
-            WHERE id=@id AND owner_user_id=@owner;
+            WHERE id=@id AND owner_user_id IS NOT DISTINCT FROM @owner;
             """;
-        await using var command = ProviderCommand(updateSql, connection, transaction, providerId, currentIdentity.User.Id, input);
+        await using var command = ProviderCommand(updateSql, scope, providerId, input);
         await command.ExecuteNonQueryAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
+        await scope.CommitAsync(cancellationToken);
         if (isDefaultEmbedding)
         {
             memoryMaintenance.RequestScheduleScan();
@@ -282,16 +396,19 @@ internal static class FeatureEndpoints
         return Results.NoContent();
     }
 
+    // One registry at a time: an Administrator orders the shared catalog, a person their own native configurations.
     private static async Task<IResult> ReorderProvidersAsync(ReorderProvidersRequest request, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         if (request.ProviderIds is null || request.ProviderIds.Count == 0 || request.ProviderIds.Distinct().Count() != request.ProviderIds.Count)
             return Invalid("Provider ids must be a non-empty list without duplicates.");
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
-        await using var count = new NpgsqlCommand("SELECT count(*), count(*) FILTER (WHERE id=ANY(@ids)) FROM providers WHERE owner_user_id=@owner", connection, transaction);
-        count.Parameters.AddWithValue("owner", currentIdentity.User.Id); count.Parameters.AddWithValue("ids", request.ProviderIds.ToArray());
+        var connectionString = configuration.GetConnectionString("Postgres")!;
+        var (refusal, owner) = await AuthorizeProviderManagementAsync(request.ProviderIds[0], connectionString, currentIdentity, cancellationToken);
+        if (refusal is not null) return refusal;
+        await using var scope = await ProviderWriteScope.OpenAsync(connectionString, owner, cancellationToken);
+        var connection = scope.Connection;
+        var transaction = scope.Transaction;
+        await using var count = new NpgsqlCommand("SELECT count(*), count(*) FILTER (WHERE id=ANY(@ids)) FROM providers WHERE owner_user_id IS NOT DISTINCT FROM @owner", connection, transaction);
+        count.Parameters.Add(scope.OwnerParameter()); count.Parameters.AddWithValue("ids", request.ProviderIds.ToArray());
         await using (var reader = await count.ExecuteReaderAsync(cancellationToken))
         {
             await reader.ReadAsync(cancellationToken);
@@ -300,60 +417,76 @@ internal static class FeatureEndpoints
             if (ownedRequested != request.ProviderIds.Count) return Results.NotFound();
             if (total != request.ProviderIds.Count) return Invalid("Provider ids must contain the complete provider set.");
         }
-        const string sql = "UPDATE providers p SET display_order=x.ord-1 FROM unnest(@ids::uuid[]) WITH ORDINALITY x(id,ord) WHERE p.id=x.id AND p.owner_user_id=@owner";
-        await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("ids", request.ProviderIds.ToArray()); command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-        await command.ExecuteNonQueryAsync(cancellationToken); await transaction.CommitAsync(cancellationToken); return Results.NoContent();
+        const string sql = "UPDATE providers p SET display_order=x.ord-1 FROM unnest(@ids::uuid[]) WITH ORDINALITY x(id,ord) WHERE p.id=x.id AND p.owner_user_id IS NOT DISTINCT FROM @owner";
+        await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("ids", request.ProviderIds.ToArray()); command.Parameters.Add(scope.OwnerParameter());
+        await command.ExecuteNonQueryAsync(cancellationToken); await scope.CommitAsync(cancellationToken); return Results.NoContent();
     }
 
-    private static Task<IResult> SetDefaultChatProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Chat, c, p, a, i, t);
-    private static Task<IResult> SetDefaultSkillLearningProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SkillLearning, c, p, a, i, t);
-    private static Task<IResult> SetDefaultGoalLedgerProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.GoalLedger, c, p, a, i, t);
-    private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, a, i, t);
-    private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, a, i, t);
-    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, MemoryMaintenanceCoordinator m, MemoryWikiWakeSignal w, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, i, t, () =>
+    private static async Task<IResult> SetPersonalChatPreferenceAsync(Guid providerId, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        await using var scope = await ProviderWriteScope.OpenAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        await using (var state = new NpgsqlCommand(
+            "SELECT enabled, type FROM providers WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner) AND retiring_at IS NULL FOR SHARE",
+            scope.Connection, scope.Transaction))
+        {
+            state.Parameters.AddWithValue("id", providerId);
+            state.Parameters.Add(scope.OwnerParameter());
+            await using var reader = await state.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+            if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
+            if (!providerPlugins.TryGet(reader.GetString(1), out var descriptor) || !descriptor.Supports(ProviderPurpose.Chat))
+                return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
+        }
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id) VALUES (@owner, @id)
+            ON CONFLICT (owner_user_id) DO UPDATE SET default_chat_provider_id=EXCLUDED.default_chat_provider_id
+            """, scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("id", providerId);
+        command.Parameters.Add(scope.OwnerParameter());
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await scope.CommitAsync(cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ClearPersonalChatPreferenceAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand("DELETE FROM provider_defaults WHERE owner_user_id=@owner", ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static Task<IResult> SetInstanceDefaultChatProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Chat, c, p, a, t);
+    private static Task<IResult> SetDefaultSkillLearningProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SkillLearning, c, p, a, t);
+    private static Task<IResult> SetDefaultGoalLedgerProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.GoalLedger, c, p, a, t);
+    private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, a, t);
+    private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, a, t);
+    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, MemoryMaintenanceCoordinator m, MemoryWikiWakeSignal w, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, t, () =>
     {
         m.RequestScheduleScan();
         w.Signal();
     });
-    private static Task<IResult> SetDefaultSpeechToTextProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SpeechToText, c, p, a, i, t);
-    private static Task<IResult> SetDefaultTextToSpeechProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.TextToSpeech, c, p, a, i, t);
-    private static Task<IResult> SetDefaultImageGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.ImageGeneration, c, p, a, i, t);
-    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken, Action? afterCommit = null)
+    private static Task<IResult> SetDefaultSpeechToTextProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SpeechToText, c, p, a, t);
+    private static Task<IResult> SetDefaultTextToSpeechProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.TextToSpeech, c, p, a, t);
+    private static Task<IResult> SetDefaultImageGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.ImageGeneration, c, p, a, t);
+
+    // The instance defaults name shared services with the required capability only (spec 9.2.1). Choosing one
+    // also ends an explicit unavailable state for that role.
+    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CancellationToken cancellationToken, Action? afterCommit = null)
     {
-        var column = purpose switch
-        {
-            ProviderPurpose.Chat => "default_chat_provider_id",
-            ProviderPurpose.GoalLedger => "default_goal_ledger_provider_id",
-            ProviderPurpose.SkillLearning => "default_skill_learning_provider_id",
-            ProviderPurpose.Compaction => "default_compaction_provider_id",
-            ProviderPurpose.MemoryCurator => "default_memory_curator_provider_id",
-            ProviderPurpose.Embedding => "default_embedding_provider_id",
-            ProviderPurpose.SpeechToText => "default_speech_to_text_provider_id",
-            ProviderPurpose.TextToSpeech => "default_text_to_speech_provider_id",
-            ProviderPurpose.ImageGeneration => "default_image_generation_provider_id",
-            _ => throw new ArgumentOutOfRangeException(nameof(purpose))
-        };
-        // The defaults row exists once a chat default does (default_chat_provider_id is
-        // NOT NULL). Choosing a chat default creates it; every other purpose needs it.
-        var sql = purpose == ProviderPurpose.Chat
-            ? """
-              INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id) VALUES (@owner, @id)
-              ON CONFLICT (owner_user_id) DO UPDATE SET default_chat_provider_id=EXCLUDED.default_chat_provider_id
-              """
-            : $"UPDATE provider_defaults SET {column}=@id WHERE owner_user_id=@owner";
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
+        var (column, role) = DefaultColumn(purpose);
+        await using var scope = await ProviderWriteScope.OpenAsync(configuration.GetConnectionString("Postgres")!, null, cancellationToken);
+        var connection = scope.Connection;
+        var transaction = scope.Transaction;
         await using (var state = new NpgsqlCommand("""
             SELECT id, owner_user_id, name, type, base_url, model,
                    request_timeout_seconds, enabled, display_order,
                    embedding_dimensions, configuration::text
-            FROM providers WHERE id=@id AND owner_user_id=@owner
+            FROM providers WHERE id=@id AND owner_user_id IS NULL AND retiring_at IS NULL
             """, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
-            state.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
             var provider = ProviderConfig.Read(reader);
@@ -376,78 +509,78 @@ internal static class FeatureEndpoints
                 || !descriptor.Supports(purpose))
                 return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
         }
-        await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", providerId); command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
-            return Results.Conflict(new { error = "Choose a default chat provider before selecting other default providers." });
-        await transaction.CommitAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"UPDATE provider_defaults SET {column}=@id, unavailable_default_roles=array_remove(unavailable_default_roles, @role) WHERE owner_user_id IS NULL",
+            connection, transaction);
+        command.Parameters.AddWithValue("id", providerId);
+        command.Parameters.AddWithValue("role", role);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await scope.CommitAsync(cancellationToken);
         afterCommit?.Invoke();
         return Results.NoContent();
     }
 
-    private static Task<IResult> ClearDefaultCompactionProviderAsync(
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken) => ClearDefaultAsync(
-            "default_compaction_provider_id", configuration, currentIdentity, cancellationToken);
-
-    private static Task<IResult> ClearDefaultSkillLearningProviderAsync(
-        IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken) =>
-        ClearDefaultAsync("default_skill_learning_provider_id", configuration, currentIdentity, cancellationToken);
-
-    private static Task<IResult> ClearDefaultGoalLedgerProviderAsync(
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken) => ClearDefaultAsync(
-            "default_goal_ledger_provider_id", configuration, currentIdentity, cancellationToken);
-
-    private static Task<IResult> ClearDefaultMemoryCuratorProviderAsync(
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken) => ClearDefaultAsync(
-            "default_memory_curator_provider_id", configuration, currentIdentity, cancellationToken);
-
-    private static Task<IResult> ClearDefaultSpeechToTextProviderAsync(
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken) => ClearDefaultAsync(
-            "default_speech_to_text_provider_id", configuration, currentIdentity, cancellationToken);
-
-    private static Task<IResult> ClearDefaultTextToSpeechProviderAsync(
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken) => ClearDefaultAsync(
-            "default_text_to_speech_provider_id", configuration, currentIdentity, cancellationToken);
-
-    private static Task<IResult> ClearDefaultImageGenerationProviderAsync(
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken) => ClearDefaultAsync(
-            "default_image_generation_provider_id", configuration, currentIdentity, cancellationToken);
-
-    private static async Task<IResult> ClearDefaultAsync(
-        string column,
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken)
+    private static (string Column, string Role) DefaultColumn(ProviderPurpose purpose) => purpose switch
     {
-        var sql = $"UPDATE provider_defaults SET {column}=NULL WHERE owner_user_id=@owner";
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        ProviderPurpose.Chat => ("default_chat_provider_id", ProviderDefaultRoles.InstanceChatRole),
+        ProviderPurpose.GoalLedger => ("default_goal_ledger_provider_id", "goal_ledger"),
+        ProviderPurpose.SkillLearning => ("default_skill_learning_provider_id", "skill_learning"),
+        ProviderPurpose.Compaction => ("default_compaction_provider_id", "compaction"),
+        ProviderPurpose.MemoryCurator => ("default_memory_curator_provider_id", "memory_curator"),
+        ProviderPurpose.Embedding => ("default_embedding_provider_id", "embedding"),
+        ProviderPurpose.SpeechToText => ("default_speech_to_text_provider_id", "speech_to_text"),
+        ProviderPurpose.TextToSpeech => ("default_text_to_speech_provider_id", "text_to_speech"),
+        ProviderPurpose.ImageGeneration => ("default_image_generation_provider_id", "image_generation"),
+        _ => throw new ArgumentOutOfRangeException(nameof(purpose))
+    };
+
+    private static Task<IResult> ClearInstanceDefaultChatProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.Chat, c, t);
+    private static Task<IResult> ClearDefaultCompactionProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.Compaction, c, t);
+    private static Task<IResult> ClearDefaultSkillLearningProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.SkillLearning, c, t);
+    private static Task<IResult> ClearDefaultGoalLedgerProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.GoalLedger, c, t);
+    private static Task<IResult> ClearDefaultMemoryCuratorProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.MemoryCurator, c, t);
+    private static Task<IResult> ClearDefaultSpeechToTextProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.SpeechToText, c, t);
+    private static Task<IResult> ClearDefaultTextToSpeechProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.TextToSpeech, c, t);
+    private static Task<IResult> ClearDefaultImageGenerationProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.ImageGeneration, c, t);
+
+    private static async Task<IResult> ClearDefaultAsync(ProviderPurpose purpose, IConfiguration configuration, CancellationToken cancellationToken)
+    {
+        var (column, role) = DefaultColumn(purpose);
+        await using var scope = await ProviderWriteScope.OpenAsync(configuration.GetConnectionString("Postgres")!, null, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"UPDATE provider_defaults SET {column}=NULL, unavailable_default_roles=array_remove(unavailable_default_roles, @role) WHERE owner_user_id IS NULL",
+            scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("role", role);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        await scope.CommitAsync(cancellationToken);
         return Results.NoContent();
+    }
+
+    // A status read is passive, so a native provider answers from last-known metadata and wakes nothing (spec 9.2.4).
+    internal static async Task<object> LastKnownNativeStatusAsync(Guid providerId, string kind, Guid owner, NativeProviderStatusStore statuses, CancellationToken cancellationToken)
+    {
+        var known = await statuses.ReadAsync(owner, kind, cancellationToken);
+        return new
+        {
+            providerId,
+            status = known.Authenticated switch { null => "unknown", true => "signed_in", false => "sign_in_required" },
+            verifiedAt = known.VerifiedAt,
+            metadata = (ProviderMetadata?)null
+        };
     }
 
     private static async Task<IResult> GetProviderStatusAsync(
         Guid providerId,
         IProviderRegistryReader store,
         ProviderAdapterCatalog providerAdapters,
+        NativeProviderStatusStore nativeStatuses,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
         if (provider is null) return Results.NotFound();
+        if (ProviderScope.IsNative(provider.Type))
+            return Results.Ok(await LastKnownNativeStatusAsync(providerId, provider.Type, currentIdentity.User.Id, nativeStatuses, cancellationToken));
 
         try
         {
@@ -488,11 +621,26 @@ internal static class FeatureEndpoints
         HttpRequest request,
         IProviderRegistryReader store,
         ProviderAdapterCatalog providerAdapters,
+        NativeProviderStatusStore nativeStatuses,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
         if (provider is null) return Results.NotFound();
+
+        // Displaying a native catalog is passive and starts no process (spec 9.2.4). A live read is the owner's
+        // explicit refresh, and what it learns becomes the last-known catalog.
+        var nativeRefresh = ProviderScope.IsNative(provider.Type) && request.Query["refresh"] == "true";
+        if (ProviderScope.IsNative(provider.Type) && !nativeRefresh)
+        {
+            var known = await nativeStatuses.ReadAsync(currentIdentity.User.Id, provider.Type, cancellationToken);
+            return known.Models.Count == 0
+                ? ProviderModelsUnavailable(provider, "Refresh this provider in Account to list its models.")
+                : Results.Ok(new ProviderModelsResponse(
+                    provider.Id, provider.Type, "available", null,
+                    known.Models.Select(model => ProviderModelResponse.FromProviderModel(model.ToProviderModel(), provider.ConfigurationJson)).ToArray(),
+                    ComposerMediaLimits.Current));
+        }
 
         var discoveryProvider = provider;
         if (request.Query.TryGetValue("model", out var requestedModels))
@@ -508,7 +656,15 @@ internal static class FeatureEndpoints
 
         try
         {
-            var models = (await providerAdapters.ListModelsAsync(discoveryProvider, cancellationToken))
+            var discovered = await providerAdapters.ListModelsAsync(discoveryProvider, cancellationToken);
+            if (nativeRefresh)
+            {
+                var known = await nativeStatuses.ReadAsync(currentIdentity.User.Id, provider.Type, cancellationToken);
+                await nativeStatuses.WriteAsync(currentIdentity.User.Id, provider.Type,
+                    known with { Models = discovered.Take(NativeProviderStatusStore.MaximumModels).Select(NativeProviderModel.From).ToArray(), RefreshFailed = false },
+                    cancellationToken);
+            }
+            var models = discovered
                 .Select(model => ProviderModelResponse.FromProviderModel(model, provider.ConfigurationJson))
                 .ToArray();
 
@@ -529,6 +685,8 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         if (!providerPlugins.TryGet(request.Type, out var descriptor)) return Invalid("Provider type is not installed.");
+        // A shared kind probes a caller-supplied endpoint, so it is shared-provider management.
+        if (!ProviderScope.IsNative(descriptor.Type) && !IsAdministrator(currentIdentity)) return AdministratorRequired();
         var discoveryRequest = request with
         {
             Name = "Model discovery",
@@ -537,7 +695,7 @@ internal static class FeatureEndpoints
             DisplayOrder = 0
         };
         if (!TryNormalizeProviderRequest(discoveryRequest, descriptor, out var input, out var error)) return Invalid(error!);
-        var provider = new ProviderConfig(Guid.Empty, currentIdentity.User.Id, input!.Name, input.Type,
+        var provider = new ProviderConfig(Guid.Empty, ProviderScope.IsNative(input!.Type) ? currentIdentity.User.Id : null, input.Name, input.Type,
             input.BaseUrl is null ? null : new Uri(input.BaseUrl), input.Model,
             TimeSpan.FromSeconds(input.RequestTimeoutSeconds), true, 0, input.EmbeddingDimensions, input.ConfigurationJson);
         try
@@ -582,6 +740,8 @@ internal static class FeatureEndpoints
         var provider = await store.GetAsync(
             currentIdentity.User.Id, providerId, cancellationToken);
         if (provider is null) return Results.NotFound();
+        // A shared service's authentication is shared-provider management; a native one is its owner's own.
+        if (provider.OwnerUserId is null && !IsAdministrator(currentIdentity)) return AdministratorRequired();
         if (!providerAdapters.TryResolveCapability<IProviderAuthenticationCapability>(
                 provider.Type, out var authentication))
             return Results.Json(
@@ -618,7 +778,8 @@ internal static class FeatureEndpoints
         var verified = ProviderCapabilities.None;
         var unavailable = provider.Enabled ? ProviderCapabilities.None : declared;
         var notes = new List<string>();
-        if (provider.Enabled)
+        // These probes launch a native client, and reading capabilities is passive (spec 9.2.4): native ones stay unverified.
+        if (provider.Enabled && !ProviderScope.IsNative(provider.Type))
         {
             if (plugin is IProviderHealthCapability health)
             {
@@ -740,7 +901,7 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Conversation has queued or running work." });
         }
         string providerModel;
-        await using (var provider = new NpgsqlCommand("SELECT enabled, model, type FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE", connection, transaction))
+        await using (var provider = new NpgsqlCommand("SELECT enabled, model, type FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) FOR SHARE", connection, transaction))
         {
             provider.Parameters.AddWithValue("provider", providerId);
             provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
@@ -857,7 +1018,7 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Conversation has queued or running work." });
         }
         await using (var provider = new NpgsqlCommand(
-            "SELECT enabled, type, base_url, model, request_timeout_seconds, configuration::text FROM providers WHERE id=@provider AND owner_user_id=@owner FOR SHARE",
+            "SELECT enabled, type, base_url, model, request_timeout_seconds, configuration::text FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) FOR SHARE",
             connection, transaction))
         {
             provider.Parameters.AddWithValue("provider", request.ProviderId);
@@ -884,7 +1045,7 @@ internal static class FeatureEndpoints
                 reasoning_effort = @reasoning_effort
             FROM providers p
             WHERE c.id=@conversation AND c.owner_user_id=@owner
-              AND p.id=@provider AND p.owner_user_id=@owner
+              AND p.id=@provider AND (p.owner_user_id IS NULL OR p.owner_user_id=@owner)
             RETURNING c.id, c.owner_user_id, c.agent_id, c.title,
                       c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                       (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = c.id),
@@ -906,9 +1067,9 @@ internal static class FeatureEndpoints
         return Results.Ok(response);
     }
 
-    private static NpgsqlCommand ProviderCommand(string sql, NpgsqlConnection connection, NpgsqlTransaction transaction, Guid id, Guid owner, ProviderConfigInput input)
+    private static NpgsqlCommand ProviderCommand(string sql, ProviderWriteScope scope, Guid id, ProviderConfigInput input)
     {
-        var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);
+        var command = new NpgsqlCommand(sql, scope.Connection, scope.Transaction); command.Parameters.AddWithValue("id", id); command.Parameters.Add(scope.OwnerParameter());
         command.Parameters.AddWithValue("name", input.Name); command.Parameters.AddWithValue("type", input.Type); command.Parameters.AddWithValue("base_url", (object?)input.BaseUrl ?? DBNull.Value);
         command.Parameters.AddWithValue("model", input.Model); command.Parameters.AddWithValue("timeout", input.RequestTimeoutSeconds); command.Parameters.AddWithValue("enabled", input.Enabled); command.Parameters.AddWithValue("display_order", input.DisplayOrder);
         command.Parameters.AddWithValue("embedding_dimensions", (object?)input.EmbeddingDimensions ?? DBNull.Value);
@@ -928,26 +1089,24 @@ internal static class FeatureEndpoints
     }
 
     private static async Task<int> NormalizeProviderOrderAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Guid ownerUserId,
+        ProviderWriteScope scope,
         int requestedOrder,
         bool updating,
         CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("SELECT count(*) FROM providers WHERE owner_user_id=@owner", connection, transaction);
-        command.Parameters.AddWithValue("owner", ownerUserId);
+        await using var command = new NpgsqlCommand("SELECT count(*) FROM providers WHERE owner_user_id IS NOT DISTINCT FROM @owner", scope.Connection, scope.Transaction);
+        command.Parameters.Add(scope.OwnerParameter());
         var count = checked((int)(long)(await command.ExecuteScalarAsync(cancellationToken))!);
         return Math.Min(requestedOrder, updating ? count - 1 : count);
     }
 
     private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(
-        r.GetGuid(0), r.GetGuid(1), r.GetString(2), r.GetString(3),
+        r.GetGuid(0), r.IsDBNull(1) ? null : r.GetGuid(1), r.GetString(2), r.GetString(3),
         r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), r.GetInt32(6),
         r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9),
         ProviderConfiguration.Parse(r.GetString(10)),
         r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
-        r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19));
+        r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19), r.GetBoolean(20));
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -1092,7 +1251,7 @@ internal static class FeatureEndpoints
 
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
                    c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id
-            FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
             LEFT JOIN subagent_tasks t ON t.child_conversation_id = c.id
             WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
@@ -1583,7 +1742,7 @@ internal static class FeatureEndpoints
             FROM conversations c
             INNER JOIN execution_scopes scope ON scope.conversation_id=c.id
                 AND scope.owner_user_id=c.owner_user_id AND scope.kind='ordinary'
-            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE c.id=@conversation AND c.owner_user_id=@owner
             FOR UPDATE OF c, scope, p;
             """;
@@ -2684,12 +2843,24 @@ internal static class FeatureEndpoints
     }
     private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
     private sealed record ProviderResponse(
-        Guid Id, Guid OwnerUserId, string Name, string Type, string? BaseUrl, string Model,
+        Guid Id, Guid? OwnerUserId, string Name, string Type, string? BaseUrl, string Model,
         int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,
         JsonElement Configuration,
         bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
         bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
-        bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning);
+        bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
+        bool Retiring);
+    private sealed record SharedProvidersResponse(IReadOnlyList<ProviderResponse> Providers, IReadOnlyList<string> UnavailableDefaultRoles);
+    // What a consumer sees: no endpoint, no raw configuration of a shared service, no credential. Configuration appears
+    // only on the caller's own native rows, where it is limited to the plugin's supported fields.
+    private sealed record VisibleProviderResponse(
+        Guid Id, string Scope, string Name, string Type, string Model,
+        int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,
+        JsonElement? Configuration,
+        bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
+        bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
+        bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
+        bool IsPersonalDefaultChat);
     private sealed record ProviderModelsResponse(
         Guid ProviderId,
         string ProviderType,

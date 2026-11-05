@@ -7,6 +7,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class ProviderDeletionTests
 {
     [PostgreSqlFact]
@@ -25,7 +26,7 @@ public sealed class ProviderDeletionTests
             FROM execution_scopes scope WHERE scope.owner_user_id=@owner AND scope.conversation_id=@conversation;
             INSERT INTO skill_learning_calls(id,job_id,stage,provider_id,status)
             VALUES(@call,@job,'discovery',@old,'started');
-            UPDATE provider_defaults SET default_skill_learning_provider_id=@default WHERE owner_user_id=@owner;
+            UPDATE provider_defaults SET default_skill_learning_provider_id=@default WHERE owner_user_id IS NULL;
             """, ("conversation", conversation.Id), ("job", jobId), ("call", callId), ("state", state));
         var preview = await fixture.Preview();
         Assert.Empty(preview.DefaultRoles);
@@ -66,25 +67,25 @@ public sealed class ProviderDeletionTests
     public Task DefaultSelectionWithoutADefaultsRowIsSavedOrRefusedNeverSilentlyDropped() => WithFixture(async fixture =>
     {
         // A registry without the bootstrap provider or a Codex sign-in has no defaults row.
-        await fixture.Execute("DELETE FROM provider_defaults WHERE owner_user_id=@owner");
+        await fixture.Execute("DELETE FROM provider_defaults WHERE owner_user_id IS NULL");
         using (var refused = await fixture.Client.PutAsync($"/api/providers/default-compaction/{fixture.DefaultProvider}", null))
         {
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
             Assert.Contains("default chat provider", await refused.Content.ReadAsStringAsync());
         }
-        Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM provider_defaults WHERE owner_user_id=@owner"));
+        Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM provider_defaults WHERE owner_user_id IS NULL"));
         await AssertStatus(HttpStatusCode.NoContent,
             fixture.Client.PutAsync($"/api/providers/default-chat/{fixture.OldProvider}", null));
         Assert.Equal(fixture.OldProvider, await fixture.Scalar<Guid>(
-            "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id=@owner"));
+            "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id IS NULL"));
         await AssertStatus(HttpStatusCode.NoContent,
             fixture.Client.PutAsync($"/api/providers/default-chat/{fixture.DefaultProvider}", null));
         Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
-            "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id=@owner"));
+            "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id IS NULL"));
         await AssertStatus(HttpStatusCode.NoContent,
             fixture.Client.PutAsync($"/api/providers/default-compaction/{fixture.DefaultProvider}", null));
         Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
-            "SELECT default_compaction_provider_id FROM provider_defaults WHERE owner_user_id=@owner"));
+            "SELECT default_compaction_provider_id FROM provider_defaults WHERE owner_user_id IS NULL"));
     });
 
     [PostgreSqlFact]
@@ -410,7 +411,7 @@ public sealed class ProviderDeletionTests
 
     private static async Task WithFixture(Func<Fixture, Task> scenario)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"provider-deletion-{Guid.NewGuid():N}", "Deletion tests");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -421,7 +422,7 @@ public sealed class ProviderDeletionTests
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
             await using var getDefault = new NpgsqlCommand(
-                "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id=@owner", connection);
+                "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id IS NULL", connection);
             getDefault.Parameters.AddWithValue("owner", owner.Id);
             var fixture = new Fixture(client, connection, configuration, owner.Id,
                 (Guid)(await getDefault.ExecuteScalarAsync())!, Guid.NewGuid());

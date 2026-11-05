@@ -5,11 +5,11 @@ internal static class DenyRuleEndpoints
 
     internal static void MapDenyRules(this WebApplication app)
     {
-        app.MapGet("/api/rules", ListAsync);
-        app.MapPost("/api/rules", CreateAsync);
-        app.MapPost("/api/rules/evaluate", EvaluateAsync);
-        app.MapPut("/api/rules/{ruleId:guid}", UpdateAsync);
-        app.MapDelete("/api/rules/{ruleId:guid}", DeleteAsync);
+        app.MapGet("/api/rules", ListAsync).RequireAdministrator();
+        app.MapPost("/api/rules", CreateAsync).RequireAdministrator();
+        app.MapPost("/api/rules/evaluate", EvaluateAsync).RequireAdministrator();
+        app.MapPut("/api/rules/{ruleId:guid}", UpdateAsync).RequireAdministrator();
+        app.MapDelete("/api/rules/{ruleId:guid}", DeleteAsync).RequireAdministrator();
     }
 
     private static async Task<IResult> ListAsync(DenyRuleStore store, BashParserLibrary parser,

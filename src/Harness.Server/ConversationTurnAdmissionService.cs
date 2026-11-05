@@ -167,7 +167,7 @@ internal sealed class ConversationTurnAdmissionService(
             SELECT p.enabled, p.type, EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=c.id)
             FROM conversations c
             INNER JOIN providers p
-                ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+                ON p.id = c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id
             FOR UPDATE OF c;
             """;

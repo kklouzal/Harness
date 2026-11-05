@@ -10,6 +10,7 @@ namespace Harness.Server.Tests;
 
 // Explicit operator opt-in: real speech HTTP, with a unique owner/defaults in
 // harness_test. This is not production HTTP ingress or a Cloak playback test.
+[Collection(InstanceScope.Name)]
 public sealed class SpeechProviderLiveSmokeTests(ITestOutputHelper output)
 {
     private const string Sentence = "The speech integration check is ready.";
@@ -30,7 +31,7 @@ public sealed class SpeechProviderLiveSmokeTests(ITestOutputHelper output)
             Assert.Skip("Set HARNESS_TEST_SPEECH_SNAPSHOT and HARNESS_TEST_SPEECH_REPORT_DIR for explicit live speech requests.");
         var reportDirectory = Environment.GetEnvironmentVariable("HARNESS_TEST_SPEECH_REPORT_DIR");
         Assert.False(string.IsNullOrWhiteSpace(reportDirectory), "A new speech report directory is required.");
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         Assert.Equal("harness_test", new NpgsqlConnectionStringBuilder(connectionString).Database);
         var token = TestContext.Current.CancellationToken;
 
@@ -209,7 +210,7 @@ public sealed class SpeechProviderLiveSmokeTests(ITestOutputHelper output)
             await using var command = new NpgsqlCommand("""
                 INSERT INTO providers(id, owner_user_id, name, type, base_url, model,
                     request_timeout_seconds, enabled, display_order, configuration)
-                VALUES(@id, @owner, @name, @type, @url, @model, @timeout, TRUE, @order, @configuration::jsonb);
+                VALUES(@id, NULL, @name, @type, @url, @model, @timeout, TRUE, @order, @configuration::jsonb);
                 """, connection, transaction);
             command.Parameters.AddWithValue("id", id);
             command.Parameters.AddWithValue("owner", ownerId);
@@ -227,7 +228,7 @@ public sealed class SpeechProviderLiveSmokeTests(ITestOutputHelper output)
         await using var defaults = new NpgsqlCommand("""
             UPDATE provider_defaults
             SET default_speech_to_text_provider_id = @stt, default_text_to_speech_provider_id = @tts
-            WHERE owner_user_id = @owner;
+            WHERE owner_user_id IS NULL;
             """, connection, transaction);
         defaults.Parameters.AddWithValue("owner", ownerId);
         defaults.Parameters.AddWithValue("stt", sttId);

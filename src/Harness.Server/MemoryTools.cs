@@ -922,11 +922,11 @@ internal sealed partial class MemoryStore
 
     private const string EmbeddingProfilesSql = """
         embedding_profiles AS MATERIALIZED (
-            SELECT p.*,d.owner_user_id AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
+            SELECT p.*,@owner::uuid AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
                 harness_embedding_attempt_fingerprint(p) AS attempt_fingerprint
             FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
-                AND p.owner_user_id=d.owner_user_id AND p.enabled AND p.embedding_dimensions IS NOT NULL
-            WHERE d.owner_user_id=@owner
+                AND p.owner_user_id IS NULL AND p.enabled AND p.embedding_dimensions IS NOT NULL
+            WHERE d.owner_user_id IS NULL
         )
         """;
 

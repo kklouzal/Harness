@@ -121,7 +121,7 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
         var selected = MemoryCuratorWorker.SelectContextPages(pages);
         Assert.Equal(pages.Length, selected.Count);
         var requests = source.GetProperty("editRequests").EnumerateArray().Select(request =>
-            new MemoryEditQueue.MemoryEditRequest(request.GetProperty("id").GetGuid(), provider.OwnerUserId, Guid.Empty,
+            new MemoryEditQueue.MemoryEditRequest(request.GetProperty("id").GetGuid(), provider.OwnerUserId!.Value, Guid.Empty,
                 request.GetProperty("action").GetString() switch
                 {
                     "remember" => MemoryEditAction.Remember,
