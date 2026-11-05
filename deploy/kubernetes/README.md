@@ -458,5 +458,5 @@ The 2026-11-05 rollout of `7ca026b8bd02` applied the rotator, server, web and co
 
 The 2026-11-05 rollout of `0103a060b707` applied the rotator, server, web and companion proxy, for new companion payloads; the storage helper was selected but not applied because its source is unchanged.
 
-The multi-user release `2e1218f15342` is a cutover (spec 19), not a rollout: storage moved to `k8s-cp-03`, and everything in this directory is applied, including the storage helper, whose route a purge needs. Records are in `review/multi-user-20261105/cutover/`. The web image was then rolled alone to `6ece90dae8b0`, a client fix for empty 202 replies; the server, helper and Pod images stay `2e1218f15342`.
+The multi-user release `2e1218f15342` is a cutover (spec 19), not a rollout: storage moved to `k8s-cp-03`, and everything in this directory is applied, including the storage helper, whose route a purge needs. Records are in `review/multi-user-20261105/cutover/`. The web image was then rolled alone, first to `6ece90dae8b0` (empty 202 replies) and then to `c8a0b256e926` (password confirmation runs the action); the server, helper and Pod images stay `2e1218f15342`.
 That rollout applied the two complete Deployment objects, whose server-side diff was images and source annotations only, so their annotations again name the running source.
