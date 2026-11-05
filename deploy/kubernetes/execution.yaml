@@ -93,8 +93,15 @@ spec:
           'native-home': '/srv/harness/native/' + variables.owner,
           'native-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/native'
         }
+    # Must equal the sizes, mounts and environment in OwnerPodTemplate.cs.
     - name: memoryVolumes
-      expression: "['exec-tmp', 'exec-shm', 'native-tmp', 'native-shm']"
+      expression: "{'exec-tmp': '1Gi', 'exec-shm': '1Gi', 'native-tmp': '256Mi', 'native-shm': '64Mi'}"
+    - name: execMounts
+      expression: "['workspaces:/workspaces', 'tools:/opt/harness-tools', 'exec-control:/run/harness-exec', 'exec-tmp:/tmp', 'exec-shm:/dev/shm']"
+    - name: nativeMounts
+      expression: "['native-home:/var/lib/harness/native', 'native-control:/run/harness-native', 'native-tmp:/tmp', 'native-shm:/dev/shm']"
+    - name: allowedEnvironment
+      expression: "['HARNESS_RUNTIME_OWNER', 'HARNESS_RUNTIME_GENERATION', 'HARNESS_RUNTIME_POD_UID', 'TMPDIR']"
     - name: execContainer
       expression: "object.spec.containers.filter(c, c.name == 'exec')"
     - name: nativeContainer
@@ -107,6 +114,18 @@ spec:
       message: Owner Pods are immutable, with no ephemeral containers.
     - expression: "variables.owner.matches('^' + variables.uuid + '$') && variables.generation.matches('^' + variables.uuid + '$')"
       message: Owner and generation labels must be UUIDs.
+    # The namespace's network policy selects this label: a Pod without it would have no egress boundary at all.
+    - expression: "'app.kubernetes.io/managed-by' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/managed-by'] == 'harness-server'"
+      message: Owner Pods carry the label their network policy selects.
+    - expression: "object.spec.serviceAccountName == 'default' && !has(object.spec.runtimeClassName) && !has(object.spec.priorityClassName) && !has(object.spec.imagePullSecrets)"
+      message: Owner Pods use the namespace's default account and the node's default runtime and priority.
+    - expression: "object.spec.dnsPolicy == 'ClusterFirst' && !has(object.spec.dnsConfig) && !has(object.spec.hostAliases)"
+      message: Owner Pods use the cluster's DNS, with nothing added.
+    - expression: >-
+        !has(object.spec.securityContext)
+        || (!has(object.spec.securityContext.supplementalGroups) && !has(object.spec.securityContext.fsGroup) && !has(object.spec.securityContext.sysctls)
+          && !has(object.spec.securityContext.seLinuxOptions) && !has(object.spec.securityContext.appArmorProfile))
+      message: Owner Pods add no groups, sysctls or security profiles.
     - expression: "object.spec.restartPolicy == 'Never' && object.spec.automountServiceAccountToken == false && object.spec.enableServiceLinks == false"
       message: Owner Pods do not restart and have no API token.
     # A false host namespace field is left out of the object, so has() is the check.
@@ -126,31 +145,50 @@ spec:
         && object.spec.initContainers[0].image == variables.execImage
         && !has(object.spec.initContainers[0].restartPolicy)
         && object.spec.initContainers[0].command == ['/bin/sh', '-ceu', 'chown root:1654 /workspaces && chmod 1770 /workspaces && test ! -L /workspaces/projects && mkdir -p /workspaces/projects && chown root:1654 /workspaces/projects && chmod 1770 /workspaces/projects']
+        && !has(object.spec.initContainers[0].args) && !has(object.spec.initContainers[0].env) && !has(object.spec.initContainers[0].envFrom)
+        && object.spec.initContainers[0].securityContext.capabilities.drop == ['ALL']
         && object.spec.initContainers[0].securityContext.capabilities.add.all(c, c in ['CHOWN', 'FOWNER'])
         && object.spec.initContainers[0].securityContext.allowPrivilegeEscalation == false
+        && object.spec.initContainers[0].securityContext.readOnlyRootFilesystem == true
+        && object.spec.initContainers[0].securityContext.seccompProfile.type == 'RuntimeDefault'
         && !has(object.spec.initContainers[0].securityContext.privileged)
         && object.spec.initContainers[0].volumeMounts.size() == 1
         && object.spec.initContainers[0].volumeMounts[0].name == 'workspaces'
+        && object.spec.initContainers[0].volumeMounts[0].mountPath == '/workspaces'
+        && !has(object.spec.initContainers[0].volumeMounts[0].subPath)
       message: Only the fixed initializer may run as root.
     - expression: >-
         object.spec.containers.all(c,
-          c.securityContext.runAsUser == 1654 && c.securityContext.runAsNonRoot == true
+          c.securityContext.runAsUser == 1654 && c.securityContext.runAsGroup == 1654 && c.securityContext.runAsNonRoot == true
           && c.securityContext.allowPrivilegeEscalation == false && c.securityContext.readOnlyRootFilesystem == true
           && c.securityContext.capabilities.drop == ['ALL'] && !has(c.securityContext.capabilities.add)
-          && !has(c.securityContext.privileged) && c.securityContext.seccompProfile.type == 'RuntimeDefault')
+          && !has(c.securityContext.privileged) && c.securityContext.seccompProfile.type == 'RuntimeDefault'
+          && !has(c.securityContext.procMount) && !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.appArmorProfile))
       message: Regular containers are unprivileged.
+    - expression: >-
+        object.spec.containers.all(c, !has(c.command) && !has(c.args) && !has(c.envFrom) && !has(c.ports) && !has(c.lifecycle)
+          && !has(c.volumeDevices) && !has(c.restartPolicy)
+          && c.env.all(e, e.name in variables.allowedEnvironment
+            && (!has(e.valueFrom) || (has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.uid'))))
+      message: Regular containers keep their image's entry point, with no host port, secret or added environment.
+    - expression: >-
+        variables.execContainer[0].resources.limits['cpu'] == '2' && variables.execContainer[0].resources.limits['memory'] == '3Gi'
+        && variables.nativeContainer[0].resources.limits['cpu'] == '1' && variables.nativeContainer[0].resources.limits['memory'] == '1Gi'
+      message: Owner Pods keep their fixed resource limits, which capacity is sized from.
     - expression: >-
         variables.hostVolumes.size() == size(variables.expectedHostPaths)
         && variables.hostVolumes.all(v, v.name in variables.expectedHostPaths
           && v.hostPath.path == variables.expectedHostPaths[v.name] && v.hostPath.type == 'Directory')
       message: Host paths must be exactly this owner's leaves.
     - expression: >-
-        object.spec.volumes.all(v, has(v.hostPath) || (v.name in variables.memoryVolumes && has(v.emptyDir) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit)))
+        object.spec.volumes.all(v, has(v.hostPath)
+          || (v.name in variables.memoryVolumes && has(v.emptyDir) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit) && v.emptyDir.sizeLimit == variables.memoryVolumes[v.name]))
       message: The only other volumes are bounded memory scratch.
     - expression: >-
-        variables.execContainer[0].volumeMounts.all(m, m.name in ['workspaces', 'tools', 'exec-control', 'exec-tmp', 'exec-shm'])
-        && variables.nativeContainer[0].volumeMounts.all(m, m.name in ['native-home', 'native-control', 'native-tmp', 'native-shm'])
-      message: Each component mounts only its own state.
+        variables.execContainer[0].volumeMounts.map(m, m.name + ':' + m.mountPath) == variables.execMounts
+        && variables.nativeContainer[0].volumeMounts.map(m, m.name + ':' + m.mountPath) == variables.nativeMounts
+        && object.spec.containers.all(c, c.volumeMounts.all(m, !has(m.subPath) && !has(m.subPathExpr)))
+      message: Each component mounts exactly its own state.
     - expression: "variables.execContainer[0].volumeMounts.exists(m, m.name == 'tools' && m.readOnly == true)"
       message: Shared tools are read-only.
 ---
