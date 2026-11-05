@@ -1424,6 +1424,22 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.True((await worker.Client.ReleaseExternalSignInFenceAsync(call with { AuthGeneration = 9 }, Token)).Unresolved);
     }
 
+    // Found in a real browser in staging: a sign-in Pod lost with no recorded outcome answered 503 to poll and cancel alike, and the card could never start again.
+    [Fact]
+    public async Task ASignInPodLostWithNoOutcomeReadsAsFailedAndAnotherCanStart()
+    {
+        var worker = await WorkerAsync();
+        var runtimes = Runtimes(worker);
+        var adapter = NativeAdapters.Claude(runtimes, new InMemoryNativeMetadata());
+        var actor = new ProviderAuthenticationActor(worker.Owner, Guid.NewGuid());
+        var challenge = await adapter.StartAuthenticationAsync(actor, Token);
+        var signIn = runtimes.CurrentSignIn(worker.Owner);
+        await runtimes.EndClaudeSignInAsync(worker.Owner, signIn, Token);
+
+        Assert.Equal(ProviderAuthenticationCompletionState.Failed, (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.Zero, Token)).State);
+        Assert.Equal(ProviderAuthenticationCompletionState.Failed, (await adapter.CancelAuthenticationAsync(actor, challenge.LoginId, Token)).State);
+    }
+
     // The server is what refuses an erase across Pods: an owner's worker cannot tell a pending sign-in elsewhere from an unresolved account, which erase must still clear.
     [Fact]
     public async Task APendingSignInInItsOwnPodRefusesTurnsChecksAndErasesAndThenLetsThemThrough()
@@ -1578,6 +1594,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         private readonly ConcurrentDictionary<Guid, (Guid Id, INativeWorkerClient Worker)> _signIns = new();
         internal ConcurrentQueue<INativeWorkerClient> SignInClients { get; } = new();
         internal bool IsSignInActive(Guid owner) => _signIns.ContainsKey(owner);
+        internal Guid CurrentSignIn(Guid owner) => _signIns[owner].Id;
         public async Task<Guid> StartClaudeSignInAsync(Guid owner, Func<INativeWorkerClient, CancellationToken, Task> start, CancellationToken cancellationToken)
         {
             var id = Guid.NewGuid();

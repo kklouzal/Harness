@@ -521,10 +521,19 @@ internal abstract class NativeWorkerProviderAdapter(
         return result;
     }
 
+    // A sign-in Pod that went without a recorded outcome can never say how it ended (found in staging, by losing one). Failed is what a person can
+    // act on: a 503 left the browser unable to cancel or start again for the rest of the sign-in's life. A fence it held stays with the durable mark.
+    private bool LostSignIn(NativeLoginRegistry.Record record) =>
+        record.SignInPod is not null && runtimes.TryRunningClaudeSignIn(record.Owner) is null;
+
+    private ProviderAuthenticationCompletion Lost(NativeLoginRegistry.Record record) =>
+        record.Final = new(ProviderAuthenticationCompletionState.Failed, timeProvider.GetUtcNow());
+
     public async Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(ProviderAuthenticationActor actor, string loginId, TimeSpan wait, CancellationToken cancellationToken)
     {
         var record = logins.Require(actor, kind, loginId);
         if (record.Final is { } final) return final;
+        if (LostSignIn(record)) return Lost(record);
         var worker = RunningWorker(record);
         return await CompletionAsync(record, worker, await worker.PollLoginAsync(
             new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, wait, cancellationToken), cancellationToken);
@@ -534,15 +543,26 @@ internal abstract class NativeWorkerProviderAdapter(
     {
         var record = logins.Require(actor, kind, loginId);
         if (record.Final is { } final) return final;
+        if (LostSignIn(record)) return Lost(record);
         var worker = RunningWorker(record);
-        return await CompletionAsync(record, worker, await worker.CancelLoginAsync(
-            new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, cancellationToken), cancellationToken);
+        try
+        {
+            return await CompletionAsync(record, worker, await worker.CancelLoginAsync(
+                new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, cancellationToken), cancellationToken);
+        }
+        catch (Exception exception) when (record.SignInPod is { } signIn && exception is ProviderUnavailableException or HttpRequestException or IOException)
+        {
+            // The owner gave up and the worker cannot answer: its Pod goes, as for any ended sign-in, and the reconciler proves that.
+            await runtimes.EndClaudeSignInAsync(record.Owner, signIn, cancellationToken);
+            return Lost(record);
+        }
     }
 
     public async Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(ProviderAuthenticationActor actor, string loginId, string authorizationCode, CancellationToken cancellationToken)
     {
         var record = logins.Require(actor, kind, loginId);
         if (record.Final is { } final) return final;
+        if (LostSignIn(record)) return Lost(record);
         var worker = RunningWorker(record);
         return await CompletionAsync(record, worker, await worker.SubmitLoginCodeAsync(
             new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, authorizationCode, cancellationToken), cancellationToken);
