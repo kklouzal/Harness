@@ -187,7 +187,7 @@ spec:
         && object.spec.initContainers[0].name == 'prepare-owner-root'
         && object.spec.initContainers[0].image == variables.execImage
         && !has(object.spec.initContainers[0].restartPolicy)
-        && object.spec.initContainers[0].command == ['/bin/sh', '-ceu', 'chown root:1654 /workspaces && chmod 1770 /workspaces && test ! -L /workspaces/projects && mkdir -p /workspaces/projects && chown root:1654 /workspaces/projects && chmod 1770 /workspaces/projects']
+        && object.spec.initContainers[0].command == ['/bin/sh', '-ceu', 'case $(stat -c %F:%u:%g:%a /workspaces) in directory:0:1654:1770) ;; directory:1654:*) chown 0:1654 /workspaces && chmod 1770 /workspaces ;; *) echo "The owner root is neither new nor secured; refusing it." >&2; exit 1 ;; esac && mkdir -p /workspaces/projects && chown -h --from=1654 0 /workspaces/projects && test "$(stat -c %F:%u /workspaces/projects)" = directory:0 && chown -h 0:1654 /workspaces/projects && chmod 1770 /workspaces/projects']
         && object.spec.initContainers[0].securityContext.capabilities.add.all(c, c in ['CHOWN', 'FOWNER'])
         && object.spec.initContainers[0].securityContext.capabilities.drop == ['ALL']
         && object.spec.initContainers[0].securityContext.readOnlyRootFilesystem == true

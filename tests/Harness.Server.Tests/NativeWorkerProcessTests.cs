@@ -28,7 +28,7 @@ public sealed class NativeWorkerProcessTests : IDisposable
         return Path.Combine(directory, "src", "Harness.Server", "bin", "Debug", "net10.0");
     }
 
-    private ProcessStartInfo Start(bool pidOne, string? role = null)
+    private ProcessStartInfo Start(bool pidOne, string? role = null, UnixFileMode? nativeMode = null)
     {
         var bubblewrap = Find("bwrap");
         Assert.SkipWhen(bubblewrap is null, "bubblewrap provides the worker's PID namespace on this host.");
@@ -39,6 +39,7 @@ public sealed class NativeWorkerProcessTests : IDisposable
         var native = Directory.CreateDirectory(Path.Combine(_root, "native")).FullName;
         var binary = Directory.CreateDirectory(Path.Combine(_root, "bin")).FullName;
         foreach (var directory in new[] { control, native }) File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        if (nativeMode is { } mode) File.SetUnixFileMode(native, mode);
         File.WriteAllText(Path.Combine(control, "token"), new string('t', 44));
         foreach (var (name, script) in new[] { ("claude", FakeCliScripts.Claude), ("codex", FakeCliScripts.Codex), ("codex-code-mode-host", "#!/bin/sh\necho 'Usage: codex-code-mode-host [options]'\n") })
         {
@@ -172,6 +173,25 @@ public sealed class NativeWorkerProcessTests : IDisposable
         Assert.SkipWhen(text.Contains("bwrap:", StringComparison.Ordinal), "This host does not allow the namespaces bubblewrap needs: " + text);
         Assert.NotEqual(0, process.ExitCode);
         Assert.Contains("role is invalid", text, StringComparison.Ordinal);
+    }
+
+    // AC44: a server that made the owner's native leaf a link to a shared host directory, like the node's /tmp, gets a worker that refuses it
+    // before it writes or launches anything there.
+    [Fact]
+    public async Task TheEntryPointRefusesAHomeThatIsNotItsPrivateDirectory()
+    {
+        const UnixFileMode shared = UnixFileMode.StickyBit | UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+            | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+        using var process = Process.Start(Start(pidOne: true, nativeMode: shared))!;
+        var output = process.StandardOutput.ReadToEndAsync(Token);
+        var errors = process.StandardError.ReadToEndAsync(Token);
+        await process.WaitForExitAsync(Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
+        var text = await output + await errors;
+        Assert.SkipWhen(text.Contains("bwrap:", StringComparison.Ordinal), "This host does not allow the namespaces bubblewrap needs: " + text);
+        Assert.NotEqual(0, process.ExitCode);
+        Assert.Contains("native home must be a private directory", text, StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(_root, "native")));
+        Assert.False(File.Exists(Path.Combine(_root, "control", OwnerRuntimeSettings.SocketFileName)));
     }
 
     // Refused sockets count as termination evidence only because the worker is its container's PID 1.

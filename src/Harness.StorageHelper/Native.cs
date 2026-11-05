@@ -40,11 +40,14 @@ internal static class Native
     /// <summary>lstat-equivalent; null when the path does not exist.</summary>
     internal static Metadata? TryGetMetadata(string path) => TryGetMetadataAt(null, path);
 
-    /// <summary>lstat of <paramref name="name"/> relative to <paramref name="directory"/>; null when absent.</summary>
-    internal static Metadata? TryGetMetadataAt(SafeFileHandle? directory, string name)
+    /// <summary>
+    /// lstat of <paramref name="name"/> relative to <paramref name="directory"/>; null when absent. <paramref name="synchronize"/> asks a
+    /// remote server, as stat does, where by default the client's cached attributes answer.
+    /// </summary>
+    internal static Metadata? TryGetMetadataAt(SafeFileHandle? directory, string name, bool synchronize = false)
     {
         var buffer = new byte[256];
-        if (statx(Descriptor(directory), name, AtSymlinkNoFollow | AtStatxDontSync, StatxBasicStats, buffer) != 0)
+        if (statx(Descriptor(directory), name, AtSymlinkNoFollow | (synchronize ? 0 : AtStatxDontSync), StatxBasicStats, buffer) != 0)
         {
             var error = Marshal.GetLastPInvokeError();
             if (error == ErrorNotFound) return null;
@@ -54,10 +57,10 @@ internal static class Native
     }
 
     /// <summary>fstat of an open descriptor.</summary>
-    internal static Metadata GetMetadata(SafeFileHandle handle)
+    internal static Metadata GetMetadata(SafeFileHandle handle, bool synchronize = false)
     {
         var buffer = new byte[256];
-        if (statx(Descriptor(handle), "", AtEmptyPath | AtStatxDontSync, StatxBasicStats, buffer) != 0)
+        if (statx(Descriptor(handle), "", AtEmptyPath | (synchronize ? 0 : AtStatxDontSync), StatxBasicStats, buffer) != 0)
             throw Failure("Could not inspect an open directory", Marshal.GetLastPInvokeError());
         return Parse(buffer);
     }
@@ -120,16 +123,100 @@ internal static class Native
             throw Failure($"Could not change the owner of {path}", Marshal.GetLastPInvokeError());
     }
 
-    /// <summary>Creates a hard link; false with the errno when the filesystem refuses it.</summary>
-    internal static bool TryLink(string existing, string created, out int error)
+    // openat2 resolve flags (linux/openat2.h): no other mount, no symbolic link at any step, nothing above the directory.
+    private const ulong ResolveNoCrossing = 0x01 | 0x04 | 0x08; // RESOLVE_NO_XDEV|RESOLVE_NO_SYMLINKS|RESOLVE_BENEATH
+    private const ulong ResolveNoSymbolicLinks = 0x04;
+    private const long OpenAt2SystemCall = 437; // The same number on every Linux architecture.
+    internal const int OpenReadOnly = 0;
+    internal const int OpenWriteOnly = 1;
+    internal const int OpenCreateExclusive = 0x40 | 0x80; // O_CREAT|O_EXCL
+    internal const int OpenDirectoryFlag = 0x10000;
+    private const int OpenCloseOnExec = 0x80000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct OpenHow
     {
-        if (link(existing, created) == 0) { error = 0; return true; }
+        internal ulong Flags;
+        internal ulong Mode;
+        internal ulong Resolve;
+    }
+
+    /// <summary>
+    /// Opens <paramref name="name"/> beneath <paramref name="directory"/> on its own mount, following no symbolic link anywhere on the
+    /// way (openat2). For anything a remote server answers: its links and referrals resolve in this process's namespace, not the share's.
+    /// Without a directory, the whole absolute path must be free of links. Null with the errno when the kernel refuses.
+    /// </summary>
+    internal static SafeFileHandle? TryOpenBeneath(SafeFileHandle? directory, string name, int flags, uint mode, out int error)
+    {
+        var how = new OpenHow
+        {
+            Flags = (ulong)(flags | OpenCloseOnExec),
+            Mode = mode,
+            Resolve = directory is null ? ResolveNoSymbolicLinks : ResolveNoCrossing
+        };
+        var descriptor = openat2(OpenAt2SystemCall, Descriptor(directory), name, ref how, (nuint)Marshal.SizeOf<OpenHow>());
+        if (descriptor >= 0) { error = 0; return new SafeFileHandle((nint)descriptor, ownsHandle: true); }
         error = Marshal.GetLastPInvokeError();
-        return false;
+        return null;
+    }
+
+    internal static SafeFileHandle OpenBeneath(SafeFileHandle? directory, string name, int flags, uint mode = 0) =>
+        TryOpenBeneath(directory, name, flags, mode, out var error) ?? throw Failure($"Could not open {name}", error);
+
+    /// <summary>renameat of two names in one directory: neither final name is followed.</summary>
+    internal static void RenameAt(SafeFileHandle directory, string from, string to)
+    {
+        if (renameat(Descriptor(directory), from, Descriptor(directory), to) != 0)
+            throw Failure($"Could not rename {from}", Marshal.GetLastPInvokeError());
+    }
+
+    /// <summary>symlinkat; false when the filesystem refuses it.</summary>
+    internal static bool TrySymbolicLinkAt(string target, SafeFileHandle directory, string name) =>
+        symlinkat(target, Descriptor(directory), name) == 0;
+
+    internal static string? TryReadLinkAt(SafeFileHandle directory, string name)
+    {
+        var buffer = new byte[4096];
+        var length = readlinkat(Descriptor(directory), name, buffer, (nuint)buffer.Length);
+        return length < 0 ? null : System.Text.Encoding.UTF8.GetString(buffer, 0, (int)length);
+    }
+
+    /// <summary>A hard link of one name to another in the same directory (linkat with no follow); false when the filesystem refuses it.</summary>
+    internal static bool TryLinkAt(SafeFileHandle directory, string existing, string created) =>
+        linkat(Descriptor(directory), existing, Descriptor(directory), created, 0) == 0;
+
+    internal static void SetMode(SafeFileHandle handle, uint mode)
+    {
+        if (fchmod(Descriptor(handle), mode) != 0)
+            throw Failure("Could not change the mode of an open file", Marshal.GetLastPInvokeError());
+    }
+
+    /// <summary>unlinkat of a file or link (never followed); false when it was already absent.</summary>
+    internal static bool TryRemoveFileAt(SafeFileHandle directory, string name)
+    {
+        if (unlinkat(Descriptor(directory), name, 0) == 0) return true;
+        var error = Marshal.GetLastPInvokeError();
+        if (error == ErrorNotFound) return false;
+        throw Failure($"Could not remove {name}", error);
     }
 
     private static IOException Failure(string message, int error) =>
         new($"{message}: {new Win32Exception(error).Message} (errno {error}).");
+
+    [DllImport("libc", EntryPoint = "syscall", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern long openat2(long number, int directory, string path, ref OpenHow how, nuint size);
+
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int renameat(int fromDirectory, string from, int toDirectory, string to);
+
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int symlinkat(string target, int directory, string path);
+
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern nint readlinkat(int directory, string path, byte[] buffer, nuint size);
+
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int linkat(int fromDirectory, string from, int toDirectory, string to, int flags);
 
     [DllImport("libc", SetLastError = true)]
     private static extern uint geteuid();
@@ -163,7 +250,4 @@ internal static class Native
 
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int fchownat(int directory, string path, int owner, int group, int flags);
-
-    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
-    private static extern int link(string existing, string created);
 }

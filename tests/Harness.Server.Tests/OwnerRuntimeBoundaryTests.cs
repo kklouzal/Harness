@@ -264,6 +264,47 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         Assert.DoesNotContain("hostNetwork ==", policy, StringComparison.Ordinal);
     }
 
+    // AC44 at the one root process: the kubelet resolves a hostPath through links, so a compromised server could make users/<uuid> a link to
+    // /etc. The previous initializer then chowned the host's /etc to group 1654 and made it writable. Run with chown and chmod recorded
+    // instead of applied (this test is not root), against real directories standing in for /workspaces.
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public void TheInitializerChangesOnlyAnOwnerRootTheServerMadeOrSecured()
+    {
+        var stubs = Directory.CreateDirectory(Path.Combine(_root, "stubs")).FullName;
+        var log = Path.Combine(_root, "log");
+        foreach (var tool in new[] { "chown", "chmod" })
+        {
+            File.WriteAllText(Path.Combine(stubs, tool), $"#!/bin/sh\necho \"{tool} $*\" >> '{log}'\n");
+            File.SetUnixFileMode(Path.Combine(stubs, tool), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+        (int Exit, string[] Calls) Run(string ownerRoot, string workspaceUid)
+        {
+            File.WriteAllText(log, "");
+            var info = new System.Diagnostics.ProcessStartInfo("/bin/sh") { RedirectStandardError = true, RedirectStandardOutput = true };
+            info.ArgumentList.Add("-ceu");
+            info.ArgumentList.Add(OwnerPodTemplate.InitializerCommand.Replace("/workspaces", ownerRoot, StringComparison.Ordinal).Replace("1654", workspaceUid, StringComparison.Ordinal));
+            info.Environment["PATH"] = $"{stubs}:/usr/bin:/bin";
+            using var process = System.Diagnostics.Process.Start(info)!;
+            process.WaitForExit();
+            return (process.ExitCode, File.ReadAllLines(log));
+        }
+
+        // Root's own directory: refused with nothing touched.
+        var redirected = Run("/etc", "1654");
+        Assert.NotEqual(0, redirected.Exit);
+        Assert.Empty(redirected.Calls);
+
+        // A directory the workspace user made is taken over; a projects entry that is not a plain directory never gets its mode set, and its own
+        // ownership change does not follow it.
+        var uid = Harness.StorageHelper.Native.EffectiveUserId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var fresh = Directory.CreateDirectory(Path.Combine(_root, "fresh")).FullName;
+        File.CreateSymbolicLink(Path.Combine(fresh, "projects"), "/etc");
+        var linked = Run(fresh, uid);
+        Assert.NotEqual(0, linked.Exit);
+        Assert.Equal([$"chown 0:{uid} {fresh}", $"chmod 1770 {fresh}", $"chown -h --from={uid} 0 {fresh}/projects"], linked.Calls);
+    }
+
     private sealed class PolicyApi(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
     {
         internal List<string> Calls { get; } = [];
@@ -388,7 +429,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             var leaf = Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentNative)).FullName;
             using (var closed = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified))
                 closed.Bind(new System.Net.Sockets.UnixDomainSocketEndPoint(settings.ControlSocketPath(owner, generation, OwnerRuntimeSettings.ComponentNative)));
-            var connector = new OwnerRuntimeConnector(settings, TimeProvider.System, _ => Task.FromResult(Guid.NewGuid()));
+            var connector = new OwnerRuntimeConnector(settings, _ => Task.FromResult(Guid.NewGuid()));
             Assert.True(await connector.BothComponentsGoneAsync(owner, generation, Token), "No lock was ever taken: a component that never started.");
 
             using (new FileStream(Path.Combine(leaf, ComponentLifetime.FileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
@@ -419,7 +460,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         await using var execution = await ComponentAsync(settings, owner, generation, OwnerRuntimeSettings.ComponentExecution, podUid, ExecRuntimeClient.ControlProtocolVersion);
         await using var native = await ComponentAsync(settings, owner, generation, OwnerRuntimeSettings.ComponentNative, podUid, NativeWorkerClient.ProtocolVersion);
         var instance = Guid.NewGuid();
-        var connector = new OwnerRuntimeConnector(settings, TimeProvider.System, _ => Task.FromResult(instance));
+        var connector = new OwnerRuntimeConnector(settings, _ => Task.FromResult(instance));
         await using var connection = await connector.ConnectAsync(owner, generation, podUid, Token);
         Assert.False(await connector.BothComponentsGoneAsync(owner, generation, Token));
 

@@ -38,7 +38,7 @@ internal static class OwnerRuntimeRegistration
         services.AddSingleton<IOwnerRuntimeConnector>(provider =>
         {
             var configuration = provider.GetRequiredService<IConfiguration>();
-            return new OwnerRuntimeConnector(settings, provider.GetRequiredService<TimeProvider>(),
+            return new OwnerRuntimeConnector(settings,
                 token => HarnessInstance.ReadIdAsync(ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres"), token));
         });
         services.AddSingleton<IOwnerRuntimeRecovery, OwnerGenerationRecovery>();

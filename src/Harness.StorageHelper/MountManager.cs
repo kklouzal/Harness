@@ -317,7 +317,7 @@ internal sealed class MountManager(
                 if (!metadata.IsDirectory || metadata.IsSymbolicLink)
                     throw new StorageOperationException(StorageHelperProtocol.UnmountFailed, 502,
                         "The project mount point is not a plain directory; it was left in place.");
-                if (System.IO.Directory.EnumerateFileSystemEntries(target).Any())
+                if (!WorkspaceLayout.IsEmptyDirectoryAt(projects, projectId.ToString("D")))
                     detail = (detail is null ? "" : detail + " ") + "The mount point contains local files and was left in place.";
                 else
                 {

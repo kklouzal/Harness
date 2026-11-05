@@ -72,6 +72,13 @@ internal static class NativeWorkerHost
 
     internal static async Task<WebApplication> StartAsync(NativeWorkerOptions options)
     {
+        // The kubelet mounts whatever the host path reached, links included, and the server made that path. Only the private directory the
+        // server creates for an owner is a home: a host directory anyone else owns, or a shared one like /tmp, is refused before anything runs.
+        try { ClaudeCodeSettings.EnsurePrivateDirectory(options.NativeRoot); }
+        catch (ProviderUnavailableException)
+        {
+            throw new InvalidOperationException("The native home must be a private directory owned by the worker's user.");
+        }
         foreach (var directory in new[] { options.CodexHome, options.ClaudeHome, options.CodexManagedDirectory, options.ClaudeManagedDirectory })
             ClaudeCodeSettings.EnsurePrivateDirectory(directory);
         if (File.Exists(options.SocketPath)) File.Delete(options.SocketPath);
