@@ -525,20 +525,21 @@ internal sealed class AccountStore(
     }
 
     /// <summary>The operator's bootstrap of an established account: names it and issues one short-lived setup capability.</summary>
-    internal async Task<InvitationIssued?> OperatorBootstrapAsync(Guid target, string username, string displayName, CancellationToken cancellationToken)
+    internal async Task<InvitationIssued?> OperatorBootstrapAsync(Guid target, string username, string? displayName, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var row = await LockAccountAsync(connection, transaction, target, cancellationToken);
         if (row is null || row.Value.State != AccountStates.Pending || row.Value.Origin != "bootstrap") return null;
         await using (var name = new NpgsqlCommand("""
-            UPDATE users SET username=@username, normalized_username=@normalized, display_name=@display, role='Administrator', updated_at=@now
+            UPDATE users SET username=@username, normalized_username=@normalized, display_name=COALESCE(@display, display_name), role='Administrator', updated_at=@now
             WHERE id=@id
             """, connection, transaction))
         {
             name.Parameters.AddWithValue("username", username);
             name.Parameters.AddWithValue("normalized", AccountNames.NormalizeUsername(username));
-            name.Parameters.AddWithValue("display", displayName);
+            // An existing owner keeps the name it already has unless the operator names a new one.
+            name.Parameters.Add(new NpgsqlParameter<string?>("display", NpgsqlTypes.NpgsqlDbType.Text) { TypedValue = displayName });
             name.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
             name.Parameters.AddWithValue("id", target);
             await name.ExecuteNonQueryAsync(cancellationToken);

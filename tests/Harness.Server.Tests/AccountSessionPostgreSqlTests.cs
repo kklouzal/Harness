@@ -642,7 +642,8 @@ public sealed class AccountSessionPostgreSqlTests
         Assert.Equal(owner, issued!.UserId);
         Assert.True(issued.ExpiresAt <= DateTimeOffset.UtcNow + AccountStore.OperatorCapabilityLifetime + TimeSpan.FromMinutes(1));
         // Not a repeatable way in, and not available for an account already established.
-        var again = await store.OperatorBootstrapAsync(owner, username, "First", CancellationToken.None);
+        // Naming nobody keeps the display name the owner already has.
+        var again = await store.OperatorBootstrapAsync(owner, username, null, CancellationToken.None);
         Assert.NotEqual(issued.Capability, again!.Capability);
         var (established, _) = await fixture.AccountAsync();
         Assert.Null(await store.OperatorBootstrapAsync(established, "boot-" + Guid.NewGuid().ToString("N")[..12], "Other", CancellationToken.None));
@@ -659,6 +660,7 @@ public sealed class AccountSessionPostgreSqlTests
         using var me = await signedIn.SendAsync(HttpMethod.Get, "/api/me");
         var view = await me.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(owner, view.GetProperty("id").GetGuid());
+        Assert.Equal("First", view.GetProperty("displayName").GetString());
         Assert.Equal(AccountRoles.Administrator, view.GetProperty("role").GetString());
     }
 

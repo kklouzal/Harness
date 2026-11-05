@@ -21,7 +21,7 @@ In Kubernetes, commands reach only DNS and the public Internet unless an Adminis
 There is no first-visitor election: the operator creates the first Administrator with the server image, under its ordinary runtime database login, and gets a one-time link valid for an hour.
 
 - **A new, empty instance:** `--bootstrap-admin --username <name> [--display-name <name>]`. Refused once any account exists.
-- **An upgrade from single-owner data:** the existing owner keeps its UUID and data. Find it with `SELECT id FROM users` as the migration role, then `--bootstrap-admin --target <uuid> --username <name>`. With more than one historical owner, map them first (spec 19.1); each stays `pending` until bootstrapped.
+- **An upgrade from single-owner data:** the existing owner keeps its UUID and data. Find it with `SELECT id FROM users` as the migration role, then `--bootstrap-admin --target <uuid> --username <name>`. It keeps the owner's display name unless you add `--display-name`. With more than one historical owner, map them first (spec 19.1); each stays `pending` until bootstrapped.
 
 Under Compose: `docker compose run --rm server --bootstrap-admin --username admin`. In Kubernetes, run the same arguments as a one-off Pod with the server's image and environment. Trust the public root first on any browser that will use HTTPS.
 

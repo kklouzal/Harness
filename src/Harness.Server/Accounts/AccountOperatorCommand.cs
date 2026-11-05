@@ -25,11 +25,11 @@ internal static class AccountOperatorCommand
         if (args[0] == Bootstrap)
         {
             if (!options.TryGetValue("--username", out var username) || !AccountNames.IsValidUsername(username)) return Usage();
-            var display = options.GetValueOrDefault("--display-name") ?? username;
-            if (!AccountNames.IsValidDisplayName(display)) return Usage();
+            var display = options.GetValueOrDefault("--display-name");
+            if (display is not null && !AccountNames.IsValidDisplayName(display)) return Usage();
             issued = hasTarget
                 ? await store.OperatorBootstrapAsync(Guid.Parse(targetText!), username, display, CancellationToken.None)
-                : await store.OperatorBootstrapNewInstanceAsync(username, display, CancellationToken.None);
+                : await store.OperatorBootstrapNewInstanceAsync(username, display ?? username, CancellationToken.None);
         }
         else
         {
