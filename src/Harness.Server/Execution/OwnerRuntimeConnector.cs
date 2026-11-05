@@ -37,7 +37,7 @@ internal sealed record NativeWorkerState(int ActiveOperations, int PendingLogins
     internal bool HasLiveWork => ActiveOperations > 0 || PendingLogins > 0 || CredentialWriters > 0 || Quarantined;
 }
 
-internal sealed class OwnerRuntimeConnector(OwnerRuntimeSettings settings, TimeProvider timeProvider, Func<CancellationToken, Task<Guid>> instanceId) : IOwnerRuntimeConnector
+internal sealed class OwnerRuntimeConnector(OwnerRuntimeSettings settings, Func<CancellationToken, Task<Guid>> instanceId) : IOwnerRuntimeConnector
 {
     private static readonly TimeSpan ProbeDeadline = TimeSpan.FromSeconds(2);
 
@@ -131,7 +131,6 @@ internal sealed class OwnerRuntimeConnector(OwnerRuntimeSettings settings, TimeP
         }
         catch (SocketException exception) when (exception.SocketErrorCode is SocketError.ConnectionRefused or SocketError.AddressNotAvailable)
         {
-            _ = timeProvider;
             return true;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return false; }

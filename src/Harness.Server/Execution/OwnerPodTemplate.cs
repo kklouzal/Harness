@@ -16,9 +16,18 @@ internal static class OwnerPodTemplate
     internal const string RoleSignIn = "native-sign-in";
     internal const string RoleEnvironmentVariable = "HARNESS_RUNTIME_ROLE";
     private const long WorkspaceUid = 1654;
+    // The only root process in the Pod, so it trusts nothing the server could have left at the host path (spec 12.2). The kubelet resolves
+    // a hostPath, links included, so /workspaces is whatever directory the name reached; its inode is fixed once mounted. It is accepted
+    // only as a directory the server made (uid 1654, whose rights the server has anyway) or one already secured, and nothing else is
+    // ever chowned. projects is first taken from uid 1654 without following anything; once root's, in a root-owned sticky directory,
+    // the server can no longer swap it, so the check that follows holds for the chmod.
     internal const string InitializerCommand =
-        "chown root:1654 /workspaces && chmod 1770 /workspaces && test ! -L /workspaces/projects && mkdir -p /workspaces/projects "
-        + "&& chown root:1654 /workspaces/projects && chmod 1770 /workspaces/projects";
+        "case $(stat -c %F:%u:%g:%a /workspaces) in directory:0:1654:1770) ;; "
+        + "directory:1654:*) chown 0:1654 /workspaces && chmod 1770 /workspaces ;; "
+        + "*) echo \"The owner root is neither new nor secured; refusing it.\" >&2; exit 1 ;; esac "
+        + "&& mkdir -p /workspaces/projects && chown -h --from=1654 0 /workspaces/projects "
+        + "&& test \"$(stat -c %F:%u /workspaces/projects)\" = directory:0 "
+        + "&& chown -h 0:1654 /workspaces/projects && chmod 1770 /workspaces/projects";
 
     private static readonly object Hardened = new
     {

@@ -26,7 +26,16 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         // The API is down for this Pod, or its delete fails, or the delete is accepted and the Pod takes its time.
         internal string? UnreachablePod;
         internal int FailDeletes;
+        // A delete accepted while this is set leaves the Pod terminating, as the API does, until this is cleared: then it is gone, with no second delete.
         internal bool DeletesLinger;
+        private readonly HashSet<string> _terminating = [];
+
+        private void Settle()
+        {
+            if (DeletesLinger) return;
+            foreach (var name in _terminating) Pods.Remove(name);
+            _terminating.Clear();
+        }
 
         public async Task<string> CreatePodAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
         {
@@ -48,11 +57,19 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         public Task<OwnerPodObservation?> GetPodAsync(string name, CancellationToken cancellationToken)
         {
             if (name == UnreachablePod) throw new HttpRequestException("API unavailable");
-            lock (Pods) return Task.FromResult(Pods.GetValueOrDefault(name));
+            lock (Pods)
+            {
+                Settle();
+                return Task.FromResult(Pods.GetValueOrDefault(name));
+            }
         }
         public Task<IReadOnlyList<OwnerPodObservation>> ListPodsAsync(CancellationToken cancellationToken)
         {
-            lock (Pods) return Task.FromResult<IReadOnlyList<OwnerPodObservation>>(Pods.Values.ToArray());
+            lock (Pods)
+            {
+                Settle();
+                return Task.FromResult<IReadOnlyList<OwnerPodObservation>>(Pods.Values.ToArray());
+            }
         }
         public Task DeletePodAsync(string name, string uid, CancellationToken cancellationToken)
         {
@@ -60,7 +77,9 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
             lock (Pods)
             {
                 Deletes.Add(name);
-                if (!DeletesLinger && Pods.TryGetValue(name, out var pod) && pod.Uid == uid) Pods.Remove(name);
+                if (Pods.TryGetValue(name, out var pod) && pod.Uid == uid)
+                    if (DeletesLinger) _terminating.Add(name);
+                    else Pods.Remove(name);
             }
             return Task.CompletedTask;
         }
@@ -83,8 +102,10 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(Work);
     }
 
-    internal sealed class FakeNative : UnusedNativeWorker
+    internal sealed class FakeNative : UnusedNativeWorker, IDisposable
     {
+        internal int Disposals;
+        public void Dispose() => Interlocked.Increment(ref Disposals);
         internal NativeWorkerState State { get; set; } = new(0, 0, 0, false);
         internal bool HostsRetired { get; set; }
         internal int Fences;
@@ -707,13 +728,17 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
             new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
             fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
 
-        var reconciling = restarted.ReconcileAtStartupAsync(CancellationToken.None);
-        await Task.Delay(200);
-        Assert.False(reconciling.IsCompleted);
+        // Reconciliation finishes for everyone else; this owner admits nothing while the sign-in Pod may still be writing to their home.
+        await restarted.ReconcileAtStartupAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Contains(signInPod, fixture.Pods.Deletes);
         Assert.DoesNotContain(row.PodName, fixture.Pods.Deletes);
+        Assert.Equal(OwnerRuntimeUnavailableException.Quarantined, (await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            restarted.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None))).Code);
+        Assert.True(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, signIn, OwnerRuntimeSettings.ComponentNative)));
+        Assert.False(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, orphan, OwnerRuntimeSettings.ComponentNative)));
         lock (fixture.Pods.Pods) fixture.Pods.Pods.Remove(signInPod);
-        await reconciling.WaitAsync(TimeSpan.FromSeconds(5));
+        await restarted.ReconcileOnceAsync(CancellationToken.None);
+        await using (await restarted.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
 
         var kept = (await fixture.Store.GetAsync(owner, CancellationToken.None))!;
         Assert.Equal(OwnerRuntimeStates.Ready, kept.State);
@@ -1077,14 +1102,16 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         await lease.DisposeAsync();
     }
 
-    // AC96: a Pod no row claims could be the owner's about to start, and one owner never has two.
+    // AC96: a Pod no row claims could be the owner's about to start, and one owner never has two. Spec 13.5: only that owner waits for it.
+    // Before, one Pod that would not go held every owner's admission closed, and startup reconciliation failed and retried every 30 s.
     [PostgreSqlFact]
-    public async Task NothingIsAdmittedWhileAnUnclaimedPodStillTerminates()
+    public async Task AnUnclaimedPodThatWillNotGoBlocksOnlyItsOwner()
     {
         await using var fixture = await StartAsync();
-        var unknown = await fixture.OwnerAsync();
+        var (stuck, other) = (await fixture.OwnerAsync(), await fixture.OwnerAsync());
         var generation = Guid.NewGuid();
-        await fixture.Pods.CreatePodAsync(unknown, generation, CancellationToken.None);
+        await fixture.Pods.CreatePodAsync(stuck, generation, CancellationToken.None);
+        var podName = OwnerRuntimeSettings.PodName(stuck, generation);
         fixture.Pods.DeletesLinger = true;
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -1092,12 +1119,115 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         }).Build();
         var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
             configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
-        var reconciling = restarted.ReconcileAtStartupAsync(CancellationToken.None);
-        await Task.Delay(200);
-        Assert.False(reconciling.IsCompleted);
-        Assert.Contains(OwnerRuntimeSettings.PodName(unknown, generation), fixture.Pods.Deletes);
-        lock (fixture.Pods.Pods) fixture.Pods.Pods.Clear();
-        await reconciling.WaitAsync(TimeSpan.FromSeconds(5));
+        await restarted.ReconcileAtStartupAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(podName, fixture.Pods.Deletes);
+
+        await using (await restarted.AcquireAsync(other, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        Assert.Equal(OwnerRuntimeUnavailableException.Quarantined, (await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            restarted.AcquireAsync(stuck, OwnerRuntimePurpose.Run, CancellationToken.None))).Code);
+        Assert.Equal(OwnerRuntimeUnavailableException.Quarantined, (await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            restarted.StartClaudeSignInAsync(stuck, (_, _) => Task.CompletedTask, CancellationToken.None))).Code);
+        Assert.Equal(("draining", "unclaimed_pod"), await StatusAsync());
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => restarted.RetireNativeStateAsync(stuck, CancellationToken.None));
+        // Past twice the grace it is reported as stuck; each pass repeats the graceful exact delete.
+        fixture.Time.Advance(3 * fixture.Settings.TerminationGrace);
+        Assert.Equal(("quarantined", "unclaimed_pod"), await StatusAsync());
+        var deletes = fixture.Pods.Deletes.Count(name => name == podName);
+        await restarted.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(deletes + 1, fixture.Pods.Deletes.Count(name => name == podName));
+
+        // Gone from the API is not enough while its components still answer.
+        lock (fixture.Pods.Pods) fixture.Pods.Pods.Remove(podName);
+        fixture.Connector.ComponentsGone = false;
+        await restarted.ReconcileOnceAsync(CancellationToken.None);
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => restarted.AcquireAsync(stuck, OwnerRuntimePurpose.Run, CancellationToken.None));
+        fixture.Connector.ComponentsGone = true;
+        await using (await restarted.AcquireAsync(stuck, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        Assert.Equal(OwnerRuntimeStates.Ready, (await StatusAsync()).Item1);
+
+        async Task<(string, string?)> StatusAsync()
+        {
+            var status = await restarted.GetStatusAsync(stuck, CancellationToken.None);
+            return (status.State, status.ReasonCode);
+        }
+    }
+
+    // A crashed or OOM-killed Pod keeps its API object: the request that finds it deletes it, so the next pass settles it, not the one after.
+    [PostgreSqlFact]
+    public async Task ATerminatedPodIsDeletedByTheRequestThatFindsIt()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        var row = (await fixture.Store.GetAsync(owner, CancellationToken.None))!;
+        lock (fixture.Pods.Pods) fixture.Pods.Pods[row.PodName!] = fixture.Pods.Pods[row.PodName!] with { Phase = "Failed", Terminated = true, AllRunning = false };
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Unavailable, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Contains(row.PodName, fixture.Pods.Deletes);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await using var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        Assert.NotEqual(row.Generation, lease.Generation);
+    }
+
+    // A reconnect that fails after its connection opened must not leave that connection behind.
+    [PostgreSqlFact]
+    public async Task AFailedReconnectClosesItsConnection()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        var disposals = fixture.Connector.Native.Disposals;
+        var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector,
+            [new RecordingRecovery { FailReady = new InvalidOperationException("recovery failed") }],
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
+            fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+
+        await restarted.ReconcileAtStartupAsync(CancellationToken.None);
+
+        Assert.Null(restarted.TryRunning(owner));
+        Assert.Equal(OwnerRuntimeStates.Unavailable, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        Assert.Equal(disposals + 1, fixture.Connector.Native.Disposals);
+    }
+
+    // Stopping a sign-in deletes its Pod once and then only watches for its end, instead of a delete and two reads every 500 ms.
+    [PostgreSqlFact]
+    public async Task AStoppingSignInPodIsDeletedOnceAndThenWatched()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var signIn = await StartSignInAsync(fixture, owner);
+        var podName = OwnerRuntimeSettings.SignInPodName(owner, signIn);
+        fixture.Pods.DeletesLinger = true;
+        await fixture.Coordinator.EndClaudeSignInAsync(owner, signIn, CancellationToken.None);
+        await Task.Delay(1500);
+        Assert.Equal(1, fixture.Pods.Deletes.Count(name => name == podName));
+
+        lock (fixture.Pods.Pods) fixture.Pods.Pods.Remove(podName);
+        await SignInGoneAsync(fixture, owner);
+        Assert.Equal(1, fixture.Pods.Deletes.Count(name => name == podName));
+    }
+
+    // A stopped generation whose control files could not go then, and a leaf no generation or sign-in backs, are swept; live ones stay.
+    [PostgreSqlFact]
+    public async Task APassRemovesControlLeavesNoLiveGenerationBacks()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        var files = new OwnerRuntimeFiles(fixture.Settings);
+        var stale = Guid.NewGuid();
+        files.PrepareGeneration(owner, stale);
+        fixture.Connector.SignInNative.State = new(0, 1, 0, false); // Still pending, so the pass leaves the sign-in running.
+        var signIn = await StartSignInAsync(fixture, owner);
+
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+
+        Assert.False(Directory.Exists(Path.Combine(fixture.Settings.ServerControlRoot, owner.ToString("D"), stale.ToString("D"))));
+        Assert.True(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, lease.Generation, OwnerRuntimeSettings.ComponentExecution)));
+        Assert.True(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, signIn, OwnerRuntimeSettings.ComponentNative)));
+        await lease.DisposeAsync();
     }
 
     [PostgreSqlFact]
