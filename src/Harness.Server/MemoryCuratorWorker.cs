@@ -215,10 +215,13 @@ internal sealed class MemoryCuratorWorker(
         CancellationToken cancellationToken)
     {
         var first = requests[0];
+        // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
+        using var fenced = ownerWork is null ? null : await ownerWork.EnterActiveAsync(first.OwnerUserId, cancellationToken);
+        var authority = fenced?.Token ?? cancellationToken;
         var admittedRequestIds = requests.Select(request => request.Id).ToArray();
         var allowReplacement = requests.Any(request => request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget);
         var provider = await providerRegistry.GetDefaultMemoryCuratorAsync(
-            first.OwnerUserId, cancellationToken);
+            first.OwnerUserId, authority);
         if (provider is null || !provider.Enabled
             || !providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 provider.Type, out _)
@@ -226,12 +229,10 @@ internal sealed class MemoryCuratorWorker(
                 provider.Type, out _))
             throw new CuratorProviderUnavailableException("Configured memory curator provider was unavailable.");
         if (checkLoad && loadGate is not null
-            && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, cancellationToken))
+            && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, authority))
             throw new ProviderLoadDeferredException();
 
-        // Ends with the account's authority as well as its own time (spec 16.3).
-        using var fenced = ownerWork?.Enter(first.OwnerUserId, cancellationToken);
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(fenced?.Token ?? cancellationToken);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(authority);
         // Proposals, semantic assessment, one context expansion and one repair
         // share this bounded attempt inside the existing thirty-minute lease.
         lifetime.CancelAfter(TimeSpan.FromMinutes(8));

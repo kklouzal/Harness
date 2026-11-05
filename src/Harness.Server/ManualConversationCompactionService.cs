@@ -49,8 +49,18 @@ internal sealed class ManualConversationCompactionService : BackgroundService
             operations.Add((owner, conversation), Task.Run(async () =>
             {
                 await registered.Task;
-                using var fenced = ownerWork?.Enter(owner, token);
-                return await compact(owner, conversation, provider, fenced?.Token ?? token);
+                try
+                {
+                    // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
+                    using var fenced = ownerWork is null ? null : await ownerWork.EnterActiveAsync(owner, token);
+                    return await compact(owner, conversation, provider, fenced?.Token ?? token);
+                }
+                // Only the fence ends it short of shutdown. The compaction settled what it had begun; an escaping
+                // cancellation would read as a supervisor fault and stop the host.
+                catch (OperationCanceledException) when (ownerWork is not null && !token.IsCancellationRequested)
+                {
+                    return new ConversationCompactionOutcome("deferred", "Its account can no longer run work.");
+                }
             }, CancellationToken.None));
             registered.TrySetResult();
             changed.TrySetResult();

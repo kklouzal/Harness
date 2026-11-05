@@ -81,6 +81,13 @@ internal sealed class AccountPurge(
                     if (logger.IsEnabled(LogLevel.Information))
                         logger.LogInformation("Attachment retirement {AttachmentId} stays unresolved through account purge ({Code}).", copy.Id, failure.ErrorCode);
                 }
+                // A journal row cleanup refuses to trust (its identity changed, or it is not a managed copy) is an unresolved
+                // receipt like any other (ledger ML6): the tombstone counts it, and it must not hold up the purge for good.
+                catch (InvalidOperationException failure)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(failure, "Attachment retirement {AttachmentId} cannot be cleaned up and stays unresolved through account purge.", copy.Id);
+                }
             }
         }
     }

@@ -39,14 +39,37 @@ internal sealed class AccountStore(
     private string _connectionString => ConfigurationValue.Required(
         configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
-    internal async Task<IReadOnlyList<AccountSummary>> ListAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Every account, then every deletion still finishing after its account row went (spec 5.4, 16.3): the purge removes that
+    /// row before the files, and a blocker there (a share still mounted, storage unavailable) retries for as long as it lasts.
+    /// Such an entry is the redacted tombstone: its identifier, phase, blocker and times, and no name.
+    /// </summary>
+    internal async Task<IReadOnlyList<object>> ListAsync(CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand($"{SummarySelect} ORDER BY u.normalized_username", connection);
+        await using var command = new NpgsqlCommand($"""
+            {SummarySelect} ORDER BY u.normalized_username;
+            SELECT s.user_id, s.kind, s.phase, s.requested_at, s.settled_at, s.attempts, s.blocker, s.unresolved_retirements
+            FROM account_lifecycle_settlements s
+            WHERE s.phase <> 'completed' AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = s.user_id)
+            ORDER BY s.requested_at, s.user_id;
+            """, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        var accounts = new List<AccountSummary>();
+        var accounts = new List<object>();
         while (await reader.ReadAsync(cancellationToken)) accounts.Add(ReadSummary(reader));
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            accounts.Add(new RemovedAccountSummary(reader.GetGuid(0), new(reader.GetString(1), reader.GetString(2),
+                reader.GetFieldValue<DateTimeOffset>(3), reader.IsDBNull(4) ? null : reader.GetFieldValue<DateTimeOffset>(4),
+                reader.GetInt32(5), reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetInt32(7))));
         return accounts;
+    }
+
+    /// <summary>A deletion whose account row is already gone. <see cref="Removed"/> is what tells it from an account.</summary>
+    internal sealed record RemovedAccountSummary(Guid Id, AccountSettlementView Settlement)
+    {
+        public bool Removed => true;
+        public string State => AccountStates.Deleting;
     }
 
     internal async Task<AccountSummary?> GetAsync(Guid id, CancellationToken cancellationToken)

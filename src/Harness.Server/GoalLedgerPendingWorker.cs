@@ -85,25 +85,32 @@ internal sealed class GoalLedgerPendingWorker(
             }
             afterScopes[owner] = work.Scope;
             ownerRotation.Served(owner);
-            // Idle-conversation observation is discretionary: its durable evidence stays
-            // pending while the provider is busy. Run-time observation is not gated. One
-            // owner's busy provider defers only that owner's work.
-            if (loadGate is not null && providerRegistry is not null
-                && await providerRegistry.GetDefaultGoalLedgerAsync(work.Owner, token) is { Enabled: true } provider
-                && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.GoalLedger, token))
-            {
-                loadDeferred = true;
-                continue;
-            }
             try
             {
-                using var fenced = ownerWork?.Enter(work.Owner, token);
-                await observer.ObservePendingAsync(work, fenced?.Token ?? token);
+                // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
+                using var fenced = ownerWork is null ? null : await ownerWork.EnterActiveAsync(work.Owner, token);
+                var authority = fenced?.Token ?? token;
+                // Idle-conversation observation is discretionary: its durable evidence stays
+                // pending while the provider is busy. Run-time observation is not gated. One
+                // owner's busy provider defers only that owner's work.
+                if (loadGate is not null && providerRegistry is not null
+                    && await providerRegistry.GetDefaultGoalLedgerAsync(work.Owner, authority) is { Enabled: true } provider
+                    && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.GoalLedger, authority))
+                {
+                    loadDeferred = true;
+                    continue;
+                }
+                await observer.ObservePendingAsync(work, authority);
             }
             catch (GoalLedgerAdmissionDeferredException)
             {
                 // Foreground work arrived after selection; durable evidence stays
                 // eligible, without converting normal deferral into a failed hold.
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                // The account lost its authority, before this began or while it ran. The observer recorded the
+                // cancellation it owes; nothing else is this worker's to do, and it must not stop the worker.
             }
             return true;
         }

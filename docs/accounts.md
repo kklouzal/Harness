@@ -38,7 +38,7 @@ that moment whatever happens next. Settlement then runs in this order, and repea
 1. **Server**: runs (a subagent's child run is a run), background jobs, terminals, project analyses.
 2. **Device**: new work is fenced and work connections close. A disabled device keeps its maintenance connection; a deleted account's
    registrations are revoked. `DeviceJobSupervisor` ends the account's device jobs from their rows.
-3. **Provider**: background model calls, compaction and media compression in this process; that account's live MCP sessions (a demotion leaves them, since a User still consumes shared servers); pending elicitations. A pending native sign-in has already ended with its session.
+3. **Provider**: background model calls, compaction and media compression in this process, which settlement then waits for (each such piece of work enters its fence and then rechecks the account before any provider or data work, so one chosen just before the disablement is refused); that account's live MCP sessions (a demotion leaves them, since a User still consumes shared servers); pending elicitations. A pending native sign-in has already ended with its session.
 4. **Channel**: bindings suspend and unsent delivery settles, as `ChannelRouteLifecycle` does for any closed route.
 5. **Pod**: the owner's Pod is deleted by its exact UID, live work or not. It counts as stopped only with the proof spec 13 requires.
 
@@ -46,18 +46,22 @@ An Administrator's request gives the first pass ten seconds; `AccountLifecycleWo
 The worker also adopts an account put in `disabled` or `deleting` by anything other than the server, and reopens a settled account if
 work appears on it after a late admission.
 
-`GET /api/admin/accounts` shows each account's `settlement`: a `phase` and a bounded `blocker`, never private detail.
+`GET /api/admin/accounts` shows each account's `settlement`: a `phase` and a bounded `blocker`, never private detail. A deletion whose
+account row the purge already removed (step 4 below) stays listed until it completes, as `{ id, removed: true, state: "deleting",
+settlement }` with no name, so a blocker in its file phase is still visible.
 
 | Blocker | Meaning | What to do |
 |---|---|---|
 | `runtime_quarantined`, `runtime_unavailable`, `runtime_draining` | The Pod's end is not proved. | Wait; if a node is partitioned, fence it. There is no force-and-replace path ([Execution](execution.md)). |
 | `runs_active`, `jobs_active`, `job_process_unsettled`, `subagents_unsettled` | Rows have not reached a terminal state yet. | Usually seconds. A long wait points to a stuck worker: check server logs. |
 | `device_calls_active` | A device call is still open. | Ends when its connection closes. |
+| `background_work_live` | Background work in this process (a curator, skill learning, goal ledger, compaction or media call) was cancelled but has not ended within five seconds. | Usually the next pass. A long wait points to a call that ignores cancellation: check server logs. |
+| `terminals_unsettled`, `mcp_closing` | A project terminal's or MCP session's close did not finish within five seconds, or could not be confirmed. | Retried; the close goes on by itself. |
 | `channel_sending`, `voice_playing` | A send is inside its lease. | Ends with the lease, as sent or as unknown. |
 | `run_still_finishing`, `browser_cleanup_unconfirmed` | A run or a browser in this process has not let go. | Retried. |
 | `project_share_unavailable`, `share_still_mounted` | A remote project's share cannot be unmounted. | Fix the share or the storage helper. |
 | `storage_unavailable` | The backing store is not mounted, or refused a removal. | Fix the mount or permissions. An absent tree on the wrong disk proves nothing, so it is never taken as deleted. |
-| `database_unavailable`, `kubernetes_unavailable`, `settlement_timed_out`, `settlement_failed` | An attempt failed. | Retried with backoff, up to five minutes apart. Details are in the server log. |
+| `database_unavailable`, `kubernetes_unavailable`, `settlement_timed_out`, `settlement_failed` | An attempt failed. | Retried with backoff, up to five minutes apart. Details are in the server log; `settlement_failed` for an unexpected error is logged as a defect. |
 
 Whatever the blocker, the account stays denied and nothing is reassigned to anyone.
 

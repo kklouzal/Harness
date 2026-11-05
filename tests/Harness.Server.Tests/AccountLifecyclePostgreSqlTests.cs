@@ -239,8 +239,14 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         using var otherLive = rig.Factory.Services.GetRequiredService<RunCancellationCoordinator>().Register(otherWork.RunningRun, Token);
         using var job = rig.Factory.Services.GetRequiredService<ExecJobCancellationCoordinator>().Register(work.RunningJob, Token);
         var fence = rig.Factory.Services.GetRequiredService<OwnerWorkFence>();
-        using var background = fence.Enter(targetId, Token);
-        using var otherBackground = fence.Enter(otherId, Token);
+        using var background = await fence.EnterActiveAsync(targetId, Token);
+        using var otherBackground = await fence.EnterActiveAsync(otherId, Token);
+        // As real background work does, it leaves once cancelled; settlement waits for that.
+        var backgroundLeft = Task.Run(async () =>
+        {
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, background.Token); }
+            catch (OperationCanceledException) { background.Dispose(); }
+        }, Token);
 
         using (var response = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{targetId}/disable"))
             Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
@@ -253,6 +259,7 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.True(live.Token.IsCancellationRequested);
         Assert.True(job.Token.IsCancellationRequested);
         Assert.True(background.Token.IsCancellationRequested);
+        Assert.True(backgroundLeft.IsCompleted);
         Assert.Contains(targetId, rig.Runtimes.AccountStops);
 
         // Unrelated owners keep running; that includes their in-process tokens.
@@ -774,6 +781,13 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal("files", await rig.ScalarAsync<string>("SELECT phase FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
         Assert.Equal("storage_unavailable", await rig.ScalarAsync<string>("SELECT blocker FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
         Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM users WHERE id=@id", ("id", targetId)));
+        // Its account row is gone, and an Administrator still sees what it waits for: the tombstone, with no name.
+        var removed = await ListedAsync(admin, targetId);
+        Assert.True(removed.GetProperty("removed").GetBoolean());
+        Assert.Equal("deleting", removed.GetProperty("state").GetString());
+        Assert.Equal("files", removed.GetProperty("settlement").GetProperty("phase").GetString());
+        Assert.Equal("storage_unavailable", removed.GetProperty("settlement").GetProperty("blocker").GetString());
+        Assert.Equal(["id", "removed", "settlement", "state"], removed.EnumerateObject().Select(field => field.Name).Order());
 
         // A new server: only the row says what is owed. It resumes at the files and cannot run the database half again.
         File.SetUnixFileMode(usersDirectory, mode);
@@ -791,6 +805,8 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         }
         AssertFilesGone(rig, targetId);
         Assert.Equal("completed", await rig.ScalarAsync<string>("SELECT phase FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+        using (var listed = await admin.SendAsync(HttpMethod.Get, "/api/admin/accounts"))
+            Assert.DoesNotContain((await listed.Content.ReadFromJsonAsync<JsonElement>(Token)).EnumerateArray(), row => row.GetProperty("id").GetGuid() == targetId);
     }
 
     [PostgreSqlFact]
@@ -856,6 +872,14 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         var hash = System.Security.Cryptography.SHA256.HashData(bytes);
         var exact = Guid.NewGuid();
         var changed = Guid.NewGuid();
+        // A journal row cleanup will not trust is one more unresolved receipt, never a purge blocked for good. The schema accepts
+        // this name (it trims spaces only); cleanup's own check trims every white space, so it is not an exact managed copy.
+        var untrusted = Guid.NewGuid();
+        await rig.ExecAsync("""
+            INSERT INTO managed_attachment_retirements (attachment_id, owner_user_id, agent_id, conversation_id, workspace_relative_path, original_file_name, managed_area, byte_length, sha256, reason)
+            VALUES (@id, @owner, @agent, @conversation, @path, @name, 'inbox', 1, @hash, 'user_deleted')
+            """, ("id", untrusted), ("owner", targetId), ("agent", work.Agent), ("conversation", work.Conversation),
+            ("path", $"inbox/{untrusted:D}/a.txt\u00A0"), ("name", "a.txt\u00A0"), ("hash", hash));
         foreach (var (id, content) in new[] { (exact, bytes), (changed, "something else"u8.ToArray()) })
         {
             var path = rig.Workspaces.OwnerPath(targetId, work.Agent.ToString("D"), "inbox", id.ToString("D"), "a.txt");
@@ -882,7 +906,8 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal("copy_changed", await rig.ScalarAsync<string>("SELECT last_error_code FROM managed_attachment_retirements WHERE attachment_id=@id", ("id", changed)));
         Assert.True(File.Exists(Path.Combine(rig.Workspaces.ManagedRootPath, ".harness-retirements", changed.ToString("D"), "a.txt")));
         Assert.False(File.Exists(Path.Combine(rig.Workspaces.ManagedRootPath, ".harness-retirements", exact.ToString("D"), "a.txt")));
-        Assert.Equal(1, await rig.ScalarAsync<int>("SELECT unresolved_retirements FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+        Assert.Equal(2, await rig.ScalarAsync<int>("SELECT unresolved_retirements FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+        Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM managed_attachment_retirements WHERE attachment_id=@id AND completed_at IS NOT NULL", ("id", untrusted)));
         AssertFilesGone(rig, targetId);
 
         // The journal's owner is still reachable for cleanup with no account row (spec 11.3).
@@ -1191,23 +1216,132 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
     }
 
     [Fact]
-    public void AC64_AWorkFenceCancelsOnlyItsOwnersLiveWorkAndCanBeLeftAtAnyTime()
+    public async Task AC64_AWorkFenceCancelsOnlyItsOwnersLiveWorkAndCanBeLeftAtAnyTime()
     {
-        var fence = new OwnerWorkFence();
+        var fence = new OwnerWorkFence(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = "Host=unused.invalid" }).Build());
         var (alice, bob) = (Guid.NewGuid(), Guid.NewGuid());
         var first = fence.Enter(alice, CancellationToken.None);
         var second = fence.Enter(alice, CancellationToken.None);
         using var other = fence.Enter(bob, CancellationToken.None);
+        var idle = fence.WhenIdle(alice);
         second.Dispose();
-        Assert.Equal(1, fence.LiveCount(alice));
+        Assert.False(idle.IsCompleted);
         fence.Cancel(alice);
         Assert.True(first.Token.IsCancellationRequested);
         Assert.False(other.Token.IsCancellationRequested);
         first.Dispose();
         first.Dispose();
-        Assert.Equal(0, fence.LiveCount(alice));
+        await idle.WaitAsync(TimeSpan.FromSeconds(5), Token);
+        Assert.True(fence.WhenIdle(alice).IsCompleted);
+        Assert.False(fence.WhenIdle(bob).IsCompleted);
         fence.Cancel(alice); // Nothing live, and nothing remembered: new work is refused by account state, not by this.
         using var later = fence.Enter(alice, CancellationToken.None);
         Assert.False(later.Token.IsCancellationRequested);
+    }
+
+    // Background work is chosen from a read of who is active, then enters its fence. A disablement in between cancels nothing,
+    // so the work rechecks the account after entering; and work already live holds settlement back until it has left.
+    [PostgreSqlFact]
+    public async Task AC64_BackgroundWorkChosenBeforeADisablementIsRefusedAndLiveWorkHoldsSettlement()
+    {
+        await using var rig = await StartAsync();
+        var (_, adminName) = await rig.AccountAsync(AccountRoles.Administrator);
+        var (targetId, _) = await rig.AccountAsync();
+        using var admin = await rig.LoggedInAsync(adminName);
+        var fence = rig.Factory.Services.GetRequiredService<OwnerWorkFence>();
+        // Live when the account is disabled, and slow to leave: a provider call that has not seen its cancellation yet.
+        var held = await fence.EnterActiveAsync(targetId, Token);
+
+        using (var response = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{targetId}/disable"))
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.True(held.Token.IsCancellationRequested);
+        var settling = (await ListedAsync(admin, targetId)).GetProperty("settlement");
+        Assert.Equal("settling", settling.GetProperty("phase").GetString());
+        Assert.Equal("background_work_live", settling.GetProperty("blocker").GetString());
+
+        // Work picked before the disablement enters after it: refused before it starts, and nothing of it stays live.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fence.EnterActiveAsync(targetId, Token));
+        var idle = fence.WhenIdle(targetId);
+        Assert.False(idle.IsCompleted);
+        held.Dispose();
+        await idle.WaitAsync(TimeSpan.FromSeconds(5), Token);
+
+        await rig.DueNowAsync(targetId);
+        await rig.PassAsync();
+        Assert.Equal("settled", (await ListedAsync(admin, targetId)).GetProperty("settlement").GetProperty("phase").GetString());
+    }
+
+    // A fenced manual compaction ends as an outcome, not as a fault of its supervisor, which would stop the host.
+    [PostgreSqlFact]
+    public async Task AC64_AFencedManualCompactionIsDeferredAndTheServiceKeepsRunning()
+    {
+        await using var rig = await StartAsync();
+        var (targetId, _) = await rig.AccountAsync();
+        var fence = rig.Factory.Services.GetRequiredService<OwnerWorkFence>();
+        var provider = new ProviderConfig(Guid.NewGuid(), targetId, "Manual fixture", ProviderTypes.Vllm,
+            new Uri("http://unused.invalid/"), "fixture", TimeSpan.FromSeconds(30), true, 0);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var compactions = 0;
+        using var service = new ManualConversationCompactionService(async (_, _, _, token) =>
+        {
+            Interlocked.Increment(ref compactions);
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new("no_eligible_history", "Unreachable.");
+        }, NullLogger.Instance, fence);
+        await service.StartAsync(Token);
+        try
+        {
+            var (running, refused) = (Guid.NewGuid(), Guid.NewGuid());
+            Assert.Equal(ManualCompactionAdmission.Accepted, service.TrySchedule(targetId, running, provider));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Token);
+            fence.Cancel(targetId);
+            // Disabled before the next one enters: it never reaches the compaction.
+            await rig.ExecAsync("UPDATE users SET state='disabled' WHERE id=@id", ("id", targetId));
+            Assert.Equal(ManualCompactionAdmission.Accepted, service.TrySchedule(targetId, refused, provider));
+            // Each identity is admitted again once its outcome was observed, which a faulted supervisor never does.
+            foreach (var conversation in new[] { running, refused })
+                await TestWait.UntilAsync(() => Task.FromResult(service.TrySchedule(targetId, conversation, provider) == ManualCompactionAdmission.Accepted));
+            Assert.False(service.ExecuteTask!.IsCompleted);
+            Assert.Equal(1, Volatile.Read(ref compactions));
+        }
+        finally { await service.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10), Token); }
+    }
+
+    // A settlement step failing in a way nobody anticipated, and the database refusing even the record of it, still leave the
+    // worker's pass standing: each account keeps its own row and backoff.
+    [PostgreSqlFact]
+    public async Task AC64_AnUnexpectedFailureAndAStalledBlockerRecordNeverStopThePass()
+    {
+        await using var rig = await StartAsync();
+        var (targetId, _) = await rig.AccountAsync();
+        await rig.ExecAsync("UPDATE users SET state='disabled' WHERE id=@id", ("id", targetId));
+        await using var holder = new NpgsqlConnection(rig.Cs);
+        await holder.OpenAsync(Token);
+        await using var held = await holder.BeginTransactionAsync(Token);
+        rig.Runtimes.BeforeStop = async owner =>
+        {
+            // The row is locked as the failure is recorded, so its five-second write times out.
+            await using var lockRow = new NpgsqlCommand("SELECT 1 FROM account_lifecycle_settlements WHERE user_id=@id FOR UPDATE", holder, held);
+            lockRow.Parameters.AddWithValue("id", owner);
+            await lockRow.ExecuteScalarAsync(Token);
+            throw new NotSupportedException("A defect in a settlement step.");
+        };
+        Assert.Equal(1, await rig.PassAsync());
+        await held.RollbackAsync(Token);
+        // Nothing could be recorded: the claim's lease holds the row back, and it comes due again after it.
+        Assert.Null(await rig.ScalarAsync<string>("SELECT blocker FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+        Assert.True(await rig.ScalarAsync<bool>("SELECT retry_at > clock_timestamp() FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+
+        rig.Runtimes.BeforeStop = _ => throw new NotSupportedException("A defect in a settlement step.");
+        await rig.DueNowAsync(targetId);
+        Assert.Equal(1, await rig.PassAsync());
+        Assert.Equal("settlement_failed", await rig.ScalarAsync<string>("SELECT blocker FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+
+        rig.Runtimes.BeforeStop = null;
+        await rig.DueNowAsync(targetId);
+        Assert.Equal(1, await rig.PassAsync());
+        Assert.Equal("settled", await rig.ScalarAsync<string>("SELECT phase FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
     }
 }

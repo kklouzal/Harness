@@ -43,10 +43,13 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
     internal System.Collections.Concurrent.ConcurrentQueue<Guid> AccountStops { get; } = new();
     /// <summary>What a stop leaves: a test sets quarantined to keep termination unproved.</summary>
     internal OwnerRuntimeStatus StopResult { get; set; } = new(OwnerRuntimeStates.Stopped, null, null, null, false);
-    public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken)
+    /// <summary>Runs as a stop begins: a test makes the step fail, or holds something while it does.</summary>
+    internal Func<Guid, Task>? BeforeStop { get; set; }
+    public async Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken)
     {
         AccountStops.Enqueue(owner);
-        return Task.FromResult(StopResult);
+        if (BeforeStop is { } before) await before(owner);
+        return StopResult;
     }
 
     /// <summary>What retiring does once termination is proved: a test gives it the real erase.</summary>

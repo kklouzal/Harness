@@ -31,6 +31,9 @@ internal sealed class AccountLifecycle(
     internal static readonly TimeSpan InlineBudget = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan ClaimLease = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan MaximumRetryDelay = TimeSpan.FromMinutes(5);
+    // One wait inside a pass: closing terminals and MCP sessions, and cancelled background work leaving. What does not finish
+    // within it goes on by itself, the pass reports it, and the next pass looks again.
+    internal static readonly TimeSpan StepBound = TimeSpan.FromSeconds(5);
 
     private readonly string _connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
@@ -201,10 +204,17 @@ internal sealed class AccountLifecycle(
                 logger.LogWarning(blocked.InnerException, "The purge of account {AccountId} is waiting: {Blocker}.", claim.Owner, blocked.Code);
             await RecordBlockedAsync(claim, blocked.Code);
         }
-        catch (Exception failure) when (IsRetryable(failure))
+        // Whatever failed, the account stays denied and its row names a bounded blocker, retried with backoff. Nothing may escape:
+        // the worker would stop, and BackgroundService's default stops the host, while the row comes back after its lease.
+        catch (Exception failure)
         {
-            if (logger.IsEnabled(LogLevel.Warning))
-                logger.LogWarning(failure, "Settling account {AccountId} failed; it will be retried.", claim.Owner);
+            if (IsRetryable(failure))
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "Settling account {AccountId} failed; it will be retried.", claim.Owner);
+            }
+            else if (logger.IsEnabled(LogLevel.Error))
+                logger.LogError(failure, "Settling account {AccountId} failed unexpectedly, which is a defect; it will be retried.", claim.Owner);
             await RecordBlockedAsync(claim, BlockerOf(failure));
         }
     }
@@ -220,14 +230,14 @@ internal sealed class AccountLifecycle(
         // Server: runs and their subagents (a child run is a run), background jobs, terminals.
         while (await CancelRunsAsync(owner, cancellationToken) > 0) { }
         while (await CancelJobsAsync(owner, cancellationToken) > 0) { }
-        await terminals.CloseOwnerAsync(owner);
+        var terminalsClosed = await WithinStepAsync(terminals.CloseOwnerAsync(owner), cancellationToken);
         diagnostics.ForgetOwner(owner);
         // Device: the fence holds new work back and closes work sessions; DeviceJobSupervisor ends the owner's jobs from their rows.
         if (deleting) await devices.AfterAccountDeletingAsync(owner, cancellationToken);
         else await devices.AfterAccountDisabledAsync(owner, cancellationToken);
         // Provider: in-flight background calls and live MCP sessions. A run's own calls ended with the run; a pending sign-in with its session (NativeLoginRegistry).
         workFence.Cancel(owner);
-        await mcp.CloseOwnerAsync(owner);
+        var mcpClosed = await WithinStepAsync(mcp.CloseOwnerAsync(owner), cancellationToken);
         await CancelElicitationsAsync(owner, cancellationToken);
         // Channel.
         await channels.AfterDisabledAsync(owner, cancellationToken);
@@ -235,7 +245,28 @@ internal sealed class AccountLifecycle(
         if (!await AccountDeniedAsync(owner, cancellationToken)) return null;
         var runtime = await owners.StopForAccountAsync(owner, cancellationToken);
         if (runtime.State != OwnerRuntimeStates.Stopped) return $"runtime_{runtime.State}";
+        // A terminal whose close could not be confirmed while its Pod ran can be once the Pod is proved stopped.
+        if (!terminalsClosed && !await WithinStepAsync(terminals.CloseOwnerAsync(owner), cancellationToken)) return "terminals_unsettled";
+        if (!mcpClosed) return "mcp_closing";
+        // Cancelled above, it may still be sending this account's data to a provider. A purge must not begin beside it.
+        if (!await WithinStepAsync(workFence.WhenIdle(owner), cancellationToken)) return "background_work_live";
         return await ReadUnsettledWorkAsync(owner, cancellationToken);
+    }
+
+    private static async Task<bool> WithinStepAsync(Task<bool> step, CancellationToken cancellationToken)
+    {
+        try { return await step.WaitAsync(StepBound, cancellationToken); }
+        catch (TimeoutException) { return false; }
+    }
+
+    private static async Task<bool> WithinStepAsync(Task step, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await step.WaitAsync(StepBound, cancellationToken);
+            return true;
+        }
+        catch (TimeoutException) { return false; }
     }
 
     // Under the account row, so this can never cancel work the account started after a reactivation.
@@ -379,21 +410,30 @@ internal sealed class AccountLifecycle(
         return await command.ExecuteScalarAsync(cancellationToken) as string ?? "settled";
     }
 
-    // On its own connection and with no caller token: a pass cut short by its deadline still has to say so.
+    // On its own connection and with no caller token: a pass cut short by its deadline still has to say so. Best effort: if the
+    // database cannot take it either, the claim's lease already holds the row back, and it is retried when that passes.
     private async Task RecordBlockedAsync(Claim claim, string blocker)
     {
         var delay = TimeSpan.FromSeconds(15 * Math.Pow(2, Math.Min(claim.Attempts, 8)));
         if (delay > MaximumRetryDelay) delay = MaximumRetryDelay;
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        await using var connection = await SystemDb.OpenAsync(_connectionString, deadline.Token);
-        await using var command = new NpgsqlCommand("""
-            UPDATE account_lifecycle_settlements SET blocker=left(@blocker, 64), retry_at=clock_timestamp()+@delay, updated_at=clock_timestamp()
-            WHERE user_id=@id AND phase<>'completed' AND phase<>'settled'
-            """, connection);
-        command.Parameters.AddWithValue("id", claim.Owner);
-        command.Parameters.AddWithValue("blocker", blocker);
-        command.Parameters.AddWithValue("delay", delay);
-        await command.ExecuteNonQueryAsync(deadline.Token);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await using var connection = await SystemDb.OpenAsync(_connectionString, deadline.Token);
+            await using var command = new NpgsqlCommand("""
+                UPDATE account_lifecycle_settlements SET blocker=left(@blocker, 64), retry_at=clock_timestamp()+@delay, updated_at=clock_timestamp()
+                WHERE user_id=@id AND phase<>'completed' AND phase<>'settled'
+                """, connection);
+            command.Parameters.AddWithValue("id", claim.Owner);
+            command.Parameters.AddWithValue("blocker", blocker);
+            command.Parameters.AddWithValue("delay", delay);
+            await command.ExecuteNonQueryAsync(deadline.Token);
+        }
+        catch (Exception failure)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(failure, "Account {AccountId}'s blocker {Blocker} could not be recorded; it is retried after its lease.", claim.Owner, blocker);
+        }
     }
 
     private static string BlockerOf(Exception failure) => failure switch
@@ -447,9 +487,15 @@ internal sealed class AccountLifecycleWorker(
                         nextSweep = time.GetUtcNow() + SweepInterval;
                     }
                 }
-                catch (Exception failure) when (failure is NpgsqlException or TimeoutException)
+                // Only shutdown ends this loop: it is every account's settlement, purge and credential retention.
+                catch (Exception failure) when (failure is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
                 {
-                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Account lifecycle maintenance failed; retrying.");
+                    if (failure is NpgsqlException or TimeoutException)
+                    {
+                        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Account lifecycle maintenance failed; retrying.");
+                    }
+                    else if (logger.IsEnabled(LogLevel.Error))
+                        logger.LogError(failure, "Account lifecycle maintenance failed unexpectedly, which is a defect; retrying.");
                 }
                 await wake.WaitAsync(PassInterval, stoppingToken);
             }
