@@ -344,7 +344,7 @@ public sealed class UserNotificationsTests
         var question = Guid.NewGuid();
         var notification = new UserNotification(
             12, owner, "needs_input_reminder", conversation, agent, run, question,
-            new string('c', 200), new string('a', 100), DateTime.UtcNow);
+            new string('x', 200), new string('y', 100), DateTime.UtcNow);
 
         var clientJson = JsonSerializer.Serialize(notification,
             new JsonSerializerOptions(JsonSerializerDefaults.Web));
@@ -356,8 +356,9 @@ public sealed class UserNotificationsTests
         Assert.DoesNotContain(owner.ToString(), pushJson, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(conversation.ToString(), pushJson, StringComparison.OrdinalIgnoreCase);
         // Identifiers only: the conversation title and agent name never reach the push service.
-        Assert.DoesNotContain("ccc", pushJson, StringComparison.Ordinal);
-        Assert.DoesNotContain("aaa", pushJson, StringComparison.Ordinal);
+        // Letters no hexadecimal identifier in the payload can contain.
+        Assert.DoesNotContain("xxx", pushJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("yyy", pushJson, StringComparison.Ordinal);
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(pushJson) < 4_096);
     }
 

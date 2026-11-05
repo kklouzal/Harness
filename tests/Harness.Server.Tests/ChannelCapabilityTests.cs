@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -439,12 +441,17 @@ public sealed class ChannelCapabilityTests
 public sealed class ChannelPluginEndpointTests : IClassFixture<TestApplicationFactory>
 {
     private readonly HttpClient _client;
-    private readonly TestApplicationFactory _factory;
+    private readonly WebApplicationFactory<Program> _factory;
 
     public ChannelPluginEndpointTests(TestApplicationFactory factory)
     {
-        _factory = factory;
-        _client = factory.CreateClient();
+        // Discovery is an Administrator route (spec section 18); the factory's fixed account is an ordinary User.
+        _factory = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<CurrentIdentity>();
+            services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User with { Role = AccountRoles.Administrator }));
+        }));
+        _client = _factory.CreateClient();
     }
 
     [Fact]

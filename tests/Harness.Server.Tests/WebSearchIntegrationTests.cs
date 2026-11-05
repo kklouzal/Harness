@@ -170,7 +170,6 @@ public sealed class WebSearchEndpointTests
             });
             Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
             Assert.Equal(WebSearchServiceTests.Fixture.Key, (await fixture.Store.ReadAsync(TestContext.Current.CancellationToken)).Key);
-            Assert.Null((await fixture.Store.ReadAsync(TestContext.Current.CancellationToken)).Key);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
