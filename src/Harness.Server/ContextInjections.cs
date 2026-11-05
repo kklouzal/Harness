@@ -541,7 +541,7 @@ internal sealed class ContextInjectionRecorder(string connectionString, Guid own
         using var deadline = new CancellationTokenSource(RecordDeadline);
         try
         {
-            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, deadline.Token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, deadline.Token);
             var connection = ownerDb.Connection;
             await capture(connection, deadline.Token);
         }

@@ -63,7 +63,7 @@ public sealed partial class SubagentStoreTests
                     return Task.FromResult(new HarnessTurnResult(null, null, summary, null, [], new(null, null, null), HarnessFinishReason.Completed));
                 });
                 await ExecuteLifecycleRun(f, workspaces, childClaim, childExecutor, false, wakes);
-                await f.Store.SettleAsync(childClaim.Id, f.Token);
+                await f.Store.SettleAsync(f.Parent.OwnerUserId, childClaim.Id, f.Token);
                 await f.Store.ReconcileAsync(f.Token);
                 var queued = Assert.IsType<ConversationWakeQueuedRun>(await wakes.TryQueueDueRunAsync(
                     f.Parent.OwnerUserId, f.Parent.ConversationId, f.Parent.ProviderType, null, DateTime.UtcNow, f.Token));
@@ -123,7 +123,7 @@ public sealed partial class SubagentStoreTests
                 await ExecuteLifecycleRun(f, new(root), claim, executor, inline, null);
                 Assert.Equal(1, turns);
                 Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM pending_user_questions WHERE owner_user_id=@owner"));
-                await f.Store.SettleAsync(claim.Id, f.Token);
+                await f.Store.SettleAsync(f.Parent.OwnerUserId, claim.Id, f.Token);
                 await f.Store.ReconcileAsync(f.Token);
                 using var result = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));
                 var summary = Assert.Single(result.RootElement.GetProperty("subagents").EnumerateArray()).GetProperty("summary").GetString();

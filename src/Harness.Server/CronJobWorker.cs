@@ -9,7 +9,8 @@ internal sealed class CronJobWorker(
     ILogger<CronJobWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan FallbackInterval = TimeSpan.FromSeconds(30);
-    private const int MaximumActionsPerSweep = 256;
+    // Per owner, each sweep: every due owner is visited, so one owner's backlog cannot hold back another's.
+    private const int MaximumActionsPerOwner = 64;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -18,43 +19,41 @@ internal sealed class CronJobWorker(
             await readiness.WaitAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
-                var exhausted = true;
-                for (var actionIndex = 0;
-                     actionIndex < MaximumActionsPerSweep;
-                     actionIndex++)
-                {
-                    var action = await store.ProcessOneAsync(
-                        timeProvider.GetUtcNow().UtcDateTime, stoppingToken);
-                    if (!action.Progressed)
+                var schedule = await store.ReadScheduleAsync(
+                    timeProvider.GetUtcNow().UtcDateTime,
+                    FallbackInterval,
+                    stoppingToken);
+                var progressed = false;
+                foreach (var scheduleOwner in schedule.DueOwners)
+                    for (var actionIndex = 0;
+                         actionIndex < MaximumActionsPerOwner;
+                         actionIndex++)
                     {
-                        exhausted = false;
-                        break;
-                    }
-                    if (action.QueuedRunId is not null)
-                        runWorkerWakeSignal.Signal();
-                    if (action.CancelledRunId is Guid cancelledRunId)
-                    {
-                        cancellationCoordinator.Cancel(cancelledRunId);
-                        if (action.OwnerUserId is Guid ownerUserId
-                            && action.ConversationId is Guid conversationId)
+                        var action = await store.ProcessOneAsync(
+                            scheduleOwner, timeProvider.GetUtcNow().UtcDateTime, stoppingToken);
+                        if (!action.Progressed) break;
+                        progressed = true;
+                        if (action.QueuedRunId is not null)
+                            runWorkerWakeSignal.Signal();
+                        if (action.CancelledRunId is Guid cancelledRunId)
                         {
-                            deltaBroadcaster.NotifyDurableStateChanged(
-                                ownerUserId, conversationId);
+                            cancellationCoordinator.Cancel(cancelledRunId);
+                            if (action.OwnerUserId is Guid ownerUserId
+                                && action.ConversationId is Guid conversationId)
+                            {
+                                deltaBroadcaster.NotifyDurableStateChanged(
+                                    ownerUserId, conversationId);
+                            }
                         }
                     }
-                }
 
-                if (exhausted)
+                if (progressed)
                 {
                     await Task.Yield();
                     continue;
                 }
-                var delay = await store.NextWakeDelayAsync(
-                    timeProvider.GetUtcNow().UtcDateTime,
-                    FallbackInterval,
-                    stoppingToken);
-                if (delay > TimeSpan.Zero)
-                    await wakeSignal.WaitAsync(delay, stoppingToken);
+                if (schedule.Delay > TimeSpan.Zero)
+                    await wakeSignal.WaitAsync(schedule.Delay, stoppingToken);
                 else
                     await Task.Yield();
             }

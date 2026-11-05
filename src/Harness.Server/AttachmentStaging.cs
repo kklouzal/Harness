@@ -50,7 +50,7 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             WHERE owner_user_id=@owner AND conversation_id=@conversation
               AND message_id IS NULL AND source_tool_execution_id IS NULL;
             """;
-        async Task<bool> WithinTurnLimitAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction)
+        async Task<bool> WithinTurnLimitAsync(NpgsqlConnection connection, NpgsqlTransaction transaction)
         {
             await using var command = new NpgsqlCommand(stagedSql, connection, transaction);
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -68,9 +68,9 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
         // publication protocol requires (ManagedAttachmentPublication). A refused or failed staging
         // removes its copy (CreatedFile disposal or Rollback).
         Guid agentId;
-        await using (var connection = new NpgsqlConnection(_connectionString))
+        await using (var reserve = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
+            var connection = reserve.Connection;
             await using (var command = new NpgsqlCommand(
                 "SELECT agent_id FROM conversations WHERE id=@conversation AND owner_user_id=@owner",
                 connection))
@@ -80,7 +80,7 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
                 if (await command.ExecuteScalarAsync(cancellationToken) is not Guid agent) return new(StageStatus.NotFound);
                 agentId = agent;
             }
-            if (!await WithinTurnLimitAsync(connection, null)) return new(StageStatus.TurnLimit);
+            if (!await WithinTurnLimitAsync(connection, reserve.Transaction)) return new(StageStatus.TurnLimit);
         }
 
         // Write: a coding conversation whose worktree is still pending gets it first, exactly as
@@ -203,15 +203,13 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
               AND message_id IS NULL AND source_tool_execution_id IS NULL
             FOR UPDATE;
             """;
-        var connection = new NpgsqlConnection(_connectionString);
-        NpgsqlTransaction? transaction = null;
-        try
+        ManagedAttachmentRetirement? copy;
+        await using (var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
-            transaction = await connection.BeginTransactionAsync(cancellationToken);
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
             if (!await ManagedAttachmentRetirements.LockOwnerAsync(connection, transaction, owner, cancellationToken))
                 return RetireStatus.NotFound;
-            ManagedAttachmentRetirement? copy;
             await using (var command = new NpgsqlCommand(sql, connection, transaction))
             {
                 command.Parameters.AddWithValue("id", attachmentId);
@@ -220,35 +218,20 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 copy = await reader.ReadAsync(cancellationToken) ? ManagedAttachmentRetirement.Read(reader) : null;
             }
-            if (copy is null)
-            {
-                // This is deliberate same-ID reconciliation, not replay of an
-                // ambiguous database mutation. Retired ownership survives parents.
-                await transaction.RollbackAsync(cancellationToken);
-                await transaction.DisposeAsync();
-                transaction = null;
-                await connection.DisposeAsync();
-                copy = await ManagedAttachmentRetirements.ReadOwnedAsync(_connectionString, owner, conversationId, attachmentId,
-                    cancellationToken);
-                if (copy is null) return RetireStatus.NotFound;
-            }
-            else
+            if (copy is not null)
             {
                 if (confirmMissingCopies) return RetireStatus.ConfirmationNotApplicable;
                 await ManagedAttachmentRetirements.RecordAsync(connection, transaction, copy, "user_deleted", cancellationToken);
                 await ManagedAttachmentRetirements.CommitAsync(connection, transaction, _connectionString, [copy], cancellationToken);
-                await transaction.DisposeAsync();
-                transaction = null;
-                await connection.DisposeAsync();
             }
-            await ManagedAttachmentRetirements.CleanupAsync(_connectionString, ExecutionRoots, copy, explicitReconciliation: true,
-                cancellationToken, confirmMissingCopies);
-            return RetireStatus.Retired;
         }
-        finally
-        {
-            if (transaction is not null) await transaction.DisposeAsync();
-            await connection.DisposeAsync();
-        }
+        // This is deliberate same-ID reconciliation, not replay of an
+        // ambiguous database mutation. Retired ownership survives parents.
+        copy ??= await ManagedAttachmentRetirements.ReadOwnedAsync(_connectionString, owner, conversationId, attachmentId,
+            cancellationToken);
+        if (copy is null) return RetireStatus.NotFound;
+        await ManagedAttachmentRetirements.CleanupAsync(_connectionString, ExecutionRoots, copy, explicitReconciliation: true,
+            cancellationToken, confirmMissingCopies);
+        return RetireStatus.Retired;
     }
 }

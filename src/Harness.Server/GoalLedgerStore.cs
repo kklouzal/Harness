@@ -608,7 +608,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         Guid conversationId, string operations, HarnessTextUsage? usage, CancellationToken cancellationToken,
         GoalLedgerTokenBudget? budget = null)
     {
-        async Task<GoalLedger?> ReadCompletedAsync(NpgsqlConnection proofConnection, NpgsqlTransaction? proofTransaction)
+        async Task<GoalLedger?> ReadCompletedAsync(NpgsqlConnection proofConnection, NpgsqlTransaction proofTransaction)
         {
             await using var proof = new NpgsqlCommand("""
                 SELECT gl.status,gl.ledger::text FROM conversation_goal_ledger_updates gl
@@ -623,11 +623,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             return null;
         }
         // A replay of an already committed attempt must not depend on tokenizer availability.
-        await using (var preflight = new NpgsqlConnection(connectionString))
-        {
-            await preflight.OpenAsync(cancellationToken);
-            if (await ReadCompletedAsync(preflight, null) is { } saved) return saved;
-        }
+        await using (var preflight = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken))
+            if (await ReadCompletedAsync(preflight.Connection, preflight.Transaction) is { } saved) return saved;
         var previous = source.PersistentState ?? throw new InvalidOperationException("Missing canonical goal view.");
         var state = PersistentGoalLedgerContract.Apply(operations, previous,
             source.Events.Concat(source.ContextEvidence).Select(item => item.Id.ToString()).ToHashSet(StringComparer.Ordinal));
@@ -636,7 +633,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         // ledger lock; the transaction below still checks the exact source/revision.
         if (budget is not null)
             await budget.ValidateAsync(projection, source.SourceUserContent, cancellationToken);
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);

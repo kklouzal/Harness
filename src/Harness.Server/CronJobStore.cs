@@ -58,7 +58,7 @@ internal enum CronMutationStatus
 internal sealed record CronMutationResult(CronMutationStatus Status, CronJobRecord? Job = null);
 
 internal sealed record CronToolPage(IReadOnlyList<CronJobRecord> Jobs, bool HasMore);
-internal sealed record CronRetirementCursor(DateTime CreatedAt, Guid Id);
+internal sealed record CronRetirementCursor(Guid Owner, DateTime CreatedAt, Guid Id);
 internal sealed record CronRetirementAttempt(CronRetirementCursor Cursor, CronMutationStatus Outcome);
 
 internal sealed record CronSchedulerAction(
@@ -279,11 +279,10 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
     {
         Guid? conversation = null;
         long revision = 0;
-        await using (var connection = new NpgsqlConnection(_connectionString))
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
             await using var command = new NpgsqlCommand(
-                "SELECT conversation_id,agent_id,revision FROM cron_jobs WHERE id=@job AND owner_user_id=@owner", connection);
+                "SELECT conversation_id,agent_id,revision FROM cron_jobs WHERE id=@job AND owner_user_id=@owner", ownerDb.Connection);
             command.Parameters.AddWithValue("job", jobId);
             command.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -305,36 +304,43 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return MutationStatus(result);
     }
 
+    // One retirement per call. A pass walks owners in order, every account since this is deletion cleanup,
+    // and each owner's jobs in order; the cursor keeps a failed job from being selected again in the pass.
     internal async Task<CronRetirementAttempt?> RetireNextOneShotAsync(CronRetirementCursor? afterCursor,
         DateTime utcNow, CancellationToken cancellationToken)
     {
-        Guid job;
-        Guid owner;
-        Guid conversation;
-        long revision;
-        CronRetirementCursor cursor;
-        await using (var connection = new NpgsqlConnection(_connectionString))
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
-            await using var command = new NpgsqlCommand($$"""
-                SELECT j.id,j.owner_user_id,j.conversation_id,j.revision,j.created_at FROM cron_jobs j
-                WHERE {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}}
-                  AND j.created_at<=@cutoff
-                  AND (@after_created IS NULL OR (j.created_at,j.id)>(@after_created,@after_id))
-                ORDER BY j.created_at,j.id LIMIT 1;
-                """, connection);
-            command.Parameters.AddWithValue("cutoff", NpgsqlDbType.TimestampTz, utcNow);
-            command.Parameters.Add("after_created", NpgsqlDbType.TimestampTz).Value = (object?)afterCursor?.CreatedAt ?? DBNull.Value;
-            command.Parameters.Add("after_id", NpgsqlDbType.Uuid).Value = (object?)afterCursor?.Id ?? DBNull.Value;
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return null;
-            job = reader.GetGuid(0); owner = reader.GetGuid(1); conversation = reader.GetGuid(2);
-            revision = reader.GetInt64(3); cursor = new(reader.GetDateTime(4), job);
+            if (afterCursor is not null && owner.CompareTo(afterCursor.Owner) < 0) continue;
+            Guid job;
+            Guid conversation;
+            long revision;
+            CronRetirementCursor cursor;
+            await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken))
+            {
+                await using var command = new NpgsqlCommand($$"""
+                    SELECT j.id,j.conversation_id,j.revision,j.created_at FROM cron_jobs j
+                    WHERE j.owner_user_id=@owner AND {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}}
+                      AND j.created_at<=@cutoff
+                      AND (@after_created IS NULL OR (j.created_at,j.id)>(@after_created,@after_id))
+                    ORDER BY j.created_at,j.id LIMIT 1;
+                    """, ownerDb.Connection);
+                var resume = afterCursor?.Owner == owner ? afterCursor : null;
+                command.Parameters.AddWithValue("owner", owner);
+                command.Parameters.AddWithValue("cutoff", NpgsqlDbType.TimestampTz, utcNow);
+                command.Parameters.Add("after_created", NpgsqlDbType.TimestampTz).Value = (object?)resume?.CreatedAt ?? DBNull.Value;
+                command.Parameters.Add("after_id", NpgsqlDbType.Uuid).Value = (object?)resume?.Id ?? DBNull.Value;
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken)) continue;
+                job = reader.GetGuid(0); conversation = reader.GetGuid(1);
+                revision = reader.GetInt64(2); cursor = new(owner, reader.GetDateTime(3), job);
+            }
+            var result = await deletion.ExecuteConversationAsync(owner, conversation,
+                (lease, commit, token) => DeletePhaseAsync(lease, owner, job, conversation, revision, commit, true, token),
+                cancellationToken, new(RunExecutionSettlement.DeletionAliasNamespace.CronJob, job));
+            return new(cursor, MutationStatus(result));
         }
-        var result = await deletion.ExecuteConversationAsync(owner, conversation,
-            (lease, commit, token) => DeletePhaseAsync(lease, owner, job, conversation, revision, commit, true, token),
-            cancellationToken, new(RunExecutionSettlement.DeletionAliasNamespace.CronJob, job));
-        return new(cursor, MutationStatus(result));
+        return null;
     }
 
     internal IReadOnlyList<RunExecutionSettlement.DeletionAliasRecovery> SnapshotRetirementRecoveries() =>
@@ -623,10 +629,11 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         """;
 
     internal async Task<CronSchedulerAction> ProcessOneAsync(
+        Guid scheduleOwner,
         DateTime utcNow,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, scheduleOwner, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockScheduleAsync(connection, transaction, cancellationToken);
@@ -640,7 +647,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
             INNER JOIN providers p
                 ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
-            WHERE EXISTS (
+            WHERE j.owner_user_id=@owner AND (EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
                     INNER JOIN runs r ON r.id=cr.run_id
@@ -668,11 +675,12 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                        FROM cron_job_runs cr
                        INNER JOIN runs r ON r.id=cr.run_id
                        WHERE cr.cron_job_id=j.id
-                         AND r.status IN ('queued','running')))
+                         AND r.status IN ('queued','running'))))
             ORDER BY j.next_run_at, j.created_at, j.id
             FOR UPDATE OF j SKIP LOCKED
             LIMIT 1;
             """, connection, transaction);
+        candidate.Parameters.AddWithValue("owner", scheduleOwner);
         candidate.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
         Guid jobId;
         Guid ownerUserId;
@@ -868,13 +876,28 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             ConversationId: conversationId);
     }
 
-    internal async Task<TimeSpan> NextWakeDelayAsync(
+    // Each active owner's next due time, the one statement an idle pass costs per owner. ProcessOneAsync
+    // can act only on an owner whose time has come or with an occurrence pending; the rest are not visited.
+    internal async Task<OwnerSchedule> ReadScheduleAsync(
         DateTime utcNow,
         TimeSpan maximumDelay,
         CancellationToken cancellationToken)
     {
+        var due = new List<Guid>();
+        DateTime? earliest = null;
+        foreach (var ownerUserId in await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken))
+        {
+            var (next, pending) = await ReadOwnerScheduleAsync(ownerUserId, utcNow, cancellationToken);
+            if (next is not null && (earliest is null || next < earliest)) earliest = next;
+            if (pending || next <= utcNow) due.Add(ownerUserId);
+        }
+        return new(due, OwnerSchedule.DelayUntil(earliest, utcNow, maximumDelay));
+    }
+
+    private async Task<(DateTime? Next, bool Pending)> ReadOwnerScheduleAsync(Guid ownerUserId, DateTime utcNow, CancellationToken cancellationToken)
+    {
         var sql = $$"""
-            SELECT MIN(wake_at)
+            SELECT (SELECT MIN(wake_at)
             FROM (
                 SELECT j.next_run_at AS wake_at
                 FROM cron_jobs j
@@ -882,7 +905,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                     ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
                 INNER JOIN providers p
                     ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
-                WHERE (p.enabled AND j.one_shot_run_id IS NULL
+                WHERE j.owner_user_id=@owner AND ((p.enabled AND j.one_shot_run_id IS NULL
                        AND NOT EXISTS (
                            SELECT 1 FROM conversation_wakes wake
                            WHERE wake.conversation_id=j.conversation_id
@@ -898,26 +921,27 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                     FROM cron_job_runs cr
                     INNER JOIN runs r ON r.id=cr.run_id
                     WHERE cr.cron_job_id=j.id
-                      AND r.status IN ('queued','running')))
+                      AND r.status IN ('queued','running'))))
                 UNION ALL
                 SELECT r.started_at
                     + make_interval(secs => j.max_run_duration_seconds) AS wake_at
                 FROM cron_jobs j
                 INNER JOIN cron_job_runs cr ON cr.cron_job_id=j.id
                 INNER JOIN runs r ON r.id=cr.run_id
-                WHERE r.status='running' AND r.started_at IS NOT NULL
+                WHERE j.owner_user_id=@owner AND r.status='running' AND r.started_at IS NOT NULL
                   AND cr.timed_out_at IS NULL
-            ) wake_times;
+            ) wake_times),
+            EXISTS (SELECT 1 FROM cron_jobs j
+                WHERE j.owner_user_id=@owner AND j.pending_due_at IS NOT NULL AND j.one_shot_run_id IS NULL);
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
-        var value = await command.ExecuteScalarAsync(cancellationToken);
-        if (value is null or DBNull) return maximumDelay;
-        var delay = (DateTime)value - utcNow;
-        if (delay <= TimeSpan.Zero) return TimeSpan.Zero;
-        return delay < maximumDelay ? delay : maximumDelay;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return (reader.IsDBNull(0) ? null : reader.GetDateTime(0), reader.GetBoolean(1));
     }
 
     internal Task LockScheduleForMutationAsync(

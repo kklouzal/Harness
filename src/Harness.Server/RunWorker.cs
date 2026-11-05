@@ -203,7 +203,7 @@ internal sealed class RunWorker(
             catch (OperationCanceledException exception) when (!stoppingToken.IsCancellationRequested)
             {
                 await MarkFailedAsync(
-                    _connectionString, claim.Id, FailureText(exception, providerDisplayName),
+                    _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception, providerDisplayName),
                     stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
                 await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -211,14 +211,14 @@ internal sealed class RunWorker(
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 await MarkInterruptedDuringShutdownAsync(
-                    _connectionString, claim.Id, deltaBroadcaster);
+                    _connectionString, claim.OwnerUserId, claim.Id, deltaBroadcaster);
                 return;
             }
             catch (Exception exception)
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
                 await MarkFailedAsync(
-                    _connectionString, claim.Id, FailureText(exception, providerDisplayName),
+                    _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception, providerDisplayName),
                     stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
                 if (exception is not GoalLedgerUnavailableException)
                     await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
@@ -263,7 +263,7 @@ internal sealed class RunWorker(
         {
             using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             settlement.CancelAfter(TimeSpan.FromSeconds(7));
-            await subagents.SettleAsync(claim.Id, settlement.Token);
+            await subagents.SettleAsync(claim.OwnerUserId, claim.Id, settlement.Token);
         }
     }
 
@@ -273,10 +273,10 @@ internal sealed class RunWorker(
             "Could not confirm foreground command/interactive cleanup for run {RunId}; conversation remains blocked until server restart and runtime recovery",
             claim.Id);
         using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
-        if (await TryRecordCleanupFailureAsync(_connectionString, claim.Id, logger, diagnostic.Token))
+        if (await TryRecordCleanupFailureAsync(_connectionString, claim.OwnerUserId, claim.Id, logger, diagnostic.Token))
             deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         if (claim.IsSubagent && subagents is not null)
-            await CleanupDiagnostic.TryPersistAsync(token => subagents.RecordCleanupFailureAsync(claim.Id, token),
+            await CleanupDiagnostic.TryPersistAsync(token => subagents.RecordCleanupFailureAsync(claim.OwnerUserId, claim.Id, token),
                 claim.Id, logger, diagnostic.Token);
     }
 
@@ -289,17 +289,18 @@ internal sealed class RunWorker(
     }
 
     internal static Task<bool> TryRecordCleanupFailureAsync(
-        string connectionString, Guid runId, ILogger logger, CancellationToken cancellationToken = default) =>
+        string connectionString, Guid ownerUserId, Guid runId, ILogger logger, CancellationToken cancellationToken = default) =>
         CleanupDiagnostic.TryPersistAsync(async token =>
         {
-            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
             var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 UPDATE runs
                 SET error = LEFT(COALESCE(NULLIF(error, '') || E'\n', '') || @error, 1000)
-                WHERE id = @id;
+                WHERE id = @id AND owner_user_id = @owner;
                 """, connection);
             command.Parameters.AddWithValue("id", runId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("error",
                 "Harness could not confirm foreground session cleanup. This conversation is blocked " +
                 "until the server restarts and confirms execution-runtime recovery; queued work remains queued.");
@@ -315,11 +316,25 @@ internal sealed class RunWorker(
         return parsed;
     }
 
+    // Startup recovery spans every account in any state, one owner's transaction at a time: a failure
+    // keeps the owners already recovered, and the next start retries the rest, since it is idempotent.
     internal static async Task FailInterruptedRunsAsync(
         string connectionString,
         CancellationToken cancellationToken = default,
         AssistantDeltaBroadcaster? deltaBroadcaster = null,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
+    {
+        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(connectionString, cancellationToken))
+            await FailInterruptedRunsForOwnerAsync(
+                connectionString, ownerUserId, cancellationToken, deltaBroadcaster, voiceOutboxWakeSignal);
+    }
+
+    private static async Task FailInterruptedRunsForOwnerAsync(
+        string connectionString,
+        Guid ownerUserId,
+        CancellationToken cancellationToken,
+        AssistantDeltaBroadcaster? deltaBroadcaster,
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
     {
         const string sql = """
             UPDATE tool_executions
@@ -339,15 +354,16 @@ internal sealed class RunWorker(
                         ELSE 'Server restarted while this tool was executing.'
                     END)::text
                 END
-            WHERE status IN ('pending', 'running')
+            WHERE owner_user_id = @owner AND status IN ('pending', 'running')
               AND EXISTS (
                   SELECT 1 FROM runs
-                  WHERE runs.id = tool_executions.run_id AND runs.status = 'running');
+                  WHERE runs.id = tool_executions.run_id AND runs.owner_user_id = @owner
+                    AND runs.status = 'running');
 
             UPDATE conversation_goal_ledger_updates ledger
             SET status='failed', completed_at=clock_timestamp(),
                 error='Server restarted while goal-ledger observation was running.'
-            WHERE ledger.status='pending';
+            WHERE ledger.owner_user_id=@owner AND ledger.status='pending';
 
             WITH interrupted_runs AS (
                 UPDATE runs
@@ -360,7 +376,7 @@ internal sealed class RunWorker(
                         SELECT 1 FROM cron_job_runs cr
                         WHERE cr.run_id=runs.id AND cr.cancellation_requested_at IS NOT NULL
                     ) THEN NULL ELSE 'Server restarted while this run was executing.' END
-                WHERE status = 'running'
+                WHERE owner_user_id = @owner AND status = 'running'
                 RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status
             ), recovery_wakes AS (
                 INSERT INTO conversation_wakes (
@@ -385,43 +401,68 @@ internal sealed class RunWorker(
                 UPDATE conversation_compactions
                 SET status = 'failed', completed_at = clock_timestamp(),
                     error = 'Server restarted while context summarization was running; verbatim context was retained.'
-                WHERE status = 'pending'
+                WHERE owner_user_id = @owner AND status = 'pending'
                 RETURNING owner_user_id, conversation_id
             )
-            SELECT owner_user_id, conversation_id FROM cleared_continuations
+            SELECT conversation_id FROM cleared_continuations
             UNION
-            SELECT owner_user_id, conversation_id FROM interrupted_compactions;
+            SELECT conversation_id FROM interrupted_compactions;
             """;
 
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("recovery_notice", InterruptedRunRecoveryNotice);
         command.Parameters.AddWithValue("mcp_restart", "Server restarted while this MCP tool was executing. "
             + McpToolExecutor.UncertainOutcome(null));
-        var changed = new List<(Guid OwnerUserId, Guid ConversationId)>();
+        var changed = new List<Guid>();
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             while (reader.FieldCount == 0 && await reader.NextResultAsync(cancellationToken))
             {
             }
             while (await reader.ReadAsync(cancellationToken))
-                changed.Add((reader.GetGuid(0), reader.GetGuid(1)));
+                changed.Add(reader.GetGuid(0));
         }
         await transaction.CommitAsync(cancellationToken);
         // Failure, tool outcomes, continuation invalidation and recovery wake commit together.
         voiceOutboxWakeSignal?.Signal();
-        foreach (var (ownerUserId, conversationId) in changed)
+        foreach (var conversationId in changed)
             deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
     }
 
+    // One claim per call. The rotation hands the next free worker to the next owner with due work,
+    // whatever another owner has queued, within the existing worker count. An owner's runs keep their
+    // FIFO order. Only active accounts start work (spec 8.3).
     internal static async Task<RunClaim?> ClaimAsync(
         string connectionString,
         CancellationToken cancellationToken = default,
         Guid[]? unsettledConversations = null,
         Guid[]? deletingAgents = null,
-        Guid[]? deletingConversationRoots = null)
+        Guid[]? deletingConversationRoots = null,
+        OwnerRotation? rotation = null)
+    {
+        rotation ??= new();
+        foreach (var ownerUserId in rotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, cancellationToken)))
+        {
+            var claim = await ClaimForOwnerAsync(connectionString, ownerUserId, cancellationToken,
+                unsettledConversations, deletingAgents, deletingConversationRoots);
+            if (claim is null) continue;
+            rotation.Served(ownerUserId);
+            return claim;
+        }
+        return null;
+    }
+
+    private static async Task<RunClaim?> ClaimForOwnerAsync(
+        string connectionString,
+        Guid ownerUserId,
+        CancellationToken cancellationToken,
+        Guid[]? unsettledConversations,
+        Guid[]? deletingAgents,
+        Guid[]? deletingConversationRoots)
     {
         var sql = $"""
             WITH candidate AS (
@@ -431,7 +472,7 @@ internal sealed class RunWorker(
                     ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
                 INNER JOIN execution_scopes scope ON scope.id=r.execution_scope_id
                     AND scope.kind<>'legacy_unknown'
-                WHERE r.status = 'queued'
+                WHERE r.owner_user_id = @owner AND r.status = 'queued'
                   AND NOT (r.conversation_id = ANY(@unsettled_conversations))
                   AND NOT (c.agent_id = ANY(@deleting_agents))
                   AND (cardinality(@deleting_roots)=0 OR NOT EXISTS (
@@ -478,9 +519,10 @@ internal sealed class RunWorker(
                       r.default_node_id, r.node_scope;
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("unsettled_conversations",
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, unsettledConversations ?? []);
         command.Parameters.AddWithValue("deleting_agents",
@@ -588,19 +630,16 @@ internal sealed class RunWorker(
         await using var nodeSession = nodeTools?.OpenRun(claim);
         // The run's MCP tools are fixed at claim (runs.mcp_tools); selection changes apply from the next run.
         McpRunCatalog mcpCatalog;
-        await using (var mcpConnection = new NpgsqlConnection(connectionString))
-        {
-            await mcpConnection.OpenAsync(cancellationToken);
-            mcpCatalog = await McpRunCatalog.LoadAsync(mcpConnection, null, claim.OwnerUserId, claim.ConversationId, claim.Id,
+        await using (var mcpScope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
+            mcpCatalog = await McpRunCatalog.LoadAsync(mcpScope.Connection, mcpScope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
                 cancellationToken);
-        }
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId,
             languageTools is null ? null : token => LanguagePackStore.AnyInstalledAsync(connectionString, token), mcpCatalog,
             nodeTools is null ? null : async token =>
             {
-                await using var nodeConnectionOwnerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+                await using var nodeConnectionOwnerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
                 var nodeConnection = nodeConnectionOwnerDb.Connection;
-                return await NodeSelectionStore.HasNodeToolsAsync(nodeConnection, null, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, token);
+                return await NodeSelectionStore.HasNodeToolsAsync(nodeConnection, nodeConnectionOwnerDb.Transaction, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, token);
             });
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
@@ -4315,7 +4354,7 @@ internal sealed class RunWorker(
                   WHERE id = @run_id AND owner_user_id = @owner_user_id
                     AND conversation_id = @conversation_id AND status = 'running');
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddActiveRunParameters(command, claim);
@@ -4340,7 +4379,7 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (continuationId is not null)
@@ -4970,6 +5009,7 @@ internal sealed class RunWorker(
 
     internal static async Task MarkFailedAsync(
         string connectionString,
+        Guid ownerUserId,
         Guid runId,
         string error,
         CancellationToken cancellationToken = default,
@@ -4994,8 +5034,8 @@ internal sealed class RunWorker(
                         ELSE 'Run failed while this tool was executing.'
                     END)::text
                 END
-            WHERE run_id = @id AND status IN ('pending', 'running')
-              AND EXISTS (SELECT 1 FROM runs WHERE runs.id = @id AND runs.status = 'running');
+            WHERE run_id = @id AND owner_user_id = @owner AND status IN ('pending', 'running')
+              AND EXISTS (SELECT 1 FROM runs WHERE runs.id = @id AND runs.owner_user_id = @owner AND runs.status = 'running');
 
             WITH disposition AS (
                 SELECT EXISTS (
@@ -5008,7 +5048,7 @@ internal sealed class RunWorker(
                     completed_at = GREATEST(clock_timestamp(), started_at),
                     error = CASE WHEN disposition.cancelled THEN NULL ELSE @error END
                 FROM disposition
-                WHERE id = @id AND status = 'running'
+                WHERE id = @id AND owner_user_id = @owner AND status = 'running'
                 RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status
             ), recovery_wakes AS (
                 INSERT INTO conversation_wakes (
@@ -5027,20 +5067,20 @@ internal sealed class RunWorker(
             FROM failed
             WHERE c.id = (SELECT execution_scope_id FROM runs WHERE id=failed.id)
               AND c.owner_user_id = failed.owner_user_id
-            RETURNING failed.owner_user_id, failed.conversation_id;
+            RETURNING failed.conversation_id;
             """;
 
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", runId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
         command.Parameters.AddWithValue("resume", resumeAfterInterruption);
         command.Parameters.AddWithValue("recovery_notice", InterruptedRunRecoveryNotice);
         command.Parameters.AddWithValue("mcp_failed", "Run failed while this MCP tool was executing. "
             + McpToolExecutor.UncertainOutcome(null));
-        Guid? ownerUserId = null;
         Guid? conversationId = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
@@ -5048,21 +5088,19 @@ internal sealed class RunWorker(
             {
             }
             if (await reader.ReadAsync(cancellationToken))
-            {
-                ownerUserId = reader.GetGuid(0);
-                conversationId = reader.GetGuid(1);
-            }
+                conversationId = reader.GetGuid(0);
         }
         await transaction.CommitAsync(cancellationToken);
         // The invalidation is deliberately after CommitAsync: an SSE reload must never
         // observe an event before the terminal state represented by that event is visible.
         voiceOutboxWakeSignal?.Signal();
-        if (ownerUserId is Guid owner && conversationId is Guid conversation)
-            deltaBroadcaster?.NotifyDurableStateChanged(owner, conversation);
+        if (conversationId is Guid conversation)
+            deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversation);
     }
 
     private async Task MarkInterruptedDuringShutdownAsync(
         string connectionString,
+        Guid ownerUserId,
         Guid runId,
         AssistantDeltaBroadcaster deltaBroadcaster)
     {
@@ -5071,6 +5109,7 @@ internal sealed class RunWorker(
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await MarkFailedAsync(
                 connectionString,
+                ownerUserId,
                 runId,
                 "Server stopped while this run was executing.",
                 timeout.Token,
@@ -5187,17 +5226,16 @@ internal sealed class RunWorker(
             ORDER BY f.created_at, f.anchor_message_id, f.kind;
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        var codingOverlay = await CodingOverlay.LoadAsync(connection, null, claim.ConversationId, cancellationToken);
-        var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, null, claim.OwnerUserId, claim.ConversationId,
-            claim.Id, cancellationToken);
-        var multiUserChannel = await MultiUserChannel.LoadAsync(connection, null, claim.OwnerUserId, claim.ConversationId,
-            claim.Id, cancellationToken);
         // Omitting: one snapshot, so the payload floor comes from the compaction the header returns.
-        await using var snapshot = payloadOmit
-            ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
-        await using var command = new NpgsqlCommand(sql, connection, snapshot);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken,
+            payloadOmit ? System.Data.IsolationLevel.RepeatableRead : System.Data.IsolationLevel.ReadCommitted);
+        var connection = ownerDb.Connection;
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, ownerDb.Transaction, claim.ConversationId, cancellationToken);
+        var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
+            claim.Id, cancellationToken);
+        var multiUserChannel = await MultiUserChannel.LoadAsync(connection, ownerDb.Transaction, claim.OwnerUserId, claim.ConversationId,
+            claim.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
@@ -5247,7 +5285,7 @@ internal sealed class RunWorker(
             if (reader.GetString(0) == statusWindow) statusFrames.Add(RuntimeStatusFrames.Read(reader, 1));
         }
         await reader.DisposeAsync();
-        if (snapshot is not null) await snapshot.CommitAsync(cancellationToken);
+        await ownerDb.CommitAsync(cancellationToken);
 
         var statusAnchor = durableMessages.SingleOrDefault(message =>
                 message.RunId == claim.Id && message.RunSequence == 0 && message.Role == "user")?.Id
@@ -5431,7 +5469,7 @@ internal sealed class RunWorker(
         IReadOnlyList<HarnessOutputItem>? orderedOutput = null,
         Guid? reasoningId = null)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         turnGroupId ??= Guid.NewGuid();
@@ -5668,13 +5706,13 @@ internal sealed class RunWorker(
         ExecJobStore store,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
         var timeoutSeconds = requestedTimeoutSeconds
             ?? (runtimeSettingsAccessor is null
                 ? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds
                 : (await runtimeSettingsAccessor.GetAsync(cancellationToken)).BackgroundExecTimeoutSeconds);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var timeoutPolicy = requestedTimeoutSeconds switch
         {
             -1 => "unlimited",
@@ -5789,7 +5827,7 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         ProviderResultContract.ValidateOrderedOutput(output);
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var runLock = new NpgsqlCommand("""
@@ -5848,7 +5886,7 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken,
         Guid? reasoningId = null)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var runLock = new NpgsqlCommand("""
@@ -5916,7 +5954,7 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         var notice = RunStepLimit.Notice(claim.StepLimit!.Value);
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var runLock = new NpgsqlCommand("""
@@ -5948,7 +5986,7 @@ internal sealed class RunWorker(
         string message,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var stop = new NpgsqlCommand("""
             UPDATE runs SET stop_reason=@stop_reason
@@ -5985,7 +6023,7 @@ internal sealed class RunWorker(
               AND conversation_id = @conversation_id AND status = 'running';
             """;
 
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var nextSequence = runSequence;

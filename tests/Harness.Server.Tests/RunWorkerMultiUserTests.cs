@@ -102,7 +102,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.False(await MultiUserChannel.LoadAsync(connection, null, fixture.UserId, child, childRun, token));
                 Assert.False(await MultiUserChannel.LoadAsync(connection, null, fixture.UserId, child, null, token));
             }
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, childRun, "Fixture child is not executed.");
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, childRun, "Fixture child is not executed.");
         }
         finally
         {

@@ -137,10 +137,11 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
     private sealed class RouteAuthority(ChannelInboundReceipt receipt) : ICommandRouteAuthority
     {
         public CommandSurface Surface => CommandSurface.Channel;
+        public Guid OwnerUserId => receipt.OwnerUserId;
 
         public async Task<CommandRoute?> ReadAsync(
             NpgsqlConnection connection,
-            NpgsqlTransaction? transaction,
+            NpgsqlTransaction transaction,
             bool lockRows,
             CancellationToken cancellationToken)
         {

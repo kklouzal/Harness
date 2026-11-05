@@ -208,7 +208,7 @@ internal sealed class SideQuestionService(
         }
         finally
         {
-            await FinishAsync(callId, status, failure.Length == 0 ? null : failure, usage);
+            await FinishAsync(ownerUserId, callId, status, failure.Length == 0 ? null : failure, usage);
         }
     }
 
@@ -253,7 +253,7 @@ internal sealed class SideQuestionService(
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE side_question_calls SET status = 'unknown', completed_at = clock_timestamp()
-            WHERE status = 'started' AND created_at < clock_timestamp() - @stale;
+            WHERE owner_user_id = @owner AND status = 'started' AND created_at < clock_timestamp() - @stale;
             INSERT INTO side_question_calls(id, owner_user_id, conversation_id, provider_id, provider_model, surface, status)
             VALUES (@id, @owner, @conversation, @provider, @model, @surface, 'started');
             """, connection);
@@ -279,21 +279,22 @@ internal sealed class SideQuestionService(
 
     // Accounting never replaces the call's own outcome; a lost write leaves the row started until
     // the stale sweep or the next startup marks it unknown.
-    private async Task FinishAsync(Guid callId, string status, string? failure, HarnessTurnUsage? usage)
+    private async Task FinishAsync(Guid ownerUserId, Guid callId, string status, string? failure, HarnessTurnUsage? usage)
     {
         var known = usage is { PromptTokens: long prompt, CompletionTokens: long completion } && prompt >= 0 && completion >= 0;
         try
         {
             using var accounting = new CancellationTokenSource(TimeSpan.FromSeconds(7), _clock);
-            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, accounting.Token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, accounting.Token);
             var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 UPDATE side_question_calls
                 SET status = @status, failure = @failure, prompt_tokens = @prompt, completion_tokens = @completion,
                     total_tokens = @prompt + @completion, cached_prompt_tokens = @cached, completed_at = clock_timestamp()
-                WHERE id = @id AND status = 'started';
+                WHERE id = @id AND owner_user_id = @owner AND status = 'started';
                 """, connection);
             command.Parameters.AddWithValue("id", callId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("status", status);
             command.Parameters.Add("failure", NpgsqlDbType.Text).Value = (object?)failure ?? DBNull.Value;
             command.Parameters.Add("prompt", NpgsqlDbType.Bigint).Value = known ? usage!.PromptTokens!.Value : DBNull.Value;
@@ -330,10 +331,9 @@ internal sealed class SideQuestionCommands(SideQuestionService service) : IComma
             return CommandResult.Failed("side_question_rejected", "Ask a question: /btw <question>.");
         var planned = invocation.RequiredRoute;
         // The route must still be the invoker's (a channel binding can rotate between listing and invoking).
-        await using (var connection = new NpgsqlConnection(service.ConnectionString))
+        await using (var ownerDb = await OwnerDb.ScopeAsync(service.ConnectionString, planned.OwnerUserId, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
-            var route = await invocation.Authority.ReadAsync(connection, null, lockRows: false, cancellationToken);
+            var route = await invocation.Authority.ReadAsync(ownerDb.Connection, ownerDb.Transaction, lockRows: false, cancellationToken);
             if (route is null || route.ConversationId != planned.ConversationId || route.OwnerUserId != planned.OwnerUserId)
                 return CommandResult.Failed("side_question_changed", "This conversation changed; ask again.");
         }

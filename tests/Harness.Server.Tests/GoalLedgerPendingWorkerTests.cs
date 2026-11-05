@@ -69,7 +69,7 @@ public sealed class GoalLedgerPendingWorkerTests
             }
             var after = Guid.Empty;
             GoalLedgerPendingWork? selected = null;
-            while (await GoalLedgerPendingWorker.ReadPendingAsync(cs, after, token) is { } pending)
+            while (await GoalLedgerPendingWorker.ReadPendingAsync(cs, owner.Id, after, token) is { } pending)
             {
                 if (pending.Scope == scope) { selected = pending; break; }
                 after = pending.Scope;

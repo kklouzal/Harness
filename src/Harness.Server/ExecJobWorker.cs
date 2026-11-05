@@ -24,6 +24,8 @@ internal sealed class ExecJobWorker(
     private DateTime nextLifecyclePoll;
     private bool lifecycleUnavailable;
     private DateTime nextEvidencePoll;
+    private readonly OwnerRotation _claimRotation = new();
+    private readonly OwnerRotation _evidenceRotation = new();
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var active = new HashSet<Task>();
@@ -62,7 +64,7 @@ internal sealed class ExecJobWorker(
                     nextEvidencePoll = DateTime.UtcNow.AddSeconds(30);
                     using var evidenceDeadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                     evidenceDeadline.CancelAfter(TimeSpan.FromSeconds(2));
-                    try { await ExecJobEvidence.BackfillAsync(_connectionString, executionRoots, evidenceDeadline.Token, recoveryBoundary); }
+                    try { await ExecJobEvidence.BackfillAsync(_connectionString, executionRoots, evidenceDeadline.Token, recoveryBoundary, _evidenceRotation); }
                     catch (Exception exception) when (!stoppingToken.IsCancellationRequested &&
                         exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
                     {
@@ -129,28 +131,38 @@ internal sealed class ExecJobWorker(
         }
     }
 
+    // Reads no table, so it needs no owner.
     private async Task<DateTime> ReadDatabaseClockAsync(CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
+        await using var connection = await SystemDb.OpenAsync(_connectionString, token);
         await using var clock = new NpgsqlCommand("SELECT clock_timestamp()", connection);
         return (DateTime)(await clock.ExecuteScalarAsync(token))!;
     }
 
+    // Startup recovery spans every account in any state, one owner's transaction at a time; a failure
+    // stops this worker, and the next start repeats it for any owner not reached.
     internal async Task<DateTime> InterruptRunningAsync(CancellationToken token = default,
         ExecFileControlResult? recovery = null, DateTime? cutoff = null)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        var recoveryBoundary = await ReadDatabaseClockAsync(token);
+        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(_connectionString, token))
+            await InterruptRunningForOwnerAsync(ownerUserId, token, recovery, cutoff);
+        return recoveryBoundary;
+    }
+
+    private async Task InterruptRunningForOwnerAsync(Guid ownerUserId, CancellationToken token,
+        ExecFileControlResult? recovery, DateTime? cutoff)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await using var clock = new NpgsqlCommand("SELECT clock_timestamp()", connection, transaction);
-        var recoveryBoundary = (DateTime)(await clock.ExecuteScalarAsync(token))!;
         if (recovery is { SettlementConfirmed: true } && cutoff is { } boundary)
         {
             await using var settle = new NpgsqlCommand("""
                 UPDATE exec_jobs SET process_settled_at=clock_timestamp()
-                WHERE started_at<=@cutoff AND process_settled_at IS NULL AND device_id IS NULL;
+                WHERE owner_user_id=@owner AND started_at<=@cutoff AND process_settled_at IS NULL AND device_id IS NULL;
                 """, connection, transaction);
+            settle.Parameters.AddWithValue("owner", ownerUserId);
             settle.Parameters.AddWithValue("cutoff", boundary);
             await settle.ExecuteNonQueryAsync(token);
         }
@@ -158,10 +170,11 @@ internal sealed class ExecJobWorker(
             UPDATE exec_jobs SET status = 'interrupted',
                 completed_at = GREATEST(clock_timestamp(), started_at),
                 error = 'Server restarted while this background command was executing; process completion is unknown. Inspect the process and logs before restarting it. No command was replayed.'
-            WHERE status = 'running' AND device_id IS NULL
+            WHERE owner_user_id = @owner AND status = 'running' AND device_id IS NULL
             RETURNING id, owner_user_id, conversation_id, command, status,
                       completed_at, exit_code, error, stdout_bytes, stderr_bytes;
             """, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         var interrupted = new List<CompletedJob>();
         await using var reader = await command.ExecuteReaderAsync(token);
         while (await reader.ReadAsync(token))
@@ -192,9 +205,11 @@ internal sealed class ExecJobWorker(
                 job.OwnerUserId, job.ConversationId);
         }
         if (interrupted.Count > 0) conversationWakeSignal?.Signal();
-        return recoveryBoundary;
     }
 
+    // One owner's claim. The capacity counts are the shared lanes' occupancy across every owner: the
+    // sidecar's ceiling is instance-wide, and LockAsync holds the count and the claim together. Between
+    // owners the lock is released, so each owner's claim counts again; the ceiling still holds per claim.
     internal const string ClaimSql = $$"""
             WITH capacity AS (
                 SELECT count(*) FILTER (WHERE timeout_seconds<>-1) AS finite,
@@ -202,21 +217,15 @@ internal sealed class ExecJobWorker(
                 FROM exec_jobs WHERE {{ExecJobSchedulingPolicy.OccupiedSql}}
             ), waiting AS MATERIALIZED (
                 (SELECT id,owner_user_id,conversation_id,created_at,timeout_seconds
-                 FROM exec_jobs WHERE status='queued' AND timeout_seconds<>-1
+                 FROM exec_jobs WHERE owner_user_id=@owner AND status='queued' AND timeout_seconds<>-1
                  ORDER BY created_at,id LIMIT @queue_limit)
                 UNION ALL
                 (SELECT id,owner_user_id,conversation_id,created_at,timeout_seconds
-                 FROM exec_jobs WHERE status='queued' AND timeout_seconds=-1
+                 FROM exec_jobs WHERE owner_user_id=@owner AND status='queued' AND timeout_seconds=-1
                  ORDER BY created_at,id LIMIT @queue_limit)
             ), candidate AS (
                 SELECT job.id FROM waiting job JOIN exec_jobs locked ON locked.id=job.id
                 CROSS JOIN capacity
-                LEFT JOIN LATERAL (
-                    SELECT started_at FROM exec_jobs previous
-                    WHERE previous.owner_user_id=job.owner_user_id AND previous.started_at IS NOT NULL
-                      AND (previous.timeout_seconds=-1)=(job.timeout_seconds=-1)
-                    ORDER BY started_at DESC,id DESC LIMIT 1
-                ) owner_dispatch ON true
                 LEFT JOIN LATERAL (
                     SELECT started_at FROM exec_jobs previous
                     WHERE previous.conversation_id=job.conversation_id AND previous.started_at IS NOT NULL
@@ -226,8 +235,7 @@ internal sealed class ExecJobWorker(
                 WHERE locked.status='queued'
                   AND ((job.timeout_seconds<>-1 AND capacity.finite<@finite_limit)
                        OR (job.timeout_seconds=-1 AND capacity.service<@service_limit))
-                ORDER BY owner_dispatch.started_at NULLS FIRST,
-                         conversation_dispatch.started_at NULLS FIRST,job.created_at,job.id
+                ORDER BY conversation_dispatch.started_at NULLS FIRST,job.created_at,job.id
                 FOR UPDATE OF locked SKIP LOCKED LIMIT 1
             )
             UPDATE exec_jobs job SET status = 'running', started_at = clock_timestamp()
@@ -236,13 +244,27 @@ internal sealed class ExecJobWorker(
                       job.timeout_policy, job.timeout_seconds;
             """;
 
+    // One claim per call: the rotation gives the next free lane to the next owner with a job waiting.
     internal async Task<JobClaim?> ClaimAsync(CancellationToken token = default)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        foreach (var ownerUserId in _claimRotation.Order(await AccountDirectory.ActiveOwnersAsync(_connectionString, token)))
+        {
+            var claim = await ClaimForOwnerAsync(ownerUserId, token);
+            if (claim is null) continue;
+            _claimRotation.Served(ownerUserId);
+            return claim;
+        }
+        return null;
+    }
+
+    private async Task<JobClaim?> ClaimForOwnerAsync(Guid ownerUserId, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await ExecJobSchedulingPolicy.LockAsync(connection, transaction, token);
         await using var command = new NpgsqlCommand(ClaimSql, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("queue_limit", _scheduling.MaxQueued);
         command.Parameters.AddWithValue("finite_limit", _scheduling.FiniteConcurrency);
         command.Parameters.AddWithValue("service_limit", _scheduling.ServiceConcurrency);
@@ -404,6 +426,7 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("generation", fence.Generation);
         if (await command.ExecuteNonQueryAsync(token) != 1)
             throw new OperationCanceledException("Background job is no longer active; no command was dispatched.", token);
+        await ownerDb.CommitAsync(token);
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
     }
 
@@ -422,8 +445,9 @@ internal sealed class ExecJobWorker(
         string stdoutPath, string stderrPath, long stdoutBytes, long stderrBytes, bool outputDrained,
         bool processSettled, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString); await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status=CASE WHEN status='cancelled' THEN status ELSE @status END,
                 completed_at=GREATEST(completed_at, clock_timestamp(), started_at),
@@ -432,10 +456,11 @@ internal sealed class ExecJobWorker(
                 stdout_path=@stdout_path, stderr_path=@stderr_path,
                 stdout_bytes=@stdout_bytes, stderr_bytes=@stderr_bytes, output_drained=@drained,
                 process_settled_at=CASE WHEN @settled THEN COALESCE(process_settled_at,clock_timestamp()) ELSE process_settled_at END
-            WHERE id=@id AND status IN ('running', 'cancelled') AND started_at IS NOT NULL
+            WHERE id=@id AND owner_user_id=@owner AND status IN ('running', 'cancelled') AND started_at IS NOT NULL
             RETURNING status, completed_at, exit_code, error, stdout_bytes, stderr_bytes;
             """, connection, transaction);
         command.Parameters.AddWithValue("id", claim.Id); command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("owner", claim.OwnerId);
         command.Parameters.AddWithValue("exit", NpgsqlDbType.Integer, (object?)exitCode ?? DBNull.Value);
         command.Parameters.AddWithValue("error", NpgsqlDbType.Text,
             error is null ? DBNull.Value : Bound(error, 1000));
@@ -471,7 +496,7 @@ internal sealed class ExecJobWorker(
             conversationWakeSignal?.Signal();
             using var evidenceDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             evidenceDeadline.CancelAfter(TimeSpan.FromSeconds(2));
-            try { await ExecJobEvidence.CaptureAsync(_connectionString, executionRoots, claim.Id, outputDrained, evidenceDeadline.Token); }
+            try { await ExecJobEvidence.CaptureAsync(_connectionString, executionRoots, claim.OwnerId, claim.Id, outputDrained, evidenceDeadline.Token); }
             catch (Exception exception) when (!token.IsCancellationRequested &&
                 exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
             {

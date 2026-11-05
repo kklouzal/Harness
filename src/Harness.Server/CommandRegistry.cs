@@ -35,9 +35,12 @@ internal interface ICommandRouteAuthority
 {
     CommandSurface Surface { get; }
 
+    // The invoking owner, known before any read: every read of the route runs in this owner's transaction.
+    Guid OwnerUserId { get; }
+
     Task<CommandRoute?> ReadAsync(
         NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
+        NpgsqlTransaction transaction,
         bool lockRows,
         CancellationToken cancellationToken);
 }
@@ -328,11 +331,8 @@ internal sealed class CommandRegistry
     {
         var (name, arguments) = (request.Name, request.Arguments);
         CommandRoute? route;
-        await using (var connection = new NpgsqlConnection(_connectionString))
-        {
-            await connection.OpenAsync(cancellationToken);
-            route = await authority.ReadAsync(connection, null, false, cancellationToken);
-        }
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, authority.OwnerUserId, cancellationToken))
+            route = await authority.ReadAsync(ownerDb.Connection, ownerDb.Transaction, false, cancellationToken);
         var definition = FindBuiltIn(name);
         if (definition is null)
         {

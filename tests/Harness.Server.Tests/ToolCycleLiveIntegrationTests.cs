@@ -322,7 +322,7 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
             failures.AddRange(evidence.RetirementFailures);
             if (evidence.Run != Guid.Empty && failures.Count > 0)
             {
-                try { await RunWorker.MarkFailedAsync(connectionString, evidence.Run, "Isolated diagnostic failed; see retained evidence.", CancellationToken.None, evidence.Broadcaster); }
+                try { await RunWorker.MarkFailedAsync(connectionString, evidence.Owner, evidence.Run, "Isolated diagnostic failed; see retained evidence.", CancellationToken.None, evidence.Broadcaster); }
                 catch (Exception failure) { failures.Add(failure); }
             }
             lease?.Dispose();

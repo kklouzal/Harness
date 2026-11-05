@@ -81,12 +81,11 @@ internal static class CompactionPublicationGuard
         string connectionString, Guid owner, Guid conversation, Guid contextProvider, CancellationToken token,
         NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null, Guid? runId = null)
     {
-        await using var owned = existing is null ? new NpgsqlConnection(connectionString) : null;
-        var connection = existing ?? owned!;
-        if (owned is not null) await connection.OpenAsync(token);
+        // A caller's transaction supplies the fence; otherwise one read-only snapshot of its own.
         await using var snapshot = transaction is null
-            ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token) : null;
-        var current = transaction ?? snapshot;
+            ? await OwnerDb.BeginAsync(connectionString, owner, token, System.Data.IsolationLevel.RepeatableRead) : null;
+        var connection = snapshot?.Connection ?? existing!;
+        var current = snapshot?.Transaction ?? transaction!;
         var fence = transaction is null ? "" : " FOR SHARE";
         var sql = $"""
             SELECT jsonb_build_object('chat',COALESCE(c.provider_id,d.default_chat_provider_id),

@@ -144,7 +144,7 @@ internal sealed class SubagentStore(
 
     internal async Task<string> StatusAsync(RunWorker.RunClaim parent, Guid toolId, Guid? taskId, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
@@ -208,7 +208,7 @@ internal sealed class SubagentStore(
 
     internal async Task<string> CancelAsync(RunWorker.RunClaim parent, Guid toolId, Guid taskId, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
@@ -236,7 +236,7 @@ internal sealed class SubagentStore(
 
     internal async Task<string> WaitAsync(RunWorker.RunClaim parent, Guid toolId, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
@@ -432,119 +432,159 @@ internal sealed class SubagentStore(
             : [];
     }
 
-    internal async Task RecordCleanupFailureAsync(Guid runId, CancellationToken token)
+    internal async Task RecordCleanupFailureAsync(Guid ownerUserId, Guid runId, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE subagent_tasks SET cleanup_error='Foreground cleanup or settlement could not be confirmed. This task remains quarantined until server restart and execution-runtime recovery; do not assume its processes stopped.'
-            WHERE id=@id AND settled_at IS NULL
+            WHERE id=@id AND owner_user_id=@owner AND settled_at IS NULL
             RETURNING owner_user_id,parent_conversation_id,true;
             """, connection);
         command.Parameters.AddWithValue("id", runId);
-        await NotifyChangedParentAsync(command, token);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await NotifyChangedParentAsync(ownerDb, command, token);
     }
 
-    internal async Task SettleAsync(Guid runId, CancellationToken token)
+    internal async Task SettleAsync(Guid ownerUserId, Guid runId, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
-            UPDATE subagent_tasks SET settled_at=clock_timestamp() WHERE id=@id AND settled_at IS NULL
+            UPDATE subagent_tasks SET settled_at=clock_timestamp() WHERE id=@id AND owner_user_id=@owner AND settled_at IS NULL
             RETURNING owner_user_id,parent_conversation_id,cleanup_error IS NOT NULL;
             """, connection);
         command.Parameters.AddWithValue("id", runId);
-        await NotifyChangedParentAsync(command, token);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await NotifyChangedParentAsync(ownerDb, command, token);
         conversationWake.Signal();
     }
 
     // Unconfirmed cleanup lists a child as failed with its diagnostic until settlement (ReadListAsync). Both changes
     // happen after the child's run worker last notified the parent, so they notify the parent's stream themselves
-    // when the listed state changed (the command returns owner, parent and whether it did).
-    private async Task NotifyChangedParentAsync(NpgsqlCommand command, CancellationToken token)
+    // when the listed state changed (the command returns owner, parent and whether it did), after committing
+    // it: a stream that reloads on the notice must see the change.
+    private async Task NotifyChangedParentAsync(OwnerTransaction ownerDb, NpgsqlCommand command, CancellationToken token)
     {
         (Guid Owner, Guid Parent)? changed = null;
         await using (var reader = await command.ExecuteReaderAsync(token))
             if (await reader.ReadAsync(token) && reader.GetBoolean(2)) changed = (reader.GetGuid(0), reader.GetGuid(1));
+        await ownerDb.CommitAsync(token);
         if (changed is { } parent) broadcaster.NotifyDurableStateChanged(parent.Owner, parent.Parent);
     }
 
+    // Startup recovery spans every account, one owner's transaction at a time.
     internal async Task RecoverAsync(CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            UPDATE subagent_tasks t SET settled_at=clock_timestamp() FROM runs r
-            WHERE r.id=t.id AND r.status NOT IN ('queued','running') AND t.settled_at IS NULL;
-            """, connection);
-        await command.ExecuteNonQueryAsync(token);
+        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(connectionString, token))
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
+            await using var command = new NpgsqlCommand("""
+                UPDATE subagent_tasks t SET settled_at=clock_timestamp() FROM runs r
+                WHERE t.owner_user_id=@owner AND r.id=t.id AND r.status NOT IN ('queued','running') AND t.settled_at IS NULL;
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await command.ExecuteNonQueryAsync(token);
+        }
     }
 
+    // Settlement of children, so every account: a disabled owner's expired child still ends. No new work starts here.
     internal async Task ReconcileAsync(CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
-        if (await ConversationWakeStore.RouteTerminalChildJobWakesAsync(connection, token) > 0)
-            conversationWake.Signal();
-        await using (var pending = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM subagent_tasks WHERE reported_at IS NULL)", connection))
-            if (await pending.ExecuteScalarAsync(token) is not true) return;
+        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(connectionString, token))
+            await ReconcileOwnerAsync(ownerUserId, token);
+    }
+
+    private async Task ReconcileOwnerAsync(Guid ownerUserId, CancellationToken token)
+    {
+        // One batch: an owner with nothing outstanding costs this one round trip each poll.
+        int routed;
+        bool outstanding;
+        await using (var check = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
+        {
+            await using var batch = new NpgsqlBatch(check.Connection, check.Transaction);
+            var route = new NpgsqlBatchCommand(ConversationWakeStore.RouteTerminalChildJobWakesSql);
+            route.Parameters.AddWithValue("owner", ownerUserId);
+            batch.BatchCommands.Add(route);
+            var pending = new NpgsqlBatchCommand("SELECT EXISTS(SELECT 1 FROM subagent_tasks WHERE owner_user_id=@owner AND reported_at IS NULL)");
+            pending.Parameters.AddWithValue("owner", ownerUserId);
+            batch.BatchCommands.Add(pending);
+            await using var reader = await batch.ExecuteReaderAsync(token);
+            while (reader.FieldCount == 0 && await reader.NextResultAsync(token)) { }
+            await reader.ReadAsync(token);
+            outstanding = reader.GetBoolean(0);
+            await reader.DisposeAsync();
+            routed = route.RecordsAffected;
+        }
+        if (routed > 0) conversationWake.Signal();
+        if (!outstanding) return;
         // Bound the batch. No provider calls and no transcript materialization.
         var cancelled = new List<Guid>();
         // Parents whose listed children changed status here (ReadListAsync).
-        var changedParents = new HashSet<(Guid Owner, Guid Conversation)>();
-        await using (var command = new NpgsqlCommand("""
-            SELECT t.id,t.owner_user_id,CASE WHEN t.created_at < clock_timestamp()-interval '1 hour'
-                THEN 'Subagent exceeded its one-hour lifetime.' ELSE 'Parent run failed, was cancelled, or its execution authority was revoked.' END,
-                t.parent_conversation_id
-            FROM subagent_tasks t JOIN runs r ON r.id=t.id
-            JOIN runs parent ON parent.id=t.parent_run_id JOIN execution_scopes s ON s.id=t.parent_execution_scope_id
-            WHERE t.reported_at IS NULL AND r.status IN ('queued','running')
-                AND (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>s.autonomous_epoch
-                    OR t.created_at < clock_timestamp()-interval '1 hour') LIMIT 64;
-            """, connection))
+        var changedParents = new HashSet<Guid>();
+        var targets = new List<(Guid Id, string Reason, Guid Parent)>();
+        await using (var read = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
         {
-            var targets = new List<(Guid Id, Guid Owner, string Reason, Guid Parent)>();
-            await using (var reader = await command.ExecuteReaderAsync(token))
-                while (await reader.ReadAsync(token)) targets.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3)));
-            foreach (var target in targets)
+            await using var command = new NpgsqlCommand("""
+                SELECT t.id,CASE WHEN t.created_at < clock_timestamp()-interval '1 hour'
+                    THEN 'Subagent exceeded its one-hour lifetime.' ELSE 'Parent run failed, was cancelled, or its execution authority was revoked.' END,
+                    t.parent_conversation_id
+                FROM subagent_tasks t JOIN runs r ON r.id=t.id
+                JOIN runs parent ON parent.id=t.parent_run_id JOIN execution_scopes s ON s.id=t.parent_execution_scope_id
+                WHERE t.owner_user_id=@owner AND t.reported_at IS NULL AND r.status IN ('queued','running')
+                    AND (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>s.autonomous_epoch
+                        OR t.created_at < clock_timestamp()-interval '1 hour') LIMIT 64;
+                """, read.Connection);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token)) targets.Add((reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2)));
+        }
+        foreach (var target in targets)
+        {
+            await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, token);
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
+            var mutation = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
+                ownerUserId, target.Id, token, suppressAutonomousWakes: true);
+            if (mutation is null) continue;
+            await using (var reason = new NpgsqlCommand("UPDATE subagent_tasks SET cancellation_reason=@reason WHERE id=@id AND owner_user_id=@owner", connection, transaction))
             {
-                var transaction = ownerDb.Transaction;
-                var mutation = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
-                    target.Owner, target.Id, token, suppressAutonomousWakes: true);
-                if (mutation is null) continue;
-                await using (var reason = new NpgsqlCommand("UPDATE subagent_tasks SET cancellation_reason=@reason WHERE id=@id", connection, transaction))
-                {
-                    reason.Parameters.AddWithValue("id", target.Id);
-                    reason.Parameters.AddWithValue("reason", target.Reason);
-                    await reason.ExecuteNonQueryAsync(token);
-                }
-                await transaction.CommitAsync(token);
-                cancelled.Add(target.Id);
-                changedParents.Add((target.Owner, target.Parent));
+                reason.Parameters.AddWithValue("id", target.Id);
+                reason.Parameters.AddWithValue("owner", ownerUserId);
+                reason.Parameters.AddWithValue("reason", target.Reason);
+                await reason.ExecuteNonQueryAsync(token);
             }
+            await transaction.CommitAsync(token);
+            cancelled.Add(target.Id);
+            changedParents.Add(target.Parent);
         }
         foreach (var id in cancelled) cancellation.Cancel(id);
-        foreach (var (owner, parent) in changedParents) broadcaster.NotifyDurableStateChanged(owner, parent);
+        foreach (var parent in changedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
         // Cancellation may predate worker registration, or happen through a user API.
-        await using (var command = new NpgsqlCommand("""
-            SELECT t.id FROM subagent_tasks t JOIN runs r ON r.id=t.id
-            WHERE t.settled_at IS NULL AND r.status='cancelled' LIMIT 64;
-            """, connection))
+        await using (var read = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
         {
+            await using var command = new NpgsqlCommand("""
+                SELECT t.id FROM subagent_tasks t JOIN runs r ON r.id=t.id
+                WHERE t.owner_user_id=@owner AND t.settled_at IS NULL AND r.status='cancelled' LIMIT 64;
+                """, read.Connection);
+            command.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token)) cancellation.Cancel(reader.GetGuid(0));
         }
-        await using var tx = await connection.BeginTransactionAsync(token);
+        await using var report = await OwnerDb.BeginAsync(connectionString, ownerUserId, token);
+        var reportConnection = report.Connection;
+        var tx = report.Transaction;
         // A child cancelled before it started (by the user or the parent) has no run worker to notify its parent.
-        var unstartedParents = new HashSet<(Guid Owner, Guid Conversation)>();
+        var unstartedParents = new HashSet<Guid>();
         await using (var command = new NpgsqlCommand("""
             UPDATE subagent_tasks t SET settled_at=clock_timestamp() FROM runs r
-            WHERE r.id=t.id AND r.status NOT IN ('queued','running') AND r.started_at IS NULL AND t.settled_at IS NULL
-            RETURNING t.owner_user_id,t.parent_conversation_id;
-            """, connection, tx))
+            WHERE t.owner_user_id=@owner AND r.id=t.id AND r.status NOT IN ('queued','running') AND r.started_at IS NULL AND t.settled_at IS NULL
+            RETURNING t.parent_conversation_id;
+            """, reportConnection, tx))
         {
+            command.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await command.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token)) unstartedParents.Add((reader.GetGuid(0), reader.GetGuid(1)));
+            while (await reader.ReadAsync(token)) unstartedParents.Add(reader.GetGuid(0));
         }
         var completed = new List<(Guid Id, string Status, string? Error, string? Summary, Guid[] Jobs, bool Recovered)>();
         await using (var command = new NpgsqlCommand("""
@@ -561,10 +601,11 @@ internal sealed class SubagentStore(
                     ORDER BY j.created_at,j.id LIMIT 16),
                 t.cleanup_error IS NOT NULL AND t.settled_at IS NOT NULL
             FROM subagent_tasks t JOIN runs r ON r.id=t.id
-            WHERE t.reported_at IS NULL AND (t.settled_at IS NOT NULL OR t.cleanup_error IS NOT NULL) AND r.status NOT IN ('queued','running')
+            WHERE t.owner_user_id=@owner AND t.reported_at IS NULL AND (t.settled_at IS NOT NULL OR t.cleanup_error IS NOT NULL) AND r.status NOT IN ('queued','running')
             ORDER BY t.created_at,t.id LIMIT 32 FOR UPDATE OF t SKIP LOCKED;
-            """, connection, tx))
+            """, reportConnection, tx))
         {
+            command.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token)) completed.Add((reader.GetGuid(0), reader.GetString(1),
                 reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetFieldValue<Guid[]>(4), reader.GetBoolean(5)));
@@ -577,14 +618,15 @@ internal sealed class SubagentStore(
             var content = $"[Harness subagent result]\nSubagent: {item.Id:D}\nStatus: {item.Status}\n"
                 + (item.Recovered ? "Foreground execution recovery completed. Earlier cleanup warnings in the run diagnostic are historical.\n" : "")
                 + (item.Error is null ? "" : $"Error: {TextBounds.Truncate(item.Error, 1000)}\n") + jobNotice + "\n" + summary;
-            await ConversationWakeStore.EnqueueSubagentCompletionAsync(connection, tx, item.Id, content, token);
-            await using var command = new NpgsqlCommand("UPDATE subagent_tasks SET summary=@summary,reported_at=clock_timestamp() WHERE id=@id", connection, tx);
+            await ConversationWakeStore.EnqueueSubagentCompletionAsync(reportConnection, tx, item.Id, content, token);
+            await using var command = new NpgsqlCommand("UPDATE subagent_tasks SET summary=@summary,reported_at=clock_timestamp() WHERE id=@id AND owner_user_id=@owner", reportConnection, tx);
             command.Parameters.AddWithValue("id", item.Id);
+            command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("summary", summary);
             await command.ExecuteNonQueryAsync(token);
         }
-        await tx.CommitAsync(token);
-        foreach (var (owner, parent) in unstartedParents) broadcaster.NotifyDurableStateChanged(owner, parent);
+        await report.CommitAsync(token);
+        foreach (var parent in unstartedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
         if (completed.Count > 0) conversationWake.Signal();
     }
 

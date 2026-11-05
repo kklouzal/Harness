@@ -13,18 +13,19 @@ internal static class ExecJobEvidence
         """;
 
     internal static async Task CaptureAsync(string connectionString, ExecutionRootResolver roots,
-        Guid jobId, bool drained, CancellationToken token, DateTime? recoveredBefore = null)
+        Guid ownerUserId, Guid jobId, bool drained, CancellationToken token, DateTime? recoveredBefore = null)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using var fence = new NpgsqlCommand($$"""
             SELECT c.id FROM conversations c JOIN exec_jobs j ON j.conversation_id=c.id
             JOIN user_skill_settings s ON s.owner_user_id=j.owner_user_id
-            WHERE j.id=@id AND s.mode<>'disabled' AND j.learning_evidence_at IS NULL AND {{EnrolledSource}}
+            WHERE j.id=@id AND j.owner_user_id=@owner AND s.mode<>'disabled' AND j.learning_evidence_at IS NULL AND {{EnrolledSource}}
             FOR UPDATE OF c;
             """, connection, transaction);
         fence.Parameters.AddWithValue("id", jobId);
+        fence.Parameters.AddWithValue("owner", ownerUserId);
         if (await fence.ExecuteScalarAsync(token) is not Guid conversation) return;
         // Serialize opt-out with publication after acquiring the conversation fence.
         await using (var settings = new NpgsqlCommand($$"""
@@ -87,22 +88,32 @@ internal static class ExecJobEvidence
         await transaction.CommitAsync(token);
     }
 
-    internal static async Task BackfillAsync(string connectionString, ExecutionRootResolver roots, CancellationToken token, DateTime? recoveredBefore = null)
+    // Up to 16 jobs per active owner each pass. A deadline or an owner's unavailable root ends the pass;
+    // the rotation starts the next one past that owner, so it cannot hold back the others.
+    internal static async Task BackfillAsync(string connectionString, ExecutionRootResolver roots, CancellationToken token,
+        DateTime? recoveredBefore = null, OwnerRotation? rotation = null)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand($$"""
-            SELECT j.id FROM exec_jobs j JOIN user_skill_settings s ON s.owner_user_id=j.owner_user_id
-            WHERE s.mode<>'disabled' AND j.learning_evidence_at IS NULL AND {{EnrolledSource}}
-              AND j.status NOT IN ('queued','running')
-              AND (j.status<>'cancelled' OR j.started_at IS NULL OR j.output_drained IS NOT NULL OR j.started_at<@recovered)
-            ORDER BY j.completed_at,j.id LIMIT 16;
-            """, connection);
-        command.Parameters.AddWithValue("recovered", NpgsqlDbType.TimestampTz, (object?)recoveredBefore ?? DBNull.Value);
-        var ids = new List<Guid>();
-        await using (var reader = await command.ExecuteReaderAsync(token))
-            while (await reader.ReadAsync(token)) ids.Add(reader.GetGuid(0));
-        foreach (var id in ids) await CaptureAsync(connectionString, roots, id, false, token, recoveredBefore);
+        rotation ??= new();
+        foreach (var ownerUserId in rotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, token)))
+        {
+            rotation.Served(ownerUserId);
+            var ids = new List<Guid>();
+            await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
+            {
+                await using var command = new NpgsqlCommand($$"""
+                    SELECT j.id FROM exec_jobs j JOIN user_skill_settings s ON s.owner_user_id=j.owner_user_id
+                    WHERE j.owner_user_id=@owner AND s.mode<>'disabled' AND j.learning_evidence_at IS NULL AND {{EnrolledSource}}
+                      AND j.status NOT IN ('queued','running')
+                      AND (j.status<>'cancelled' OR j.started_at IS NULL OR j.output_drained IS NOT NULL OR j.started_at<@recovered)
+                    ORDER BY j.completed_at,j.id LIMIT 16;
+                    """, ownerDb.Connection);
+                command.Parameters.AddWithValue("owner", ownerUserId);
+                command.Parameters.AddWithValue("recovered", NpgsqlDbType.TimestampTz, (object?)recoveredBefore ?? DBNull.Value);
+                await using var reader = await command.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) ids.Add(reader.GetGuid(0));
+            }
+            foreach (var id in ids) await CaptureAsync(connectionString, roots, ownerUserId, id, false, token, recoveredBefore);
+        }
     }
 
     // An unavailable root (an offline project share, an invalid binding) leaves the evidence

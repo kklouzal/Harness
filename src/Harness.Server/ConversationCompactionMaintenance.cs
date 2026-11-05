@@ -662,12 +662,11 @@ internal sealed class ConversationCompactionMaintenance(
               AND provider_turn_id IS NOT NULL
             ORDER BY requested_at, id;
             """;
-        await using var ownedConnection = existingConnection is null ? new NpgsqlConnection(_connectionString) : null;
-        var connection = existingConnection ?? ownedConnection!;
-        if (existingConnection is null) await connection.OpenAsync(cancellationToken);
+        // A caller's transaction supplies the fence; otherwise one snapshot of its own.
         await using var ownedTransaction = transaction is null
-            ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
-        var snapshot = transaction ?? ownedTransaction;
+            ? await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken, System.Data.IsolationLevel.RepeatableRead) : null;
+        var connection = ownedTransaction?.Connection ?? existingConnection!;
+        var snapshot = ownedTransaction?.Transaction ?? transaction!;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, snapshot, conversationId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, snapshot, ownerUserId, conversationId,
             triggerRunId, cancellationToken);
@@ -985,6 +984,7 @@ internal sealed class ConversationCompactionMaintenance(
         var projected = ConversationCompactionProjection.Apply(current.Messages, current.Tools, current.ActiveCompaction);
         var configuration = await CompactionPublicationGuard.ConfigurationAsync(_connectionString,
             ownerUserId, conversationId, contextProvider.Id, cancellationToken, connection, transaction, triggerRunId);
+        // Instance settings, on their own connection: no private row, and the fingerprint above holds them FOR SHARE.
         var settings = await runtimeSettings.GetAsync(cancellationToken);
         var frames = GoalGuidance.Retained(current.GoalState, contextProvider,
             current.ReasoningEffort, current.SystemPrompt, current.ActiveCompaction?.Id);

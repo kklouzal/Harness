@@ -161,7 +161,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var nextClaim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         Assert.Equal(next, nextClaim.Id);
         Assert.Null(nextClaim.DefaultNodeId);
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, next, "Fixture run is not executed.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, nextClaim.OwnerUserId, next, "Fixture run is not executed.");
     }
 
     [PostgreSqlFact]
@@ -175,7 +175,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var resumed = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         Assert.Equal(claim.Id, resumed.Id);
         Assert.Equal(rig.Device, resumed.DefaultNodeId);
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
     }
 
     [PostgreSqlFact]
@@ -192,7 +192,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             """, ("account", account), ("binding", binding));
         var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         Assert.Equal((rig.Device, NodeScopes.Fixed), (claim.DefaultNodeId, claim.NodeScope));
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
 
         await rig.SqlAsync("DELETE FROM channel_bindings WHERE id=@binding", ("binding", binding));
         var conversationRun = await InsertQueuedRunAsync(rig.Fixture, "Cron");
@@ -203,7 +203,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var cron = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         Assert.Equal(conversationRun, cron.Id);
         Assert.Equal((rig.Device, NodeScopes.Fixed), (cron.DefaultNodeId, cron.NodeScope));
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, cron.Id, "Fixture run is not executed.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, cron.OwnerUserId, cron.Id, "Fixture run is not executed.");
     }
 
     [PostgreSqlFact]
@@ -231,7 +231,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         await InsertQueuedRunAsync(rig.Fixture, "Defaulted");
         var defaulted = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         Assert.Equal((rig.Device, NodeScopes.AnyDevice), (defaulted.DefaultNodeId, defaulted.NodeScope));
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, defaulted.Id, "Fixture run is not executed.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, defaulted.OwnerUserId, defaulted.Id, "Fixture run is not executed.");
 
         // Restricting it again applies from the next run, and the same call is refused.
         await rig.SqlAsync("UPDATE channel_bindings SET node_id=NULL, node_restricted=TRUE WHERE id=@binding", ("binding", binding));
@@ -262,13 +262,13 @@ public sealed partial class RunWorkerPostgreSqlTests
             """, ("account", account), ("binding", binding), ("parent", parent));
         var open = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         Assert.Equal((rig.Device, NodeScopes.AnyDevice), (open.DefaultNodeId, open.NodeScope));
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, open.Id, "Fixture run is not executed.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, open.OwnerUserId, open.Id, "Fixture run is not executed.");
 
         await rig.SqlAsync("UPDATE channel_bindings SET node_restricted=TRUE WHERE id=@binding", ("binding", binding));
         await InsertQueuedRunAsync(rig.Fixture, "Restricted");
         var restricted = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         Assert.Equal((rig.Device, NodeScopes.Fixed), (restricted.DefaultNodeId, restricted.NodeScope));
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, restricted.Id, "Fixture run is not executed.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, restricted.OwnerUserId, restricted.Id, "Fixture run is not executed.");
     }
 
     [PostgreSqlFact]
@@ -1051,7 +1051,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
             await stop.CancelAsync();
             await supervisor.StopAsync(CancellationToken.None);
         }
@@ -1082,7 +1082,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal("running", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE id=@id", ("id", followedTool)));
         Assert.Equal("unknown", await rig.ScalarAsync<string>("SELECT state FROM companion_device_calls WHERE call_id=@call", ("call", call)));
         Assert.DoesNotContain(rig.Router.Calls, sent => sent.Method == CompanionProtocol.Methods.ProcessStart);
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
     }
 
     // A publish's answer can be lost with its connection. Asked again when the device is back: nothing is sent twice.
@@ -1202,7 +1202,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         await using var rig = await NodeRigAsync();
         var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         var session = await InsertSessionAsync(rig, claim.Id, "pty-orphan");
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "The server restarted.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "The server restarted.");
         var (supervisor, store, _) = JobRig(rig);
         var cancelled = false;
         rig.Router.OnCall = (call, _) =>
@@ -1237,7 +1237,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         await using var rig = await NodeRigAsync();
         var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         var session = await InsertSessionAsync(rig, claim.Id, "pty-restart");
-        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "The server restarted.");
+        await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "The server restarted.");
         var (supervisor, store, _) = JobRig(rig);
         // Its answers until Harness has asked, so the report is decided with that request made.
         var asked = false;
@@ -1289,7 +1289,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
             await stop.CancelAsync();
             await supervisor.StopAsync(CancellationToken.None);
         }
@@ -1381,7 +1381,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
             await stop.CancelAsync();
             await supervisor.StopAsync(CancellationToken.None);
         }
@@ -1422,7 +1422,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
         finally
         {
-            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
+            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.OwnerUserId, claim.Id, "Fixture run is not executed.");
             await stop.CancelAsync();
             await supervisor.StopAsync(CancellationToken.None);
         }

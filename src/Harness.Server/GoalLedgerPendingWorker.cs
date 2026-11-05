@@ -31,10 +31,12 @@ internal sealed class GoalLedgerPendingWorker(
 {
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
-    // A cursor provides fair rotation without a second durable queue. Generations
-    // remain authoritative; restart can safely begin the rotation again.
-    private Guid afterScope;
-    // The last selection waited for provider load; the loop rechecks later.
+    // Cursors provide fair rotation without a second durable queue: across owners, then across
+    // each owner's scopes (at most one entry per account). Generations remain authoritative;
+    // restart can safely begin the rotation again. One worker loop uses both.
+    private readonly OwnerRotation ownerRotation = new();
+    private readonly Dictionary<Guid, Guid> afterScopes = [];
+    // A selection this pass waited for provider load; the loop rechecks later.
     private bool loadDeferred;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -70,46 +72,51 @@ internal sealed class GoalLedgerPendingWorker(
     {
         loadDeferred = false;
         if (!await observer.EnabledAsync(token)) return false;
-        var work = await ReadPendingAsync(connectionString, afterScope, token);
-        if (work is null)
+        foreach (var owner in ownerRotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, token)))
         {
-            afterScope = Guid.Empty;
-            return false;
-        }
-        afterScope = work.Scope;
-        // Idle-conversation observation is discretionary: its durable evidence stays
-        // pending while the provider is busy. Run-time observation is not gated.
-        if (loadGate is not null && providerRegistry is not null
-            && await providerRegistry.GetDefaultGoalLedgerAsync(work.Owner, token) is { Enabled: true } provider
-            && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.GoalLedger, token))
-        {
-            loadDeferred = true;
-            return false;
-        }
-        try
-        {
-            await observer.ObservePendingAsync(work, token);
-        }
-        catch (GoalLedgerAdmissionDeferredException)
-        {
-            // Foreground work arrived after selection; durable evidence stays
-            // eligible, without converting normal deferral into a failed hold.
+            var work = await ReadPendingAsync(connectionString, owner, afterScopes.GetValueOrDefault(owner), token);
+            if (work is null)
+            {
+                afterScopes.Remove(owner);
+                continue;
+            }
+            afterScopes[owner] = work.Scope;
+            ownerRotation.Served(owner);
+            // Idle-conversation observation is discretionary: its durable evidence stays
+            // pending while the provider is busy. Run-time observation is not gated. One
+            // owner's busy provider defers only that owner's work.
+            if (loadGate is not null && providerRegistry is not null
+                && await providerRegistry.GetDefaultGoalLedgerAsync(work.Owner, token) is { Enabled: true } provider
+                && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.GoalLedger, token))
+            {
+                loadDeferred = true;
+                continue;
+            }
+            try
+            {
+                await observer.ObservePendingAsync(work, token);
+            }
+            catch (GoalLedgerAdmissionDeferredException)
+            {
+                // Foreground work arrived after selection; durable evidence stays
+                // eligible, without converting normal deferral into a failed hold.
+            }
             return true;
         }
-        return true;
+        return false;
     }
 
     internal static async Task<GoalLedgerPendingWork?> ReadPendingAsync(string connectionString,
-        Guid afterScope, CancellationToken token)
+        Guid ownerUserId, Guid afterScope, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($$"""
             SELECT scope.owner_user_id,scope.conversation_id,scope.id,
                 ledger.dirty_generation,ledger.progress_revision
             FROM goal_ledgers ledger
             JOIN execution_scopes scope ON scope.id=ledger.scope_id
-            WHERE scope.id>@after AND scope.kind<>'legacy_unknown'
+            WHERE scope.owner_user_id=@owner AND scope.id>@after AND scope.kind<>'legacy_unknown'
                 AND NOT EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=scope.conversation_id)
                 AND ledger.dirty_generation>ledger.observed_generation
                 AND ledger.failed_generation<ledger.dirty_generation
@@ -121,6 +128,7 @@ internal sealed class GoalLedgerPendingWorker(
                     AND r.status IN ('queued','running'))
             ORDER BY scope.id LIMIT 1;
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("after", afterScope);
         await using var reader = await command.ExecuteReaderAsync(token);
         return await reader.ReadAsync(token)

@@ -417,7 +417,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             }
 
             await RunWorker.MarkFailedAsync(
-                connectionString, queued.QueuedRunId.Value, "Run was cancelled.");
+                connectionString, owner.Id, queued.QueuedRunId.Value, "Run was cancelled.");
             Assert.Equal("cancelled", await GetRunStatus(
                 connectionString, queued.QueuedRunId.Value));
             var resumed = await store.ProcessOneAsync(now, TestContext.Current.CancellationToken);

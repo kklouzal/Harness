@@ -75,7 +75,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Null(tool.ProviderResultContent);
             // The hosted policy finalizes durable records; it must not turn the
             // uncertain callback into a successful tool boundary or retry it.
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, RunWorker.FailureText(failure));
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.OwnerUserId, claim.Id, RunWorker.FailureText(failure));
             tool = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
             Assert.Equal("execution_failed", tool.Status);
             Assert.Equal(1, runtime.CallCount);

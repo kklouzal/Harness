@@ -26,11 +26,8 @@ internal static class CommandEndpoints
             return Invalid("conversation_id must be a conversation UUID.");
         var authority = new WebRouteAuthority(currentIdentity.User.Id, conversationId);
         CommandRoute? route;
-        await using (var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")))
-        {
-            await connection.OpenAsync(cancellationToken);
-            route = await authority.ReadAsync(connection, null, false, cancellationToken);
-        }
+        await using (var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken))
+            route = await authority.ReadAsync(ownerDb.Connection, ownerDb.Transaction, false, cancellationToken);
         if (route is null) return Results.NotFound();
         var listing = await registry.ListAsync(route, CommandSurface.Web, cancellationToken);
         return Results.Ok(new CommandListResponse(
@@ -185,10 +182,10 @@ internal static class CommandEndpoints
             throw new InvalidOperationException("A command turn in a separate conversation cannot carry media.");
         var created = CommandConversationIds.For(conversationId, requestId);
         ConversationTurnAdmissionOutcome admitted;
-        await using (var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")))
+        await using (var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, owner, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
-            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
             await using (var insert = new NpgsqlCommand("""
                 INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model, reasoning_effort)
                 SELECT @id, source.owner_user_id, agent.id, @title, source.provider_id,
@@ -238,9 +235,8 @@ internal static class CommandEndpoints
     {
         var separate = CommandConversationIds.For(conversationId, requestId);
         Guid? replayConversation = null, runId = null, messageId = null;
-        await using (var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")))
+        await using (var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, owner, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
             await using var command = new NpgsqlCommand("""
                 SELECT r.conversation_id, r.id, m.id
                 FROM runs r
@@ -249,7 +245,7 @@ internal static class CommandEndpoints
                 WHERE r.owner_user_id=@owner AND r.request_id=@request
                   AND r.conversation_id IN (@conversation, @separate)
                 ORDER BY r.conversation_id=@conversation DESC LIMIT 1;
-                """, connection);
+                """, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);
             command.Parameters.AddWithValue("request", requestId);
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -416,10 +412,11 @@ internal static class CommandEndpoints
 internal sealed class WebRouteAuthority(Guid ownerUserId, Guid conversationId) : ICommandRouteAuthority
 {
     public CommandSurface Surface => CommandSurface.Web;
+    public Guid OwnerUserId => ownerUserId;
 
     public async Task<CommandRoute?> ReadAsync(
         NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
+        NpgsqlTransaction transaction,
         bool lockRows,
         CancellationToken cancellationToken)
     {

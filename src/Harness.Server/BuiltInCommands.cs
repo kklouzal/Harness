@@ -60,15 +60,14 @@ internal sealed class BuiltInCommands(
     {
         var route = invocation.RequiredRoute;
         string? runStatus;
-        await using (var connection = new NpgsqlConnection(_connectionString))
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, route.OwnerUserId, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
             await using var command = new NpgsqlCommand("""
                 SELECT status FROM runs
                 WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
                   AND status IN ('queued','running')
                 ORDER BY created_at, id LIMIT 1;
-                """, connection);
+                """, ownerDb.Connection);
             command.Parameters.AddWithValue("owner_user_id", route.OwnerUserId);
             command.Parameters.AddWithValue("conversation_id", route.ConversationId);
             runStatus = (string?)await command.ExecuteScalarAsync(cancellationToken);
@@ -164,7 +163,7 @@ internal sealed class BuiltInCommands(
 
     private async Task<CommandResult> StopAsync(CommandInvocation invocation, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, invocation.Authority.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var route = await invocation.Authority.ReadAsync(connection, transaction, true, cancellationToken);
@@ -238,7 +237,7 @@ internal sealed class BuiltInCommands(
         }
         // The web keeps the old conversation and opens a new one for the same agent
         // with the current provider, model and thinking selection.
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, invocation.Authority.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var route = await invocation.Authority.ReadAsync(connection, transaction, true, cancellationToken);
@@ -324,7 +323,7 @@ internal sealed class BuiltInCommands(
         string? reasoning,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, invocation.Authority.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var current = await invocation.Authority.ReadAsync(connection, transaction, true, cancellationToken);
@@ -400,7 +399,7 @@ internal static class CommandConversationIds
     }
 
     internal static async Task<bool> ExistsAsync(
-        NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid ownerUserId, Guid conversationId,
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId,
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand(

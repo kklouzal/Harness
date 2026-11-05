@@ -146,9 +146,8 @@ internal sealed class ConversationDeletionSettlement(
             // Walk upward through the unique child key for at most eight native
             // slots, rather than materializing a historical descendant forest.
             var members = new HashSet<Guid>();
-            await using (var connection = new NpgsqlConnection(connectionString))
+            await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, lease.OwnerUserId, token))
             {
-                await connection.OpenAsync(token);
                 await using var command = new NpgsqlCommand("""
                     WITH RECURSIVE ancestors(origin,id) AS (
                         SELECT candidate,candidate FROM unnest(@candidates::uuid[]) candidate
@@ -159,7 +158,7 @@ internal sealed class ConversationDeletionSettlement(
                     )
                     SELECT DISTINCT prior.origin FROM ancestors prior JOIN conversations c ON c.id=prior.origin
                     WHERE prior.id=@root AND c.owner_user_id=@owner AND c.agent_id=@agent;
-                    """, connection);
+                    """, ownerDb.Connection);
                 command.Parameters.AddWithValue("candidates", selected.Select(slot => slot.ConversationId).Distinct().ToArray());
                 command.Parameters.AddWithValue("owner", lease.OwnerUserId);
                 command.Parameters.AddWithValue("root", root);
