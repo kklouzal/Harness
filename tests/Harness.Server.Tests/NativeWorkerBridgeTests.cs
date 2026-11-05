@@ -17,6 +17,7 @@ namespace Harness.Server.Tests;
 // (NativeWorkerHost.StartAsync) in this process, launching real child processes. Those children are fake CLIs written
 // below: they exercise the worker's launches, cwd, environment, protocol handling and the bridge, but say nothing about
 // the pinned vendor binaries, which only a real Pod can prove (spec 14.4).
+[System.Runtime.Versioning.SupportedOSPlatform("linux")]
 public sealed class NativeWorkerBridgeTests : IAsyncDisposable
 {
     private readonly List<WorkerFixture> _workers = [];

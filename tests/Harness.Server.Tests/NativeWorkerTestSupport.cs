@@ -188,6 +188,7 @@ internal sealed class WorkerFixture : IAsyncDisposable
         WriteExecutable(Path.Combine(binary, "claude"), FakeCliScripts.Claude);
         WriteExecutable(Path.Combine(binary, "codex"), FakeCliScripts.Codex);
         WriteExecutable(Path.Combine(binary, "codex-code-mode-host"), "#!/bin/sh\necho 'Usage: codex-code-mode-host [options]'\n");
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
         var nativeRoot = Path.Combine(root, "native");
         Directory.CreateDirectory(nativeRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var generation = Guid.NewGuid();
@@ -203,6 +204,7 @@ internal sealed class WorkerFixture : IAsyncDisposable
 
     private static void WriteExecutable(string path, string script)
     {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
         File.WriteAllText(path, script);
         File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }

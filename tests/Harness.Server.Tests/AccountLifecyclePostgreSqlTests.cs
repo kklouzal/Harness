@@ -16,6 +16,7 @@ namespace Harness.Server.Tests;
 // Disable, role change, reactivation, deletion and restore (spec 5.4, 15.4, 16, 20.2; AC09, AC12, AC24, AC30, AC54, AC64-AC67,
 // AC78, AC90, AC94, AC96). Real logins, real PostgreSQL through the serving role, real files. The owner Pod is a test double:
 // the coordinator's half is in OwnerRuntimeCoordinatorPostgreSqlTests. A schema of its own, since a pass visits every account.
+[System.Runtime.Versioning.SupportedOSPlatform("linux")]
 public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema) : IClassFixture<PrivatePostgresSchema>
 {
     private const string Password = "correct horse battery staple";

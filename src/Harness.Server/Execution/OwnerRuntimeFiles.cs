@@ -31,6 +31,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
 
     internal void PrepareOwner(Guid owner)
     {
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Owner runtimes are Linux Pods.");
         RequireBacking();
         var users = Path.Combine(settings.ServerWorkspaceRoot, WorkspaceSettings.UsersDirectory);
         if (!Directory.Exists(users))
@@ -42,6 +43,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
 
     internal void PrepareGeneration(Guid owner, Guid generation)
     {
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Owner runtimes are Linux Pods.");
         foreach (var component in new[] { OwnerRuntimeSettings.ComponentExecution, OwnerRuntimeSettings.ComponentNative })
         {
             Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, component), OwnerOnly);

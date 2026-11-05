@@ -570,7 +570,7 @@ public sealed class AccountSessionPostgreSqlTests
     // A revocation must reach a handle registered at any moment around another request of that session ending: an emptied
     // per-session set used to be able to swallow it, leaving a stream nothing would ever close.
     [Fact]
-    public void ARevocationReachesAHandleRegisteredWhileAnotherRequestOfTheSessionEnds()
+    public async Task ARevocationReachesAHandleRegisteredWhileAnotherRequestOfTheSessionEnds()
     {
         var registry = new AccountAuthorityRegistry();
         var (session, user) = (Guid.NewGuid(), Guid.NewGuid());
@@ -588,7 +588,7 @@ public sealed class AccountSessionPostgreSqlTests
             registry.Unregister(handle);
         }
         stop.Cancel();
-        churn.Wait();
+        await churn;
         Assert.Empty(registry.LiveSessions());
     }
 

@@ -6,6 +6,7 @@ namespace Harness.Server.Tests;
 // The worker as its image starts it: the real entry point, PID 1 of its own PID namespace, the fixed in-container paths,
 // and an environment holding nothing but its identity. bubblewrap provides the namespaces; a real Pod's mounts and
 // security context are staging's. CLIs here are the fake ones, since the pinned binaries are not on this host.
+[System.Runtime.Versioning.SupportedOSPlatform("linux")]
 public sealed class NativeWorkerProcessTests : IDisposable
 {
     private readonly string _root = Directory.CreateTempSubdirectory("hnw-p-").FullName;
