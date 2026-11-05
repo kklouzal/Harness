@@ -335,6 +335,28 @@ public sealed class MediaLimitsTests
         Assert.Equal(png.Length, result.MediaPreview!.Content.Length);
     }
 
+    // Spec 11.3: one compression at a time across the instance, whoever's Pod runs it.
+    [Fact]
+    public async Task CompressionRunsOneAtATimeAcrossOwners()
+    {
+        using var rig = new Rig();
+        var png = await NoisePngAsync(800, 600);
+        var (active, most) = (0, 0);
+        rig.Runtime.Intercept = _ =>
+        {
+            var now = Interlocked.Increment(ref active);
+            lock (rig) most = Math.Max(most, now);
+            Thread.Sleep(50);
+            Interlocked.Decrement(ref active);
+            return new(false, "scripted");
+        };
+        var token = TestContext.Current.CancellationToken;
+        Task Admit(Guid owner) => Task.Run(() => rig.Admission.AdmitAsync(new(owner, "shots/big.png", png, Limits(png.Length / 2), true, false, false, null, Guid.NewGuid()), token), token);
+        var both = new[] { Admit(TestWorkspaces.Owner), Admit(Guid.NewGuid()) };
+        foreach (var admission in both) await Assert.ThrowsAsync<MediaRefusalException>(() => admission);
+        Assert.Equal(1, most);
+    }
+
     [Fact]
     public async Task AnImageOverTheLimitIsCompressedWithAnHonestReceiptAndItsCopyIsReused()
     {

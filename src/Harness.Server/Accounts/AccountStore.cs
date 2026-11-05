@@ -31,7 +31,6 @@ internal sealed class AccountStore(
     internal static readonly TimeSpan InvitationLifetime = TimeSpan.FromHours(24);
     internal static readonly TimeSpan PasswordResetLifetime = TimeSpan.FromMinutes(30);
     internal static readonly TimeSpan OperatorCapabilityLifetime = TimeSpan.FromHours(1);
-    private const long FirstAccountLockKey = 0x48524E5346495253; // "HRNSFIRS"
     private const long LifecycleLockKey = 0x48524E5341434354; // "HRNSACCT"
     internal const string DefaultAgentName = "Assistant";
     internal const string DefaultAgentPrompt = "You are a helpful assistant.";
@@ -318,7 +317,8 @@ internal sealed class AccountStore(
         {
             if (row.Value.State != AccountStates.Disabled) return AccountChange.NotEligible;
         }
-        var next = disabled ? AccountStates.Disabled : AccountStates.Active;
+        // An account that never activated has no credentials: back to pending, where its invitation can be reissued.
+        var next = disabled ? AccountStates.Disabled : row.Value.ActivatedAt is null ? AccountStates.Pending : AccountStates.Active;
         await using (var update = new NpgsqlCommand("""
             UPDATE users SET state=@state, authorization_revision=authorization_revision+1,
                 concurrency_stamp=@next, updated_at=@now WHERE id=@id
@@ -527,11 +527,10 @@ internal sealed class AccountStore(
     /// <summary>The operator's bootstrap of an established account: names it and issues one short-lived setup capability.</summary>
     internal async Task<InvitationIssued?> OperatorBootstrapAsync(Guid target, string username, string displayName, CancellationToken cancellationToken)
     {
-        await using var scope = await OwnerDb.BeginAsync(_connectionString, target, cancellationToken);
-        var (connection, transaction) = (scope.Connection, scope.Transaction);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var row = await LockAccountAsync(connection, transaction, target, cancellationToken);
-        if (row is null && !await CreateFirstAccountAsync(scope, target, username, displayName, cancellationToken)) return null;
-        if (row is not null && (row.Value.State != AccountStates.Pending || row.Value.Origin != "bootstrap")) return null;
+        if (row is null || row.Value.State != AccountStates.Pending || row.Value.Origin != "bootstrap") return null;
         await using (var name = new NpgsqlCommand("""
             UPDATE users SET username=@username, normalized_username=@normalized, display_name=@display, role='Administrator', updated_at=@now
             WHERE id=@id
@@ -546,25 +545,25 @@ internal sealed class AccountStore(
         }
         var issued = await InsertInvitationAsync(connection, transaction, target, "bootstrap", null, OperatorCapabilityLifetime, timeProvider.GetUtcNow(), cancellationToken);
         await AuditAsync(connection, transaction, null, "account.operator.bootstrap", target, "account", "applied", null, cancellationToken);
-        await scope.CommitAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return issued;
     }
 
-    // A new installation has no owner row to adopt, and an operator must still be able to name the first Administrator. Only while
-    // no account exists at all, so this never adds an account beside an installation's existing ones. The lock serializes two runs.
-    private static async Task<bool> CreateFirstAccountAsync(
-        OwnerTransaction scope, Guid id, string username, string displayName, CancellationToken cancellationToken)
+    /// <summary>
+    /// A new installation's first account (spec 5.2 has no first-visitor election, so only the operator can do this). Refused
+    /// once any account exists: an existing owner is bootstrapped by UUID, and later accounts are invited.
+    /// </summary>
+    internal async Task<InvitationIssued?> OperatorBootstrapNewInstanceAsync(string username, string displayName, CancellationToken cancellationToken)
     {
-        await using (var guard = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", scope.Connection, scope.Transaction))
-        {
-            guard.Parameters.AddWithValue("key", FirstAccountLockKey);
-            await guard.ExecuteNonQueryAsync(cancellationToken);
-        }
+        var id = Guid.NewGuid();
+        var now = timeProvider.GetUtcNow();
+        await using var scope = await OwnerDb.BeginAsync(_connectionString, id, cancellationToken);
+        await TakeLifecycleLockAsync(scope.Connection, scope.Transaction, cancellationToken);
         await using (var any = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM users)", scope.Connection, scope.Transaction))
-            if ((bool)(await any.ExecuteScalarAsync(cancellationToken))!) return false;
+            if (await any.ExecuteScalarAsync(cancellationToken) is true) return null;
         await using (var insert = new NpgsqlCommand("""
-            INSERT INTO users (id, username, normalized_username, display_name, role, state, concurrency_stamp, origin)
-            VALUES (@id, @username, @normalized, @display, 'Administrator', 'pending', @stamp, 'bootstrap')
+            INSERT INTO users (id, username, normalized_username, display_name, role, state, concurrency_stamp, origin, created_at, updated_at)
+            VALUES (@id, @username, @normalized, @display, 'Administrator', 'pending', @stamp, 'bootstrap', @now, @now)
             """, scope.Connection, scope.Transaction))
         {
             insert.Parameters.AddWithValue("id", id);
@@ -572,11 +571,15 @@ internal sealed class AccountStore(
             insert.Parameters.AddWithValue("normalized", AccountNames.NormalizeUsername(username));
             insert.Parameters.AddWithValue("display", displayName);
             insert.Parameters.AddWithValue("stamp", Guid.NewGuid().ToString("N"));
+            insert.Parameters.AddWithValue("now", now);
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
         await InsertCredentialRowAsync(scope, id, cancellationToken);
         await ProvisionPrivateStateAsync(scope, id, cancellationToken);
-        return true;
+        var issued = await InsertInvitationAsync(scope.Connection, scope.Transaction, id, "bootstrap", null, OperatorCapabilityLifetime, now, cancellationToken);
+        await AuditAsync(scope.Connection, scope.Transaction, null, "account.operator.bootstrap", id, "account", "applied", null, cancellationToken);
+        await scope.CommitAsync(cancellationToken);
+        return issued;
     }
 
     /// <summary>Operator recovery after loss of every recovery method. Old credentials and sessions stop working now.</summary>
@@ -670,6 +673,14 @@ internal sealed class AccountStore(
 /// <summary>Validation of per-account CIDR ranges. Deny rules still outrank anything accepted here.</summary>
 internal static class AccountNetworkAllowlist
 {
+    // Never allowable, in whole or in part. The deny rules name specific protected addresses and the default policy's
+    // exceptions no longer apply to an allowed range, so 169.0.0.0/8 or 0.0.0.0/1 would reopen what these cover.
+    private static readonly IPNetwork[] Refused =
+    [
+        IPNetwork.Parse("0.0.0.0/8"), IPNetwork.Parse("127.0.0.0/8"), IPNetwork.Parse("169.254.0.0/16"), IPNetwork.Parse("224.0.0.0/3"),
+        IPNetwork.Parse("::/128"), IPNetwork.Parse("::1/128"), IPNetwork.Parse("::ffff:0:0/96"), IPNetwork.Parse("fe80::/10"), IPNetwork.Parse("ff00::/8")
+    ];
+
     internal static bool TryCanonicalize(IReadOnlyList<string> entries, out IPNetwork[] ranges)
     {
         ranges = [];
@@ -679,16 +690,22 @@ internal static class AccountNetworkAllowlist
         foreach (var entry in entries)
         {
             if (!IPNetwork.TryParse(entry, out var parsed)) return false;
-            if (parsed.PrefixLength == 0) return false;
-            var address = parsed.BaseAddress;
-            if (IPAddress.IsLoopback(address) || address.IsIPv6LinkLocal || address.IsIPv6Multicast) return false;
-            var bytes = address.GetAddressBytes();
-            if (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
-                && (bytes[0] == 169 && bytes[1] == 254 || bytes[0] >= 224)) return false;
+            if (Refused.Any(refused => Overlap(refused, parsed))) return false;
             if (!seen.Add(parsed.ToString())) continue;
             result.Add(parsed);
         }
         ranges = result.ToArray();
+        return true;
+    }
+
+    // Compared bit by bit: IPNetwork.Contains misanswers IPv4-mapped IPv6 addresses (2001:db8::/32 "contains" ::ffff:0:0).
+    private static bool Overlap(IPNetwork first, IPNetwork second)
+    {
+        var (a, b) = (first.BaseAddress.GetAddressBytes(), second.BaseAddress.GetAddressBytes());
+        if (a.Length != b.Length) return false;
+        var bits = Math.Min(first.PrefixLength, second.PrefixLength);
+        for (var index = 0; bits > 0; index++, bits -= 8)
+            if (((a[index] ^ b[index]) & (bits >= 8 ? 0xFF : 0xFF << (8 - bits))) != 0) return false;
         return true;
     }
 }

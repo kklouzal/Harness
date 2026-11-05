@@ -1447,8 +1447,8 @@ public sealed class DatabaseInitializerTests
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Postgres"] = connectionString,
-                ["TrustedLan:IdentityKey"] = identityKey,
-                ["TrustedLan:DisplayName"] = displayName,
+                ["TestDatabase:IdentityKey"] = identityKey,
+                ["TestDatabase:DisplayName"] = displayName,
                 ["LlamaCpp:BaseUrl"] = "http://provider.invalid/",
                 ["LlamaCpp:Model"] = "test-model",
                 ["LlamaCpp:RequestTimeoutSeconds"] = "120"

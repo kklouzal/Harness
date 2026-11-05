@@ -271,9 +271,39 @@ public sealed class HttpsAutomationTests
         Assert.Equal("harness-local-ca.crt", certificate.Content.Headers.ContentDisposition?.FileNameStar);
         Assert.Equal(FakeHttpsAutomation.Certificate, await certificate.Content.ReadAsByteArrayAsync());
 
+        // With nothing else configured, this hostname is the only way in: AC95's refusal below.
         using var disabledResponse = await client.DeleteAsync("/api/https");
-        Assert.Equal(HttpStatusCode.OK, disabledResponse.StatusCode);
-        Assert.Equal(1, automation.DisableCalls);
+        Assert.Equal(HttpStatusCode.Conflict, disabledResponse.StatusCode);
+        Assert.Equal(0, automation.DisableCalls);
+    }
+
+    // AC95, spec 6.2: the sole login origin needs a replacement first, and a hostname change cannot strand the configured one.
+    [Theory]
+    [InlineData("https://harness.example.test", HttpStatusCode.Conflict)]
+    [InlineData("https://HARNESS.example.test:8443", HttpStatusCode.Conflict)]
+    [InlineData("https://replacement.example.test", HttpStatusCode.OK)]
+    public async Task TheOnlyBrowserOriginCannotBeRemovedWithoutAReplacement(string origin, HttpStatusCode expected)
+    {
+        var automation = new FakeHttpsAutomation();
+        await automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Unchanged, TestContext.Current.CancellationToken);
+        await using var factory = new HttpsFactory(automation, origin);
+        using var client = factory.CreateClient();
+        using var response = await client.DeleteAsync("/api/https");
+        Assert.Equal(expected, response.StatusCode);
+        Assert.Equal(expected == HttpStatusCode.OK ? 1 : 0, automation.DisableCalls);
+    }
+
+    [Fact]
+    public async Task AHostnameOtherThanThePublicOriginsIsRefusedUntilTheOriginMoves()
+    {
+        var automation = new FakeHttpsAutomation();
+        await using var factory = new HttpsFactory(automation, "https://harness.example.test");
+        using var client = factory.CreateClient();
+        using var other = await client.PutAsJsonAsync("/api/https", new { hostname = "other.example.test" }, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Conflict, other.StatusCode);
+        Assert.Equal(0, automation.ConfigureCalls);
+        using var same = await client.PutAsJsonAsync("/api/https", new { hostname = "Harness.Example.Test" }, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, same.StatusCode);
     }
 
     [Fact]
@@ -636,10 +666,11 @@ public sealed class HttpsAutomationTests
     private static IConfiguration Configuration(Dictionary<string, string?> values) =>
         new ConfigurationBuilder().AddInMemoryCollection(values).Build();
 
-    private sealed class HttpsFactory(IHttpsAutomation automation) : HarnessWebApplicationFactory
+    private sealed class HttpsFactory(IHttpsAutomation automation, string? publicOrigin = null) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
+            if (publicOrigin is not null) builder.UseSetting(AccountAuthentication.PublicOriginSetting, publicOrigin);
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();

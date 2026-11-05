@@ -200,16 +200,6 @@ spec:
                   name: harness-companion-proxy-key
                   key: proxy-key
                   optional: true
-            - name: TrustedLan__IdentityKey
-              valueFrom:
-                secretKeyRef:
-                  name: harness-identity
-                  key: identity-key
-            - name: TrustedLan__DisplayName
-              valueFrom:
-                secretKeyRef:
-                  name: harness-identity
-                  key: display-name
             - name: WebPush__PublicKey
               valueFrom:
                 secretKeyRef:

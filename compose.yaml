@@ -34,8 +34,8 @@ services:
       # Owner routes refuse any other Host, which stops DNS rebinding. Loopback names are always
       # allowed; add the address or name you use when binding to a LAN address.
       ApiAccess__AllowedHosts: ${HARNESS_ALLOWED_HOSTS:-}
-      TrustedLan__IdentityKey: ${HARNESS_TRUSTED_LAN_IDENTITY_KEY:-local-user}
-      TrustedLan__DisplayName: ${HARNESS_TRUSTED_LAN_DISPLAY_NAME:-Local User}
+      # The origin browsers use. Anything but loopback must be https, which this file does not terminate (docs/setup.md).
+      Accounts__PublicOrigin: ${HARNESS_PUBLIC_ORIGIN:-http://localhost:${HARNESS_PORT:-8080}}
       WebPush__PublicKey: ${HARNESS_WEB_PUSH_PUBLIC_KEY:-}
       WebPush__PrivateKey: ${HARNESS_WEB_PUSH_PRIVATE_KEY:-}
       WebPush__Subject: ${HARNESS_WEB_PUSH_SUBJECT:-}

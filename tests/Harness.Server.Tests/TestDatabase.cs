@@ -16,7 +16,7 @@ namespace Harness.Server.Tests;
 
 /// <summary>
 /// Applies the one schema path and provisions the test's account. A test names its owner with
-/// <c>TrustedLan:IdentityKey</c>; the key maps to a stable username, so a repeat call finds the same row.
+/// <c>TestDatabase:IdentityKey</c>; the key maps to a stable username, so a repeat call finds the same row.
 /// </summary>
 internal static class TestDatabase
 {
@@ -81,8 +81,8 @@ internal static class TestDatabase
 
     internal static async Task<CurrentUser> InitializeAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
     {
-        var identityKey = configuration["TrustedLan:IdentityKey"] ?? "test-user";
-        var displayName = configuration["TrustedLan:DisplayName"] ?? "Test User";
+        var identityKey = configuration["TestDatabase:IdentityKey"] ?? "test-user";
+        var displayName = configuration["TestDatabase:DisplayName"] ?? "Test User";
         var connectionString = configuration.GetConnectionString("Postgres")!;
         var instanceScoped = connectionString == InstanceScope.ConnectionString;
         if (IsShared(connectionString) && !SharedAccounts.TryAdd(identityKey, 0))

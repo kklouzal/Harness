@@ -42,16 +42,12 @@ internal interface IOwnerRuntimes
     /// it reports stopped; a generation whose end cannot be proved stays quarantined and is reported as such (spec 16.3).
     /// </summary>
     Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken);
-    /// <summary>
-    /// Puts the account's current allowlist in force if a generation may be live, without restarting it (spec 14.5). A stopped
-    /// owner needs nothing: every start applies it first. Throws when it could not be applied; the periodic pass keeps retrying.
-    /// </summary>
-    Task ApplyNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken);
 }
 
 /// <summary>
 /// Account purge's one need from native storage (spec 9.2.3). Removes the owner's native home, including its durable sign-in
-/// journals. It refuses until that owner's runtime is proved stopped, so it cannot race a live writer, and is safe to repeat.
+/// journals, and their network policy object. It refuses until that owner's runtime is proved stopped, so it cannot race a live
+/// writer, and is safe to repeat.
 /// </summary>
 internal interface IOwnerNativeStateRetirement
 {
@@ -108,6 +104,7 @@ internal sealed class OwnerRuntimeCoordinator(
     internal static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
     internal const int MaximumWaitersPerOwner = 32;
+    internal const int MaximumWaiters = 256;
 
     private sealed class Entry(Guid owner)
     {
@@ -119,14 +116,13 @@ internal sealed class OwnerRuntimeCoordinator(
         internal int Waiters;
         internal long LastActivityTicks;
         internal string? PodUid;
-        // Serializes reading the account's list and applying it, so an older read can never overwrite a newer one.
-        internal SemaphoreSlim PolicyGate { get; } = new(1, 1);
-        // The list last applied by this process. Null after a restart, so the first pass applies it again.
+        // What the owner's policy object was last set to, so an unchanged list costs no API call.
         internal string? AppliedAllowlist;
     }
 
     private readonly ConcurrentDictionary<Guid, Entry> _entries = new();
     private readonly TaskCompletionSource _reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _waiters;
 
     private Entry EntryFor(Guid owner) => _entries.GetOrAdd(owner, static key => new Entry(key));
 
@@ -162,9 +158,11 @@ internal sealed class OwnerRuntimeCoordinator(
                 "Execution environments are not available yet: the server has not finished reconciling them.");
         }
         var entry = EntryFor(owner);
-        if (Interlocked.Increment(ref entry.Waiters) > MaximumWaitersPerOwner)
+        var waiters = Interlocked.Increment(ref _waiters);
+        if (Interlocked.Increment(ref entry.Waiters) > MaximumWaitersPerOwner || waiters > MaximumWaiters)
         {
             Interlocked.Decrement(ref entry.Waiters);
+            Interlocked.Decrement(ref _waiters);
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity, "Too much work is waiting for this execution environment.");
         }
         try
@@ -179,14 +177,6 @@ internal sealed class OwnerRuntimeCoordinator(
                 if (purpose != OwnerRuntimePurpose.Settlement
                     && !await AccountDirectory.IsActiveAsync(ConnectionString, owner, deadline.Token))
                     throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.AccountInactive, "This account cannot start work.");
-                // A list that cannot be put in force holds new work back: a removed range must not go on serving an account that thinks it closed.
-                if (entry.Connection is not null)
-                    try { await ApplyAllowlistIfChangedAsync(entry, deadline.Token); }
-                    catch (Exception exception) when (exception is not OperationCanceledException)
-                    {
-                        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Holding work back: the owner's network allowlist could not be applied.");
-                        throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NetworkPolicy, "This execution environment's network policy could not be applied.");
-                    }
                 var connection = entry.Connection ?? await StartAsync(entry, deadline.Token);
                 Interlocked.Increment(ref entry.Leases);
                 Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
@@ -198,7 +188,11 @@ internal sealed class OwnerRuntimeCoordinator(
             }
             finally { entry.Gate.Release(); }
         }
-        finally { Interlocked.Decrement(ref entry.Waiters); }
+        finally
+        {
+            Interlocked.Decrement(ref entry.Waiters);
+            Interlocked.Decrement(ref _waiters);
+        }
     }
 
     public async Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken)
@@ -240,27 +234,6 @@ internal sealed class OwnerRuntimeCoordinator(
         return await GetStatusAsync(owner, cancellationToken);
     }
 
-    public async Task ApplyNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken)
-    {
-        if (await store.GetAsync(owner, cancellationToken) is not { } row || row.State == OwnerRuntimeStates.Stopped) return;
-        await ApplyAllowlistIfChangedAsync(EntryFor(owner), cancellationToken);
-    }
-
-    private async Task ApplyAllowlistIfChangedAsync(Entry entry, CancellationToken cancellationToken)
-    {
-        await entry.PolicyGate.WaitAsync(cancellationToken);
-        try
-        {
-            var ranges = await AccountDirectory.NetworkAllowlistAsync(ConnectionString, entry.Owner, cancellationToken);
-            var key = string.Join(',', ranges);
-            if (key == entry.AppliedAllowlist) return;
-            entry.AppliedAllowlist = null;
-            await pods.ApplyNetworkAllowlistAsync(entry.Owner, ranges, cancellationToken);
-            entry.AppliedAllowlist = key;
-        }
-        finally { entry.PolicyGate.Release(); }
-    }
-
     // Under the gate every start takes, so a start cannot begin while the home goes. Purge has already made the account inactive.
     public async Task RetireNativeStateAsync(Guid owner, CancellationToken cancellationToken)
     {
@@ -273,6 +246,8 @@ internal sealed class OwnerRuntimeCoordinator(
                 throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
                     "This account's execution environment has not been proved stopped.");
             files.EraseNativeHome(owner);
+            await pods.DeleteNetworkAllowlistAsync(owner, cancellationToken);
+            entry.AppliedAllowlist = null;
         }
         finally { entry.Gate.Release(); }
     }
@@ -313,21 +288,24 @@ internal sealed class OwnerRuntimeCoordinator(
         }
 
         files.PrepareOwner(owner);
+        var allowlist = await AccountDirectory.NetworkAllowlistAsync(ConnectionString, owner, cancellationToken);
         var generation = Guid.NewGuid();
         var podName = OwnerRuntimeSettings.PodName(owner, generation);
         var deadline = timeProvider.GetUtcNow() + settings.StartupDeadline;
         var row = await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods, deadline, cancellationToken)
             ?? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity,
                 "Every execution slot is in use. Try again when another environment has stopped.");
+        OwnerRuntimeConnection? connection = null;
         try
         {
-            await ApplyAllowlistIfChangedAsync(entry, cancellationToken);
+            await pods.ApplyNetworkAllowlistAsync(owner, allowlist, cancellationToken);
+            entry.AppliedAllowlist = AllowlistKey(allowlist);
             files.PrepareGeneration(owner, generation);
             var uid = await pods.CreatePodAsync(owner, generation, cancellationToken);
             entry.PodUid = uid;
             await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Starting, uid, null, deadline, cancellationToken);
             await WaitForRunningAsync(podName, deadline, cancellationToken);
-            var connection = await connector.ConnectAsync(owner, generation, uid, cancellationToken);
+            connection = await connector.ConnectAsync(owner, generation, uid, cancellationToken);
             foreach (var recovery in recoveries)
                 await recovery.OnGenerationReadyAsync(owner, generation, connection.Execution, cancellationToken);
             await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Ready, uid, null, null, cancellationToken);
@@ -335,16 +313,23 @@ internal sealed class OwnerRuntimeCoordinator(
             entry.Connection = connection;
             return connection;
         }
-        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
+            if (connection is not null) await connection.DisposeAsync();
+            // The Pod may exist, also when the last waiter gave up. Its identity stays reserved until termination is established,
+            // and Unavailable is what reconciliation settles: no later request of this owner has to come along for that.
+            var cancelled = exception is OperationCanceledException && cancellationToken.IsCancellationRequested;
+            await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null,
+                cancelled ? "start_cancelled" : "start_failed", null, CancellationToken.None);
+            if (cancelled) throw;
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(exception, "Owner runtime start failed for generation {Generation}", generation);
-            // The Pod may exist. Its identity stays reserved until termination is established.
-            await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "start_failed", null, CancellationToken.None);
             throw exception as OwnerRuntimeUnavailableException ?? new OwnerRuntimeUnavailableException(
                 OwnerRuntimeUnavailableException.StartFailed, "The execution environment did not start.");
         }
     }
+
+    private static string AllowlistKey(IReadOnlyList<string> ranges) => string.Join(',', ranges);
 
     private async Task WaitForRunningAsync(string podName, DateTimeOffset deadline, CancellationToken cancellationToken)
     {
@@ -396,7 +381,6 @@ internal sealed class OwnerRuntimeCoordinator(
 
     private async Task SettleStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
     {
-        await RemoveAllowlistPolicyAsync(owner, cancellationToken);
         if (!await store.MarkStoppedAsync(owner, generation, cancellationToken)) return;
         files.RetireGeneration(owner, generation);
         foreach (var recovery in recoveries)
@@ -414,24 +398,6 @@ internal sealed class OwnerRuntimeCoordinator(
             entry.Connection = null;
             if (connection is not null) await connection.DisposeAsync();
         }
-    }
-
-    // A policy exists only while a generation may be live, so a deleted account's ranges do not outlive it. Before Stopped is
-    // published, so it cannot remove what the next start applied. Failing leaves an object that selects no Pod, and the next stop retries.
-    private async Task RemoveAllowlistPolicyAsync(Guid owner, CancellationToken cancellationToken)
-    {
-        var entry = EntryFor(owner);
-        await entry.PolicyGate.WaitAsync(cancellationToken);
-        try
-        {
-            entry.AppliedAllowlist = null;
-            await pods.RemoveNetworkAllowlistAsync(owner, cancellationToken);
-        }
-        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not remove a stopped owner's network policy; the next stop retries it.");
-        }
-        finally { entry.PolicyGate.Release(); }
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -467,12 +433,13 @@ internal sealed class OwnerRuntimeCoordinator(
         var actual = await pods.ListPodsAsync(cancellationToken);
         var rows = await store.ListLiveAsync(cancellationToken);
         var known = rows.Where(row => row.PodName is not null).ToDictionary(row => row.PodName!, StringComparer.Ordinal);
-        foreach (var pod in actual)
+        var unclaimed = actual.Where(pod => !known.ContainsKey(pod.Name)).ToArray();
+        foreach (var pod in unclaimed)
         {
-            if (known.ContainsKey(pod.Name)) continue;
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Deleting owner Pod {Pod}: no durable generation claims it.", pod.Name);
             await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
         }
+        await WaitForUnclaimedPodsAsync(unclaimed, cancellationToken);
         foreach (var row in rows)
         {
             if (row.State is OwnerRuntimeStates.Ready && row.Generation is { } generation && row.PodUid is { } uid)
@@ -510,25 +477,72 @@ internal sealed class OwnerRuntimeCoordinator(
         await ReconcileOnceAsync(cancellationToken);
     }
 
+    // A Pod no row claims may be the owner's about to be started, and one owner never has two: nothing is admitted while one
+    // still terminates. Past the bound the pass fails, so admission stays closed and startup reconciliation runs again.
+    private async Task WaitForUnclaimedPodsAsync(IReadOnlyList<OwnerPodObservation> unclaimed, CancellationToken cancellationToken)
+    {
+        var deadline = timeProvider.GetUtcNow() + 2 * settings.TerminationGrace;
+        foreach (var pod in unclaimed)
+            while (await pods.GetPodAsync(pod.Name, cancellationToken) is { } still && still.Uid == pod.Uid)
+            {
+                if (timeProvider.GetUtcNow() >= deadline)
+                    throw new InvalidOperationException($"Owner Pod {pod.Name}, which no durable generation claims, has not terminated.");
+                await Task.Delay(PollInterval, timeProvider, cancellationToken);
+            }
+    }
+
     internal async Task ReconcileOnceAsync(CancellationToken cancellationToken)
     {
         foreach (var row in await store.ListLiveAsync(cancellationToken))
         {
             if (row.Generation is not { } generation || row.PodName is null) continue;
-            switch (row.State)
+            // One owner's failure stays that owner's: the rest still get their idle stop and settlement this pass.
+            try
             {
-                case OwnerRuntimeStates.Ready:
-                    await ReviewReadyAsync(row, generation, cancellationToken);
-                    break;
-                case OwnerRuntimeStates.Draining:
-                    await FinishDrainAsync(row, generation, cancellationToken);
-                    break;
-                case OwnerRuntimeStates.Unavailable:
-                case OwnerRuntimeStates.Quarantined:
-                    await TrySettleAsync(row, generation, cancellationToken);
-                    break;
+                switch (row.State)
+                {
+                    case OwnerRuntimeStates.Ready:
+                        await ReviewReadyAsync(row, generation, cancellationToken);
+                        break;
+                    case OwnerRuntimeStates.Starting:
+                        await ReviewStartingAsync(row, generation, cancellationToken);
+                        break;
+                    case OwnerRuntimeStates.Draining:
+                        await FinishDrainAsync(row, generation, cancellationToken);
+                        break;
+                    case OwnerRuntimeStates.Unavailable:
+                    case OwnerRuntimeStates.Quarantined:
+                        await TrySettleAsync(row, generation, cancellationToken);
+                        break;
+                }
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "Reconciling generation {Generation} failed; retrying next pass.", generation);
             }
         }
+    }
+
+    // A start past its deadline with nobody holding the gate lost its starter: its failure could not be recorded when it ended.
+    private async Task ReviewStartingAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
+    {
+        if (row.TransitionDeadline is { } deadline && timeProvider.GetUtcNow() <= deadline) return;
+        var entry = EntryFor(row.OwnerUserId);
+        if (!await entry.Gate.WaitAsync(0, cancellationToken)) return;
+        try { await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "start_abandoned", null, cancellationToken); }
+        finally { entry.Gate.Release(); }
+    }
+
+    // A changed list reaches a running Pod without restarting it (spec 14.5). The Pod keeps what it had until this succeeds,
+    // which the next pass retries.
+    private async Task ReconcileAllowlistAsync(Entry entry, CancellationToken cancellationToken)
+    {
+        var ranges = await AccountDirectory.NetworkAllowlistAsync(ConnectionString, entry.Owner, cancellationToken);
+        var key = AllowlistKey(ranges);
+        if (key == entry.AppliedAllowlist) return;
+        await pods.ApplyNetworkAllowlistAsync(entry.Owner, ranges, cancellationToken);
+        entry.AppliedAllowlist = key;
     }
 
     private async Task ReviewReadyAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
@@ -542,12 +556,7 @@ internal sealed class OwnerRuntimeCoordinator(
             await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "component_failed", null, cancellationToken);
             return;
         }
-        // One account failing here must not stop this pass reaching the others. Retried in 30 seconds; acquisition refuses meanwhile.
-        try { await ApplyAllowlistIfChangedAsync(entry, cancellationToken); }
-        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not apply the network allowlist of generation {Generation}; retrying.", generation);
-        }
+        await ReconcileAllowlistAsync(entry, cancellationToken);
         if (Volatile.Read(ref entry.Leases) > 0 || entry.Connection is null) return;
         var last = new DateTimeOffset(Volatile.Read(ref entry.LastActivityTicks), TimeSpan.Zero);
         // Status reads the durable row, with the server's own clock; a client's timestamp never reaches this.
@@ -580,12 +589,17 @@ internal sealed class OwnerRuntimeCoordinator(
     private async Task FinishDrainAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
     {
         var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
-        // Our own graceful, UID-qualified delete was never forced, so the object leaves only after the kubelet ended the containers.
         if (pod is null || pod.Uid != row.PodUid)
         {
-            await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
-            return;
+            // Our delete was graceful, but someone else's force-delete also empties the API, with processes still running (spec 13.5).
+            if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
+            {
+                await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+                return;
+            }
         }
+        // Repeating a graceful delete changes nothing, and it is what rescues one the API failed to take when the drain began.
+        else await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
         if (row.TransitionDeadline is { } deadline && timeProvider.GetUtcNow() > deadline + settings.TerminationGrace)
             await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Draining, OwnerRuntimeStates.Quarantined, null, "termination_overdue", null, cancellationToken);
     }
@@ -595,8 +609,8 @@ internal sealed class OwnerRuntimeCoordinator(
         var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
         if (pod is not null)
         {
-            if (pod.Terminated || pod.Phase is "Failed" or "Succeeded") await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
-            else if (row.State == OwnerRuntimeStates.Unavailable) await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+            // Graceful and exact, so safe to repeat; a quarantined Pod is otherwise stuck if its one delete never took.
+            await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
             return;
         }
         if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))

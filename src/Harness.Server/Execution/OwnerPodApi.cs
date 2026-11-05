@@ -11,7 +11,8 @@ internal interface IOwnerPodApi
     Task<IReadOnlyList<OwnerPodObservation>> ListPodsAsync(CancellationToken cancellationToken);
     Task DeletePodAsync(string name, string uid, CancellationToken cancellationToken);
     Task ApplyNetworkAllowlistAsync(Guid owner, IReadOnlyList<string> ranges, CancellationToken cancellationToken);
-    Task RemoveNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken);
+    /// <summary>The owner's policy object goes with the account. Absent already is fine.</summary>
+    Task DeleteNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken);
 }
 
 internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, KubernetesApiClient kubernetes) : IOwnerPodApi
@@ -120,7 +121,7 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
 
     private static OwnerRuntimeUnavailableException PolicyRefused(string message) => new(OwnerRuntimeUnavailableException.NetworkPolicy, message);
 
-    public Task RemoveNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken) =>
+    public Task DeleteNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken) =>
         kubernetes.DeleteAsync($"{Policies}/harness-owner-{owner:N}", cancellationToken);
 
     private static OwnerPodObservation? Observe(JsonElement pod)

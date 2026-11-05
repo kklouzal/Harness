@@ -2,7 +2,7 @@
 
 Harness is a self-hosted agent runtime built with ASP.NET Core, PostgreSQL, and a React web interface. It gives language-model providers a persistent execution environment: conversations, tools, per-agent workspaces, scheduled work, and durable records of what happened.
 
-**Deploy it on a trusted LAN.** The current identity model represents one operator-configured user. It is not a public, independently authenticated multi-user service. Commands can access the execution container’s network; filesystem confinement is not VM-grade isolation. Protect ingress and review the [deployment boundary](docs/setup.md#deployment-boundary) before using real credentials or sensitive data.
+**Deploy it on a LAN you control.** Harness has local accounts with two roles and private ownership of every account's content, and each account's commands run in its own on-demand Pod. Administrators and the deployment operator are trusted, off-LAN exposure is out of scope, and neither container nor filesystem confinement is VM-grade isolation. Review the [deployment boundary](docs/setup.md#deployment-boundary) before using real credentials or sensitive data.
 
 ## What Harness provides
 
@@ -36,23 +36,19 @@ export HARNESS_COMPACTION_BASE_URL="$HARNESS_LLAMACPP_BASE_URL"
 export HARNESS_COMPACTION_MODEL="$HARNESS_LLAMACPP_MODEL"
 export HARNESS_GOAL_LEDGER_MODE='disabled'
 
-# Keep this value stable and preserve it in your approved secret store.
-read -rsp 'Harness identity key: ' HARNESS_TRUSTED_LAN_IDENTITY_KEY
-printf '\n'
-: "${HARNESS_TRUSTED_LAN_IDENTITY_KEY:?Enter a nonempty stable identity key.}"
-export HARNESS_TRUSTED_LAN_IDENTITY_KEY
-export HARNESS_TRUSTED_LAN_DISPLAY_NAME='Local User'
-# The web proxy key (docs/architecture.md#trust-boundaries); keep it with the identity key.
+# The web proxy key (docs/architecture.md#trust-boundaries); keep it in your approved secret store.
 export HARNESS_PROXY_KEY="${HARNESS_PROXY_KEY:-$(openssl rand -hex 32)}"
 
 docker compose config --quiet
 docker compose up --build -d
 curl --fail http://localhost:8080/api/health/live
 curl --fail http://localhost:8080/api/health/ready
-curl --fail http://localhost:8080/api/provider/status
+
+# The first Administrator: prints a one-time link to set a password (docs/setup.md#the-first-administrator).
+docker compose run --rm server --bootstrap-admin --username admin
 ```
 
-Open **http://localhost:8080**, check the selected provider in Settings, and create an agent and conversation. `HARNESS_PORT` changes the published port; it is published on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` says otherwise ([Compose network isolation](docs/setup.md#compose-network-isolation)). A ready database does not prove that a model can accept tools, count its prompt, or complete work.
+Open the printed link, sign in at **http://localhost:8080**, check the selected provider in Settings, and create an agent and conversation. Compose has no owner Pods, so shell, git and language tools report `execution_unsupported` ([deployment boundary](docs/setup.md#deployment-boundary)). `HARNESS_PORT` changes the published port; it is published on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` says otherwise ([Compose network isolation](docs/setup.md#compose-network-isolation)). A ready database does not prove that a model can accept tools, count its prompt, or complete work.
 
 The [setup guide](docs/setup.md) covers provider reachability, the initial `vector` extension, persistent volumes, upgrades, and shutdown. [Configuration](docs/configuration.md) distinguishes deployment values from one-time provider imports and settings already saved in PostgreSQL. The checked-in [Kubernetes runbook](deploy/kubernetes/README.md) is site-specific, not an assertion about the currently deployed release.
 

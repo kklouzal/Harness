@@ -15,8 +15,8 @@ internal static class AccountOperatorCommand
     {
         var options = ParseOptions(args);
         var configuration = new ConfigurationBuilder().AddEnvironmentVariables().Build();
-        if (!options.TryGetValue("--target", out var targetText) || !Guid.TryParse(targetText, out var target))
-            return Usage();
+        var hasTarget = options.TryGetValue("--target", out var targetText);
+        if (hasTarget && !Guid.TryParse(targetText, out _)) return Usage();
 
         var hostname = new NoManagedHostname();
         var links = new AccountLinks(configuration, hostname);
@@ -27,15 +27,18 @@ internal static class AccountOperatorCommand
             if (!options.TryGetValue("--username", out var username) || !AccountNames.IsValidUsername(username)) return Usage();
             var display = options.GetValueOrDefault("--display-name") ?? username;
             if (!AccountNames.IsValidDisplayName(display)) return Usage();
-            issued = await store.OperatorBootstrapAsync(target, username, display, CancellationToken.None);
+            issued = hasTarget
+                ? await store.OperatorBootstrapAsync(Guid.Parse(targetText!), username, display, CancellationToken.None)
+                : await store.OperatorBootstrapNewInstanceAsync(username, display, CancellationToken.None);
         }
         else
         {
-            issued = await store.OperatorRecoverAsync(target, CancellationToken.None);
+            if (!hasTarget) return Usage();
+            issued = await store.OperatorRecoverAsync(Guid.Parse(targetText!), CancellationToken.None);
         }
         if (issued is null)
         {
-            await Console.Error.WriteLineAsync("The target account does not exist or is not eligible for this operation.");
+            await Console.Error.WriteLineAsync("The target account does not exist or is not eligible for this operation. Without --target, bootstrap works only on an instance with no accounts.");
             return 2;
         }
         Console.WriteLine(await links.ActivationAsync(issued.Capability, CancellationToken.None));
@@ -52,7 +55,7 @@ internal static class AccountOperatorCommand
 
     private static int Usage()
     {
-        Console.Error.WriteLine($"Usage: {Bootstrap} --target <uuid> --username <name> [--display-name <name>] | {Recover} --target <uuid>");
+        Console.Error.WriteLine($"Usage: {Bootstrap} [--target <existing owner uuid>] --username <name> [--display-name <name>] | {Recover} --target <uuid>");
         return 64;
     }
 

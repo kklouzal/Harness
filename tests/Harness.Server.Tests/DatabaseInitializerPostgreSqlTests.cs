@@ -191,7 +191,7 @@ public sealed class DatabaseInitializerPostgreSqlTests
                 var lateTemporarySchema = new NpgsqlConnectionStringBuilder(builder.ConnectionString)
                 { SearchPath = $"{schema},public,pg_temp", Pooling = false }.ConnectionString;
                 await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-                    lateTemporarySchema, configuration["TrustedLan:IdentityKey"]!, "Fresh Schema User"));
+                    lateTemporarySchema, configuration["TestDatabase:IdentityKey"]!, "Fresh Schema User"));
                 Assert.Equal(original, await persistent.ExecuteScalarAsync());
             }
 

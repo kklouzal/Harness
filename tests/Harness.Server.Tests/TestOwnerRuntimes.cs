@@ -59,7 +59,6 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
         return Task.CompletedTask;
     }
     public Task<int> SweepNativeSessionsAsync(Guid owner, CancellationToken cancellationToken) => Task.FromResult(0);
-    public Task ApplyNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 /// <summary>A managed workspace root as deployment provisioning leaves it.</summary>

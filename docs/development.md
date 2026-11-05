@@ -241,7 +241,7 @@ The native Codex code-mode host check has its own script and prerequisites; read
 
 ## Local development
 
-Use Compose for the complete topology when possible. Running `dotnet run` alone does not create the execution sidecar, authentication state, database extension, or secrets. For split host development, explicitly configure the required server keys, provide the authenticated exec socket/token and workspace mapping, and preserve the same security boundaries. Do not copy an obsolete one-line startup command that omits the sidecar.
+Use Compose for the complete topology when possible. Running `dotnet run` alone does not create an account (see [the first Administrator](setup.md#the-first-administrator)), the database extension or secrets, and without `Execution:*` settings there are no owner Pods. For split host development, explicitly configure the required server keys, provide the authenticated exec socket/token and workspace mapping, and preserve the same security boundaries. Do not copy an obsolete one-line startup command that omits the sidecar.
 
 The web dev server is started from `web` after `npm ci`. Its API proxy (`vite.config.ts`) forwards `/api` to `http://localhost:5080` and adds `X-Harness-Proxy-Key` from `HARNESS_PROXY_KEY`; start the server with the same value as `ApiAccess__ProxyKey` (it refuses to start without a valid key, and refuses requests without it) and bind it to that address. Endpoint defaults differ between container and host loopback; test reachability from the actual caller.
 

@@ -37,7 +37,6 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
         public void MarkActivity(Guid owner) { }
         public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) => GetStatusAsync(owner, cancellationToken);
-        public Task ApplyNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class Git : IExecRuntime
@@ -232,18 +231,27 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         Assert.Contains(OwnerPodTemplate.InitializerCommand, policy, StringComparison.Ordinal);
         Assert.Equal(OwnerPodTemplate.InitializerCommand,
             spec.GetProperty("initContainers")[0].GetProperty("command")[2].GetString());
+        // Nothing the template sets may be missing from what the policy pins, or the policy refuses every real Pod.
+        foreach (var (name, map) in new[] { ("exec", "execMounts"), ("native", "nativeMounts") })
+        {
+            var pinned = System.Text.RegularExpressions.Regex.Match(policy, $@"- name: {map}\s+expression: >-\s+\{{(?<body>[^}}]+)\}}").Groups["body"].Value;
+            Assert.All(Container(name).GetProperty("volumeMounts").EnumerateArray(), mount =>
+                Assert.Contains($"'{mount.GetProperty("name").GetString()}': '{mount.GetProperty("mountPath").GetString()}'", pinned, StringComparison.Ordinal));
+            Assert.Equal(Container(name).GetProperty("volumeMounts").GetArrayLength(), System.Text.RegularExpressions.Regex.Matches(pinned, "':").Count);
+            Assert.False(Container(name).TryGetProperty("command", out _));
+            Assert.False(Container(name).TryGetProperty("args", out _));
+            Assert.All(Container(name).GetProperty("env").EnumerateArray(), item => Assert.Contains($"'{item.GetProperty("name").GetString()}'", policy, StringComparison.Ordinal));
+            Assert.True(Container(name).GetProperty("resources").GetProperty("limits").TryGetProperty("memory", out _));
+        }
+        Assert.Equal("/workspaces", spec.GetProperty("initContainers")[0].GetProperty("volumeMounts")[0].GetProperty("mountPath").GetString());
 
         // Each pinned value the policy names exactly. A real API server is the proof that the expressions work (staging records), not this.
         foreach (var name in new[] { "exec", "native" })
         {
             var container = Container(name);
-            var pinned = container.GetProperty("volumeMounts").EnumerateArray().Select(mount => $"'{mount.GetProperty("name").GetString()}:{mount.GetProperty("mountPath").GetString()}'");
-            Assert.Contains(string.Join(", ", pinned), policy, StringComparison.Ordinal);
             var limits = container.GetProperty("resources").GetProperty("limits");
             var pinnedLimits = $"variables.{name}Container[0].resources.limits['cpu'] == '{limits.GetProperty("cpu").GetString()}' && variables.{name}Container[0].resources.limits['memory'] == '{limits.GetProperty("memory").GetString()}'";
             Assert.Contains(pinnedLimits, policy, StringComparison.Ordinal);
-            foreach (var entry in container.GetProperty("env").EnumerateArray())
-                Assert.Contains($"'{entry.GetProperty("name").GetString()}'", policy, StringComparison.Ordinal);
         }
         foreach (var volume in volumes.Values.Where(volume => volume.TryGetProperty("emptyDir", out _)))
             Assert.Contains($"'{volume.GetProperty("name").GetString()}': '{volume.GetProperty("emptyDir").GetProperty("sizeLimit").GetString()}'", policy, StringComparison.Ordinal);

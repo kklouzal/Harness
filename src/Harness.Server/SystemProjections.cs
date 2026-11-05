@@ -36,6 +36,7 @@ internal static class SystemProjections
                       'harness_reject_retired_attachment_identity')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
+                EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);
             END LOOP;
         END $definers$;
         """;

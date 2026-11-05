@@ -206,6 +206,10 @@ internal static class AccountEndpoints
         catch (FormatException) { return invalid; }
         var account = await users.FindByIdAsync(userId.ToString("D"));
         if (account is null || account.State != AccountStates.Active) return invalid;
+        if (!await users.VerifyUserTokenAsync(account, users.Options.Tokens.PasswordResetTokenProvider, UserManager<HarnessAccount>.ResetPasswordTokenPurpose, token)) return invalid;
+        // Before the link is spent: a password the policy refuses must not cost the person their link.
+        foreach (var validator in users.PasswordValidators)
+            if (await validator.ValidateAsync(users, account, request.Password) is { Succeeded: false } refused) return IdentityErrors(refused.Errors);
         if (!await resets.TryConsumeAsync(userId, token, context.RequestAborted)) return invalid;
         // The framework validates purpose, expiry and the security stamp; the update rotates that stamp.
         var result = await users.ResetPasswordAsync(account, token, request.Password);
@@ -388,21 +392,8 @@ internal static class AccountEndpoints
         Results.Ok(new { revoked = await store.RevokeSessionsAsync(identity.User.Id, accountId, null, cancellationToken) });
 
     private static async Task<IResult> SetAllowlistAsync(
-        Guid accountId, AllowlistRequest request, CurrentIdentity identity, AccountStore store, IOwnerRuntimes runtimes, ILoggerFactory loggers, CancellationToken cancellationToken)
-    {
-        var change = await store.SetNetworkAllowlistAsync(identity.User.Id, accountId, request.Ranges ?? [], cancellationToken);
-        if (change != AccountChange.Applied) return ChangeResult(change);
-        // Saved either way. A running environment gets it now, and the coordinator keeps trying while this reports it is not yet in force.
-        try { await runtimes.ApplyNetworkAllowlistAsync(accountId, cancellationToken); }
-        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-        {
-            var logger = loggers.CreateLogger(typeof(AccountEndpoints));
-            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "A saved network allowlist could not be applied yet.");
-            return Results.Json(new { error = "The list is saved but not yet in force on this account's running environment. Harness keeps trying, and holds back new work until it applies.", code = "network_policy_pending" },
-                statusCode: StatusCodes.Status503ServiceUnavailable);
-        }
-        return ChangeResult(change);
-    }
+        Guid accountId, AllowlistRequest request, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken) =>
+        ChangeResult(await store.SetNetworkAllowlistAsync(identity.User.Id, accountId, request.Ranges ?? [], cancellationToken));
 
     private static IResult ChangeResult(AccountChange change) => change switch
     {
