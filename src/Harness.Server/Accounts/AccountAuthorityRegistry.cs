@@ -8,11 +8,18 @@ using Npgsql;
 /// durable state at most five seconds apart, covering changes made outside this process; a failed
 /// recheck closes the affected work instead of extending cached permission.
 /// </summary>
-internal sealed class AccountAuthorityRegistry
+internal sealed class AccountAuthorityRegistry(IAccountAuthorityObserver? observer = null)
 {
     internal sealed record Handle(Guid SessionId, Guid UserId, CancellationTokenSource Cancellation);
 
     private readonly ConcurrentDictionary<Guid, ConcurrentDictionary<Handle, byte>> _bySession = new();
+    private long _invalidations;
+
+    /// <summary>
+    /// Advances before every invalidation walks the handles. A request reads this before it reads durable authority, and
+    /// compares it after it registers: unchanged proves no revoke fell between the read and the registration (spec 16.2).
+    /// </summary>
+    internal long InvalidationSequence => Volatile.Read(ref _invalidations);
 
     internal Handle Register(Guid sessionId, Guid userId)
     {
@@ -34,12 +41,16 @@ internal sealed class AccountAuthorityRegistry
 
     internal void InvalidateSession(Guid sessionId)
     {
+        Interlocked.Increment(ref _invalidations);
+        observer?.SessionEnded(sessionId);
         if (_bySession.TryGetValue(sessionId, out var set))
             foreach (var handle in set.Keys) Cancel(handle);
     }
 
     internal void InvalidateUser(Guid userId, Guid? exceptSession = null)
     {
+        Interlocked.Increment(ref _invalidations);
+        observer?.AccountSessionsEnded(userId, exceptSession);
         foreach (var (sessionId, set) in _bySession)
         {
             if (sessionId == exceptSession) continue;
@@ -50,8 +61,10 @@ internal sealed class AccountAuthorityRegistry
 
     internal IReadOnlyList<Guid> LiveSessions() => _bySession.Keys.ToArray();
 
+    // A failed recheck closes delivery without proving any session ended, so observers are not told.
     internal void InvalidateAll()
     {
+        Interlocked.Increment(ref _invalidations);
         foreach (var set in _bySession.Values)
             foreach (var handle in set.Keys) Cancel(handle);
     }
@@ -61,6 +74,13 @@ internal sealed class AccountAuthorityRegistry
         try { handle.Cancellation.Cancel(); }
         catch (ObjectDisposedException) { /* The request already finished. */ }
     }
+}
+
+/// <summary>What else ends with a browser session. Called synchronously by the invalidation, so it must not block.</summary>
+internal interface IAccountAuthorityObserver
+{
+    void SessionEnded(Guid sessionId);
+    void AccountSessionsEnded(Guid userId, Guid? exceptSession);
 }
 
 internal sealed class AccountAuthorityMonitor(
@@ -84,7 +104,8 @@ internal sealed class AccountAuthorityMonitor(
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 deadline.CancelAfter(RecheckInterval / 2);
-                foreach (var ended in await ReadEndedAsync(live, deadline.Token)) registry.InvalidateSession(ended);
+                foreach (var ended in await SessionAuthorityCheck.ReadEndedAsync(_connectionString, live, timeProvider.GetUtcNow(), deadline.Token))
+                    registry.InvalidateSession(ended);
             }
             catch (Exception exception) when (exception is NpgsqlException or TimeoutException or OperationCanceledException && !stoppingToken.IsCancellationRequested)
             {
@@ -94,10 +115,15 @@ internal sealed class AccountAuthorityMonitor(
             }
         }
     }
+}
 
-    private async Task<IReadOnlyList<Guid>> ReadEndedAsync(IReadOnlyList<Guid> sessions, CancellationToken cancellationToken)
+/// <summary>The durable half of a session's authority, for a recheck of sessions already admitted.</summary>
+internal static class SessionAuthorityCheck
+{
+    internal static async Task<IReadOnlyList<Guid>> ReadEndedAsync(
+        string connectionString, IReadOnlyList<Guid> sessions, DateTimeOffset now, CancellationToken cancellationToken)
     {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT wanted.id FROM unnest(@ids) AS wanted(id)
             WHERE NOT EXISTS (
@@ -109,7 +135,6 @@ internal sealed class AccountAuthorityMonitor(
                   AND s.security_stamp = c.security_stamp AND s.authorization_revision = u.authorization_revision
                   AND u.state = 'active')
             """, connection);
-        var now = timeProvider.GetUtcNow();
         command.Parameters.AddWithValue("ids", sessions.ToArray());
         command.Parameters.AddWithValue("now", now);
         command.Parameters.AddWithValue("idle", now - AccountSessionLimits.IdleLifetime);

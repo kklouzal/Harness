@@ -1,3 +1,4 @@
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Antiforgery;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Http;
@@ -259,7 +260,8 @@ internal sealed class TestAuthenticationHandler(
         try { user = identity!.User; }
         catch (InvalidOperationException) { return Task.FromResult(AuthenticateResult.NoResult()); }
         Context.Items[SessionTicketStore.AuthorityItem] = new SessionAuthority(
-            SessionContext, user.Id, user.DisplayName, user.DisplayName, user.Role, 1, DateTimeOffset.UtcNow);
+            SessionContext, user.Id, user.DisplayName, user.DisplayName, user.Role, 1, DateTimeOffset.UtcNow,
+            Context.RequestServices.GetRequiredService<AccountAuthorityRegistry>().InvalidationSequence);
         var claims = new ClaimsIdentity(SchemeName, ClaimTypes.NameIdentifier, ClaimTypes.Role);
         claims.AddClaim(new Claim(ClaimTypes.NameIdentifier, user.Id.ToString("D")));
         claims.AddClaim(new Claim(ClaimTypes.Role, user.Role));

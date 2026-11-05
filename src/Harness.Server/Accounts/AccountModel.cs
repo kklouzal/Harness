@@ -66,7 +66,11 @@ internal sealed class HarnessAccount
 internal sealed record AccountSummary(
     Guid Id, string Username, string DisplayName, string Role, string State,
     DateTimeOffset CreatedAt, DateTimeOffset? ActivatedAt, bool RecoveryEmailConfirmed,
-    IReadOnlyList<string> NetworkAllowlist);
+    IReadOnlyList<string> NetworkAllowlist, AccountSettlementView? Settlement = null);
+
+/// <summary>What an Administrator sees of a disablement or deletion still settling: a phase and a bounded code, no private detail.</summary>
+internal sealed record AccountSettlementView(
+    string Kind, string Phase, DateTimeOffset RequestedAt, DateTimeOffset? SettledAt, int Attempts, string? Blocker, int UnresolvedRetirements);
 
 /// <summary>Validates and normalizes the username grammar: 3-64 ASCII letters, digits, dot, underscore, hyphen.</summary>
 internal static partial class AccountNames

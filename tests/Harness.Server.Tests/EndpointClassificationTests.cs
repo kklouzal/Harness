@@ -241,6 +241,7 @@ public sealed class EndpointClassificationTests
     // Instance configuration and administrative metadata.
     private static readonly string[] Administrator =
     [
+        "DELETE /api/admin/accounts/{accountId}",
         "DELETE /api/admin/accounts/{accountId}/invitation",
         "DELETE /api/admin/providers/default-chat",
         "DELETE /api/command-templates/{templateId}",

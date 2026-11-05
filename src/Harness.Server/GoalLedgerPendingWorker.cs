@@ -29,7 +29,8 @@ internal sealed class GoalLedgerPendingWorker(
     TimeProvider timeProvider,
     ILogger<GoalLedgerPendingWorker> logger,
     IProviderRegistryReader? providerRegistry = null,
-    BackgroundProviderLoadGate? loadGate = null) : BackgroundService
+    BackgroundProviderLoadGate? loadGate = null,
+    OwnerWorkFence? ownerWork = null) : BackgroundService
 {
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
@@ -96,7 +97,8 @@ internal sealed class GoalLedgerPendingWorker(
             }
             try
             {
-                await observer.ObservePendingAsync(work, token);
+                using var fenced = ownerWork?.Enter(work.Owner, token);
+                await observer.ObservePendingAsync(work, fenced?.Token ?? token);
             }
             catch (GoalLedgerAdmissionDeferredException)
             {

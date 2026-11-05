@@ -82,6 +82,24 @@ internal static class WorkspaceFileSystem
         catch { current.Dispose(); throw; }
     }
 
+    /// <summary>
+    /// The mount points at or beneath <paramref name="path"/>, from <c>/proc/self/mountinfo</c> lines (proc(5): field 5, with
+    /// space, tab, newline and backslash octal-escaped). <see cref="DirectoryHandle.DeleteTree"/> crosses mounts, so a caller
+    /// removing a tree that may hold a share asks this first.
+    /// </summary>
+    internal static IEnumerable<string> MountPointsBeneath(string path, IEnumerable<string> mountInfoLines)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        foreach (var line in mountInfoLines)
+        {
+            var fields = line.Split(' ');
+            if (fields.Length < 5) continue;
+            var mount = fields[4].Replace("\\040", " ", StringComparison.Ordinal).Replace("\\011", "\t", StringComparison.Ordinal)
+                .Replace("\\012", "\n", StringComparison.Ordinal).Replace("\\134", "\\", StringComparison.Ordinal);
+            if (mount == root || mount.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal)) yield return mount;
+        }
+    }
+
     /// <summary>Removes a tree beneath a workspace, confined like every other workspace operation. A missing one is nothing to do.</summary>
     internal static void DeleteTreeIfExists(string workspace, string relativePath)
     {

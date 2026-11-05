@@ -37,6 +37,11 @@ internal interface IOwnerRuntimes
     IReadOnlyCollection<Guid> RunningOwners { get; }
     Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken);
     void MarkActivity(Guid owner);
+    /// <summary>
+    /// The account lost its authority: drains the owner's Pod now, live work included, and never starts one. Repeat until
+    /// it reports stopped; a generation whose end cannot be proved stays quarantined and is reported as such (spec 16.3).
+    /// </summary>
+    Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken);
 }
 
 /// <summary>Connects to a generation's two components and proves each is the exact Pod the server expects.</summary>
@@ -136,12 +141,6 @@ internal sealed class OwnerRuntimeCoordinator(
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed,
                 "Execution environments are not available yet: the server has not finished reconciling them.");
         }
-        if (purpose != OwnerRuntimePurpose.Settlement)
-        {
-            var active = await AccountDirectory.IsActiveAsync(ConnectionString, owner, cancellationToken);
-            if (!active)
-                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.AccountInactive, "This account cannot start work.");
-        }
         var entry = EntryFor(owner);
         if (Interlocked.Increment(ref entry.Waiters) > MaximumWaitersPerOwner)
         {
@@ -155,6 +154,11 @@ internal sealed class OwnerRuntimeCoordinator(
             await entry.Gate.WaitAsync(deadline.Token);
             try
             {
+                // Under the gate: a disablement commits before StopForAccountAsync takes it, so either this lease exists
+                // when that drain begins, or this read sees the account denied. Neither order leaves work behind.
+                if (purpose != OwnerRuntimePurpose.Settlement
+                    && !await AccountDirectory.IsActiveAsync(ConnectionString, owner, deadline.Token))
+                    throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.AccountInactive, "This account cannot start work.");
                 var connection = entry.Connection ?? await StartAsync(entry, deadline.Token);
                 Interlocked.Increment(ref entry.Leases);
                 Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
@@ -167,6 +171,45 @@ internal sealed class OwnerRuntimeCoordinator(
             finally { entry.Gate.Release(); }
         }
         finally { Interlocked.Decrement(ref entry.Waiters); }
+    }
+
+    public async Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken)
+    {
+        var entry = EntryFor(owner);
+        await entry.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (await store.GetAsync(owner, cancellationToken) is { } row && row.Generation is { } generation && row.PodName is not null)
+                switch (row.State)
+                {
+                    case OwnerRuntimeStates.Ready:
+                        var drainDeadline = timeProvider.GetUtcNow() + settings.TerminationGrace;
+                        if (await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Draining, null, "account_revoked", drainDeadline, cancellationToken))
+                        {
+                            await DropConnectionAsync(entry, generation);
+                            await pods.DeletePodAsync(row.PodName, row.PodUid!, cancellationToken);
+                        }
+                        break;
+                    case OwnerRuntimeStates.Starting:
+                        // This process is not starting it (the gate is free), so an earlier lifetime was. Its Pod may exist.
+                        await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "account_revoked", null, cancellationToken);
+                        break;
+                }
+            // Settling needs no idle or settled work, so it can run at once rather than wait for the next pass.
+            if (await store.GetAsync(owner, cancellationToken) is { } current && current.Generation is { } live && current.PodName is not null)
+                switch (current.State)
+                {
+                    case OwnerRuntimeStates.Draining:
+                        await FinishDrainAsync(current, live, cancellationToken);
+                        break;
+                    case OwnerRuntimeStates.Unavailable:
+                    case OwnerRuntimeStates.Quarantined:
+                        await TrySettleAsync(current, live, cancellationToken);
+                        break;
+                }
+        }
+        finally { entry.Gate.Release(); }
+        return await GetStatusAsync(owner, cancellationToken);
     }
 
     private string ConnectionString => ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");

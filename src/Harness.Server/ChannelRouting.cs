@@ -442,8 +442,8 @@ internal sealed class ChannelRouteLifecycle(
                 AND lease_until < clock_timestamp() ORDER BY lease_until, id LIMIT @batch)
             RETURNING 1
         ), retired_wakes AS (
-            UPDATE conversation_wakes wake
-            SET delivered_at=clock_timestamp(), delivery_kind='observed'
+            -- Removed, not marked delivered: a delivery names the run that received it, and none did.
+            DELETE FROM conversation_wakes wake
             WHERE wake.id IN (SELECT pending.id FROM conversation_wakes pending
                 JOIN channel_inbound_events e ON e.id=pending.channel_origin_event_id AND e.owner_user_id=pending.owner_user_id
                 WHERE pending.owner_user_id=@owner AND pending.delivered_at IS NULL

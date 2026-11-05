@@ -19,7 +19,7 @@ public sealed class AccountSessionPostgreSqlTests
 {
     private const string Password = "correct horse battery staple";
 
-    private sealed class RealSessionFactory(string connectionString) : WebApplicationFactory<Program>
+    internal sealed class RealSessionFactory(string connectionString, Action<IServiceCollection>? configureServices = null) : WebApplicationFactory<Program>
     {
         internal TestTime Time { get; } = new();
 
@@ -30,7 +30,9 @@ public sealed class AccountSessionPostgreSqlTests
                 ["ConnectionStrings:Postgres"] = connectionString,
                 [ApiProxyKeyGate.ConfigurationKey] = HarnessWebApplicationFactory.ProxyKey,
                 [AccountAuthentication.PublicOriginSetting] = "https://harness.example.test",
-                ["ApiAccess:AllowedHosts"] = "harness.example.test"
+                ["ApiAccess:AllowedHosts"] = "harness.example.test",
+                // Only a location: these tests' disabled accounts have no files to reach it for.
+                ["Workspaces:RootPath"] = Path.Combine(Path.GetTempPath(), "harness-account-session-tests")
             }));
             builder.ConfigureServices(services =>
             {
@@ -39,6 +41,7 @@ public sealed class AccountSessionPostgreSqlTests
                 services.AddSingleton<TimeProvider>(Time);
                 services.RemoveAll<IOwnerRuntimes>();
                 services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new NoopExecRuntime()));
+                configureServices?.Invoke(services);
             });
         }
 

@@ -39,6 +39,16 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
     public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) => Task.FromResult(Status);
     public void MarkActivity(Guid owner) { }
 
+    /// <summary>Owners a test's lifecycle asked to stop, in order.</summary>
+    internal System.Collections.Concurrent.ConcurrentQueue<Guid> AccountStops { get; } = new();
+    /// <summary>What a stop leaves: a test sets quarantined to keep termination unproved.</summary>
+    internal OwnerRuntimeStatus StopResult { get; set; } = new(OwnerRuntimeStates.Stopped, null, null, null, false);
+    public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken)
+    {
+        AccountStops.Enqueue(owner);
+        return Task.FromResult(StopResult);
+    }
+
     private sealed class NoLiveWork : INativeWorkerClient
     {
         public Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken) => Task.FromResult(new NativeWorkerState(0, 0, 0, false));

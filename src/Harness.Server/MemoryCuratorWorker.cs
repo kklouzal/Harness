@@ -14,7 +14,8 @@ internal sealed class MemoryCuratorWorker(
     ILogger<MemoryCuratorWorker> logger,
     MemoryWikiWakeSignal? wakeSignal = null,
     IRuntimeSettingsAccessor? runtimeSettings = null,
-    BackgroundProviderLoadGate? loadGate = null) : BackgroundService
+    BackgroundProviderLoadGate? loadGate = null,
+    OwnerWorkFence? ownerWork = null) : BackgroundService
 {
     internal const int BatchSize = 5;
     internal const int MaxBatchesPerSweep = 8;
@@ -228,7 +229,9 @@ internal sealed class MemoryCuratorWorker(
             && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, cancellationToken))
             throw new ProviderLoadDeferredException();
 
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        // Ends with the account's authority as well as its own time (spec 16.3).
+        using var fenced = ownerWork?.Enter(first.OwnerUserId, cancellationToken);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(fenced?.Token ?? cancellationToken);
         // Proposals, semantic assessment, one context expansion and one repair
         // share this bounded attempt inside the existing thirty-minute lease.
         lifetime.CancelAfter(TimeSpan.FromMinutes(8));

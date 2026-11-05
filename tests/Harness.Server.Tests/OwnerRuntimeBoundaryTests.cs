@@ -36,6 +36,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) =>
             Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
         public void MarkActivity(Guid owner) { }
+        public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) => GetStatusAsync(owner, cancellationToken);
     }
 
     private sealed class Git : IExecRuntime

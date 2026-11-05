@@ -53,6 +53,7 @@ internal static class AccountEndpoints
         app.MapPut("/api/admin/accounts/{accountId:guid}/role", ChangeRoleAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPost("/api/admin/accounts/{accountId:guid}/disable", DisableAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPost("/api/admin/accounts/{accountId:guid}/reactivate", ReactivateAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
+        app.MapDelete("/api/admin/accounts/{accountId:guid}", DeleteAccountAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPost("/api/admin/accounts/{accountId:guid}/sessions/revoke", AdminRevokeSessionsAsync).RequireAdministrator();
         app.MapPut("/api/admin/accounts/{accountId:guid}/network-allowlist", SetAllowlistAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapGet("/api/admin/audit", ListAuditAsync).RequireAdministrator();
@@ -355,19 +356,33 @@ internal static class AccountEndpoints
     {
         if (!AccountRoles.IsValid(request.Role)) return Results.BadRequest(new { error = "The role must be User or Administrator." });
         var change = await store.ChangeRoleAsync(identity.User.Id, accountId, request.Role!, cancellationToken);
-        if (change == AccountChange.Applied) await lifecycle.AfterRoleChangedAsync(accountId, request.Role!, cancellationToken);
+        if (change == AccountChange.Applied) await lifecycle.AfterRoleChangedAsync(accountId, request.Role!);
         return ChangeResult(change);
     }
 
     private static async Task<IResult> DisableAsync(Guid accountId, CurrentIdentity identity, AccountStore store, AccountLifecycle lifecycle, CancellationToken cancellationToken)
     {
         var change = await store.SetDisabledAsync(identity.User.Id, accountId, disabled: true, cancellationToken);
-        if (change == AccountChange.Applied) await lifecycle.AfterDisabledAsync(accountId, cancellationToken);
+        if (change == AccountChange.Applied) await lifecycle.AfterDisabledAsync(accountId);
         return ChangeResult(change);
     }
 
-    private static async Task<IResult> ReactivateAsync(Guid accountId, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken) =>
-        ChangeResult(await store.SetDisabledAsync(identity.User.Id, accountId, disabled: false, cancellationToken));
+    private static async Task<IResult> ReactivateAsync(Guid accountId, CurrentIdentity identity, AccountStore store, AccountLifecycle lifecycle, CancellationToken cancellationToken)
+    {
+        var change = await store.SetDisabledAsync(identity.User.Id, accountId, disabled: false, cancellationToken);
+        if (change == AccountChange.Applied) lifecycle.AfterReactivated(accountId);
+        return ChangeResult(change);
+    }
+
+    // Accepted, not done: the account is denied from here on, and what remains settles and purges in the background, resuming
+    // after any interruption. The account list shows how far it has got.
+    private static async Task<IResult> DeleteAccountAsync(Guid accountId, CurrentIdentity identity, AccountStore store, AccountLifecycle lifecycle, CancellationToken cancellationToken)
+    {
+        var change = await store.RequestDeletionAsync(identity.User.Id, accountId, cancellationToken);
+        if (change != AccountChange.Applied) return ChangeResult(change);
+        lifecycle.AfterDeletionRequested(accountId);
+        return Results.Accepted();
+    }
 
     private static async Task<IResult> AdminRevokeSessionsAsync(Guid accountId, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken) =>
         Results.Ok(new { revoked = await store.RevokeSessionsAsync(identity.User.Id, accountId, null, cancellationToken) });

@@ -172,7 +172,10 @@ internal sealed class ExecJobWorker(
     // sidecar's ceiling is instance-wide, and LockAsync holds the count and the claim together. Between
     // owners the lock is released, so each owner's claim counts again; the ceiling still holds per claim.
     internal const string ClaimSql = $$"""
-            WITH capacity AS (
+            -- Holds the account row until this claim commits, so a disablement sees the job it must cancel (spec 16.3).
+            WITH authority AS MATERIALIZED (
+                SELECT 1 FROM users WHERE id=@owner AND state='active' FOR KEY SHARE
+            ), capacity AS (
                 SELECT occupied_finite AS finite, occupied_service AS service FROM harness_exec_capacity()
             ), waiting AS MATERIALIZED (
                 (SELECT id,owner_user_id,conversation_id,created_at,timeout_seconds
@@ -191,7 +194,7 @@ internal sealed class ExecJobWorker(
                       AND (previous.timeout_seconds=-1)=(job.timeout_seconds=-1)
                     ORDER BY started_at DESC,id DESC LIMIT 1
                 ) conversation_dispatch ON true
-                WHERE locked.status='queued'
+                WHERE locked.status='queued' AND EXISTS (SELECT 1 FROM authority)
                   AND ((job.timeout_seconds<>-1 AND capacity.finite<@finite_limit)
                        OR (job.timeout_seconds=-1 AND capacity.service<@service_limit))
                 ORDER BY conversation_dispatch.started_at NULLS FIRST,job.created_at,job.id

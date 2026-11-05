@@ -301,4 +301,61 @@ internal sealed class NativeSignInSessions(TimeProvider clock)
         lock (_gate)
             return _pending.TryGetValue((kind, loginId), out var bound) && bound.Owner == owner && bound.Session == session;
     }
+
+    /// <summary>Ends what the session started, so its follow-ups are refused from now on, and returns the flows still to cancel.</summary>
+    internal IReadOnlyList<(string Kind, string LoginId)> EndSession(Guid session) => End(bound => bound.Session == session);
+
+    internal IReadOnlyList<(string Kind, string LoginId)> EndOwner(Guid owner, Guid? exceptSession = null) =>
+        End(bound => bound.Owner == owner && bound.Session != exceptSession);
+
+    private List<(string Kind, string LoginId)> End(Func<(Guid Owner, Guid Session, DateTimeOffset ExpiresAt), bool> match)
+    {
+        lock (_gate)
+        {
+            var ended = _pending.Where(item => match(item.Value)).Select(item => item.Key).ToList();
+            foreach (var key in ended) _pending.Remove(key);
+            return ended;
+        }
+    }
+}
+
+/// <summary>
+/// Settles the pending native sign-ins of an ended browser session (spec 5.3, 16.1). The binding ends at once, which is what
+/// refuses further control; the vendor flow is then asked to cancel. A credential the flow already published stays: this
+/// promises no rollback, and an unreachable worker's flow still ends at its own expiry.
+/// </summary>
+internal sealed class NativeSignInRevocation(
+    NativeSignInSessions sessions, IServiceProvider services, ILogger<NativeSignInRevocation> logger) : IAccountAuthorityObserver
+{
+    private static readonly TimeSpan CancelDeadline = TimeSpan.FromSeconds(30);
+
+    public void SessionEnded(Guid sessionId) => Settle(sessions.EndSession(sessionId));
+
+    public void AccountSessionsEnded(Guid userId, Guid? exceptSession) => Settle(sessions.EndOwner(userId, exceptSession));
+
+    private void Settle(IReadOnlyList<(string Kind, string LoginId)> flows)
+    {
+        if (flows.Count > 0) _ = CancelAsync(flows);
+    }
+
+    private async Task CancelAsync(IReadOnlyList<(string Kind, string LoginId)> flows)
+    {
+        await Task.Yield(); // An invalidation must not wait on a provider.
+        using var deadline = new CancellationTokenSource(CancelDeadline);
+        var adapters = services.GetRequiredService<ProviderAdapterCatalog>();
+        foreach (var (kind, loginId) in flows)
+        {
+            try
+            {
+                if (adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(kind, out var authentication))
+                    await authentication!.CancelAuthenticationAsync(loginId, deadline.Token);
+            }
+            catch (ProviderAuthenticationSessionNotFoundException) { /* It already ended by itself. */ }
+            catch (Exception failure) when (failure is ProviderUnavailableException or ProviderProtocolException or OperationCanceledException or IOException)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "A {Kind} sign-in from an ended session could not be cancelled; it ends at its own expiry.", kind);
+            }
+        }
+    }
 }

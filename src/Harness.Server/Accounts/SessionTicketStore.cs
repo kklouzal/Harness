@@ -7,7 +7,7 @@ using Npgsql;
 /// <summary>What the current request's session established, for gates that need more than claims.</summary>
 internal sealed record SessionAuthority(
     Guid SessionId, Guid UserId, string Username, string DisplayName, string Role,
-    long AuthorizationRevision, DateTimeOffset LastAuthenticatedAt);
+    long AuthorizationRevision, DateTimeOffset LastAuthenticatedAt, long InvalidationSequence);
 
 internal static class AccountSessionLimits
 {
@@ -26,7 +26,8 @@ internal static class AccountSessionLimits
 /// row and never extends the original absolute deadline.
 /// </summary>
 internal sealed class SessionTicketStore(
-    IConfiguration configuration, IDataProtectionProvider dataProtection, TimeProvider timeProvider) : ITicketStore
+    IConfiguration configuration, IDataProtectionProvider dataProtection, TimeProvider timeProvider,
+    AccountAuthorityRegistry authorityRegistry) : ITicketStore
 {
     internal const string AuthorityItem = "Harness.SessionAuthority";
     private string _connectionString => ConfigurationValue.Required(
@@ -101,6 +102,8 @@ internal sealed class SessionTicketStore(
     public async Task<AuthenticationTicket?> RetrieveAsync(string key, HttpContext httpContext, CancellationToken cancellationToken)
     {
         var now = timeProvider.GetUtcNow();
+        // Before the read: see AccountAuthorityRegistry.InvalidationSequence.
+        var sequence = authorityRegistry.InvalidationSequence;
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT s.ticket, s.id, u.id, u.username, u.display_name, u.role, u.authorization_revision, s.last_authenticated_at
@@ -119,7 +122,7 @@ internal sealed class SessionTicketStore(
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var protectedTicket = reader.GetFieldValue<byte[]>(0);
         var authority = new SessionAuthority(reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3), reader.GetString(4),
-            reader.GetString(5), reader.GetInt64(6), reader.GetFieldValue<DateTimeOffset>(7));
+            reader.GetString(5), reader.GetInt64(6), reader.GetFieldValue<DateTimeOffset>(7), sequence);
         byte[] serialized;
         try { serialized = _protector.Unprotect(protectedTicket); }
         catch (System.Security.Cryptography.CryptographicException) { return null; }

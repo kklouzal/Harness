@@ -156,6 +156,26 @@ internal static class AccountSchema
         );
         CREATE INDEX IF NOT EXISTS account_audit_events_at_idx ON account_audit_events (at DESC);
 
+        -- What a disablement or deletion still owes, and for a deleted account the redacted tombstone (spec 5.4, 16.3).
+        -- No foreign key: the row outlives the account. It holds identifiers, timestamps and bounded codes, nothing else.
+        CREATE TABLE IF NOT EXISTS account_lifecycle_settlements (
+            user_id uuid PRIMARY KEY,
+            kind text NOT NULL CHECK (kind IN ('disable', 'delete')),
+            phase text NOT NULL CHECK (phase IN ('settling', 'settled', 'purging', 'files', 'completed')),
+            requested_by uuid,
+            requested_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            settled_at timestamp with time zone,
+            completed_at timestamp with time zone,
+            retry_at timestamp with time zone,
+            attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            blocker text CHECK (blocker IS NULL OR char_length(blocker) <= 64),
+            unresolved_retirements integer NOT NULL DEFAULT 0 CHECK (unresolved_retirements >= 0),
+            CHECK ((phase = 'completed') = (completed_at IS NOT NULL) AND (phase <> 'completed' OR kind = 'delete'))
+        );
+        CREATE INDEX IF NOT EXISTS account_lifecycle_settlements_open_idx
+            ON account_lifecycle_settlements (requested_at, user_id) WHERE phase <> 'completed';
+
         CREATE TABLE IF NOT EXISTS data_protection_keys (
             friendly_name text PRIMARY KEY,
             xml text NOT NULL,

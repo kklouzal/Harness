@@ -13,6 +13,7 @@ internal sealed class UnsupportedOwnerRuntimes : IOwnerRuntimes
     public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) =>
         Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Stopped, null, null, OwnerRuntimeUnavailableException.NoRuntime, false));
     public void MarkActivity(Guid owner) { }
+    public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) => GetStatusAsync(owner, cancellationToken);
 }
 
 internal static class OwnerRuntimeRegistration

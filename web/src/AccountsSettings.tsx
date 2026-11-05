@@ -155,6 +155,9 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
     <div className="accounts-row-body">
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="workspace-success" role="status">{notice}</p>}
+      {account.settlement && account.settlement.phase !== 'settled' && <p className="muted" role="status">
+        {account.state === 'deleting' ? 'Deleting' : 'Stopping its work'}{account.settlement.blocker ? `: waiting (${account.settlement.blocker})` : '…'}
+      </p>}
       <div className="form-actions">
         {account.state === 'pending' && <>
           <button disabled={busy} onClick={() => void act(async () => { onInvitation(decodeIssuedInvitation(await request<unknown>(accountPaths.account(account.id, 'invitation'), { method: 'POST' }))) }, 'A new link could not be issued.')} type="button">Issue a new link</button>
@@ -175,6 +178,9 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
             : `Make ${account.username} a User? It loses Settings, Channel Bindings and administrative tools. Its bindings stop until an active Administrator owns them.`}
           onConfirm={() => void act(() => request<void>(accountPaths.account(account.id, 'role'), jsonRequest({ role: account.role === 'User' ? 'Administrator' : 'User' }, 'PUT')), 'The role could not be changed.')}>
           Make {account.role === 'User' ? 'Administrator' : 'User'}</ConfirmButton>
+        {account.state !== 'deleting' && <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={busy} label={`Delete ${account.username}`}
+          message={`Delete ${account.username} and everything it owns? Its work stops, then its conversations, agents, projects, files, native sign-ins and device registrations are removed for good. Nothing moves to another account, and this cannot be undone.`}
+          onConfirm={() => void act(() => request<void>(accountPaths.accountRoot(account.id), { method: 'DELETE' }), 'The account could not be deleted.')}>Delete account</ConfirmButton>}
       </div>
       <AllowlistForm account={account} onSaved={onChanged} request={request} />
     </div>

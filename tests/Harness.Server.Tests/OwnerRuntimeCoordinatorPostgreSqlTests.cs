@@ -9,6 +9,8 @@ namespace Harness.Server.Tests;
 // Kubernetes and the two components are test doubles; the lifecycle rows are real.
 public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
 {
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
     private sealed class FakePods : IOwnerPodApi
     {
         internal readonly Dictionary<string, OwnerPodObservation> Pods = new();
@@ -168,6 +170,95 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     }
 
     // AC41: a generation is recovered before anything is admitted to it, and a failure admits nothing.
+    [PostgreSqlFact]
+    public async Task AC96_ARestoredRowIsNotAdoptedEvenThoughItsPodIsStillRunning()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token)) { }
+        var row = (await fixture.Store.GetAsync(owner, Token))!;
+        // What scripts/restore-fence.sql leaves, with a Pod still alive from after the backup.
+        await fixture.Store.TransitionAsync(owner, row.Generation!.Value, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "database_restored", null, Token);
+        var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
+            fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+
+        await restarted.ReconcileAtStartupAsync(Token);
+
+        Assert.Null(restarted.TryRunning(owner));
+        Assert.Contains(row.PodName, fixture.Pods.Deletes);
+    }
+
+    [PostgreSqlFact]
+    public async Task StoppingForAnAccountDrainsLiveWorkNowAndNeverStartsAPod()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token);
+        var podName = (await fixture.Store.GetAsync(owner, Token))!.PodName!;
+        fixture.Connector.Runtime.Work = new(1, 1, 1);
+
+        // Unlike an idle stop, live work and a held lease do not hold it back: the Pod's termination is what ends them.
+        var status = await fixture.Coordinator.StopForAccountAsync(owner, Token);
+        Assert.Contains(podName, fixture.Pods.Deletes);
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
+        // The object left only after the kubelet ended the containers, so the same call proves it.
+        Assert.Equal(OwnerRuntimeStates.Stopped, status.State);
+        await lease.DisposeAsync();
+
+        // Nothing is started to find out, and repeating is safe.
+        var creates = fixture.Pods.Creates;
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.StopForAccountAsync(owner, Token)).State);
+        var never = await fixture.OwnerAsync();
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.StopForAccountAsync(never, Token)).State);
+        Assert.Equal(creates, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task StoppingForAnAccountReportsAGenerationWhoseEndCannotBeProved()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token)) { }
+        var row = (await fixture.Store.GetAsync(owner, Token))!;
+        // A partition: the API object is gone, but neither socket refuses.
+        lock (fixture.Pods.Pods) fixture.Pods.Pods.Remove(row.PodName!);
+        await fixture.Store.TransitionAsync(owner, row.Generation!.Value, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Quarantined, null, "termination_unproved", null, Token);
+
+        var status = await fixture.Coordinator.StopForAccountAsync(owner, Token);
+        Assert.Equal(OwnerRuntimeStates.Quarantined, status.State);
+
+        fixture.Connector.ComponentsGone = true;
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.StopForAccountAsync(owner, Token)).State);
+    }
+
+    [PostgreSqlFact]
+    public async Task AnAcquisitionWaitingOnADisablementSeesTheAccountDeniedUnderTheGate()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        fixture.Pods.CreateGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starting = fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token);
+        while (Volatile.Read(ref fixture.Pods.Creates) == 0) await Task.Delay(10, Token);
+
+        // Committed while the first start holds the gate; its stop and any later acquisition both wait for that start.
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var disable = new NpgsqlCommand("UPDATE users SET state='disabled' WHERE id=@id", connection);
+            disable.Parameters.AddWithValue("id", owner);
+            await disable.ExecuteNonQueryAsync(Token);
+        }
+        var stopping = fixture.Coordinator.StopForAccountAsync(owner, Token);
+        var late = fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Job, Token);
+        fixture.Pods.CreateGate.SetResult();
+        await (await starting).DisposeAsync();
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await stopping).State);
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => late);
+        Assert.Equal(OwnerRuntimeUnavailableException.AccountInactive, refused.Code);
+        Assert.Equal(1, fixture.Pods.Creates);
+    }
+
     [PostgreSqlFact]
     public async Task RecoveryRunsBeforeAdmissionAndItsFailureLeavesTheGenerationUnavailable()
     {

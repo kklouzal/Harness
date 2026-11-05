@@ -10,6 +10,8 @@ export type ManagedAccount = {
   displayName: string
   role: 'User' | 'Administrator'
   state: 'pending' | 'active' | 'disabled' | 'deleting'
+  /** What a disablement or deletion still owes: a phase and a bounded code, never private detail. */
+  settlement: { phase: string, blocker: string | null } | null
   createdAt: string
   activatedAt: string | null
   recoveryEmailConfirmed: boolean
@@ -52,6 +54,9 @@ export const decodeManagedAccounts = (value: unknown): ManagedAccount[] => decod
     throw new Error('The account list returned an invalid response.')
   return {
     id: row.id, username: row.username, displayName: row.displayName, role: row.role, state: row.state as ManagedAccount['state'],
+    settlement: isRecord(row.settlement) && text(row.settlement.phase)
+      ? { phase: row.settlement.phase, blocker: text(row.settlement.blocker) ? row.settlement.blocker : null }
+      : null,
     createdAt: row.createdAt, activatedAt: row.activatedAt, recoveryEmailConfirmed: row.recoveryEmailConfirmed, networkAllowlist: row.networkAllowlist as string[],
   }
 }, 'The account list')
@@ -85,6 +90,7 @@ export const accountProviderPaths = {
 }
 
 export const accountPaths = {
+  accountRoot: (id: string) => `/api/admin/accounts/${encodeURIComponent(id)}`,
   account: (id: string, action: string) => `/api/admin/accounts/${encodeURIComponent(id)}/${action}`,
   session: (id: string) => `/api/account/sessions/${encodeURIComponent(id)}`,
 }

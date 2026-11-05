@@ -658,6 +658,12 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     // obtained after the connection started (a refresh or a sign-in).
     private static IReadOnlyList<string> Redactions(Entry entry) => [.. entry.Secrets, .. entry.Tokens?.Secrets() ?? []];
 
+    /// <summary>Ends every live session this owner holds, when the account loses its authority (spec 16.3).</summary>
+    internal async Task CloseOwnerAsync(Guid owner)
+    {
+        foreach (var key in entries.Keys.Where(key => key.Owner == owner).ToArray()) await InvalidateAsync(key.Owner, key.Server);
+    }
+
     public async ValueTask DisposeAsync()
     {
         foreach (var key in entries.Keys.ToArray()) await InvalidateAsync(key.Owner, key.Server);

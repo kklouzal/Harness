@@ -12,18 +12,19 @@ internal sealed class ManualConversationCompactionService : BackgroundService
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Func<Guid, Guid, ProviderConfig, CancellationToken, Task<ConversationCompactionOutcome>> compact;
     private readonly ILogger logger;
+    private readonly OwnerWorkFence? ownerWork;
     private OwnedCancellationSignal? workLifetime;
     private bool accepting;
 
     internal ManualConversationCompactionService(
         Func<Guid, Guid, ProviderConfig, CancellationToken, Task<ConversationCompactionOutcome>> compact,
-        ILogger logger)
-    { this.compact = compact; this.logger = logger; }
+        ILogger logger, OwnerWorkFence? ownerWork = null)
+    { this.compact = compact; this.logger = logger; this.ownerWork = ownerWork; }
 
     public ManualConversationCompactionService(ConversationCompactionMaintenance maintenance,
-        ILogger<ManualConversationCompactionService> logger)
+        ILogger<ManualConversationCompactionService> logger, OwnerWorkFence ownerWork)
         : this((owner, conversation, provider, token) => maintenance.CompactOrdinaryAsync(
-            owner, conversation, provider, token, requireFailureSettlement: true), logger)
+            owner, conversation, provider, token, requireFailureSettlement: true), logger, ownerWork)
     { }
 
     public override async Task StartAsync(CancellationToken cancellationToken)
@@ -48,7 +49,8 @@ internal sealed class ManualConversationCompactionService : BackgroundService
             operations.Add((owner, conversation), Task.Run(async () =>
             {
                 await registered.Task;
-                return await compact(owner, conversation, provider, token);
+                using var fenced = ownerWork?.Enter(owner, token);
+                return await compact(owner, conversation, provider, fenced?.Token ?? token);
             }, CancellationToken.None));
             registered.TrySetResult();
             changed.TrySetResult();

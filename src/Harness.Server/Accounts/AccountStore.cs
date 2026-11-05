@@ -29,6 +29,7 @@ internal sealed class AccountStore(
     AccountAuthorityRegistry authorityRegistry)
 {
     internal static readonly TimeSpan InvitationLifetime = TimeSpan.FromHours(24);
+    internal static readonly TimeSpan PasswordResetLifetime = TimeSpan.FromMinutes(30);
     internal static readonly TimeSpan OperatorCapabilityLifetime = TimeSpan.FromHours(1);
     private const long LifecycleLockKey = 0x48524E5341434354; // "HRNSACCT"
     internal const string DefaultAgentName = "Assistant";
@@ -41,7 +42,7 @@ internal sealed class AccountStore(
     internal async Task<IReadOnlyList<AccountSummary>> ListAsync(CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand($"{SummarySelect} ORDER BY normalized_username", connection);
+        await using var command = new NpgsqlCommand($"{SummarySelect} ORDER BY u.normalized_username", connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var accounts = new List<AccountSummary>();
         while (await reader.ReadAsync(cancellationToken)) accounts.Add(ReadSummary(reader));
@@ -51,23 +52,27 @@ internal sealed class AccountStore(
     internal async Task<AccountSummary?> GetAsync(Guid id, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand($"{SummarySelect} WHERE id=@id", connection);
+        await using var command = new NpgsqlCommand($"{SummarySelect} WHERE u.id=@id", connection);
         command.Parameters.AddWithValue("id", id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadSummary(reader) : null;
     }
 
     private const string SummarySelect = """
-        SELECT id, username, display_name, role, state, created_at, activated_at, recovery_email_confirmed,
-               ARRAY(SELECT host(c) || '/' || masklen(c) FROM unnest(network_allowlist) AS c)
-        FROM users
+        SELECT u.id, u.username, u.display_name, u.role, u.state, u.created_at, u.activated_at, u.recovery_email_confirmed,
+               ARRAY(SELECT host(c) || '/' || masklen(c) FROM unnest(u.network_allowlist) AS c),
+               s.kind, s.phase, s.requested_at, s.settled_at, s.attempts, s.blocker, s.unresolved_retirements
+        FROM users u LEFT JOIN account_lifecycle_settlements s ON s.user_id = u.id
         """;
 
     private static AccountSummary ReadSummary(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
         reader.GetFieldValue<DateTimeOffset>(5),
         reader.IsDBNull(6) ? null : reader.GetFieldValue<DateTimeOffset>(6),
-        reader.GetBoolean(7), reader.GetFieldValue<string[]>(8));
+        reader.GetBoolean(7), reader.GetFieldValue<string[]>(8),
+        reader.IsDBNull(9) ? null : new AccountSettlementView(reader.GetString(9), reader.GetString(10),
+            reader.GetFieldValue<DateTimeOffset>(11), reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12),
+            reader.GetInt32(13), reader.IsDBNull(14) ? null : reader.GetString(14), reader.GetInt32(15)));
 
     /// <summary>Returns null when the username is taken.</summary>
     internal async Task<InvitationIssued?> CreatePendingAsync(
@@ -326,10 +331,87 @@ internal sealed class AccountStore(
         }
         await RevokeOpenInvitationsAsync(connection, transaction, target, cancellationToken);
         await RevokeSessionsCoreAsync(connection, transaction, target, null, cancellationToken);
+        if (disabled) await RecordSettlementAsync(connection, transaction, target, "disable", actor, cancellationToken);
+        else await ClearSettlementAsync(connection, transaction, target, cancellationToken);
         await AuditAsync(connection, transaction, actor, disabled ? "account.disable" : "account.reactivate", target, "account", "applied", null, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         authorityRegistry.InvalidateUser(target);
         return AccountChange.Applied;
+    }
+
+    /// <summary>
+    /// The irreversible request (spec 5.4): the account is denied from this commit, and <see cref="AccountLifecycle"/> settles
+    /// then purges it from the durable row. Repeating a request changes nothing. A deleting account never comes back.
+    /// </summary>
+    internal async Task<AccountChange> RequestDeletionAsync(Guid actor, Guid target, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await TakeLifecycleLockAsync(connection, transaction, cancellationToken);
+        var row = await LockAccountAsync(connection, transaction, target, cancellationToken);
+        if (row is null) return AccountChange.NotFound;
+        if (row.Value.State == AccountStates.Deleting) return AccountChange.Applied;
+        if (row.Value.Role == AccountRoles.Administrator
+            && !await AnotherUsableAdministratorAsync(connection, transaction, target, cancellationToken))
+            return AccountChange.LastAdministrator;
+        await using (var update = new NpgsqlCommand("""
+            UPDATE users SET state='deleting', authorization_revision=authorization_revision+1,
+                concurrency_stamp=@next, updated_at=@now WHERE id=@id
+            """, connection, transaction))
+        {
+            update.Parameters.AddWithValue("next", Guid.NewGuid().ToString("N"));
+            update.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
+            update.Parameters.AddWithValue("id", target);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await RevokeOpenInvitationsAsync(connection, transaction, target, cancellationToken);
+        await RevokeSessionsCoreAsync(connection, transaction, target, null, cancellationToken);
+        await RecordSettlementAsync(connection, transaction, target, "delete", actor, cancellationToken);
+        await AuditAsync(connection, transaction, actor, "account.delete.request", target, "account", "applied", null, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        authorityRegistry.InvalidateUser(target);
+        return AccountChange.Applied;
+    }
+
+    private static async Task RecordSettlementAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid target, string kind, Guid? actor, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO account_lifecycle_settlements (user_id, kind, phase, requested_by) VALUES (@id, @kind, 'settling', @actor)
+            ON CONFLICT (user_id) DO UPDATE SET kind=EXCLUDED.kind, phase='settling', requested_by=EXCLUDED.requested_by,
+                requested_at=clock_timestamp(), updated_at=clock_timestamp(), settled_at=NULL, retry_at=NULL, attempts=0, blocker=NULL
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", target);
+        command.Parameters.AddWithValue("kind", kind);
+        command.Parameters.Add("actor", NpgsqlDbType.Uuid).Value = (object?)actor ?? DBNull.Value;
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // Reactivation owes nothing more: what was cancelled stays cancelled, and new work passes current admission.
+    private static async Task ClearSettlementAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid target, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("DELETE FROM account_lifecycle_settlements WHERE user_id=@id AND kind='disable'", connection, transaction);
+        command.Parameters.AddWithValue("id", target);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>Removes authentication records nothing can use any more (spec 20.3): each has already outlived its capability.</summary>
+    internal async Task<int> SweepExpiredCredentialStateAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            WITH sessions AS (DELETE FROM user_sessions WHERE absolute_expires_at < @now RETURNING 1),
+            invitations AS (DELETE FROM account_invitations WHERE expires_at < @now RETURNING 1),
+            resets AS (DELETE FROM password_reset_consumptions WHERE consumed_at < @reset_floor RETURNING 1),
+            verifications AS (DELETE FROM account_email_verifications WHERE expires_at < @now RETURNING 1)
+            SELECT (SELECT count(*) FROM sessions) + (SELECT count(*) FROM invitations)
+                 + (SELECT count(*) FROM resets) + (SELECT count(*) FROM verifications)
+            """, connection);
+        var now = timeProvider.GetUtcNow();
+        command.Parameters.AddWithValue("now", now);
+        // A reset token is valid for its 30-minute lifespan, so its one-time record must outlive that.
+        command.Parameters.AddWithValue("reset_floor", now - 2 * PasswordResetLifetime);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
     }
 
     /// <summary>Validates and stores a per-account network allowlist (spec 14.5).</summary>
@@ -341,6 +423,7 @@ internal sealed class AccountStore(
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var row = await LockAccountAsync(connection, transaction, target, cancellationToken);
         if (row is null) return AccountChange.NotFound;
+        if (row.Value.State == AccountStates.Deleting) return AccountChange.NotEligible;
         await using (var update = new NpgsqlCommand(
             "UPDATE users SET network_allowlist=@ranges, updated_at=@now WHERE id=@id", connection, transaction))
         {
@@ -493,7 +576,7 @@ internal sealed class AccountStore(
         await AuditAsync(connection, null, actor, action, target, resourceClass, outcome, metadata, cancellationToken);
     }
 
-    private static async Task AuditAsync(
+    internal static async Task AuditAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid? actor, string action, Guid? target,
         string? resourceClass, string outcome, object? metadata, CancellationToken cancellationToken)
     {

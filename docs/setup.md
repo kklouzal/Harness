@@ -86,11 +86,26 @@ A server restart ends process-local browser and PTY handles. Durable background 
 
 ### Restoring a database
 
-A database cannot detect wholesale rollback using only state rolled back with it, and Harness keeps no external revocation evidence, so a restored device registration is trusted again only through fresh enrollment. Copying a stale backup into place does not preserve revocation. With companions enrolled:
+A database cannot detect wholesale rollback using only state rolled back with it, and Harness keeps no external revocation evidence, so everything in a restored database is treated as possibly stale. Ordinary upgrades and server replacement never do this; valid sessions and registrations survive those.
 
-1. Stop application writes (`kubectl -n harness scale deployment harness-server --replicas=0`, or stop the Compose `server` service) and restore the database.
-2. Run the reset, which revokes all active devices and invalidates all unused setup credentials. It is idempotent and keeps revoked rows as tombstones: `psql "$CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/companion-restore-reset.sql`
-3. Start Harness and re-enroll each computer from the Devices page. Each gets a new device UUID.
+1. Stop application writes and admissions (`kubectl -n harness scale deployment harness-server --replicas=0`, or stop the Compose `server` service). Stop device and owner-Pod work first where you can: what keeps running stays unknown.
+2. Restore the database, with the rest of the backup set in section 20.2 of the [multi-user design](design/multi-user-implementation.md#202-backups-and-restore).
+3. Run the fence and the companion reset, in either order, with the **migration role**: row-level security would hide every other owner's rows from anything else, and both scripts refuse to run under it. Both are safe to repeat.
+   ```
+   psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/restore-fence.sql
+   psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/companion-restore-reset.sql
+   ```
+4. Reconcile accounts by hand against what happened after the backup: a role, a disablement, a recovery address or a deletion made since then is not in the restored state. Use `--recover-account` and the account routes once Harness is up; until then, keep any account in doubt disabled with `UPDATE users SET state='disabled' WHERE id=...`. A deletion made after the backup has to be requested again, since its rows are back while its files are gone.
+5. Start Harness. Startup reconciliation lists actual Pods, deletes any no row claims, and proves each restored generation ended before admitting anything.
+6. Sign in again and re-enroll each computer from the Devices page. Each gets a new device UUID.
+
+What the fence does (`harness_instance.restore_epoch` advances and `recovery_cutoff` records when):
+
+- Every browser session and outstanding invitation, setup or email capability ends, and every security stamp rotates, which voids reset tokens.
+- Restored `Ready` runtime rows stop being authority over any Pod.
+- Queued and running runs, tools, jobs, compactions and pending elicitations are failed with a message saying whether they ran is unknown. None is replayed. Pending wakes and provider continuations end with an autonomous epoch.
+- Cron: each recurring job skips what was due and keeps its phase. A one-shot that was due may have fired after the backup, so it moves a year out for its owner to reschedule or remove.
+- Channels: unsent delivery fails, a send in progress becomes unknown, and every route and connection generation ends. A later redelivery from before the cutoff, or with no date, is refused even with its receipt lost to the rollback.
 
 As an independent check, the connection route refuses a leaf whose serial is absent from the issuance records, which catches a device newer than the restored database, and reports `registration_required`. See [Native companion](companion.md).
 

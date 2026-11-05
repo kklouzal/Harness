@@ -292,6 +292,13 @@ internal sealed class CodingTerminalService(
         return settled.All(value => value);
     }
 
+    /// <summary>Ends every terminal this owner has in this process, when the account loses its authority (spec 16.3).</summary>
+    internal async Task<bool> CloseOwnerAsync(Guid ownerUserId)
+    {
+        var settled = await Task.WhenAll(Snapshot(entry => entry.OwnerUserId == ownerUserId).Select(SettleAsync));
+        return settled.All(value => value);
+    }
+
     /// <summary>
     /// The SSE stream of one terminal in the run-scoped observer's frame format
     /// (<see cref="InteractiveTerminalEvents"/>), with window offsets. An attached stream keeps

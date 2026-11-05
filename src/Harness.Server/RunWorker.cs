@@ -473,7 +473,11 @@ internal sealed class RunWorker(
         Guid[]? deletingConversationRoots)
     {
         var sql = $"""
-            WITH candidate AS (
+            -- Holds the account row until this claim commits, so a disablement either waits for it and then finds the run
+            -- to cancel, or committed first and this claims nothing (spec 16.3).
+            WITH authority AS MATERIALIZED (
+                SELECT 1 FROM users WHERE id=@owner AND state='active' FOR KEY SHARE
+            ), candidate AS (
                 SELECT r.id, c.agent_id, scope.kind='isolated' AS isolated
                 FROM runs r
                 INNER JOIN conversations c
@@ -481,6 +485,7 @@ internal sealed class RunWorker(
                 INNER JOIN execution_scopes scope ON scope.id=r.execution_scope_id
                     AND scope.kind<>'legacy_unknown'
                 WHERE r.owner_user_id = @owner AND r.status = 'queued'
+                  AND EXISTS (SELECT 1 FROM authority)
                   AND NOT (r.conversation_id = ANY(@unsettled_conversations))
                   AND NOT (c.agent_id = ANY(@deleting_agents))
                   -- Channel-originated work starts only while the route that admitted it is live (spec 10.3).
@@ -559,8 +564,10 @@ internal sealed class RunWorker(
     // pending -> running tool transition. Parent success is allowed: a parent
     // may have yielded while children finish. Each check is an admission
     // boundary, not a claim to undo admitted effects.
+    // The owner's account is read live at every boundary this guards (spec 16.2): a provider request, a tool start, a frame.
     internal const string ExecutionAuthoritySql = """
         run.status='running'
+        AND EXISTS(SELECT 1 FROM users account WHERE account.id=run.owner_user_id AND account.state='active')
         AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
             JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
             WHERE child.child_conversation_id=run.conversation_id AND

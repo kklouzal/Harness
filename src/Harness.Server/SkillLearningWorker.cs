@@ -12,7 +12,8 @@ internal sealed class SkillLearningWorker(
     SkillProviderActivity activity,
     ILogger<SkillLearningWorker> logger,
     IRuntimeSettingsAccessor? runtimeSettings = null,
-    BackgroundProviderLoadGate? loadGate = null) : BackgroundService
+    BackgroundProviderLoadGate? loadGate = null,
+    OwnerWorkFence? ownerWork = null) : BackgroundService
 {
     // Every top-level parameter has one JSON type: XML tool-call providers (TensorFold 0.6.1's Qwen
     // parameter decoder) convert parameter text to JSON only for a single non-string type and pass
@@ -405,7 +406,9 @@ internal sealed class SkillLearningWorker(
         // feedback result. Exact token admission still gates every call against the context window.
         var correctionLimit = HarnessTranscript.MeasureUtf8(messages) + (SkillLearningContract.MaxAttempts - 1L)
             * (SkillLearningContract.MaxResponseBytes + SkillLearningContract.MaxCorrectionFeedbackBytes);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        // Ends with the account's authority as well as its own time (spec 16.3).
+        using var fenced = ownerWork?.Enter(job.Owner, token);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(fenced?.Token ?? token);
         timeout.CancelAfter(provider.RequestTimeout);
         for (var attempt = job.Attempts; ; attempt++)
         {

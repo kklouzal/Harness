@@ -5,6 +5,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | Guide | Contents |
 |---|---|
 | [Setup and operations](setup.md) | Trust boundary, Compose startup, health, durable state, recovery, and upgrade precautions. |
+| [Accounts](accounts.md) | Disabling, role changes, reactivation and deletion: what settles, in what order, what stays, and what a blocker means. |
 | [Configuration](configuration.md) | Deployment keys, Compose overrides, one-time imports, runtime settings, and state paths. |
 | [Architecture](architecture.md) | Components, ownership, execution scopes, persistence, provider contracts, and limitations. |
 | [Providers](providers.md) | Plugins, independent defaults, native Codex, compatibility, caching, and removal. |

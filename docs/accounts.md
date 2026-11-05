@@ -1,0 +1,92 @@
+# Accounts
+
+What happens when an Administrator changes an account: disabling, changing a role, reactivating and deleting. The contract is
+[section 16 of the multi-user design](design/multi-user-implementation.md#16-revocation-and-autonomous-work); this page is how it
+works and what to do when it does not finish.
+
+## What each change does
+
+| Change | Browser | Work |
+|---|---|---|
+| Disable | Sessions end and streams close before the request returns. | Everything the account has running is cancelled, its Pod is drained, its schedules and wakes wait. Its data stays. |
+| Change role to User | Sessions end; the next login is a User's. | Its channel bindings suspend and their unsent work is settled. Private Chat, Cron, native providers and its Pod carry on. |
+| Change role to Administrator | Sessions end. | Nothing resumes by itself; suspended bindings stay closed until the owner reopens them. |
+| Reactivate | A fresh login is required. | New work only. What was cancelled stays cancelled, and no ambiguous effect is replayed. |
+| Delete | As disable, and irreversible. | Settles as disable, then removes everything the account owns. |
+
+Logging out, a password change and a lockout are different: they end browser sessions and the sign-ins those sessions started, and
+leave the account's cron, jobs and devices running.
+
+## Settlement
+
+The account's state, the end of its sessions and a row in `account_lifecycle_settlements` commit together, so the account is denied from
+that moment whatever happens next. Settlement then runs in this order, and repeats until everything has ended:
+
+1. **Server**: runs (a subagent's child run is a run), background jobs, terminals, project analyses.
+2. **Device**: new work is fenced and work connections close. A disabled device keeps its maintenance connection; a deleted account's
+   registrations are revoked. `DeviceJobSupervisor` ends the account's device jobs from their rows.
+3. **Provider**: background model calls, compaction and media compression in this process; pending native sign-ins; live MCP sessions; pending elicitations.
+4. **Channel**: bindings suspend and unsent delivery settles, as `ChannelRouteLifecycle` does for any closed route.
+5. **Pod**: the owner's Pod is deleted by its exact UID, live work or not. It counts as stopped only with the proof spec 13 requires.
+
+An Administrator's request gives the first pass ten seconds; `AccountLifecycleWorker` owns the rest, and resumes after a restart.
+The worker also adopts an account put in `disabled` or `deleting` by anything other than the server, and reopens a settled account if
+work appears on it after a late admission.
+
+`GET /api/admin/accounts` shows each account's `settlement`: a `phase` and a bounded `blocker`, never private detail.
+
+| Blocker | Meaning | What to do |
+|---|---|---|
+| `runtime_quarantined`, `runtime_unavailable`, `runtime_draining` | The Pod's end is not proved. | Wait; if a node is partitioned, fence it. There is no force-and-replace path ([Execution](execution.md)). |
+| `runs_active`, `jobs_active`, `job_process_unsettled`, `subagents_unsettled` | Rows have not reached a terminal state yet. | Usually seconds. A long wait points to a stuck worker: check server logs. |
+| `device_calls_active` | A device call is still open. | Ends when its connection closes. |
+| `channel_sending`, `voice_playing` | A send is inside its lease. | Ends with the lease, as sent or as unknown. |
+| `run_still_finishing`, `browser_cleanup_unconfirmed` | A run or a browser in this process has not let go. | Retried. |
+| `project_share_unavailable`, `share_still_mounted` | A remote project's share cannot be unmounted. | Fix the share or the storage helper. |
+| `storage_unavailable` | The backing store is not mounted, or refused a removal. | Fix the mount or permissions. An absent tree on the wrong disk proves nothing, so it is never taken as deleted. |
+| `database_unavailable`, `kubernetes_unavailable`, `settlement_timed_out`, `settlement_failed` | An attempt failed. | Retried with backoff, up to five minutes apart. Details are in the server log. |
+
+Whatever the blocker, the account stays denied and nothing is reassigned to anyone.
+
+## Dispatch
+
+Authority is read live at every boundary, not cached: the run predicate `RunWorker.ExecutionAuthoritySql` includes the account's state,
+so each provider request, tool start and frame reads it. A run or job claim holds the account row until it commits, so a disablement
+either sees the work it must cancel or commits first and nothing is claimed. Acquiring the owner's runtime checks the account under the same gate the
+drain takes. Streams end through `AccountAuthorityRegistry`; a monitor rechecks durable state every four seconds and closes delivery if it cannot.
+
+## Deletion
+
+`DELETE /api/admin/accounts/{id}` needs an Administrator, a password verified in the last five minutes, and another usable Administrator; it
+answers 202 and a repeat is harmless. There is no way back from `deleting`.
+
+Once settlement finishes, the purge runs under the account's row, serialized with shared-provider removal and channel changes, in the
+serving role's own row-level security context (no bypass; foreign-key cascades reach the route tables that role cannot write):
+
+1. Retirement copies are captured and retired while their rows and roots still exist.
+2. Agents go one at a time, under the same lease a user's agent deletion takes, with conversations in small transactions.
+3. Projects: a local project's directory is removed. A remote project's share is **unmounted and left as it is**: a repository on the user's own share is the user's data.
+4. The account row and what remains of its private tables, in one transaction with the move to the next phase.
+5. The owner's tree `users/<id>` (agent workspaces, projects, derived media), native home and control leaves, through descriptors, following no link.
+   It stops if a mount is still inside the tree.
+
+The phase is durable, so a crash resumes where it stopped and the database half never repeats after it committed.
+
+What stays:
+
+- A **tombstone**: the row in `account_lifecycle_settlements` (identifiers, timestamps, a count of open receipts) and audit events. No username or content.
+- **Open attachment retirement receipts** and their private quarantine copies, when a copy could not be proved exact. They outlive the
+  account by design, the tombstone counts them, and storage governance keeps visiting their owner.
+- **Channel event receipts and route tombstones**, which stop a replay. They hold opaque IDs and expire on their own schedule.
+- **Shared configuration** the account created. It was never the account's: `created_by` columns are attribution.
+
+The username becomes available again, under a new identity. A UUID is never reused.
+
+## Retention
+
+The worker sweeps hourly: sessions past their absolute deadline, expired invitations and email verifications, and one-time reset records older than
+twice the reset lifetime. Media, capture and staged-file retention stay with their own workers, which visit every account in any state.
+
+## Restoring a database
+
+See [Setup](setup.md#restoring-a-database).

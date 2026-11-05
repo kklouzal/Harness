@@ -39,7 +39,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             return new()
             {
                 Cs = cs, Creator = creator, Other = other, Account = account,
-                Factory = new DatabaseApplicationFactory(cs, creator)
+                // Account lifecycle resolves the owner roots; these tests only need a location for them.
+                Factory = new DatabaseApplicationFactory(cs, creator, configureServices: services =>
+                    services.AddSingleton(new WorkspaceSettings(Path.Combine(Path.GetTempPath(), "harness-channel-tests-unused"))))
             };
         }
 
@@ -374,7 +376,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         var (run, eventId) = await AdmitTurnAsync(fixture, "work", "room");
 
         await fixture.Exec("UPDATE users SET state='disabled' WHERE id=@id", ("id", fixture.Other.Id));
-        await fixture.Factory.Services.GetRequiredService<AccountLifecycle>().AfterDisabledAsync(fixture.Other.Id, CancellationToken.None);
+        await fixture.Factory.Services.GetRequiredService<AccountLifecycle>().AfterDisabledAsync(fixture.Other.Id);
         Assert.Equal("cancelled", await fixture.Scalar<string>("SELECT status FROM runs WHERE id=@id", ("id", run)));
         Assert.Equal("owner_ineligible", await fixture.Scalar<string>("SELECT suspended_reason FROM channel_bindings WHERE id=@id", ("id", binding)));
 

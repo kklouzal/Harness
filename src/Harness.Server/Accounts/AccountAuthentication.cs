@@ -58,9 +58,11 @@ internal static class AccountAuthentication
             })
             .AddSignInManager()
             .AddTokenProvider<DataProtectorTokenProvider<HarnessAccount>>(TokenOptions.DefaultProvider);
-        services.Configure<DataProtectionTokenProviderOptions>(options => options.TokenLifespan = TimeSpan.FromMinutes(30));
+        services.Configure<DataProtectionTokenProviderOptions>(options => options.TokenLifespan = AccountStore.PasswordResetLifetime);
 
-        services.AddSingleton<AccountAuthorityRegistry>();
+        services.AddSingleton<NativeSignInSessions>();
+        services.AddSingleton<NativeSignInRevocation>();
+        services.AddSingleton(provider => new AccountAuthorityRegistry(provider.GetRequiredService<NativeSignInRevocation>()));
         services.AddHostedService<AccountAuthorityMonitor>();
         services.AddSingleton<AccountStore>();
         services.AddSingleton<AccountRateLimits>();
@@ -190,12 +192,30 @@ internal static class AccountRequestGate
         var originalAbort = context.RequestAborted;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(originalAbort, handle.Cancellation.Token);
         context.RequestAborted = linked.Token;
-        try { await next(context); }
+        try
+        {
+            // A revoke between the authentication read and this registration found no handle to cancel. Only then is
+            // durable authority read again; the ordinary request costs a comparison.
+            if (registry.InvalidationSequence != authority.InvalidationSequence && await EndedSinceAuthenticationAsync(context, authority))
+            {
+                await AccountAuthentication.WriteRefusalAsync(context.Response, StatusCodes.Status401Unauthorized, "authentication_required", "Sign in to continue.");
+                return;
+            }
+            await next(context);
+        }
         finally
         {
             context.RequestAborted = originalAbort;
             registry.Unregister(handle);
         }
+    }
+
+    private static async Task<bool> EndedSinceAuthenticationAsync(HttpContext context, SessionAuthority authority)
+    {
+        var connectionString = ConfigurationValue.Required(
+            context.RequestServices.GetRequiredService<IConfiguration>().GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+        var now = context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow();
+        return (await SessionAuthorityCheck.ReadEndedAsync(connectionString, [authority.SessionId], now, context.RequestAborted)).Count > 0;
     }
 
     private static bool HasSessionContext(HttpContext context, SessionAuthority authority)

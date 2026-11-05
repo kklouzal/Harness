@@ -72,7 +72,7 @@ internal static class RowLevelSecurity
     internal static readonly string[] UnprotectedTables =
     [
         "users", "user_credentials", "user_sessions", "account_invitations", "password_reset_consumptions",
-        "account_email_verifications", "account_audit_events", "data_protection_keys", "account_mail_settings", "harness_instance",
+        "account_email_verifications", "account_audit_events", "account_lifecycle_settlements", "data_protection_keys", "account_mail_settings", "harness_instance",
         "harness_schema_version", "harness_schema_migrations", "runtime_settings", "channel_account_runtime", "channel_accounts",
         "channel_native_scope_permissions", "command_templates", "companion_instances", "language_pack_installations",
         "mcp_credentials", "mcp_oauth_flows", "mcp_server_prompts", "mcp_server_tools", "mcp_servers", "mcp_tool_definitions",

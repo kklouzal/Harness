@@ -14,7 +14,7 @@ internal sealed record MediaAdmissionRequest(Guid OwnerUserId, string Path, byte
 /// tool fails loudly. The stored original never changes, and nothing is dropped or truncated silently.
 /// </summary>
 internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntimes owners, IConfiguration configuration,
-    TimeProvider time, AssistantDeltaBroadcaster? broadcaster = null, MediaMemoryGate? memory = null)
+    TimeProvider time, AssistantDeltaBroadcaster? broadcaster = null, MediaMemoryGate? memory = null, OwnerWorkFence? ownerWork = null)
 {
     private readonly MediaMemoryGate _memory = memory ?? new();
 
@@ -161,7 +161,8 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         // The digest and limit are its key, and it is verified again on every use.
         if (await UseDerivedAsync(request, source, mediaType, derivedPath, limit, cancellationToken) is { } cached) return cached;
 
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var fenced = ownerWork?.Enter(request.OwnerUserId, cancellationToken);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(fenced?.Token ?? cancellationToken);
         deadline.CancelAfter(JobDeadline);
         try
         {
