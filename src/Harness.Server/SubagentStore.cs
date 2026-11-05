@@ -447,7 +447,7 @@ internal sealed class SubagentStore(
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
-            UPDATE subagent_tasks SET cleanup_error='Foreground cleanup or settlement could not be confirmed. This task remains quarantined until server restart and execution-runtime recovery; do not assume its processes stopped.'
+            UPDATE subagent_tasks SET cleanup_error='Foreground cleanup or settlement could not be confirmed. This task remains quarantined until its execution environment is proved stopped; do not assume its processes stopped.'
             WHERE id=@id AND owner_user_id=@owner AND settled_at IS NULL
             RETURNING owner_user_id,parent_conversation_id,true;
             """, connection);

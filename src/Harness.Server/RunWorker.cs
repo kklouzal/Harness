@@ -252,7 +252,7 @@ internal sealed class RunWorker(
                             claim.Id);
                         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     },
-                    failed: exception => RecordRunCleanupFailureAsync(claim, exception));
+                    failed: exception => RecordRunCleanupFailureAsync(claim, exception, execution, runtime));
             }
         }
     }
@@ -275,17 +275,40 @@ internal sealed class RunWorker(
         finally { await runtime.DisposeAsync(); }
     }
 
-    private async Task RecordRunCleanupFailureAsync(RunClaim claim, Exception exception)
+    private async Task RecordRunCleanupFailureAsync(RunClaim claim, Exception exception, RunExecutionSettlement.Execution execution, RetainedExecRuntime runtime)
     {
         if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception,
-            "Could not confirm foreground command/interactive cleanup for run {RunId}; conversation remains blocked until server restart and runtime recovery",
+            "Could not confirm foreground command/interactive cleanup for run {RunId}; its conversation stays blocked until its execution environment is proved stopped",
             claim.Id);
+        await ReleaseWithGenerationAsync(claim, execution, runtime);
         using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
         if (await TryRecordCleanupFailureAsync(_connectionString, claim.OwnerUserId, claim.Id, logger, diagnostic.Token))
             deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         if (claim.IsSubagent && subagents is not null)
             await CleanupDiagnostic.TryPersistAsync(token => subagents.RecordCleanupFailureAsync(claim.OwnerUserId, claim.Id, token),
                 claim.Id, logger, diagnostic.Token);
+    }
+
+    // The proof may already have passed: a row that left this generation only ever does so through Stopped. A run that never reached
+    // a runtime has no generation to wait for, and keeps the guard until a server restart recovers it.
+    private async Task ReleaseWithGenerationAsync(RunClaim claim, RunExecutionSettlement.Execution execution, RetainedExecRuntime runtime)
+    {
+        if (runtime.Generation is not { } generation) return;
+        Func<Task>? settled = claim.IsSubagent && subagents is not null
+            ? () => CleanupDiagnostic.TryPersistAsync(token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id, logger, CancellationToken.None)
+            : null;
+        _settlement.QuarantineUntilGenerationEnds(execution, claim.OwnerUserId, generation, settled);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        try
+        {
+            if ((await ownerRuntimes.GetStatusAsync(claim.OwnerUserId, deadline.Token)).Generation != generation)
+                await _settlement.ReleaseAfterGenerationEndedAsync(claim.OwnerUserId, generation);
+        }
+        catch (Exception failure) when (failure is OperationCanceledException or NpgsqlException)
+        {
+            // The generation's own stop still releases it.
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Could not read generation {Generation}'s state after a failed cleanup.", generation);
+        }
     }
 
     // A child's status, timing and latest provider rate are part of its parent conversation's
@@ -310,8 +333,8 @@ internal sealed class RunWorker(
             command.Parameters.AddWithValue("id", runId);
             command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("error",
-                "Harness could not confirm foreground session cleanup. This conversation is blocked " +
-                "until the server restarts and confirms execution-runtime recovery; queued work remains queued.");
+                "Harness could not confirm foreground session cleanup. This conversation waits until its execution " +
+                "environment is proved stopped; queued work remains queued.");
             await command.ExecuteNonQueryAsync(token);
         }, runId, logger, cancellationToken);
 

@@ -9,6 +9,10 @@ internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, Own
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private OwnerRuntimeLease? _lease;
+    private Guid? _generation;
+
+    /// <summary>The generation this run last used, also after the lease went: what a failed cleanup has to wait for.</summary>
+    internal Guid? Generation => _generation;
 
     private async Task<IExecRuntime> RuntimeAsync(CancellationToken cancellationToken)
     {
@@ -17,6 +21,7 @@ internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, Own
         try
         {
             var lease = _lease ?? await owners.AcquireAsync(owner, purpose, cancellationToken);
+            _generation = lease.Generation;
             Volatile.Write(ref _lease, lease);
             return lease.Runtime;
         }
