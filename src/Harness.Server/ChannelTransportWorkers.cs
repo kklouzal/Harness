@@ -104,7 +104,7 @@ internal sealed class ChannelInboxStore(
                 @binding_id, @route_generation, @connection_generation, @status, @disposition);
             """;
         var admitted = await ChannelRouteAdmission.AdmitAsync(_connectionString,
-            new(account, input.EventKey, input.Kind, input.ConversationKind, input.Address, input.NativeUserId,
+            new(account, input.EventKey, input.ConversationKind, input.Address, input.NativeUserId,
                 input.NativeMessageId, input.ChannelMode, input.OccurredAt),
             async (connection, transaction, id, lineage, authorized) =>
             {

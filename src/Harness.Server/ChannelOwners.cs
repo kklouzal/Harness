@@ -28,7 +28,7 @@ internal static class ChannelOwners
             """, null, cancellationToken);
 
     /// <summary>Every owner with channel state, in any account state, for settlement only.</summary>
-    internal static Task<IReadOnlyList<Guid>> AllWithRoutesAsync(string connectionString, CancellationToken cancellationToken) =>
+    internal static Task<IReadOnlyList<Guid>> AllWithChannelStateAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, $"SELECT u.id FROM users u WHERE {HasChannelStateSql} ORDER BY u.id;", null, cancellationToken);
 
     /// <summary>Owners with a route on one connection, in any state: what a connection-level fact must reach.</summary>

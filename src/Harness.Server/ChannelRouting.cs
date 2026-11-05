@@ -26,7 +26,7 @@ internal static class ChannelEventRetention
 internal static class ChannelRouteAdmission
 {
     internal sealed record Request(
-        ChannelAccountContext Account, string EventKey, string Kind, string ConversationKind, ChannelNativeAddress Address,
+        ChannelAccountContext Account, string EventKey, string ConversationKind, ChannelNativeAddress Address,
         string NativeUserId, string NativeMessageId, string ChannelMode, DateTime? OccurredAt);
 
     internal const string Stream = "inbound";
@@ -542,7 +542,7 @@ internal sealed class ChannelRouteLifecycle(
                 while (await reader.ReadAsync(cancellationToken)) stranded.Add(reader.GetGuid(0));
             foreach (var owner in stranded) await SuspendBindingsAsync(owner, null, "owner_ineligible", cancellationToken);
         }
-        foreach (var owner in await ChannelOwners.AllWithRoutesAsync(_connectionString, cancellationToken))
+        foreach (var owner in await ChannelOwners.AllWithChannelStateAsync(_connectionString, cancellationToken))
             settled += await SettleOwnerAsync(owner, cancellationToken);
         return settled;
     }
