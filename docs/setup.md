@@ -105,7 +105,7 @@ Reviewed generic skills can survive routine cleanup of their original conversati
 
 ## Kubernetes and HTTPS
 
-Native companions need this deployment, because cert-manager issues their certificates. **Web UI access means command execution on every enrolled computer, as the enrolling user**, and a command running on a device can reach the owner API over the LAN; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. `harness-web` serves browser HTTPS on its own TLS listener; the [runbook](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress) records the move off the Ingress and how to undo it.
+Native companions need this deployment, because cert-manager issues their certificates. **A signed-in account's web access means command execution on every computer that account enrolled, as the enrolling user**, and a command running on a device can reach the web API over the LAN and use any browser session stored on that computer; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. `harness-web` serves browser HTTPS on its own TLS listener; the [runbook](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress) records the move off the Ingress and how to undo it.
 
 The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
 

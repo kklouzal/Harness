@@ -282,6 +282,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         if (presence is null) return NodeReceipts.Offline(target.Label, entry.LastSeenAt, Service.Time.GetUtcNow(), available);
         // The book is this run's owner's; the session's owner came from its own authentication. Both must agree.
         if (presence.OwnerUserId != claim.OwnerUserId) return NodeReceipts.RegistrationRemoved(target.Label, available);
+        if (Router.IsFenced(device)) return NodeReceipts.AccountDisabled(target.Label, available);
         if (presence.AgentStopped) return NodeReceipts.Stopped(target.Label, available);
         if (entry.Updating) return NodeReceipts.Updating(target.Label, entry.LastSeenAt, available);
         if (capability is not null && !Router.HasCapability(device, capability))
@@ -294,8 +295,8 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     private async Task<CompanionOrigin> OriginAsync(CancellationToken cancellationToken)
     {
         if (_origin is { } known) return known;
-        await using var connection = new NpgsqlConnection(Service.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var scope = await OwnerDb.ScopeAsync(Service.ConnectionString, claim.OwnerUserId, cancellationToken);
+        var connection = scope.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT a.name, c.title FROM conversations c JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
             WHERE c.id=@conversation AND c.owner_user_id=@owner;
@@ -353,8 +354,8 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
 
     private async Task<string?> WorkingDirectoryAsync(NodeTarget target, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(Service.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var scope = await OwnerDb.ScopeAsync(Service.ConnectionString, claim.OwnerUserId, cancellationToken);
+        var connection = scope.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT working_directory FROM conversation_node_state
             WHERE conversation_id=@conversation AND device_id=@device AND owner_user_id=@owner;
@@ -367,8 +368,8 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
 
     private async Task SaveWorkingDirectoryAsync(NodeTarget target, string directory, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(Service.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var scope = await OwnerDb.ScopeAsync(Service.ConnectionString, claim.OwnerUserId, cancellationToken);
+        var connection = scope.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO conversation_node_state (conversation_id, device_id, owner_user_id, working_directory)
             VALUES (@conversation, @device, @owner, @directory)
@@ -385,10 +386,9 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     /// <summary>The status notice for this run; null when it has no node tools.</summary>
     internal async Task<string?> FrameContentAsync(bool modelSeesImages, bool modelSeesVideo, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(Service.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        var hasTools = await NodeSelectionStore.HasNodeToolsAsync(connection, null, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, cancellationToken);
-        if (!hasTools) return null;
+        await using (var scope = await OwnerDb.ScopeAsync(Service.ConnectionString, claim.OwnerUserId, cancellationToken))
+            if (!await NodeSelectionStore.HasNodeToolsAsync(scope.Connection, scope.Transaction, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, cancellationToken))
+                return null;
         var book = await Service.Books.ReadAsync(claim.OwnerUserId, cancellationToken);
         var defaultEntry = claim.DefaultNodeId is { } selected ? book.Find(selected) : null;
         var lines = new List<NodeFrames.NodeLine>();

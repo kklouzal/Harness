@@ -4,11 +4,10 @@
 internal static class CompanionSchema
 {
     internal const string SchemaSql = """
-        -- The Harness instance, one row whoever configured it: its identity, hostnames and trust state
-        -- outlive every account (multi-user specification 15.1).
+        -- The Harness instance's companion state, one row whoever configured it: its hostnames and trust
+        -- state outlive every account (multi-user specification 15.1). Its UUID is harness_instance's.
         CREATE TABLE IF NOT EXISTS companion_instances (
             singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
-            instance_id uuid NOT NULL UNIQUE,
             managed_hostname text CHECK (char_length(managed_hostname) BETWEEN 1 AND 253),
             companion_hostname text CHECK (char_length(companion_hostname) BETWEEN 1 AND 253),
             companion_previous_hostname text CHECK (char_length(companion_previous_hostname) BETWEEN 1 AND 253),
@@ -45,6 +44,12 @@ internal static class CompanionSchema
                 ALTER TABLE companion_instances DROP COLUMN owner_user_id;
                 ALTER TABLE companion_instances ADD COLUMN singleton boolean NOT NULL DEFAULT TRUE CHECK (singleton);
                 ALTER TABLE companion_instances ADD PRIMARY KEY (singleton);
+            END IF;
+            -- Devices and bundles already name this UUID, so it replaces the one accounts generated.
+            IF EXISTS (SELECT 1 FROM pg_attribute
+                WHERE attrelid = 'companion_instances'::regclass AND attname = 'instance_id' AND NOT attisdropped) THEN
+                UPDATE harness_instance SET instance_id = source.instance_id FROM companion_instances source;
+                ALTER TABLE companion_instances DROP COLUMN instance_id;
             END IF;
         END
         $companion_instance_scope$;
@@ -270,6 +275,58 @@ internal static class CompanionSchema
             END IF;
         END
         $companion_retirement_bound$;
+
+        -- The only paths to these tables with no owner set (multi-user specification 8.2). A machine route
+        -- has no owner until it finds the registration its proof must match, and instance maintenance must
+        -- consider every owner's devices. So each returns an account ID or a count, never a device's details,
+        -- and everything else then happens in that owner's transaction.
+        CREATE OR REPLACE FUNCTION harness_companion_device_owner(p_device uuid) RETURNS uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$ SELECT owner_user_id FROM companion_devices WHERE id = p_device $fn$;
+        CREATE OR REPLACE FUNCTION harness_companion_registered_device_count() RETURNS integer
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$ SELECT count(*)::integer FROM companion_devices WHERE state <> 'pending' $fn$;
+        CREATE OR REPLACE FUNCTION harness_companion_unacknowledged_url_device_count(p_url text) RETURNS integer
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$ SELECT count(*)::integer FROM companion_devices WHERE state = 'active' AND companion_url_ack IS DISTINCT FROM p_url $fn$;
+        CREATE OR REPLACE FUNCTION harness_companion_stale_certificate_device_count(p_not_after timestamptz) RETURNS integer
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT count(*)::integer FROM companion_devices
+            WHERE state = 'active' AND session_generation IS NOT NULL
+              AND last_seen_at > now() - interval '5 minutes'
+              AND server_cert_not_after < p_not_after - interval '1 second'
+            $fn$;
+        CREATE OR REPLACE FUNCTION harness_companion_owners_with_url_errors() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$ SELECT DISTINCT owner_user_id FROM companion_devices WHERE companion_url_error IS NOT NULL $fn$;
+        CREATE OR REPLACE FUNCTION harness_companion_owners_due_for_maintenance(
+            p_now timestamptz, p_prune_before timestamptz, p_limit integer) RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT owner_user_id FROM companion_enrollments
+            WHERE state = 'pending' AND operation_id IS NULL AND expires_at <= p_now
+            UNION
+            SELECT owner_user_id FROM companion_renewal_challenges WHERE expires_at <= p_now
+            UNION
+            SELECT owner_user_id FROM companion_issuances
+            WHERE state <> 'pending' AND (request_deleted_at IS NULL OR COALESCE(not_after, completed_at) < p_prune_before)
+            ORDER BY owner_user_id LIMIT p_limit
+            $fn$;
+        -- Pinned to the schema migrating them, which is public in every deployment; only the serving role's
+        -- explicit grant may call them.
+        DO $companion_definer_functions$
+        DECLARE
+            definer regprocedure;
+        BEGIN
+            FOR definer IN SELECT p.oid::regprocedure FROM pg_proc p
+                WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef AND p.proname LIKE 'harness\_companion\_%'
+            LOOP
+                EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
+                EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);
+            END LOOP;
+        END
+        $companion_definer_functions$;
 
         -- A run's default node and what it may name (specification 17.2), resolved once at claim.
         -- The first matching row of the table wins. plpgsql so the tables it reads may be created by

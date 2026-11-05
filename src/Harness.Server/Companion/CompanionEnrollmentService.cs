@@ -162,9 +162,10 @@ internal sealed class CompanionEnrollmentService(
     internal async Task<CompanionCertificateResponse> RenewAsync(CompanionRenewalRequest request, CancellationToken cancellationToken)
     {
         var instance = await instances.GetInstanceAsync(cancellationToken);
-        var device = await devices.FindDeviceForProofAsync(request.DeviceId, cancellationToken)
+        var target = await devices.FindDeviceForProofAsync(request.DeviceId, cancellationToken)
             ?? throw new CompanionRefusal(404, CompanionProtocol.Errors.RegistrationRequired, "This device is not registered.");
-        if (device.State == "revoked")
+        var device = target.Device;
+        if (device.State == "revoked" || target.AccountGone)
             throw new CompanionRefusal(403, CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.");
         if (device.State != "active" || device.PublicKeySpki is null || device.SpkiSha256 is null)
             throw new CompanionRefusal(404, CompanionProtocol.Errors.RegistrationRequired, "This device is not registered.");

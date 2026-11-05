@@ -37,8 +37,9 @@ public sealed class CompanionLifecyclePostgreSqlTests(PrivatePostgresSchema sche
             var fixture = new Fixture { ConnectionString = schema.ConnectionString };
             fixture.Owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 fixture.ConnectionString, $"lifecycle-{Guid.NewGuid():N}", "Lifecycle"));
+            await schema.GrantRuntimeAsync();
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(
-                [new KeyValuePair<string, string?>("ConnectionStrings:Postgres", fixture.ConnectionString)]).Build();
+                [new KeyValuePair<string, string?>("ConnectionStrings:Postgres", schema.RuntimeConnectionString)]).Build();
             await fixture.ResetInstanceAsync();
             fixture.Instances = new CompanionInstanceStore(configuration, NullLogger<CompanionInstanceStore>.Instance);
             fixture.Devices = new CompanionDeviceStore(configuration);
@@ -539,6 +540,81 @@ public sealed class CompanionLifecyclePostgreSqlTests(PrivatePostgresSchema sche
 
     private static DeviceStateUpdate UrlAck(string url) =>
         new(null, null, null, null, null, null, null, null, null, url, null, null, null, null);
+
+    // What the serving role can do with no owner set: count and name accounts through the narrow functions, and
+    // read no device. Each function is pinned, runs as the migration role, returns only IDs or counts, and has no
+    // grant to PUBLIC.
+    [PostgreSqlFact]
+    public async Task TheNarrowFunctionsAreTheOnlyPathWithNoOwnerAndReturnOnlyIdsAndCounts()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var device = await fixture.ActiveDeviceAsync(fixture.Owner.Id, urlError: "no such host");
+        await using var runtime = new NpgsqlConnection(schema.RuntimeConnectionString);
+        await runtime.OpenAsync(Token);
+        async Task<object?> AsRuntimeAsync(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, runtime);
+            command.Parameters.AddWithValue("device", device);
+            return await command.ExecuteScalarAsync(Token);
+        }
+        Assert.Equal(PrivatePostgresSchema.RuntimeRole, await AsRuntimeAsync("SELECT current_user"));
+        foreach (var table in new[] { "companion_devices", "companion_enrollments", "companion_issuances", "companion_renewal_challenges", "companion_device_calls", "companion_device_outputs" })
+            Assert.Equal(0L, await AsRuntimeAsync($"SELECT count(*) FROM {table}"));
+        Assert.Equal(fixture.Owner.Id, await AsRuntimeAsync("SELECT harness_companion_device_owner(@device)"));
+        Assert.Equal(DBNull.Value, await AsRuntimeAsync($"SELECT harness_companion_device_owner('{Guid.NewGuid()}')"));
+        Assert.Equal(1, await AsRuntimeAsync("SELECT harness_companion_registered_device_count()"));
+        Assert.Equal(1, await AsRuntimeAsync("SELECT harness_companion_unacknowledged_url_device_count('https://x')"));
+        Assert.Equal(fixture.Owner.Id, await AsRuntimeAsync("SELECT harness_companion_owners_with_url_errors()"));
+
+        await using var owner = new NpgsqlConnection(fixture.ConnectionString);
+        await owner.OpenAsync(Token);
+        await using var read = new NpgsqlCommand("""
+            SELECT p.proname, p.prosecdef, p.prorettype::regtype::text, p.proretset, p.proconfig::text, current_schema(),
+                   EXISTS (SELECT 1 FROM aclexplode(p.proacl) acl WHERE acl.grantee = 0)
+            FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace AND p.proname LIKE 'harness\_companion\_%'
+            """, owner);
+        var functions = 0;
+        await using var reader = await read.ExecuteReaderAsync(Token);
+        while (await reader.ReadAsync(Token))
+        {
+            functions++;
+            Assert.True(reader.GetBoolean(1), reader.GetString(0));
+            Assert.Contains(reader.GetString(2), new[] { "uuid", "integer" });
+            Assert.Equal($"{{search_path={reader.GetString(5)},pg_temp}}", reader.GetString(4).Replace(" ", "", StringComparison.Ordinal).Replace("\"", "", StringComparison.Ordinal));
+            Assert.False(reader.GetBoolean(6), reader.GetString(0));
+        }
+        Assert.Equal(6, functions);
+    }
+
+    [PostgreSqlFact]
+    public async Task CompanionTablesAreClassifiedForRowLevelSecurity()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Token);
+        await using var read = new NpgsqlCommand("""
+            SELECT c.relname, c.relrowsecurity FROM pg_class c
+            WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind = 'r' AND c.relname LIKE 'companion\_%' OR c.oid = 'harness_instance'::regclass
+            """, connection);
+        var tables = 0;
+        await using var reader = await read.ExecuteReaderAsync(Token);
+        while (await reader.ReadAsync(Token))
+        {
+            tables++;
+            var name = reader.GetString(0);
+            if (name is "companion_instances" or "harness_instance")
+            {
+                Assert.Contains(name, RowLevelSecurity.UnprotectedTables);
+                Assert.False(reader.GetBoolean(1), name);
+            }
+            else
+            {
+                Assert.Contains(name, RowLevelSecurity.OwnerColumnTables);
+                Assert.True(reader.GetBoolean(1), name);
+            }
+        }
+        Assert.Equal(8, tables);
+    }
 
     // AC91: the old name waits for every owner's devices. One owner's acknowledgment cannot end it for
     // another's, nor can it be made on another's behalf; the 30-day overlap still ends it for a device behind.

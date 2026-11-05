@@ -20,7 +20,7 @@
     <!-- Account-recovery mail through an operator-configured SMTP service (docs/accounts.md). MIT. -->
     <PackageReference Include="MailKit" Version="4.17.0" />
     <!-- MimeKit's floor has published advisories; the patched servicing release. -->
-    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.8" />
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
   </ItemGroup>
 
   <ItemGroup>

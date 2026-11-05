@@ -293,8 +293,8 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
     /// <summary>Marks a device output directory for expiry (specification 16.4).</summary>
     internal async Task RecordDeviceOutputAsync(RunWorker.RunClaim claim, Guid agentId, Guid executionId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var scope = await OwnerDb.ScopeAsync(ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres"), claim.OwnerUserId, cancellationToken);
+        var connection = scope.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO companion_device_outputs (tool_execution_id, owner_user_id, agent_id, conversation_id)
             VALUES (@tool, @owner, @agent, @conversation) ON CONFLICT (tool_execution_id) DO NOTHING;
@@ -367,40 +367,52 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
             if (now - entry.LastWriteTimeUtc >= AbandonedRetention) entry.Delete(recursive: true);
     }
 
+    // Retention follows every account in any state, one owner's transaction at a time, and holds none
+    // across the filesystem work.
     private async Task ExpireDeviceOutputsAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
         var days = settings is null ? RuntimeSettingsDefaults.DefaultDeviceCaptureRetentionDays
             : (await settings.GetAsync(cancellationToken)).DeviceCaptureRetentionDays;
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        var due = new List<(Guid Execution, Guid Agent, Guid Conversation)>();
-        await using (var read = new NpgsqlCommand("""
-            SELECT tool_execution_id, agent_id, conversation_id FROM companion_device_outputs
-            WHERE expired_at IS NULL AND created_at < @cutoff ORDER BY created_at LIMIT 500;
-            """, connection))
+        var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(connectionString, cancellationToken))
         {
-            read.Parameters.AddWithValue("cutoff", now.AddDays(-days).UtcDateTime);
-            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) due.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
-        }
-        foreach (var (execution, agent, conversation) in due)
-        {
-            // A missing root or directory has nothing left to expire. Anything else retries next sweep.
-            try
+            var due = new List<(Guid Execution, Guid Agent, Guid Conversation)>();
+            await using (var scope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken))
+            await using (var read = new NpgsqlCommand("""
+                SELECT tool_execution_id, agent_id, conversation_id FROM companion_device_outputs
+                WHERE owner_user_id=@owner AND expired_at IS NULL AND created_at < @cutoff ORDER BY created_at LIMIT 500;
+                """, scope.Connection, scope.Transaction))
             {
-                var root = await roots.ResolveAsync(agent, conversation, cancellationToken);
-                WorkspaceFileSystem.DeleteTreeIfExists(root.ServerPath, MediaStorage.DeviceOutputDirectory(execution));
+                read.Parameters.AddWithValue("owner", owner);
+                read.Parameters.AddWithValue("cutoff", now.AddDays(-days).UtcDateTime);
+                await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) due.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
             }
-            catch (ProjectStorageOfflineException) { continue; }
-            await using var mark = new NpgsqlCommand("""
-                DELETE FROM tool_media_previews WHERE tool_execution_id=@execution;
-                UPDATE companion_device_outputs SET expired_at=clock_timestamp() WHERE tool_execution_id=@execution;
-                """, connection);
-            mark.Parameters.AddWithValue("execution", execution);
-            await mark.ExecuteNonQueryAsync(cancellationToken);
+            foreach (var (execution, agent, conversation) in due)
+            {
+                // A missing root or directory has nothing left to expire. Anything else retries next sweep.
+                try
+                {
+                    var root = await roots.ResolveAsync(agent, conversation, cancellationToken);
+                    WorkspaceFileSystem.DeleteTreeIfExists(root.ServerPath, MediaStorage.DeviceOutputDirectory(execution));
+                }
+                catch (ProjectStorageOfflineException) { continue; }
+                await using var markScope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+                await using var mark = new NpgsqlCommand("""
+                    DELETE FROM tool_media_previews WHERE tool_execution_id=@execution;
+                    UPDATE companion_device_outputs SET expired_at=clock_timestamp() WHERE tool_execution_id=@execution AND owner_user_id=@owner;
+                    """, markScope.Connection, markScope.Transaction);
+                mark.Parameters.AddWithValue("execution", execution);
+                mark.Parameters.AddWithValue("owner", owner);
+                await mark.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await using var pruneScope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+            await using var prune = new NpgsqlCommand(
+                "DELETE FROM companion_device_calls WHERE owner_user_id=@owner AND created_at < @cutoff AND admission_expires_at < clock_timestamp();",
+                pruneScope.Connection, pruneScope.Transaction);
+            prune.Parameters.AddWithValue("owner", owner);
+            prune.Parameters.AddWithValue("cutoff", now.Subtract(CallRecordRetention).UtcDateTime);
+            await prune.ExecuteNonQueryAsync(cancellationToken);
         }
-        await using var prune = new NpgsqlCommand("DELETE FROM companion_device_calls WHERE created_at < @cutoff AND admission_expires_at < clock_timestamp();", connection);
-        prune.Parameters.AddWithValue("cutoff", now.Subtract(CallRecordRetention).UtcDateTime);
-        await prune.ExecuteNonQueryAsync(cancellationToken);
     }
 }

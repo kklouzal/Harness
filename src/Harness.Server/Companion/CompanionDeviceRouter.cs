@@ -87,6 +87,13 @@ internal interface ICompanionDeviceRouter
     IReadOnlyList<CompanionDevicePresence> ListOnline();
     bool HasCapability(Guid deviceId, string capability);
 
+    // A fenced device's session stays for maintenance, and every call that is not stopping work is refused
+    // here (multi-user specification 15.4). Fencing a live session can also close it, because a device
+    // cancels all it owns on losing the connection, and its reconnection is then fenced from the start.
+    bool IsFenced(Guid deviceId);
+    void FenceOwner(Guid ownerUserId, bool closeSessions);
+    void UnfenceOwner(Guid ownerUserId);
+
     // Sends one call with a deadline and awaits its terminal outcome. Cancelling the token sends a
     // cancel frame and waits briefly for the device's own terminal result.
     Task<CompanionCallOutcome> CallAsync(Guid deviceId, CompanionCall call, CancellationToken cancellationToken);
@@ -155,6 +162,7 @@ internal sealed class CompanionDeviceRouter(
     private readonly CompanionRouterOptions _options = options ?? new CompanionRouterOptions();
     private readonly ConcurrentDictionary<Guid, CompanionDeviceSession> _sessions = new();
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _admissionGates = new();
+    private readonly ConcurrentDictionary<Guid, byte> _fencedOwners = new();
     private readonly List<CompanionEventSubscription> _subscriptions = [];
     private long _generation;
 
@@ -167,6 +175,22 @@ internal sealed class CompanionDeviceRouter(
 
     public bool HasCapability(Guid deviceId, string capability) =>
         GetPresence(deviceId)?.Capabilities.Contains(capability, StringComparer.Ordinal) == true;
+
+    public bool IsFenced(Guid deviceId) => _sessions.TryGetValue(deviceId, out var session) && session.Fenced;
+
+    public void FenceOwner(Guid ownerUserId, bool closeSessions)
+    {
+        _fencedOwners[ownerUserId] = 0;
+        foreach (var session in _sessions.Values)
+            if (session.Presence.OwnerUserId == ownerUserId) session.Fence(closeSessions);
+    }
+
+    public void UnfenceOwner(Guid ownerUserId)
+    {
+        if (!_fencedOwners.TryRemove(ownerUserId, out _)) return;
+        foreach (var session in _sessions.Values)
+            if (session.Presence.OwnerUserId == ownerUserId) session.Unfence();
+    }
 
     public Task<CompanionCallOutcome> CallAsync(Guid deviceId, CompanionCall call, CancellationToken cancellationToken) =>
         _sessions.TryGetValue(deviceId, out var session)
@@ -281,7 +305,11 @@ internal sealed class CompanionDeviceRouter(
                 device.Device.Id, device.Owner, sessionId, generation, protocol, hello.Hostname, hello.Os, hello.Arch, hello.Version,
                 hello.Capabilities, hello.Desktop, hello.Shells, hello.Home, hello.AgentStopped, now, device.NotAfter);
             session = new CompanionDeviceSession(socket, presence, device.NotAfter, persistence, this, time, logger, _options);
+            if (device.WorkFenced) _fencedOwners[device.Owner] = 0;
+            if (_fencedOwners.ContainsKey(device.Owner)) session.Fence(closeSession: false);
             _sessions[device.Device.Id] = session;
+            // Again now it can be found: FenceOwner either saw this session or set what this reads.
+            if (_fencedOwners.ContainsKey(device.Owner)) session.Fence(closeSession: false);
             session.SendWelcome(new CompanionWelcomeFrame(
                 sessionId.ToString("D"), protocol,
                 (int)_options.HeartbeatInterval.TotalSeconds, (int)_options.Liveness.TotalSeconds,

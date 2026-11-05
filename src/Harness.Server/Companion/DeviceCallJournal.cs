@@ -33,8 +33,8 @@ internal sealed class PostgresDeviceCallJournal(IConfiguration configuration) : 
     public async Task<(CallReservation Status, JournaledCall? Existing)> ReserveAsync(Guid ownerUserId, Guid callId, Guid deviceId, Guid? runId, Guid? toolExecutionId,
         string method, byte[] requestSha256, DateTimeOffset admissionExpiry, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var scope = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = scope.Connection;
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO companion_device_calls
                 (call_id, owner_user_id, device_id, run_id, tool_execution_id, method, request_sha256, state, admission_expires_at)
@@ -69,8 +69,8 @@ internal sealed class PostgresDeviceCallJournal(IConfiguration configuration) : 
 
     public async Task CompleteAsync(Guid ownerUserId, Guid callId, string state, JsonElement? result, string? errorCode, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var scope = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = scope.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE companion_device_calls
             SET state=@state, result=@result::jsonb, error_code=@code, completed_at=clock_timestamp(),

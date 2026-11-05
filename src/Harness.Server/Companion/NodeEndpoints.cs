@@ -156,20 +156,22 @@ internal static class NodeEndpoints
 
     private static async Task<IResult> ReadSelectionAsync(Guid conversationId, IConfiguration configuration, CurrentIdentity identity, NodeDirectory nodes, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        var facts = await ReadFactsAsync(connection, null, identity.User.Id, conversationId, cancellationToken);
+        SelectionFacts? facts;
+        await using (var scope = await OwnerDb.ScopeAsync(ConnectionStringOf(configuration), identity.User.Id, cancellationToken))
+            facts = await ReadFactsAsync(scope.Connection, null, identity.User.Id, conversationId, cancellationToken);
         return facts is null ? Results.NotFound() : Results.Ok(await ViewAsync(identity.User.Id, conversationId, facts, nodes, cancellationToken));
     }
+
+    private static string ConnectionStringOf(IConfiguration configuration) =>
+        ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
     private static IResult Error(int status, string code, string error) => Results.Json(new { error, code }, statusCode: status);
 
     private static async Task<IResult> SaveSelectionAsync(Guid conversationId, NodeSelectionRequest request, IConfiguration configuration, CurrentIdentity identity,
         NodeDirectory nodes, AssistantDeltaBroadcaster broadcaster, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var work = await OwnerDb.BeginAsync(ConnectionStringOf(configuration), identity.User.Id, cancellationToken);
+        var (connection, transaction) = (work.Connection, work.Transaction);
         var facts = await ReadFactsAsync(connection, transaction, identity.User.Id, conversationId, cancellationToken);
         if (facts is null) return Results.NotFound();
         if (facts.Source != "web")
@@ -193,7 +195,7 @@ internal static class NodeEndpoints
             update.Parameters.AddWithValue("owner", identity.User.Id);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
-        await transaction.CommitAsync(cancellationToken);
+        await work.CommitAsync(cancellationToken);
         broadcaster.NotifyDurableStateChanged(identity.User.Id, conversationId);
         return Results.Ok(await ViewAsync(identity.User.Id, conversationId, facts with { NodeId = requested }, nodes, cancellationToken));
     }

@@ -459,6 +459,33 @@ public sealed class NodeRoutingTests
         Assert.Equal(expected switch { "ok" => "completed", "cancelled" => "cancelled", "unknown" => "unknown", _ => "error" }, journal.Rows.Values.Single().State);
     }
 
+    // Multi-user 15.4: reactivation replays nothing. A call the fence refused keeps that answer under its ID.
+    [Fact]
+    public async Task ACallRefusedByAnAccountFenceIsNotSentAgainAfterReactivation()
+    {
+        var sent = 0;
+        var refusing = true;
+        var router = new FakeDeviceRouter
+        {
+            OnCall = (call, _) =>
+            {
+                if (refusing) return new(call.CallId!.Value, "error", null, new CompanionErrorBody(NodeErrors.AccountDisabled, "disabled", false, false), false);
+                sent++;
+                return FakeDeviceRouter.Ok(call, new { });
+            }
+        };
+        var journal = new FakeJournal([]);
+        var runner = new DeviceCallRunner(router, journal, TimeProvider.System);
+        var first = await runner.CallAsync(Owner, Dev, new("process.start", Params(1)), Execution, 0, TestContext.Current.CancellationToken);
+        Assert.Equal(NodeErrors.AccountDisabled, first.Error!.Code);
+
+        refusing = false;
+        var repeat = await runner.CallAsync(Owner, Dev, new("process.start", Params(1)), Execution, 0, TestContext.Current.CancellationToken);
+        Assert.Equal("error", repeat.Status);
+        Assert.Equal(NodeErrors.AccountDisabled, repeat.Error!.Code);
+        Assert.Equal(0, sent);
+    }
+
     [Fact]
     public async Task ADeviceThatStaysUnreachablePastTheDeadlineIsUnknown()
     {
@@ -574,6 +601,11 @@ internal sealed class FakeDeviceRouter : ICompanionDeviceRouter
     public CompanionDevicePresence? GetPresence(Guid deviceId) => Presences.GetValueOrDefault(deviceId);
     public IReadOnlyList<CompanionDevicePresence> ListOnline() => Presences.Values.ToArray();
     public bool HasCapability(Guid deviceId, string capability) => GetPresence(deviceId)?.Capabilities.Contains(capability) == true;
+
+    internal readonly HashSet<Guid> Fenced = [];
+    public bool IsFenced(Guid deviceId) => Fenced.Contains(deviceId);
+    public void FenceOwner(Guid ownerUserId, bool closeSessions) { }
+    public void UnfenceOwner(Guid ownerUserId) { }
 
     public Task<CompanionCallOutcome> CallAsync(Guid deviceId, CompanionCall call, CancellationToken cancellationToken)
     {

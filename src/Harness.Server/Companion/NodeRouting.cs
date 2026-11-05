@@ -18,6 +18,7 @@ internal static class NodeErrors
     internal const string NodeNotPermitted = "node_not_permitted";
     internal const string NodeRequired = "node_required";
     internal const string NodeUnknown = "node_unknown";
+    internal const string AccountDisabled = "account_disabled";
     internal const string DeviceOffline = "device_offline";
     internal const string ModelLacksModality = "model_lacks_modality";
     internal const string MediaUnusableAfterCompression = "media_unusable_after_compression";
@@ -208,6 +209,10 @@ internal static class NodeReceipts
         Unavailable, CompanionProtocol.Errors.DeviceUpdating, node, NotExecuted, true, lastSeen, available,
         $"Node {node} is installing an update; nothing was run. Try again shortly, or use another permitted node.");
 
+    internal static NodeReceipt AccountDisabled(string node, IReadOnlyList<string> available) => new(
+        Unavailable, NodeErrors.AccountDisabled, node, NotExecuted, false, null, available,
+        $"The account that owns node {node} is disabled; nothing was run. Tell the user.");
+
     internal static NodeReceipt CapabilityMissing(string node, string capability, IReadOnlyList<string> available) => new(
         Unavailable, CompanionProtocol.Errors.CapabilityMissing, node, NotExecuted, false, null, available,
         $"Node {node} does not offer {capability}; nothing was run. It may lack the permission or a desktop session; the owner must fix that on that computer. Tell the user.");
@@ -229,6 +234,7 @@ internal static class NodeReceipts
                 or CompanionProtocol.Errors.DeviceStoppedByUser or CompanionProtocol.Errors.CapabilityMissing
                 or CompanionProtocol.Errors.PermissionRequired or CompanionProtocol.Errors.IdentityConflict
                 or CompanionProtocol.Errors.Overload or NodeErrors.DeviceOffline or CompanionProtocol.Errors.RegistrationRemoved
+                or NodeErrors.AccountDisabled
                 ? Unavailable : DeviceError;
         var message = code switch
         {
@@ -245,7 +251,8 @@ internal static class NodeReceipts
         return new(status, code, node, unknown ? UnknownExecuted : NotExecuted,
             RetryableByCode(code) || error.Retryable && code is not (CompanionProtocol.Errors.DeviceStoppedByUser
                 or CompanionProtocol.Errors.RegistrationRemoved or NodeErrors.NodeNotPermitted or NodeErrors.NodeRequired
-                or NodeErrors.NodeUnknown or CompanionProtocol.Errors.CapabilityMissing or CompanionProtocol.Errors.PermissionRequired),
+                or NodeErrors.NodeUnknown or CompanionProtocol.Errors.CapabilityMissing or CompanionProtocol.Errors.PermissionRequired
+                or NodeErrors.AccountDisabled),
             lastSeen, available, message);
     }
 

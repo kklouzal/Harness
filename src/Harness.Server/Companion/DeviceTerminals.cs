@@ -39,8 +39,8 @@ internal static class DeviceTerminals
 
     internal static async Task<IReadOnlyList<InteractiveSessionSummary>> ListAsync(string? connectionString, Guid ownerId, Guid agentId, Guid runId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var scope = await OwnerDb.ScopeAsync(ConfigurationValue.Required(connectionString, "ConnectionStrings:Postgres"), ownerId, token);
+        var connection = scope.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {Columns} FROM exec_jobs job
             WHERE job.originating_run_id=@run AND job.owner_user_id=@owner AND job.agent_id=@agent AND job.pty_rows IS NOT NULL
@@ -57,8 +57,8 @@ internal static class DeviceTerminals
 
     private static async Task<Row?> GetAsync(string? connectionString, Guid ownerId, Guid conversationId, Guid runId, Guid sessionId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var scope = await OwnerDb.ScopeAsync(ConfigurationValue.Required(connectionString, "ConnectionStrings:Postgres"), ownerId, token);
+        var connection = scope.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {Columns} FROM exec_jobs job
             WHERE job.id=@session AND job.originating_run_id=@run AND job.conversation_id=@conversation AND job.owner_user_id=@owner AND job.pty_rows IS NOT NULL;

@@ -33,8 +33,8 @@ internal interface IHttpsAutomationState
     Task<int> CountDevicesBehindCompanionCertificateAsync(DateTimeOffset certificateNotAfter, CancellationToken cancellationToken);
 }
 
-// The instance's one record: stable identity, configured origins and trust transition state. No account
-// selects or owns it. The managed hostname is also held in memory for the origin gate, which runs on
+// The instance's one record: configured origins and trust transition state, with the instance UUID from
+// harness_instance. No account selects or owns it, and it holds no private content (SystemDb). The managed hostname is also held in memory for the origin gate, which runs on
 // every request.
 internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogger<CompanionInstanceStore> logger)
     : IHttpsAutomationState, IManagedHostnameSource
@@ -81,19 +81,16 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogg
 
     public async Task<CompanionInstance> GetInstanceAsync(CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(RequireConnectionString());
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(RequireConnectionString(), cancellationToken);
         await using var command = new NpgsqlCommand(
             """
-            INSERT INTO companion_instances (instance_id) VALUES (@instance)
-            ON CONFLICT (singleton) DO NOTHING;
-            SELECT instance_id, managed_hostname, companion_hostname, companion_previous_hostname,
+            INSERT INTO companion_instances DEFAULT VALUES ON CONFLICT (singleton) DO NOTHING;
+            SELECT (SELECT instance_id FROM harness_instance), managed_hostname, companion_hostname, companion_previous_hostname,
                    companion_hostname_changed_at, trust_generation, transition_phase, transition_generation,
                    transition_started_at, transition_cutover_at, transition_failure, cutover_attempt_started_at,
                    cutover_web_revision, cutover_companion_revision, cutover_retry_at, trust_document
             FROM companion_instances;
             """, connection);
-        command.Parameters.AddWithValue("instance", Guid.NewGuid());
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
             throw new InvalidOperationException("The Harness instance record could not be created.");
@@ -139,14 +136,12 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogg
     // Only this read crosses owners: it names the accounts, and each one's devices are then updated under that account.
     private async Task ClearDeviceUrlErrorsAsync(string? hostname, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(RequireConnectionString());
-        await connection.OpenAsync(cancellationToken);
         var owners = new List<Guid>();
+        await using (var connection = await SystemDb.OpenAsync(RequireConnectionString(), cancellationToken))
         await using (var read = new NpgsqlCommand(
             """
-            SELECT DISTINCT owner_user_id FROM companion_devices
-            WHERE companion_url_error IS NOT NULL
-              AND EXISTS (SELECT 1 FROM companion_instances WHERE companion_hostname IS DISTINCT FROM CAST(@hostname AS text));
+            SELECT owner FROM harness_companion_owners_with_url_errors() AS owner
+            WHERE EXISTS (SELECT 1 FROM companion_instances WHERE companion_hostname IS DISTINCT FROM CAST(@hostname AS text));
             """, connection))
         {
             read.Parameters.AddWithValue("hostname", (object?)hostname ?? DBNull.Value);
@@ -155,9 +150,10 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogg
         }
         foreach (var owner in owners)
         {
+            await using var scope = await OwnerDb.ScopeAsync(RequireConnectionString(), owner, cancellationToken);
             await using var clear = new NpgsqlCommand(
                 "UPDATE companion_devices SET companion_url_error = NULL WHERE owner_user_id = @owner AND companion_url_error IS NOT NULL;",
-                connection);
+                scope.Connection, scope.Transaction);
             clear.Parameters.AddWithValue("owner", owner);
             await clear.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -168,21 +164,20 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogg
     // devices, so this counts them all and reveals nothing about any one.
     public async Task<int> CountDevicesBehindCompanionCertificateAsync(DateTimeOffset certificateNotAfter, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(RequireConnectionString());
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(
-            """
-            SELECT count(*)::integer FROM companion_devices
-            WHERE state = 'active' AND session_generation IS NOT NULL
-              AND last_seen_at > clock_timestamp() - interval '5 minutes'
-              AND server_cert_not_after < @not_after - interval '1 second'
-            """, connection);
+        await using var connection = await SystemDb.OpenAsync(RequireConnectionString(), cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT harness_companion_stale_certificate_device_count(@not_after)", connection);
         command.Parameters.AddWithValue("not_after", certificateNotAfter);
         return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    internal Task SetInstanceIdAsync(Guid instanceId, CancellationToken cancellationToken) =>
-        UpdateAsync("instance_id = @instance", command => command.Parameters.AddWithValue("instance", instanceId), cancellationToken);
+    // harness_instance holds the one instance UUID (multi-user specification 4.1).
+    internal async Task SetInstanceIdAsync(Guid instanceId, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(RequireConnectionString(), cancellationToken);
+        await using var command = new NpgsqlCommand("UPDATE harness_instance SET instance_id = @instance", connection);
+        command.Parameters.AddWithValue("instance", instanceId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
 
     // Mirrors the bundle's transition facts into the instance record and keeps the last good
     // document, so a server restart during a Kubernetes API outage still has its trust state.
@@ -237,15 +232,12 @@ internal sealed class CompanionInstanceStore(IConfiguration configuration, ILogg
 
     private async Task UpdateAsync(string assignments, Action<NpgsqlCommand> bind, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(RequireConnectionString());
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(RequireConnectionString(), cancellationToken);
         await using var command = new NpgsqlCommand(
             $"""
-            INSERT INTO companion_instances (instance_id) VALUES (@new_instance)
-            ON CONFLICT (singleton) DO NOTHING;
+            INSERT INTO companion_instances DEFAULT VALUES ON CONFLICT (singleton) DO NOTHING;
             UPDATE companion_instances SET {assignments}, updated_at = clock_timestamp();
             """, connection);
-        command.Parameters.AddWithValue("new_instance", Guid.NewGuid());
         bind(command);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
