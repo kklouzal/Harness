@@ -33,7 +33,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
     [PostgreSqlFact]
     public async Task ScopePermissionProjectionSeesFirstAndUpdatedFactsWithoutMetadataGrantInference()
     {
-        await using var fixture = await NativeFixture.CreateAsync();
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await using var fixture = await NativeFixture.CreateAsync(ownConnectionString: schema.ConnectionString);
         var at = DateTime.UtcNow.AddHours(1);
         await fixture.PermissionAsync(false, at);
         Assert.False(await fixture.AvailableAsync()); // AFTER INSERT sees the newly written scope fact.
@@ -309,9 +311,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             allowedUsers = new[] { new { nativeUserId = "allowed", displayName = "Allowed", enabled = true } }
         };
 
-        internal static async Task<NativeFixture> CreateAsync(string routing = "single", IChannelPlugin? plugin = null)
+        internal static async Task<NativeFixture> CreateAsync(string routing = "single", IChannelPlugin? plugin = null, string? ownConnectionString = null)
         {
-            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var cs = ownConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
             var config = PostgresTestSupport.Configuration(cs, "native-facts-" + Guid.NewGuid().ToString("N"), "Native facts");
             var owner = await TestDatabase.InitializeAsync(config);
             var workspaceRoot = Path.Combine(Path.GetTempPath(), "harness-owned-native-facts-" + Guid.NewGuid().ToString("N"));
