@@ -159,9 +159,11 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
             await ExecuteAsOwnerRoleAsync("""
                 INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Compacted');
                 INSERT INTO conversation_compactions (id, owner_user_id, conversation_id, status, cutoff_kind, cutoff_source_id,
-                    cutoff_created_at, source_unit_count, source_rendered_tokens, source_digest, model)
+                    cutoff_created_at, source_unit_count, source_rendered_tokens, source_digest, model,
+                    provider_id, provider_name, provider_type, provider_base_url, provider_model, provider_request_timeout_seconds)
                 VALUES (@compaction, @owner, @conversation, 'pending', 'ordinary_turn', gen_random_uuid(), clock_timestamp(), 2, 100,
-                    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'summary-model');
+                    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'summary-model',
+                    gen_random_uuid(), 'Compaction', 'llama.cpp', 'http://provider.invalid/', 'summary-model', 120);
                 UPDATE conversation_compactions SET status = 'succeeded', content = 'summary', recent_content = '',
                     output_rendered_tokens = 10, completed_at = clock_timestamp() WHERE id = @compaction;
                 """, ("conversation", conversation), ("owner", alice), ("agent", agent), ("compaction", compaction));

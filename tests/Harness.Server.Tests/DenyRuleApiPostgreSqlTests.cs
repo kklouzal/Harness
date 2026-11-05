@@ -227,7 +227,7 @@ public sealed class DenyRuleApiPostgreSqlTests
             using var agentResponse = await client.PostAsJsonAsync("/api/agents", new { name = "Coder", systemPrompt = "Code." },
                 TestContext.Current.CancellationToken);
             var agentId = (await Json(agentResponse)).GetProperty("id").GetGuid();
-            var agentRoot = Path.Combine(workspace, agentId.ToString("D"));
+            var agentRoot = Path.Combine(workspace, "users", owner.Id.ToString("D"), agentId.ToString("D"));
             Directory.CreateDirectory(agentRoot);
             await File.WriteAllTextAsync(Path.Combine(agentRoot, "release.sh"), "#!/bin/sh\nmake\ngit push -f\n", TestContext.Current.CancellationToken);
             using (var allow = await client.PostAsJsonAsync("/api/rules", new

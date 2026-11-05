@@ -303,8 +303,8 @@ public sealed class EndpointClassificationTests
         "PUT /api/https",
     ];
 
-    // Administrator by the spec. Cloak connections are being converted separately (branch mu-cloak), which adds the gate there.
-    private static readonly string[] AdministratorLaterCloak =
+    // Cloak connections are instance configuration (spec 10.1).
+    private static readonly string[] CloakConnections =
     [
         "DELETE /api/channel-accounts/{accountId}",
         "DELETE /api/channel-accounts/{accountId}/authentication",
@@ -312,6 +312,7 @@ public sealed class EndpointClassificationTests
         "GET /api/channel-accounts/{accountId}/authentication",
         "GET /api/channel-accounts/{accountId}/directory",
         "GET /api/channel-accounts/{accountId}/directory/users",
+        "GET /api/channel-accounts/{accountId}/routes",
         "GET /api/channel-accounts/{accountId}/runtime",
         "POST /api/channel-accounts",
         "PUT /api/channel-accounts/{accountId}",
@@ -319,8 +320,8 @@ public sealed class EndpointClassificationTests
         "PUT /api/channel-accounts/{accountId}/voice-follow-target",
     ];
 
-    // Administrator plus the owned binding, in the same separate Cloak work.
-    private static readonly string[] BindingLaterCloak =
+    // Administrator plus ownership of the binding (spec 10.1): the role gate is here, ownership is row-level security.
+    private static readonly string[] CloakBindings =
     [
         "DELETE /api/channel-bindings/{bindingId}",
         "GET /api/channel-bindings",
@@ -389,7 +390,7 @@ public sealed class EndpointClassificationTests
         using var factory = Factory(AccountRoles.Administrator);
         var routes = Registered(factory.Services);
         string[][] all = [Health, Public, Machine, User, SharedOrOwnNative, OwnNative, OwnNativeFresh, Administrator, AdministratorFresh,
-            AdministratorLaterCloak, BindingLaterCloak, AdministratorLaterMcp, PublicLaterMcp];
+            CloakConnections, CloakBindings, AdministratorLaterMcp, PublicLaterMcp];
         var classified = all.SelectMany(list => list).ToArray();
         Assert.Equal(classified.Length, classified.Distinct(StringComparer.Ordinal).Count());
         var unclassified = routes.Keys.Except(classified, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
@@ -404,7 +405,7 @@ public sealed class EndpointClassificationTests
         Assert.NotNull(authorization.FallbackPolicy);
         Assert.Contains(authorization.FallbackPolicy!.Requirements, requirement => requirement is Microsoft.AspNetCore.Authorization.Infrastructure.DenyAnonymousAuthorizationRequirement);
 
-        foreach (var route in Administrator.Concat(AdministratorFresh))
+        foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings))
             Assert.True(HasPolicy(routes[route], AccountPolicies.Administrator), route);
         foreach (var route in User.Concat(SharedOrOwnNative).Concat(OwnNative).Concat(OwnNativeFresh))
             Assert.False(HasPolicy(routes[route], AccountPolicies.Administrator), route);
@@ -417,10 +418,10 @@ public sealed class EndpointClassificationTests
     {
         await using var factory = Factory(AccountRoles.User);
         using var client = factory.CreateClient();
-        foreach (var route in Administrator.Concat(AdministratorFresh))
+        foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings))
         {
             var parts = route.Split(' ');
-            var path = System.Text.RegularExpressions.Regex.Replace(parts[1], "{(providerId|ruleId|templateId|accountId)}", Guid.NewGuid().ToString());
+            var path = System.Text.RegularExpressions.Regex.Replace(parts[1], "{(providerId|ruleId|templateId|accountId|bindingId)}", Guid.NewGuid().ToString());
             path = path.Replace("{id}", "python", StringComparison.Ordinal);
             using var request = new HttpRequestMessage(new HttpMethod(parts[0]), path);
             using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
