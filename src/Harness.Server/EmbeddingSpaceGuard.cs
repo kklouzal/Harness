@@ -211,9 +211,7 @@ internal sealed class EmbeddingSpaceGuard
               -- An owner with nothing indexed or queued has no vectors to protect;
               -- its first failing index attempt requests verification instead.
               AND (EXISTS (SELECT 1 FROM agent_memories am WHERE am.owner_user_id=@owner)
-                OR EXISTS (SELECT 1 FROM memory_index_jobs job
-                           JOIN messages m ON m.id=job.source_message_id
-                           WHERE m.owner_user_id=@owner));
+                OR EXISTS (SELECT 1 FROM memory_index_jobs job WHERE job.owner_user_id=@owner));
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;

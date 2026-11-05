@@ -39,7 +39,10 @@ public sealed class ProviderScopeMigrationPostgreSqlTests
         DROP TRIGGER provider_defaults_validate ON provider_defaults;
         DROP TRIGGER conversations_validate_provider ON conversations;
         DROP TRIGGER projects_validate_provider ON projects;
-        DROP POLICY harness_owner ON provider_defaults;
+        DROP POLICY harness_read ON provider_defaults;
+        DROP POLICY harness_insert ON provider_defaults;
+        DROP POLICY harness_update ON provider_defaults;
+        DROP POLICY harness_delete ON provider_defaults;
         DELETE FROM provider_defaults;
         DELETE FROM providers;
         ALTER TABLE provider_defaults

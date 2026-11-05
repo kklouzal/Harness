@@ -1703,8 +1703,35 @@ internal sealed class DatabaseInitializer(
                 CHECK ((locked_at IS NULL) = (lease_id IS NULL));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
-        CREATE INDEX IF NOT EXISTS memory_index_jobs_available_idx
-            ON memory_index_jobs (available_at, created_at, source_message_id);
+        -- A job belongs to its source message's owner. The column is that owner, derived whenever a write names the source
+        -- or the owner (a message's owner never changes: its composite keys hold it to its conversation's), so each owner's
+        -- claim reads only its own due jobs, in order, instead of walking every owner's backlog through messages.
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS owner_user_id uuid;
+        CREATE OR REPLACE FUNCTION harness_memory_index_job_owner() RETURNS trigger
+            LANGUAGE plpgsql AS $owner$
+        BEGIN
+            SELECT owner_user_id INTO NEW.owner_user_id FROM messages WHERE id = NEW.source_message_id;
+            IF NOT FOUND THEN
+                -- Absent or another owner's (row-level security hides it): the foreign key's refusal, either way.
+                RAISE EXCEPTION 'The memory index job''s source message does not exist.'
+                    USING ERRCODE = 'foreign_key_violation', CONSTRAINT = 'memory_index_jobs_source_message_id_fkey';
+            END IF;
+            RETURN NEW;
+        END $owner$;
+        DO $owner$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'memory_index_jobs'::regclass AND tgname = 'memory_index_jobs_owner') THEN
+                CREATE TRIGGER memory_index_jobs_owner BEFORE INSERT OR UPDATE OF source_message_id, owner_user_id ON memory_index_jobs
+                    FOR EACH ROW EXECUTE FUNCTION harness_memory_index_job_owner();
+            END IF;
+            IF NOT (SELECT attnotnull FROM pg_attribute WHERE attrelid = 'memory_index_jobs'::regclass AND attname = 'owner_user_id') THEN
+                UPDATE memory_index_jobs job SET owner_user_id = message.owner_user_id
+                FROM messages message WHERE message.id = job.source_message_id AND job.owner_user_id IS NULL;
+                ALTER TABLE memory_index_jobs ALTER COLUMN owner_user_id SET NOT NULL;
+            END IF;
+        END $owner$;
+        DROP INDEX IF EXISTS memory_index_jobs_available_idx;
+        CREATE INDEX IF NOT EXISTS memory_index_jobs_owner_available_idx
+            ON memory_index_jobs (owner_user_id, available_at, created_at, source_message_id);
 
         CREATE OR REPLACE FUNCTION harness_enqueue_memory_index()
         RETURNS trigger
@@ -6010,7 +6037,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 1;
+    internal const int SchemaVersion = 2;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {

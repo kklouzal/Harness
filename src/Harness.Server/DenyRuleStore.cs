@@ -275,6 +275,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
             return new(DenyRuleMutationStatus.NotFound);
         if (input.ProjectId is { } project && !await ProjectExistsAsync(connection, transaction, ownerUserId, project, cancellationToken))
             return new(DenyRuleMutationStatus.NotFound);
+        // A global rule is shared configuration, which only the instance context writes.
+        if (input.Scope == DenyRuleScope.Global) await ownerDb.UseInstanceContextAsync(cancellationToken);
         await using (var count = new NpgsqlCommand("SELECT count(*) FROM deny_rules WHERE owner_user_id IS NOT DISTINCT FROM @owner", connection, transaction))
         {
             count.Parameters.Add(TargetOwner(ownerUserId, input));
@@ -309,7 +311,7 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         if (!await LockOwnerAsync(connection, transaction, ownerUserId, cancellationToken))
             return new(DenyRuleMutationStatus.NotFound);
         await LockInstanceAsync(connection, transaction, cancellationToken);
-        var current = await GetAsync(connection, transaction, ownerUserId, ruleId, cancellationToken);
+        var current = await GetAsync(connection, transaction, ownerUserId, ruleId, cancellationToken, forUpdate: true);
         if (current is null) return new(DenyRuleMutationStatus.NotFound);
         if (input.AgentId is { } agent && !await AgentExistsAsync(connection, transaction, ownerUserId, agent, cancellationToken))
             return new(DenyRuleMutationStatus.NotFound);
@@ -317,22 +319,63 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
             return new(DenyRuleMutationStatus.NotFound);
         if (current.Revision != expectedRevision) return new(DenyRuleMutationStatus.Conflict, current);
         var moved = current.Scope != input.Scope || current.ProjectId != input.ProjectId || current.AgentId != input.AgentId;
-        await using (var update = new NpgsqlCommand("""
-            UPDATE deny_rules
-            SET owner_user_id=@owner, scope=@scope, project_id=@project, agent_id=@agent, kind=@kind, effect=@effect, access=@access,
-                pattern=@pattern, note=@note, enabled=@enabled,
-                position=COALESCE(@position, CASE WHEN @moved THEN COALESCE((SELECT max(other.position) FROM deny_rules other
-                    WHERE other.owner_user_id IS NOT DISTINCT FROM @owner AND other.scope=@scope
-                      AND other.project_id IS NOT DISTINCT FROM @project
-                      AND other.agent_id IS NOT DISTINCT FROM @agent AND other.id<>@id), 0) + 1 ELSE position END),
-                revision=revision + 1, updated_at=clock_timestamp()
-            WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@caller);
-            """, connection, transaction))
+        var wasShared = current.Scope == DenyRuleScope.Global;
+        var isShared = input.Scope == DenyRuleScope.Global;
+        // Each registry is written in its own context: the instance's global rules in the instance context, the owner's
+        // rules in the owner's. A rule moving between them leaves one and joins the other, keeping its identity and history.
+        if (wasShared) await ownerDb.UseInstanceContextAsync(cancellationToken);
+        if (wasShared == isShared)
         {
+            await using var update = new NpgsqlCommand("""
+                UPDATE deny_rules
+                SET scope=@scope, project_id=@project, agent_id=@agent, kind=@kind, effect=@effect, access=@access,
+                    pattern=@pattern, note=@note, enabled=@enabled,
+                    position=COALESCE(@position, CASE WHEN @moved THEN COALESCE((SELECT max(other.position) FROM deny_rules other
+                        WHERE other.owner_user_id IS NOT DISTINCT FROM @owner AND other.scope=@scope
+                          AND other.project_id IS NOT DISTINCT FROM @project
+                          AND other.agent_id IS NOT DISTINCT FROM @agent AND other.id<>@id), 0) + 1 ELSE position END),
+                    revision=revision + 1, updated_at=clock_timestamp()
+                WHERE id=@id AND owner_user_id IS NOT DISTINCT FROM @owner;
+                """, connection, transaction);
             update.Parameters.AddWithValue("id", ruleId);
             update.Parameters.AddWithValue("moved", moved);
             AddInputParameters(update, ownerUserId, input);
             await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+        else
+        {
+            Guid? createdBy;
+            string? defaultKey;
+            DateTime createdAt;
+            await using (var remove = new NpgsqlCommand(
+                "DELETE FROM deny_rules WHERE id=@id RETURNING created_by_user_id, default_key, created_at", connection, transaction))
+            {
+                remove.Parameters.AddWithValue("id", ruleId);
+                await using var reader = await remove.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken))
+                    throw new InvalidOperationException("The locked deny rule was not removed from its registry.");
+                createdBy = reader.IsDBNull(0) ? null : reader.GetGuid(0);
+                defaultKey = reader.IsDBNull(1) ? null : reader.GetString(1);
+                createdAt = reader.GetDateTime(2);
+            }
+            if (isShared) await ownerDb.UseInstanceContextAsync(cancellationToken);
+            else await ownerDb.UseOwnerContextAsync(cancellationToken);
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO deny_rules (id, owner_user_id, created_by_user_id, scope, project_id, agent_id, kind, effect, access,
+                    pattern, note, enabled, position, default_key, revision, created_at)
+                VALUES (@id, @owner, @created_by, @scope, @project, @agent, @kind, @effect, @access, @pattern, @note, @enabled,
+                    COALESCE(@position, COALESCE((SELECT max(position) FROM deny_rules
+                        WHERE owner_user_id IS NOT DISTINCT FROM @owner AND scope=@scope
+                          AND project_id IS NOT DISTINCT FROM @project AND agent_id IS NOT DISTINCT FROM @agent), 0) + 1),
+                    @default_key, @revision, @created_at);
+                """, connection, transaction);
+            insert.Parameters.AddWithValue("id", ruleId);
+            insert.Parameters.Add(new NpgsqlParameter("created_by", NpgsqlDbType.Uuid) { Value = (object?)createdBy ?? DBNull.Value });
+            insert.Parameters.Add(new NpgsqlParameter("default_key", NpgsqlDbType.Text) { Value = (object?)defaultKey ?? DBNull.Value });
+            insert.Parameters.AddWithValue("revision", current.Revision + 1);
+            insert.Parameters.AddWithValue("created_at", createdAt);
+            AddInputParameters(insert, ownerUserId, input);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
         }
         var rule = await GetAsync(connection, transaction, ownerUserId, ruleId, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -342,24 +385,30 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
     internal async Task<DenyRuleMutationStatus> DeleteAsync(Guid ownerUserId, Guid ruleId, long? expectedRevision,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            WITH target AS (
-                SELECT id, revision FROM deny_rules WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner) FOR UPDATE),
-            deleted AS (
-                DELETE FROM deny_rules rule USING target
-                WHERE rule.id=target.id AND (@expected IS NULL OR target.revision=@expected)
-                RETURNING 1)
-            SELECT (SELECT count(*) FROM target), (SELECT count(*) FROM deleted);
-            """, connection);
-        command.Parameters.AddWithValue("id", ruleId);
-        command.Parameters.AddWithValue("owner", ownerUserId);
-        command.Parameters.Add(new NpgsqlParameter("expected", NpgsqlDbType.Bigint) { Value = (object?)expectedRevision ?? DBNull.Value });
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        if (reader.GetInt64(0) == 0) return DenyRuleMutationStatus.NotFound;
-        return reader.GetInt64(1) == 0 ? DenyRuleMutationStatus.Conflict : DenyRuleMutationStatus.Succeeded;
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        bool shared;
+        long revision;
+        await using (var target = new NpgsqlCommand(
+            "SELECT owner_user_id IS NULL, revision FROM deny_rules WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner) FOR UPDATE",
+            ownerDb.Connection, ownerDb.Transaction))
+        {
+            target.Parameters.AddWithValue("id", ruleId);
+            target.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await target.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return DenyRuleMutationStatus.NotFound;
+            shared = reader.GetBoolean(0);
+            revision = reader.GetInt64(1);
+        }
+        if (expectedRevision is { } expected && expected != revision) return DenyRuleMutationStatus.Conflict;
+        if (shared) await ownerDb.UseInstanceContextAsync(cancellationToken);
+        await using (var delete = new NpgsqlCommand("DELETE FROM deny_rules WHERE id=@id", ownerDb.Connection, ownerDb.Transaction))
+        {
+            delete.Parameters.AddWithValue("id", ruleId);
+            if (await delete.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("The locked deny rule was not deleted.");
+        }
+        await ownerDb.CommitAsync(cancellationToken);
+        return DenyRuleMutationStatus.Succeeded;
     }
 
     private static async Task<bool> LockOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -417,10 +466,11 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
     }
 
     private static async Task<DenyRule?> GetAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid ownerUserId, Guid ruleId, CancellationToken cancellationToken)
+        Guid ownerUserId, Guid ruleId, CancellationToken cancellationToken, bool forUpdate = false)
     {
         await using var command = new NpgsqlCommand(
-            $"SELECT {Columns} FROM deny_rules WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner)", connection, transaction);
+            $"SELECT {Columns} FROM deny_rules WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner){(forUpdate ? " FOR UPDATE" : "")}",
+            connection, transaction);
         command.Parameters.AddWithValue("id", ruleId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         return (await ReadAsync(command, cancellationToken)).SingleOrDefault();

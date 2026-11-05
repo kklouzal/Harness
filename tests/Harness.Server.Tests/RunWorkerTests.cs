@@ -6710,7 +6710,6 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         await schema.InitializeAsync();
         var fixture = await CreateFixture(schemaConnectionString: schema.ConnectionString);
-        await schema.GrantRuntimeAsync();
         return fixture;
     }
 

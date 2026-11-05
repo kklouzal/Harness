@@ -1092,7 +1092,6 @@ public sealed class MemoryWikiStorePostgreSqlTests
         try
         {
             await DatabaseInitializer.MigrateAsync(configuration);
-            await schema.GrantRuntimeAsync();
             var queue = new MemoryEditQueue(connectionString);
             var queued = await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "duplicate");
             Assert.Equal(oldest, queued.Id);

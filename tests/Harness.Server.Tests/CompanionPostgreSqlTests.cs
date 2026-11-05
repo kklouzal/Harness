@@ -103,7 +103,6 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
                 await using var reset = new NpgsqlCommand("DELETE FROM companion_instances", connection);
                 await reset.ExecuteNonQueryAsync();
             }
-            await Schema.GrantRuntimeAsync();
             Factory = NewFactory(Owner);
             if (kestrel) Factory.UseKestrel(0);
             Owners = Factory.CreateClient();

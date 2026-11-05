@@ -1121,7 +1121,7 @@ internal sealed partial class MemoryStore
         }
     }
 
-    // memory_index_jobs carries no owner: a job belongs to its source message's owner.
+    // A job's owner is its source message's (memory_index_jobs_owner), and its index leads with that owner.
     private async Task<IndexJob?> ClaimNextIndexJobAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1131,15 +1131,13 @@ internal sealed partial class MemoryStore
                     last_error='Lifetime embedding failure accounting is exhausted; recovery is unavailable.',updated_at=clock_timestamp()
                 WHERE source_message_id IN (
                     SELECT queued.source_message_id FROM memory_index_jobs queued
-                    JOIN messages m ON m.id=queued.source_message_id AND m.owner_user_id=@owner
-                    WHERE queued.attempts=@history_limit AND queued.quarantined_at IS NULL
+                    WHERE queued.owner_user_id=@owner AND queued.attempts=@history_limit AND queued.quarantined_at IS NULL
                         AND queued.available_at<=clock_timestamp() AND (queued.locked_at IS NULL OR queued.locked_at<clock_timestamp()-interval '10 minutes')
                     ORDER BY queued.available_at,queued.created_at,queued.source_message_id FOR UPDATE OF queued SKIP LOCKED LIMIT 1)
             ), candidate AS (
                 SELECT queued.source_message_id
                 FROM memory_index_jobs queued
-                JOIN messages m ON m.id=queued.source_message_id AND m.owner_user_id=@owner
-                WHERE queued.available_at <= clock_timestamp()
+                WHERE queued.owner_user_id=@owner AND queued.available_at <= clock_timestamp()
                   AND queued.quarantined_at IS NULL
                   AND queued.attempts<@history_limit
                   AND (queued.locked_at IS NULL OR queued.locked_at < clock_timestamp() - interval '10 minutes')

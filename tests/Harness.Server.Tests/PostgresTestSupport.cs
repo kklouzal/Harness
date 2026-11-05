@@ -101,9 +101,6 @@ public sealed class PrivatePostgresSchema : IAsyncLifetime
     internal string ConnectionString { get; private set; } = "";
     internal string RuntimeConnectionString => $"{ConnectionString};Options=-c role={RuntimeRole}";
 
-    /// <summary>What <see cref="RowLevelSecurity.GrantsSql"/> gives the serving role on public. Run after each migration.</summary>
-    internal Task GrantRuntimeAsync() => TestDatabase.GrantRuntimeAsync(ConnectionString, _name);
-
     public async ValueTask InitializeAsync()
     {
         if (PostgreSqlFactAttribute.ConnectionString is not { Length: > 0 } shared) return;
