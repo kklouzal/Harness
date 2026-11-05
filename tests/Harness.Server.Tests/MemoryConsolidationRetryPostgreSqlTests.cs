@@ -124,13 +124,13 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         // Existing rows remain unclassified rather than guessing their historical
         // provider. One current reevaluation establishes the new bounded policy.
         await f.Sql("UPDATE memory_maintenance_runs SET embedding_unavailable=TRUE WHERE id=@run");
-        Assert.Equal(f.Owner.Id, (await DatabaseInitializer.InitializeAsync(f.Configuration, f.Token)).Id);
+        Assert.Equal(f.Owner.Id, (await TestDatabase.InitializeAsync(f.Configuration, f.Token)).Id);
         var exception = await Assert.ThrowsAsync<PostgresException>(() =>
             f.Sql("UPDATE memory_maintenance_runs SET failed_embedding_profile_fingerprint=decode('00','hex') WHERE id=@run"));
         Assert.Equal(PostgresErrorCodes.CheckViolation, exception.SqlState);
         var pages = await ClearEmbeddingSets(f);
         Assert.True(await f.Store.DisableConsolidationEmbeddingsForRunAsync(f.Run, pages, f.Provider, f.Token));
-        Assert.Equal(f.Owner.Id, (await DatabaseInitializer.InitializeAsync(f.Configuration, f.Token)).Id);
+        Assert.Equal(f.Owner.Id, (await TestDatabase.InitializeAsync(f.Configuration, f.Token)).Id);
         await using var connection = new NpgsqlConnection(f.ConnectionString);
         await connection.OpenAsync(f.Token);
         await using var proof = new NpgsqlCommand("""

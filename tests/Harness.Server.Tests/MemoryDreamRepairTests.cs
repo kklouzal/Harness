@@ -263,7 +263,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     private static async Task<(Guid Owner, Guid Conversation, Guid Message)> CreateDreamRepairSourceAsync()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"dream-repair-{Guid.NewGuid():N}", "Dream Repair"));
         try
         {

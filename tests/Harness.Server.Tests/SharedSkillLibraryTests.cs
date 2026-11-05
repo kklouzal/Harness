@@ -304,7 +304,7 @@ public sealed partial class SkillEvidenceRegressionTests
         await using var f = await Fixture.Create();
         var origin = await LibraryOrigin(f);
         var skill = Assert.IsType<StoredSkill>(await PublishOrigin(f, origin));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(f.ConnectionString,
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(f.ConnectionString,
             $"other-library-{Guid.NewGuid():N}", "Other owner"));
         try
         {

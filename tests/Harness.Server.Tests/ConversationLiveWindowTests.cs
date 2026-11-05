@@ -25,7 +25,7 @@ public sealed partial class ConversationEventsTests
     public async Task LiveWindowBoundsHugeToolHistoryAndReasoningWithoutLosingRestContent()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"sse-large-window-{Guid.NewGuid():N}", "SSE large window owner"));
         try
         {
@@ -101,7 +101,7 @@ public sealed partial class ConversationEventsTests
     public async Task PartialWindowInvalidationSurvivesInvisibleOldEditsAndConcurrentNewRows()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"sse-continuity-{Guid.NewGuid():N}", "SSE continuity owner"));
         try
         {
@@ -164,7 +164,7 @@ public sealed partial class ConversationEventsTests
     public async Task LiveWindowAppliesByteBudgetBeforeReturningWholeMessages()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"sse-byte-window-{Guid.NewGuid():N}", "SSE byte window owner"));
         try
         {
@@ -206,7 +206,7 @@ public sealed partial class ConversationEventsTests
     public async Task LiveWindowRetainsOldActiveRunAndHeartbeatSendsOnlyInteractiveMetadata()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"sse-active-window-{Guid.NewGuid():N}", "SSE active window owner"));
         var runtime = new ObservabilityExecRuntime();
         try
@@ -323,7 +323,7 @@ public sealed partial class ConversationEventsTests
     public async Task TransportSheddingCanOmitTheOnlyMessageWithoutTruncatingReceipts()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"sse-empty-message-window-{Guid.NewGuid():N}", "SSE empty message window owner"));
         try
         {

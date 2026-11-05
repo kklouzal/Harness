@@ -594,7 +594,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(cs, $"{name}-{Guid.NewGuid():N}", "Rewind owner");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             var f = new RewindHistory(cs, configuration, owner.Id, Guid.NewGuid(), Guid.NewGuid(), Guid.Empty,
                 Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
                 Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());

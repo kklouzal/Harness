@@ -6467,7 +6467,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     public async Task ToolExecutionConstraintsMatchTerminalStatusFacts()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(new ConfigurationBuilder()
+        var user = await TestDatabase.InitializeAsync(new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Postgres"] = connectionString,
@@ -6528,7 +6528,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 schemaConnectionString,
                 $"codex-native-upgrade-{Guid.NewGuid():N}",
                 "Codex native upgrade");
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
 
             await using (var connection = new NpgsqlConnection(schemaConnectionString))
             {
@@ -6555,8 +6555,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await corrupt.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
 
             await using var verify = new NpgsqlConnection(schemaConnectionString);
             await verify.OpenAsync();
@@ -6609,7 +6609,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     private static async Task<Fixture> CreateFixture(bool isolated = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString,
             $"worker-{Guid.NewGuid():N}",
             "Worker User",

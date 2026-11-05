@@ -34,7 +34,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
         internal static async Task<Fixture> CreateAsync(bool manageIngress = true)
         {
             var fixture = new Fixture();
-            fixture.Owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            fixture.Owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 fixture.ConnectionString, $"lifecycle-{Guid.NewGuid():N}", "Lifecycle"));
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(
                 [new KeyValuePair<string, string?>("ConnectionStrings:Postgres", fixture.ConnectionString)]).Build();

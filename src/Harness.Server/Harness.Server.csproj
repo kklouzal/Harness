@@ -17,10 +17,15 @@
     <PackageReference Include="ModelContextProtocol.Core" Version="2.3.0" />
     <!-- JWS verification of device renewal proofs (docs/companion.md#renewal-proof). MIT. -->
     <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.23.0" />
+    <!-- Account-recovery mail through an operator-configured SMTP service (docs/accounts.md). MIT. -->
+    <PackageReference Include="MailKit" Version="4.17.0" />
+    <!-- MimeKit's floor has published advisories; the patched servicing release. -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.8" />
   </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="LanguagePacks/*.json" LogicalName="LanguagePacks.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Accounts/password-blocklist.txt" LogicalName="Harness.Server.Accounts.password-blocklist.txt" />
     <ProjectReference Include="../Harness.StorageContracts/Harness.StorageContracts.csproj" />
   </ItemGroup>
 

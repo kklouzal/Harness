@@ -216,7 +216,7 @@ public sealed partial class SubagentStoreTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"subagent-{Guid.NewGuid():N}", "Subagent test");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         using var cancellation = new RunCancellationCoordinator();
         using var runWake = new RunWorkerWakeSignal();
         using var conversationWake = new ConversationWakeSignal();

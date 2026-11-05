@@ -105,7 +105,7 @@ public sealed class ProviderSelectedModelEndpointTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"selected-model-{Guid.NewGuid():N}", "Selected Model User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var plugin = new SelectedModelPlugin();
         try
         {

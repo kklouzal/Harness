@@ -18,7 +18,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"channel-required-{Guid.NewGuid():N}", "Channel required-field fixture");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         try
         {
             var cloak = missing == "follow_revision";

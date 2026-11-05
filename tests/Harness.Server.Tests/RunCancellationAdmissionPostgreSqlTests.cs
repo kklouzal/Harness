@@ -11,7 +11,7 @@ public sealed class RunCancellationAdmissionPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cancellation-admission-{Guid.NewGuid():N}", "Cancellation owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
         try
         {

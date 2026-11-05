@@ -34,7 +34,7 @@ public sealed class DatabaseInitializerPostgreSqlTests
             var configuration = PostgresTestSupport.Configuration(
                 builder.ConnectionString, $"fresh-schema-{Guid.NewGuid():N}",
                 "Fresh Schema User");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
 
             await using var verifyConnection = new NpgsqlConnection(builder.ConnectionString);
             await verifyConnection.OpenAsync();
@@ -111,7 +111,7 @@ public sealed class DatabaseInitializerPostgreSqlTests
             }
             for (var pass = 0; pass < 2; pass++)
             {
-                if (pass != 0) await DatabaseInitializer.InitializeAsync(configuration);
+                if (pass != 0) await TestDatabase.InitializeAsync(configuration);
                 foreach (var invalid in new (Guid? Instance, long? Generation)[]
                 {
                     (null, 1), (Guid.NewGuid(), null), (Guid.NewGuid(), -1)
@@ -156,7 +156,7 @@ public sealed class DatabaseInitializerPostgreSqlTests
                 var original = Assert.IsType<string>(await persistent.ExecuteScalarAsync());
                 var lateTemporarySchema = new NpgsqlConnectionStringBuilder(builder.ConnectionString)
                 { SearchPath = $"{schema},public,pg_temp", Pooling = false }.ConnectionString;
-                await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+                await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                     lateTemporarySchema, configuration["TrustedLan:IdentityKey"]!, "Fresh Schema User"));
                 Assert.Equal(original, await persistent.ExecuteScalarAsync());
             }
@@ -180,7 +180,7 @@ public sealed class DatabaseInitializerPostgreSqlTests
                     """, verifyConnection);
                 constraint.Parameters.AddWithValue("name", name);
                 var original = Assert.IsType<string>(await constraint.ExecuteScalarAsync());
-                var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(configuration));
+                var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(configuration));
                 Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
                 Assert.Contains("unrecognized", failure.MessageText, StringComparison.Ordinal);
                 Assert.Equal(original, await constraint.ExecuteScalarAsync());
@@ -209,7 +209,7 @@ public sealed class DatabaseInitializerPostgreSqlTests
             connectionString,
             $"file-tool-rename-{Guid.NewGuid():N}",
             "File Tool Rename User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
 
         try
         {
@@ -252,7 +252,7 @@ public sealed class DatabaseInitializerPostgreSqlTests
                 await insert.ExecuteNonQueryAsync();
             }
 
-            _ = await DatabaseInitializer.InitializeAsync(configuration);
+            _ = await TestDatabase.InitializeAsync(configuration);
 
             await using var verifyConnection = new NpgsqlConnection(connectionString);
             await verifyConnection.OpenAsync();

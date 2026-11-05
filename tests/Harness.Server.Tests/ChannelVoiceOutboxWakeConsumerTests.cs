@@ -50,7 +50,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task CoalescedVoiceWakeProjectsBothDurableResponsesAndKeepsTheirFifo()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"voice-wake-consumer-{Guid.NewGuid():N}", "Voice wake consumer"));
         DatabaseApplicationFactory? factory = null;
         HttpClient? client = null;

@@ -95,7 +95,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var scoped = new NpgsqlConnectionStringBuilder(baseConnection) { SearchPath = $"{schema},public" };
             var configuration = PostgresTestSupport.Configuration(scoped.ConnectionString,
                 $"voice-coalescing-schema-{Guid.NewGuid():N}", "Voice coalescing schema fixture");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             var provider = await new ProviderRegistryStore(configuration).GetDefaultChatAsync(
                 owner.Id, TestContext.Current.CancellationToken);
             Assert.NotNull(provider);
@@ -146,10 +146,10 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal("", await ExecuteAsync(
                 "SELECT conname FROM pg_constraint WHERE conrelid='channel_inbound_events'::regclass AND conname='channel_inbound_events_run_id_key'"));
             await ExecuteAsync("ALTER TABLE channel_bindings DROP COLUMN voice_coalescing CASCADE");
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal("text=false voice=true", await StoredAsync());
             await ExecuteAsync("UPDATE channel_bindings SET voice_coalescing=FALSE WHERE id=@id", voiceId);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal("text=false voice=false", await StoredAsync());
             var error = await Assert.ThrowsAsync<PostgresException>(() =>
                 ExecuteAsync("UPDATE channel_bindings SET voice_coalescing=TRUE WHERE id=@id", textId));
@@ -157,7 +157,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal("channel_bindings_voice_coalescing_voice_check", error.ConstraintName);
             // An upgraded database loses the one-event-per-run constraint; a fresh one never had it.
             await ExecuteAsync("ALTER TABLE channel_inbound_events ADD CONSTRAINT channel_inbound_events_run_id_key UNIQUE (run_id)");
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal("", await ExecuteAsync(
                 "SELECT conname FROM pg_constraint WHERE conrelid='channel_inbound_events'::regclass AND conname='channel_inbound_events_run_id_key'"));
 
@@ -185,7 +185,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 deliveries.Parameters.AddWithValue("queued", Guid.NewGuid());
                 await deliveries.ExecuteNonQueryAsync();
             }
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal("playing=true queued=false", await ExecuteAsync("""
                 SELECT string_agg(status || '=' || (first_audio_at IS NOT DISTINCT FROM updated_at)::text, ' '
                     ORDER BY status)

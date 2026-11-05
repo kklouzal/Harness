@@ -42,7 +42,7 @@ public sealed class ToolPairAccountingTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"pair-accounting-{Guid.NewGuid():N}", "Pair accounting owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);

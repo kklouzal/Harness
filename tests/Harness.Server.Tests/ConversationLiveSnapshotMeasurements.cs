@@ -16,7 +16,7 @@ public sealed partial class ConversationEventsTests
     public async Task MeasureLiveSnapshotReadPathsOnSyntheticSmallAndLargeHistories()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"sse-measure-{Guid.NewGuid():N}", "SSE measurement owner"));
         try
         {

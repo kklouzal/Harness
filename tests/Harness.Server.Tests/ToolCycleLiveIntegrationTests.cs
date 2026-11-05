@@ -196,7 +196,7 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
             await evidence.SaveAsync("setup-identities.json", new { identityKey, workspaceRoot });
             var configuration = PostgresTestSupport.Configuration(connectionString,
                 identityKey, "Isolated tool-cycle diagnostic");
-            owner = await DatabaseInitializer.InitializeAsync(configuration, deadline.Token);
+            owner = await TestDatabase.InitializeAsync(configuration, deadline.Token);
             evidence.Owner = owner.Id;
             factory = new DatabaseApplicationFactory(connectionString, owner, workspaceRoot, services =>
             {

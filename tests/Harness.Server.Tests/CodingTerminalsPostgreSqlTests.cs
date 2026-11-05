@@ -187,7 +187,7 @@ public sealed class CodingTerminalsPostgreSqlTests
     {
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Terminal fixture"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Terminal fixture"));
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-terminal-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var clock = new ControlledClock(DateTimeOffset.UtcNow);

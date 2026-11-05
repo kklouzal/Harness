@@ -136,7 +136,7 @@ public sealed class SideQuestionPostgreSqlTests
     public async Task SideQuestionsAnswerFromTheNextTurnsProjectionWithoutChangingTheConversation()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(
+        var owner = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(cs, $"side-question-{Guid.NewGuid():N}", "Side question owner"));
         var plugin = new SideQuestionPlugin();
         var native = new NativePlugin();

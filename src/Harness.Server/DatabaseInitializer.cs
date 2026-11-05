@@ -2,7 +2,6 @@ using Npgsql;
 
 internal sealed class DatabaseInitializer(
     IConfiguration configuration,
-    CurrentIdentity currentIdentity,
     DatabaseInitializationReadiness readiness,
     ILogger<DatabaseInitializer> logger) : IHostedService
 {
@@ -42,7 +41,6 @@ internal sealed class DatabaseInitializer(
     private static readonly string BootstrapSql = $$"""
         CREATE TABLE IF NOT EXISTS users (
             id uuid PRIMARY KEY,
-            trusted_lan_identity_key text NOT NULL UNIQUE,
             display_name text NOT NULL
         );
 
@@ -5993,50 +5991,74 @@ internal sealed class DatabaseInitializer(
         -- every trigger function above was replaced without its projection note.
         DROP FUNCTION IF EXISTS harness_note_dream_projection_change(uuid);
         DROP TABLE IF EXISTS memory_dream_transcript_cursors;
-
-        INSERT INTO users (id, trusted_lan_identity_key, display_name)
-        VALUES (@id, @identity_key, @display_name)
-        ON CONFLICT (trusted_lan_identity_key) DO UPDATE
-        SET display_name = EXCLUDED.display_name
-        RETURNING id, display_name;
         """;
 
+    /// <summary>
+    /// The serving process only verifies that the schema matches what this build expects. It holds no
+    /// DDL rights: the deployment's migration job applies the schema with separate credentials.
+    /// </summary>
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         try
         {
-            var user = await InitializeAsync(configuration, cancellationToken);
-            currentIdentity.Set(user);
+            var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+            await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+            await RequireSchemaVersionAsync(connection, cancellationToken);
             readiness.MarkReady();
-            if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation("Trusted-LAN user {UserId} initialized", user.Id);
         }
         catch (Exception exception)
         {
             readiness.MarkFailed(exception);
-            if (logger.IsEnabled(LogLevel.Critical)) logger.LogCritical(exception, "Database and trusted-LAN identity initialization failed");
+            if (logger.IsEnabled(LogLevel.Critical)) logger.LogCritical(exception, "Database schema verification failed");
             throw;
         }
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
-    internal static async Task<CurrentUser> InitializeAsync(
-        IConfiguration configuration,
-        CancellationToken cancellationToken = default)
+    internal const string MigrateArgument = "--migrate";
+
+    // Bumped with any schema change that the serving code depends on.
+    internal const int SchemaVersion = 1;
+
+    internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT CASE WHEN to_regclass('harness_schema_version') IS NULL THEN NULL ELSE (SELECT version FROM harness_schema_version) END",
+            connection);
+        var version = await command.ExecuteScalarAsync(cancellationToken);
+        if (version is not int found || found != SchemaVersion)
+            throw new InvalidOperationException(
+                $"The database schema version is {version ?? "absent"} but this build requires {SchemaVersion}. Run the migration job first.");
+    }
+
+    /// <summary>The deployment's migration job: the one schema path, with its own credentials.</summary>
+    internal static async Task<int> RunMigrationAsync()
+    {
+        var configuration = new ConfigurationBuilder().AddEnvironmentVariables().Build();
+        await MigrateAsync(configuration, CancellationToken.None);
+        Console.WriteLine($"Schema is at version {SchemaVersion}.");
+        return 0;
+    }
+
+    // Serialized by one advisory lock, so a repeated job cannot interleave with another.
+    private const long MigrationLockKey = 0x48524E534D494752; // "HRNSMIGR"
+
+    internal static async Task MigrateAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
     {
         var connectionString = ConfigurationValue.Required(
-            configuration.GetConnectionString("Postgres"),
-            "ConnectionStrings:Postgres");
-        var identityKey = ConfigurationValue.Required(configuration["TrustedLan:IdentityKey"], "TrustedLan:IdentityKey");
-        var displayName = ConfigurationValue.Required(configuration["TrustedLan:DisplayName"], "TrustedLan:DisplayName");
+            configuration.GetConnectionString("PostgresMigration") ?? configuration.GetConnectionString("Postgres"),
+            "ConnectionStrings:PostgresMigration");
 
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var guard = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", connection, transaction))
+        {
+            guard.Parameters.AddWithValue("key", MigrationLockKey);
+            await guard.ExecuteNonQueryAsync(cancellationToken);
+        }
         await using var command = new NpgsqlCommand(BootstrapSql, connection, transaction);
-        command.Parameters.AddWithValue("id", Guid.NewGuid());
-        command.Parameters.AddWithValue("identity_key", identityKey);
-        command.Parameters.AddWithValue("display_name", displayName);
         var runtimeDefaults = RuntimeSettingsDefaults.FromConfiguration(configuration);
         command.Parameters.AddWithValue(
             "default_reserved_completion_tokens",
@@ -6059,14 +6081,8 @@ internal sealed class DatabaseInitializer(
         command.Parameters.AddWithValue(
             "legacy_tool_output_preview_marker", LegacyToolOutputPreviewMarker);
 
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
-        {
-            throw new InvalidOperationException("Trusted-LAN user initialization returned no user.");
-        }
-
-        var user = new CurrentUser(reader.GetGuid(0), reader.GetString(1));
-        await reader.DisposeAsync();
+        await command.ExecuteNonQueryAsync(cancellationToken);
+        await AccountSchema.ApplyAsync(connection, transaction, cancellationToken);
         await using (var accountingTuples = new NpgsqlCommand(AccountingTupleSchema.Sql, connection, transaction))
             await accountingTuples.ExecuteNonQueryAsync(cancellationToken);
         await using (var sourceGenerations = new NpgsqlCommand(ChannelSourceGeneration.SchemaSql, connection, transaction))
@@ -6121,8 +6137,19 @@ internal sealed class DatabaseInitializer(
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);
         }
         await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
+        await using (var version = new NpgsqlCommand("""
+            CREATE TABLE IF NOT EXISTS harness_schema_version (
+                singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+                version integer NOT NULL
+            );
+            INSERT INTO harness_schema_version (singleton, version) VALUES (TRUE, @version)
+            ON CONFLICT (singleton) DO UPDATE SET version = EXCLUDED.version;
+            """, connection, transaction))
+        {
+            version.Parameters.AddWithValue("version", SchemaVersion);
+            await version.ExecuteNonQueryAsync(cancellationToken);
+        }
         await transaction.CommitAsync(cancellationToken);
-        return user;
     }
 }
 

@@ -17,7 +17,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(connectionString,
             $"pair-source-fence-{Guid.NewGuid():N}", "Pair source owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var (conversation, tool) = await InsertCompactedToolHistoryAsync(connectionString, owner.Id);
@@ -63,7 +63,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(connectionString,
             $"maintenance-failure-{Guid.NewGuid():N}", "Maintenance owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);
@@ -118,7 +118,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(connectionString,
             $"maintenance-versions-{Guid.NewGuid():N}", "Maintenance owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var (conversation, run) = await InsertConversationHistoryAsync(connectionString, owner.Id);

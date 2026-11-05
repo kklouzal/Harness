@@ -338,7 +338,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-scripted-{Guid.NewGuid():N}", "Skill scripted test");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
         var ids = messages.Select(_ => Guid.NewGuid()).ToArray();
@@ -417,7 +417,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-loop-{Guid.NewGuid():N}", "Skill loop test");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
         try
@@ -613,7 +613,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-load-{Guid.NewGuid():N}", "Skill load test");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
         try
@@ -788,7 +788,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var identity = $"skill-publish-{Guid.NewGuid():N}";
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, identity, "Skill publish test"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, identity, "Skill publish test"));
         var application = $"skill-publish-{Guid.NewGuid():N}";
         var config = PostgresTestSupport.Configuration(new NpgsqlConnectionStringBuilder(cs) { ApplicationName = application }.ConnectionString,
             identity, "Skill publish test");

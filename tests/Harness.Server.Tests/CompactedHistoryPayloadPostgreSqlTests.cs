@@ -344,7 +344,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(connectionString, $"compacted-payload-{Guid.NewGuid():N}", "Payload owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var token = TestContext.Current.CancellationToken;

@@ -131,7 +131,7 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
     public async Task ExplicitRequeueSchedulesEligibleFailuresAndLeavesSupersededWorkFailed()
     {
         await using var f = await Fixture.Create();
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             f.ConnectionString, $"curation-requeue-other-{Guid.NewGuid():N}", "Curation Other"));
         try
         {
@@ -311,7 +311,7 @@ public sealed class MemoryCurationRecoveryPostgreSqlTests
         {
             var config = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!,
                 $"curation-recovery-{Guid.NewGuid():N}", "Curation recovery");
-            var owner = await DatabaseInitializer.InitializeAsync(config);
+            var owner = await TestDatabase.InitializeAsync(config);
             var fixture = new Fixture { Owner = owner, Configuration = config };
             try
             {

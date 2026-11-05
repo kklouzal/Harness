@@ -14,7 +14,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
     public async Task RuntimeCountsTheAccountsUnsettledAndFailedWorkOnly()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-runtime-counts-{Guid.NewGuid():N}", "Channel runtime counts"));
         try
         {

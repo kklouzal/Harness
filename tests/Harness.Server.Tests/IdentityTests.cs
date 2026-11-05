@@ -74,7 +74,7 @@ public sealed class DatabaseInitializerTests
         var configuration = new ConfigurationBuilder().Build();
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => DatabaseInitializer.InitializeAsync(configuration));
+            () => TestDatabase.InitializeAsync(configuration));
 
         Assert.Contains("ConnectionStrings:Postgres", exception.Message, StringComparison.Ordinal);
     }
@@ -90,7 +90,7 @@ public sealed class DatabaseInitializerTests
             .Build();
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => DatabaseInitializer.InitializeAsync(configuration));
+            () => TestDatabase.InitializeAsync(configuration));
 
         Assert.Contains("TrustedLan:IdentityKey", exception.Message, StringComparison.Ordinal);
     }
@@ -103,8 +103,8 @@ public sealed class DatabaseInitializerTests
         var identityKey = $"identity-test-{Guid.NewGuid():N}";
         try
         {
-            var first = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, identityKey, "First Name"));
-            var second = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, identityKey, "Updated Name"));
+            var first = await TestDatabase.InitializeAsync(Configuration(connectionString, identityKey, "First Name"));
+            var second = await TestDatabase.InitializeAsync(Configuration(connectionString, identityKey, "Updated Name"));
 
             Assert.Equal(first.Id, second.Id);
             Assert.Equal("Updated Name", second.DisplayName);
@@ -143,7 +143,7 @@ public sealed class DatabaseInitializerTests
 
         try
         {
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
 
             await using var command = new NpgsqlCommand(
                 "SELECT reserved_completion_tokens FROM runtime_settings WHERE singleton = TRUE",
@@ -204,7 +204,7 @@ public sealed class DatabaseInitializerTests
                 await createVersion2.ExecuteNonQueryAsync();
             }
 
-            var user = await DatabaseInitializer.InitializeAsync(
+            var user = await TestDatabase.InitializeAsync(
                 Configuration(schemaConnectionString, "upgrade-user", "Upgraded User"));
             Assert.Equal(userId, user.Id);
 
@@ -234,7 +234,7 @@ public sealed class DatabaseInitializerTests
                 narrowed.Parameters.AddWithValue("id", agentId);
                 await narrowed.ExecuteNonQueryAsync();
             }
-            await DatabaseInitializer.InitializeAsync(
+            await TestDatabase.InitializeAsync(
                 Configuration(schemaConnectionString, "upgrade-user", "Upgraded User"));
             await using (var widened = new NpgsqlCommand(
                 "UPDATE agents SET system_prompt = @prompt WHERE id = @id", upgradedConnection))
@@ -354,7 +354,7 @@ public sealed class DatabaseInitializerTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            var user = await DatabaseInitializer.InitializeAsync(configuration);
+            var user = await TestDatabase.InitializeAsync(configuration);
             await using (var legacyConnection = new NpgsqlConnection(schemaConnectionString))
             {
                 await legacyConnection.OpenAsync();
@@ -393,8 +393,8 @@ public sealed class DatabaseInitializerTests
                 await seedLegacyRows.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
 
             await using var upgradedConnection = new NpgsqlConnection(schemaConnectionString);
             await upgradedConnection.OpenAsync();
@@ -452,7 +452,7 @@ public sealed class DatabaseInitializerTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var connection = new NpgsqlConnection(schemaConnectionString);
             await connection.OpenAsync();
             await using (var replaceChecks = new NpgsqlCommand("""
@@ -469,7 +469,7 @@ public sealed class DatabaseInitializerTests
                 """, connection))
                 await replaceChecks.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
 
             await using var verify = new NpgsqlCommand("""
                 SELECT conname, convalidated
@@ -515,7 +515,7 @@ public sealed class DatabaseInitializerTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var connection = new NpgsqlConnection(schemaConnectionString);
             await connection.OpenAsync();
             await using (var seedLegacyRow = new NpgsqlCommand("""
@@ -541,7 +541,7 @@ public sealed class DatabaseInitializerTests
             }
 
             var exception = await Assert.ThrowsAsync<PostgresException>(
-                () => DatabaseInitializer.InitializeAsync(configuration));
+                () => TestDatabase.InitializeAsync(configuration));
             Assert.Equal(PostgresErrorCodes.CheckViolation, exception.SqlState);
             Assert.Equal("messages_role_check", exception.ConstraintName);
 
@@ -578,7 +578,7 @@ public sealed class DatabaseInitializerTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var connection = new NpgsqlConnection(schemaConnectionString);
             await connection.OpenAsync();
             await using (var addUnrelatedChecks = new NpgsqlCommand("""
@@ -611,9 +611,9 @@ public sealed class DatabaseInitializerTests
             var collidingCheckOid = await ReadConstraintOid(
                 connection, "tool_executions", "tool_executions_check3");
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             var before = await ReadInitializerStructure(connection);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             var after = await ReadInitializerStructure(connection);
 
             Assert.Equal(before, after);
@@ -742,8 +742,8 @@ public sealed class DatabaseInitializerTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
-            var other = await DatabaseInitializer.InitializeAsync(Configuration(
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            var other = await TestDatabase.InitializeAsync(Configuration(
                 schemaConnectionString, "reasoning-reconcile-other", "Other User"));
             var ownerAgentId = Guid.NewGuid();
             var otherAgentId = Guid.NewGuid();
@@ -803,8 +803,8 @@ public sealed class DatabaseInitializerTests
                 await createMalformedTable.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
 
             var reasoningId = Guid.NewGuid();
             await using (var insertValid = new NpgsqlCommand("""
@@ -944,7 +944,7 @@ public sealed class DatabaseInitializerTests
                 $"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             await using var connection = new NpgsqlConnection(schemaConnectionString);
             await connection.OpenAsync();
             await using (var seedLifecycle = new NpgsqlCommand("""
@@ -981,8 +981,8 @@ public sealed class DatabaseInitializerTests
                 """, connection))
                 await restoreLegacyLimit.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await PersistToolLifecycle(connection, owner.Id, agentId, conversationId, runId,
                 Guid.NewGuid(), "migrated-limit", acceptedCommand, sequence: 2);
 
@@ -1038,7 +1038,7 @@ public sealed class DatabaseInitializerTests
                 $"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             await using var connection = new NpgsqlConnection(schemaConnectionString);
             await connection.OpenAsync();
             await using (var seedLegacyJob = new NpgsqlCommand("""
@@ -1082,7 +1082,7 @@ public sealed class DatabaseInitializerTests
                 await seedLegacyJob.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
 
             await using (var verifyBackfill = new NpgsqlCommand("""
                 SELECT timeout_policy, timeout_seconds, status, exit_code,
@@ -1106,7 +1106,7 @@ public sealed class DatabaseInitializerTests
                 """, connection))
                 await changeDurableSetting.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal(4321, await ScalarInt(connection,
                 "SELECT timeout_seconds FROM exec_jobs WHERE id = @id", jobId));
 
@@ -1155,7 +1155,7 @@ public sealed class DatabaseInitializerTests
                 $"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             await using var connection = new NpgsqlConnection(schemaConnectionString);
             await connection.OpenAsync();
             await using (var seedLifecycle = new NpgsqlCommand("""
@@ -1236,10 +1236,10 @@ public sealed class DatabaseInitializerTests
                 await seedLegacyRows.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             var afterFirstMigration = await ReadLegacyToolOutputs(
                 connection, missingProviderResultId, exactProviderResultId);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             var afterSecondMigration = await ReadLegacyToolOutputs(
                 connection, missingProviderResultId, exactProviderResultId);
             Assert.Equal(afterFirstMigration, afterSecondMigration);

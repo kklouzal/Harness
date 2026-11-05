@@ -17,7 +17,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ReplyHeadersNameTheRepliedToAuthorOnceAndNeverByNativeId()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-reply-names-{Guid.NewGuid():N}", "Reply names"));
         try
         {
@@ -132,7 +132,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task EditsOfTurnsAdmittedBeforeReplyNamesKeepTheirEarlierHeader()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-reply-legacy-{Guid.NewGuid():N}", "Reply legacy"));
         try
         {

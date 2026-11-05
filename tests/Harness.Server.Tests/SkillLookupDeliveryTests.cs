@@ -10,7 +10,7 @@ public sealed class SkillLookupDeliveryTests
     public async Task CompletionAndUseAreAtomicAndDeliveryRechecksModeAndSource()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs,
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
             $"skill-lookup-delivery-{Guid.NewGuid():N}", "Skill delivery tests"));
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var source = Guid.NewGuid(); var run = Guid.NewGuid();

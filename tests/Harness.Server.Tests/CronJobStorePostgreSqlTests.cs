@@ -12,7 +12,7 @@ public sealed partial class CronJobStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cron-mutation-{Guid.NewGuid():N}", "Cron Mutation User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = await new ProviderRegistryStore(configuration)
@@ -92,7 +92,7 @@ public sealed partial class CronJobStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cron-isolated-{Guid.NewGuid():N}", "Cron Isolated User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = await new ProviderRegistryStore(configuration)
@@ -173,7 +173,7 @@ public sealed partial class CronJobStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cron-one-shot-{Guid.NewGuid():N}", "Cron One Shot User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = await new ProviderRegistryStore(configuration)
@@ -355,7 +355,7 @@ public sealed partial class CronJobStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cron-timeout-{Guid.NewGuid():N}", "Cron Timeout User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = await new ProviderRegistryStore(configuration)
@@ -436,7 +436,7 @@ public sealed partial class CronJobStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cron-{Guid.NewGuid():N}", "Cron User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = await new ProviderRegistryStore(configuration)

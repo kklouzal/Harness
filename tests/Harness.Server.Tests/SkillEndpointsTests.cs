@@ -19,7 +19,7 @@ public sealed class SkillEndpointsTests
     private static async Task WithdrawAsync(bool compacted, bool correction)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-delete-{Guid.NewGuid():N}", "Skill delete"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-delete-{Guid.NewGuid():N}", "Skill delete"));
         var ct = TestContext.Current.CancellationToken;
         try
         {

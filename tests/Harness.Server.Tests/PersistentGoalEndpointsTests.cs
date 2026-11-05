@@ -12,9 +12,9 @@ public sealed class PersistentGoalEndpointsTests
     public async Task GoalPagesAndRevisionHistoryAreBoundedOwnedAndScopeLocked()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"goals-owner-{Guid.NewGuid():N}", "Goal owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"goals-other-{Guid.NewGuid():N}", "Other owner"));
         try
         {

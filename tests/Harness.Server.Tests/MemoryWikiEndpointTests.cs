@@ -27,9 +27,9 @@ public sealed class MemoryWikiEndpointTests
     public async Task WikiReads_AreBoundedSearchableAndOwnerScoped()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"wiki-a-{Guid.NewGuid():N}", "Wiki Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"wiki-b-{Guid.NewGuid():N}", "Wiki Other"));
         try
         {

@@ -11,10 +11,10 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
         await using var fixture = await Fixture.CreateAsync();
         await fixture.ExecuteAsync("ALTER INDEX reasoning_messages_conversation_order_idx SET (fillfactor=80)");
         var before = await fixture.ReadIndexOidsAsync();
-        _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(before.OrderBy(pair => pair.Key), (await fixture.ReadIndexOidsAsync()).OrderBy(pair => pair.Key));
         Assert.True(await fixture.ScalarAsync<bool>("SELECT reloptions=ARRAY['fillfactor=80'] FROM pg_class WHERE oid='reasoning_messages_conversation_order_idx'::regclass"));
-        _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(before.OrderBy(pair => pair.Key), (await fixture.ReadIndexOidsAsync()).OrderBy(pair => pair.Key));
     }
 
@@ -40,11 +40,11 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
         var canonical = await fixture.ScalarAsync<string>("SELECT pg_get_indexdef(to_regclass(@name))", ("name", name));
         await fixture.ExecuteAsync($"DROP INDEX {name}; CREATE INDEX {name} ON {table} {suffix}");
         var before = await fixture.ReadIndexOidsAsync();
-        _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.NotEqual(before[name], (await fixture.ReadIndexOidsAsync())[name]);
         Assert.Equal(canonical, await fixture.ScalarAsync<string>("SELECT pg_get_indexdef(to_regclass(@name))", ("name", name)));
         var repaired = await fixture.ReadIndexOidsAsync();
-        _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(repaired.OrderBy(pair => pair.Key), (await fixture.ReadIndexOidsAsync()).OrderBy(pair => pair.Key));
     }
 
@@ -63,7 +63,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             ? $"CREATE INDEX {name} ON owned_operator_table(id)"
             : $"CREATE TABLE {name} (id integer NOT NULL)");
         var before = await fixture.ScalarAsync<uint>("SELECT to_regclass(@name)::oid", ("name", name));
-        var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(fixture.Configuration));
+        var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(fixture.Configuration));
         Assert.Contains("reserved startup index name", failure.MessageText, StringComparison.Ordinal);
         Assert.Equal(before, await fixture.ScalarAsync<uint>("SELECT to_regclass(@name)::oid", ("name", name)));
         Assert.True(await fixture.ScalarAsync<bool>("SELECT to_regclass('owned_operator_table') IS NOT NULL"));
@@ -78,7 +78,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             ALTER TABLE reasoning_messages ADD CONSTRAINT reasoning_messages_conversation_order_idx UNIQUE(conversation_id,id);
             """);
         var before = await fixture.ReadIndexOidsAsync();
-        var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(fixture.Configuration));
+        var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(fixture.Configuration));
         Assert.Contains("backs a constraint", failure.MessageText, StringComparison.Ordinal);
         Assert.Equal(before["reasoning_messages_conversation_order_idx"], (await fixture.ReadIndexOidsAsync())["reasoning_messages_conversation_order_idx"]);
         Assert.True(await fixture.ScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='reasoning_messages'::regclass AND conname='reasoning_messages_conversation_order_idx')"));

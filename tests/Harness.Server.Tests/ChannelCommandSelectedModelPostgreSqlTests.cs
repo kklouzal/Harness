@@ -14,7 +14,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"channel-command-model-{Guid.NewGuid():N}", "Selected Model Commands");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var plugin = new ProviderSelectedModelEndpointTests.SelectedModelPlugin();
         try
         {

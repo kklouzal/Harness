@@ -13,7 +13,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task ExplicitWriteReceiptsSurviveNoOpCurationWithoutRecallingOriginalText()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-receipt-{Guid.NewGuid():N}", "Memory Receipt"));
         var agent = Guid.NewGuid();
         try
@@ -56,7 +56,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task RememberIsImmediatelyRecallableAndCuratorFailureDoesNotSilentlyLoseIt()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-immediate-{Guid.NewGuid():N}", "Immediate Memory"));
         var agent = Guid.NewGuid();
         var otherAgent = Guid.NewGuid();
@@ -123,7 +123,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                      (MemoryCuratorWorker.MaxAttempts - 1, "failed", MemoryCuratorWorker.MaxAttempts)
                  })
         {
-            var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, $"memory-worker-conflict-{attempts}-{Guid.NewGuid():N}", "Memory Worker Conflict"));
             var agent = Guid.NewGuid();
             try
@@ -181,7 +181,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task CuratorWorkerApplyConflictLeavesStaleLeaseUntouchedAndWritesNothing()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-worker-stale-{Guid.NewGuid():N}", "Memory Worker Stale"));
         var agent = Guid.NewGuid();
         try
@@ -237,7 +237,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task CuratorWorkerOmitsOversizedContextAndCannotReplaceOmittedPage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-worker-context-{Guid.NewGuid():N}", "Memory Worker Context"));
         var agent = Guid.NewGuid();
         try
@@ -288,7 +288,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task CuratorWorkerCarriesTypedForgetIntentAndRetrievesRelevantOlderPage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-worker-forget-{Guid.NewGuid():N}", "Memory Worker Forget"));
         var agent = Guid.NewGuid();
         try
@@ -344,7 +344,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task CuratorWorkerRetrievesRelevantOlderPageForRememberDeduplication()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-worker-remember-{Guid.NewGuid():N}", "Memory Worker Remember"));
         var agent = Guid.NewGuid();
         try
@@ -393,7 +393,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task CuratorWorkerSuppressesOnlyRecallIdsItSuppliedForForget()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-worker-suppress-{Guid.NewGuid():N}", "Memory Worker Suppress"));
         var agent = Guid.NewGuid();
         try
@@ -439,7 +439,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task CuratorSweepDrainsMultipleBatchesAndScopesButStopsAtBound()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-worker-drain-{Guid.NewGuid():N}", "Memory Worker Drain"));
         var agentA = Guid.NewGuid();
         var agentB = Guid.NewGuid();
@@ -484,9 +484,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task UpsertPreservesIdentityAndCreation_AdvancesUpdate_AndScopesAllReads()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var ownerA = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var ownerA = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"wiki-store-a-{Guid.NewGuid():N}", "Wiki Store A"));
-        var ownerB = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var ownerB = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"wiki-store-b-{Guid.NewGuid():N}", "Wiki Store B"));
         var agentA = Guid.NewGuid();
         var agentB = Guid.NewGuid();
@@ -541,12 +541,12 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var username = $"wiki-schema-{Guid.NewGuid():N}";
         var displayName = "Wiki Schema";
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, username, displayName));
         var agent = Guid.NewGuid();
         try
         {
-            await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, username, displayName));
             await InsertAgent(connectionString, owner.Id, agent, "cascade-agent");
 
@@ -609,9 +609,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task MemoryEditQueueDeduplicatesExactActiveContentWithinScopeOnly()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var ownerA = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var ownerA = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-dedup-a-{Guid.NewGuid():N}", "Memory Dedup A"));
-        var ownerB = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var ownerB = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-dedup-b-{Guid.NewGuid():N}", "Memory Dedup B"));
         var agentA = Guid.NewGuid();
         var agentB = Guid.NewGuid();
@@ -666,7 +666,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task MemoryEditQueueAcceptsBackslashesAsTextInsteadOfByteaSyntax()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-backslash-{Guid.NewGuid():N}", "Memory Backslash"));
         var agent = Guid.NewGuid();
         try
@@ -692,7 +692,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task MemoryEditQueueClaimsInOrderAndUsesLeaseSafeBatchTransition()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-queue-{Guid.NewGuid():N}", "Memory Queue"));
         var agent = Guid.NewGuid();
         try
@@ -766,7 +766,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task BatchTransitionReleasesSurvivorsAfterDreamInvalidationDeletesAMember()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-queue-invalidation-{Guid.NewGuid():N}",
             "Memory Queue Invalidation"));
         var agent = Guid.NewGuid();
@@ -813,7 +813,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task CuratorBatchAppliesAndCompletesAtomicallyWithOptimisticPageGuards()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-atomic-{Guid.NewGuid():N}", "Memory Atomic"));
         var agent = Guid.NewGuid();
         try
@@ -870,7 +870,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task ForgetDeletesOnlyObservedPageAndSuppressesRememberedCandidateAtomically()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-forget-{Guid.NewGuid():N}", "Memory Forget"));
         var agent = Guid.NewGuid();
         try
@@ -920,7 +920,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task QueueDeduplicatesOnlyTheSameActiveActionAndContent()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-action-dedupe-{Guid.NewGuid():N}", "Memory Action Dedupe"));
         var agent = Guid.NewGuid();
         try
@@ -953,7 +953,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task QueueClaimsDeterministicEarliestScopeAndGuardsWholeBatchTransitions()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-transitions-{Guid.NewGuid():N}", "Memory Transitions"));
         var agentA = Guid.NewGuid();
         var agentB = Guid.NewGuid();
@@ -1003,7 +1003,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task QueueReclaimsStaleWorkOnlyInsideTheSelectedScope()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-reclaim-scope-{Guid.NewGuid():N}", "Memory Reclaim Scope"));
         var selectedAgent = Guid.NewGuid();
         var unrelatedAgent = Guid.NewGuid();
@@ -1050,7 +1050,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var username = $"memory-partial-{Guid.NewGuid():N}";
         var displayName = "Memory Partial";
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, username, displayName));
         var agent = Guid.NewGuid();
         await InsertAgent(connectionString, owner.Id, agent, "partial-agent");
@@ -1086,7 +1086,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
 
         try
         {
-            await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, username, displayName));
             var queue = new MemoryEditQueue(connectionString);
             var queued = await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "duplicate");
@@ -1141,7 +1141,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 await installLegacyIndex.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, username, displayName));
             await using var inspectIndex = new NpgsqlCommand("""
                 SELECT pg_get_indexdef(indexrelid)
@@ -1264,7 +1264,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task TensorFoldAdmissionRetryOfAnAdmittedBatchIsNotGatedAgain(bool allowReplacement)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-worker-load-retry-{Guid.NewGuid():N}", "Memory Worker Load Retry"));
         var agent = Guid.NewGuid();
         try
@@ -1349,7 +1349,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     public async Task TensorFoldLoadDefersACuratorBatchWithoutAnAttemptOrError()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-worker-load-{Guid.NewGuid():N}", "Memory Worker Load"));
         var agents = new[] { Guid.NewGuid(), Guid.NewGuid() };
         try

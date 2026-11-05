@@ -263,7 +263,7 @@ public sealed class GoalSummaryObservationTests
         if (scenario == "provider_guard") Assert.False((await fixture.Preview()).ActiveWork);
         if (scenario == "bootstrap")
         {
-            await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+            await TestDatabase.InitializeAsync(fixture.Configuration);
             Assert.Equal(1L, await fixture.Scalar("""
                 SELECT count(*) FROM pg_constraint WHERE conrelid='conversation_goal_ledger_updates'::regclass
                     AND conname='goal_summary_requests_bound_check';
@@ -323,7 +323,7 @@ public sealed class GoalSummaryObservationTests
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(cs, $"goal-summary-{Guid.NewGuid():N}", "Goal summary tests");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             try
             {
                 var registry = new ProviderRegistryStore(configuration);

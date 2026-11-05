@@ -11,7 +11,7 @@ public sealed class ConversationWakePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"child-boundary-{Guid.NewGuid():N}", "Child boundary owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         using var signal = new ConversationWakeSignal();
         var store = new ConversationWakeStore(config, signal);
@@ -33,7 +33,7 @@ public sealed class ConversationWakePostgreSqlTests
             }
             // A second startup must accept already-persisted child records and
             // long subagent wakes, without narrowing their migration constraints.
-            Assert.Equal(owner.Id, (await DatabaseInitializer.InitializeAsync(config)).Id);
+            Assert.Equal(owner.Id, (await TestDatabase.InitializeAsync(config)).Id);
             var claim = await ClaimAsync(cs, run);
             var delivered = Assert.IsType<ConversationWakeBoundaryDelivery>(
                 await store.TryDeliverAtProviderBoundaryAsync(claim, DateTime.UtcNow, token));
@@ -54,7 +54,7 @@ public sealed class ConversationWakePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"child-wake-{Guid.NewGuid():N}", "Child wake owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         using var signal = new ConversationWakeSignal();
         var store = new ConversationWakeStore(config, signal);
@@ -106,7 +106,7 @@ public sealed class ConversationWakePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"child-stop-{Guid.NewGuid():N}", "Child stop owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         using var signal = new ConversationWakeSignal();
         var store = new ConversationWakeStore(config, signal);
@@ -143,7 +143,7 @@ public sealed class ConversationWakePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"child-one-shot-{Guid.NewGuid():N}", "Child one-shot owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         var run = Guid.NewGuid();
         var tool = Guid.NewGuid();
@@ -245,7 +245,7 @@ public sealed class ConversationWakePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"child-job-{Guid.NewGuid():N}", "Child job owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         using var signal = new ConversationWakeSignal();
         var store = new ConversationWakeStore(config, signal);
@@ -365,7 +365,7 @@ public sealed class ConversationWakePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"scope-wakes-{Guid.NewGuid():N}", "Scope owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         using var signal = new ConversationWakeSignal();
         var store = new ConversationWakeStore(config, signal);
@@ -433,7 +433,7 @@ public sealed class ConversationWakePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"stop-wakes-{Guid.NewGuid():N}", "Stop owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         using var signal = new ConversationWakeSignal();
         var store = new ConversationWakeStore(config, signal);
@@ -517,7 +517,7 @@ public sealed class ConversationWakePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"passive-restart-{Guid.NewGuid():N}", "Restart owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         using var signal = new ConversationWakeSignal();
         using var runSignal = new RunWorkerWakeSignal();
         using var broadcaster = new AssistantDeltaBroadcaster();
@@ -607,7 +607,7 @@ public sealed class ConversationWakePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"wake-{Guid.NewGuid():N}", "Wake Test User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();
@@ -707,7 +707,7 @@ public sealed class ConversationWakePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"wake-exec-{Guid.NewGuid():N}", "Wake Exec User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();
@@ -786,7 +786,7 @@ public sealed class ConversationWakePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"wake-boundary-{Guid.NewGuid():N}", "Wake Boundary User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();
@@ -860,7 +860,7 @@ public sealed class ConversationWakePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"wake-origin-{Guid.NewGuid():N}", "Wake Origin User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();
@@ -1008,7 +1008,7 @@ public sealed class ConversationWakePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"wake-steer-{Guid.NewGuid():N}", "Wake Steer User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();

@@ -110,8 +110,8 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
             ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_check
                 CHECK (workspace_relative_path=managed_area||'/'||attachment_id::text||'/'||original_file_name);
             """);
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(0L, await fixture.ScalarAsync<long>(
             "SELECT count(*) FROM pg_constraint WHERE conrelid='managed_attachment_retirements'::regclass AND conname='managed_attachment_retirements_check'"));
         Assert.Equal(receipt, await fixture.ScalarAsync<string>("SELECT row_to_json(receipt)::text FROM managed_attachment_retirements receipt WHERE attachment_id=@id"));
@@ -135,7 +135,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         try
         {
             var before = await fixture.SchemaAndReceiptsSnapshotAsync();
-            var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(fixture.Configuration));
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(fixture.Configuration));
             Assert.Contains("named retirement path constraint has an unknown definition", failure.MessageText, StringComparison.Ordinal);
             Assert.Equal(before, await fixture.SchemaAndReceiptsSnapshotAsync());
             Assert.Equal(0L, await fixture.PathMigrationScratchCountAsync());
@@ -147,7 +147,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
                 ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_path_check
                     CHECK (workspace_relative_path=managed_area||'/'||attachment_id::text||'/'||original_file_name);
                 """);
-            await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+            await TestDatabase.InitializeAsync(fixture.Configuration);
         }
     }
 
@@ -158,11 +158,11 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         await fixture.RetireAsync();
         var before = await fixture.ScalarAsync<string>("SELECT row_to_json(receipt)::text FROM managed_attachment_retirements receipt WHERE attachment_id=@id");
         await fixture.InstallLegacyProvenanceChecksAsync();
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(before, await fixture.ScalarAsync<string>("SELECT row_to_json(receipt)::text FROM managed_attachment_retirements receipt WHERE attachment_id=@id"));
         Assert.Equal(2L, await fixture.ScalarAsync<long>("SELECT count(*) FROM pg_constraint WHERE conrelid='managed_attachment_retirements'::regclass AND conname IN ('managed_attachment_retirements_channel_source_check','managed_attachment_retirements_source_kind_check') AND convalidated"));
         Assert.Equal(0L, await fixture.ScalarAsync<long>("SELECT count(*) FROM pg_constraint WHERE conrelid='managed_attachment_retirements'::regclass AND conname IN ('managed_attachment_retirements_check1','managed_attachment_retirements_check2')"));
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(before, await fixture.ScalarAsync<string>("SELECT row_to_json(receipt)::text FROM managed_attachment_retirements receipt WHERE attachment_id=@id"));
         Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(fixture.SourcePath));
     }
@@ -182,7 +182,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
             FROM managed_attachment_retirements WHERE attachment_id=@id;
             """);
         var before = await fixture.ScalarAsync<string>("SELECT json_agg(row_to_json(receipt) ORDER BY attachment_id)::text FROM managed_attachment_retirements receipt WHERE owner_user_id=@owner");
-        var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(fixture.Configuration));
+        var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(fixture.Configuration));
         Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
         Assert.Equal(before, await fixture.ScalarAsync<string>("SELECT json_agg(row_to_json(receipt) ORDER BY attachment_id)::text FROM managed_attachment_retirements receipt WHERE owner_user_id=@owner"));
         Assert.Equal(2L, await fixture.ScalarAsync<long>("SELECT count(*) FROM pg_constraint WHERE conrelid='managed_attachment_retirements'::regclass AND conname IN ('managed_attachment_retirements_check1','managed_attachment_retirements_check2')"));
@@ -207,7 +207,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         try
         {
             var before = await fixture.SchemaAndReceiptsSnapshotAsync();
-            var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(fixture.Configuration));
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(fixture.Configuration));
             Assert.Equal("P0001", failure.SqlState);
             Assert.Contains("named retirement provenance constraint has an unknown definition", failure.MessageText, StringComparison.Ordinal);
             Assert.Equal(before, await fixture.SchemaAndReceiptsSnapshotAsync());
@@ -235,7 +235,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         try
         {
             var before = await fixture.SchemaAndReceiptsSnapshotAsync();
-            var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(fixture.Configuration));
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(fixture.Configuration));
             Assert.Equal("P0001", failure.SqlState);
             Assert.Contains("reserved retirement provenance migration constraint already exists", failure.MessageText, StringComparison.Ordinal);
             Assert.Equal(before, await fixture.SchemaAndReceiptsSnapshotAsync());
@@ -257,7 +257,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         try
         {
             var before = await fixture.SchemaAndReceiptsSnapshotAsync();
-            await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+            await TestDatabase.InitializeAsync(fixture.Configuration);
             Assert.Equal(before, await fixture.SchemaAndReceiptsSnapshotAsync());
             Assert.Equal(0L, await fixture.MigrationScratchCountAsync());
             Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(fixture.SourcePath));
@@ -717,7 +717,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     {
         await using var fixture = await Fixture.CreateAsync();
         await fixture.RetireAsync();
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(1L, await fixture.CountAsync("managed_attachment_retirements"));
         var error = await Assert.ThrowsAsync<PostgresException>(() => fixture.ExecuteAsync(
             "UPDATE managed_attachment_retirements SET automatic_attempts=9 WHERE attachment_id=@id"));
@@ -762,7 +762,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
                 cs = new NpgsqlConnectionStringBuilder(cs)
                 { Pooling = true, MaxPoolSize = 1, Timeout = 2, ApplicationName = "retirement-pool-" + Guid.NewGuid().ToString("N") }.ConnectionString;
             var configuration = PostgresTestSupport.Configuration(cs, $"retirement-{Guid.NewGuid():N}", "Retirement fixture");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             var root = Directory.CreateTempSubdirectory("harness-retirement-");
             var id = Guid.NewGuid(); var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
             var run = Guid.NewGuid(); var tool = Guid.NewGuid(); var channelEvent = Guid.NewGuid(); var account = Guid.NewGuid();

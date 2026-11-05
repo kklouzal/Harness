@@ -226,7 +226,7 @@ public sealed class ToolMediaPreviewMigrationTests
         try
         {
             var configuration = PostgresTestSupport.Configuration(connectionString, $"preview-{Guid.NewGuid():N}", "Preview Migration");
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var isolated = new NpgsqlConnection(connectionString);
             await isolated.OpenAsync();
             await using (var owner = new NpgsqlCommand("SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid='tool_media_previews'::regclass", isolated))
@@ -241,7 +241,7 @@ public sealed class ToolMediaPreviewMigrationTests
                 """, isolated)) await legacy.ExecuteNonQueryAsync();
             for (var pass = 0; pass < 2; pass++)
             {
-                await DatabaseInitializer.InitializeAsync(configuration);
+                await TestDatabase.InitializeAsync(configuration);
                 await using var definition = new NpgsqlCommand("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='tool_media_previews'::regclass AND conname='tool_media_previews_content_check'", isolated);
                 var sql = Assert.IsType<string>(await definition.ExecuteScalarAsync());
                 Assert.Contains("26214400", sql);
@@ -261,14 +261,14 @@ public sealed class ToolMediaPreviewMigrationTests
                     await replace.ExecuteNonQueryAsync();
                 await using var definition = new NpgsqlCommand("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='tool_media_previews'::regclass AND conname='tool_media_previews_content_check'", isolated);
                 var before = Assert.IsType<string>(await definition.ExecuteScalarAsync());
-                await DatabaseInitializer.InitializeAsync(configuration);
+                await TestDatabase.InitializeAsync(configuration);
                 Assert.Equal(before, await definition.ExecuteScalarAsync());
             }
             await using (var customTypes = new NpgsqlCommand("ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_media_type_check; ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_media_type_check CHECK (media_type IN ('image/png','image/webp'))", isolated))
                 await customTypes.ExecuteNonQueryAsync();
             await using var typeDefinition = new NpgsqlCommand("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='tool_media_previews'::regclass AND conname='tool_media_previews_media_type_check'", isolated);
             var customTypeDefinition = Assert.IsType<string>(await typeDefinition.ExecuteScalarAsync());
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal(customTypeDefinition, await typeDefinition.ExecuteScalarAsync());
         }
         finally

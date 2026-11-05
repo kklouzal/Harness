@@ -42,7 +42,7 @@ public sealed class ProjectDiagnosticsPostgreSqlTests
     {
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"problems-{Guid.NewGuid():N}", "Problems fixture"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"problems-{Guid.NewGuid():N}", "Problems fixture"));
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-problems-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var checks = new Checks();

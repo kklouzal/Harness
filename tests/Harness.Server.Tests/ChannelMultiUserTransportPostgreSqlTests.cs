@@ -23,7 +23,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task MultiUserTextTurnsCarryOneStoredSenderLabelThroughCommandsAnswersAndReplays()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-multi-user-{Guid.NewGuid():N}", "Multi-user channel"));
         var root = Directory.CreateTempSubdirectory("harness-multi-user-").FullName;
         try
@@ -169,7 +169,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task MultiUserForumPostsInheritTheParentBindingAndItsPromptBlock()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-multi-user-forum-{Guid.NewGuid():N}", "Multi-user forum"));
         try
         {
@@ -217,7 +217,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task MultiUserAttachmentOnlyMessagesAreLabelled()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-multi-user-files-{Guid.NewGuid():N}", "Multi-user files"));
         var workspaceRoot = Path.Combine(Path.GetTempPath(), $"harness-multi-user-files-{Guid.NewGuid():N}");
         try
@@ -259,7 +259,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task MultiUserVoiceUtterancesUseTheAllowedUserLabelWhileTheNameGateReadsRawSpeech()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-multi-user-voice-{Guid.NewGuid():N}", "Multi-user voice"));
         try
         {
@@ -304,7 +304,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task MultiUserSteeringAndNativeEditsKeepTheStoredLabelUntilRetention()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-multi-user-steering-{Guid.NewGuid():N}", "Multi-user steering"));
         try
         {

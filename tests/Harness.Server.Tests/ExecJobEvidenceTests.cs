@@ -11,7 +11,7 @@ public sealed class ExecJobEvidenceTests
     {
         await using var fixture = await Fixture.Create();
         var token = TestContext.Current.CancellationToken;
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             fixture.ConnectionString, $"other-evidence-{Guid.NewGuid():N}", "Other evidence owner"));
         try
         {
@@ -248,7 +248,7 @@ public sealed class ExecJobEvidenceTests
         internal static async Task<Fixture> Create()
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
-            var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs,
+            var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
                 $"exec-evidence-{Guid.NewGuid():N}", "Exec evidence"));
             var fixture = new Fixture(cs, user.Id, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
                 new WorkspaceSettings(Path.Combine(Path.GetTempPath(), $"harness-exec-evidence-{Guid.NewGuid():N}")));

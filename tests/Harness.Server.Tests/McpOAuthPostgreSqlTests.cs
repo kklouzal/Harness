@@ -28,7 +28,7 @@ public sealed class McpOAuthPostgreSqlTests
     private static async Task<(CurrentUser Owner, string ConnectionString)> OwnerAsync(string name)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        return (await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
+        return (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
             $"mcp-oauth-{name}-{Guid.NewGuid():N}", "MCP OAuth")), connectionString);
     }
 
@@ -206,7 +206,7 @@ public sealed class McpOAuthPostgreSqlTests
             var token = TestContext.Current.CancellationToken;
             var scoped = new NpgsqlConnectionStringBuilder(baseConnection) { SearchPath = $"{schema},public" }.ConnectionString;
             var configuration = PostgresTestSupport.Configuration(scoped, $"mcp-oauth-upgrade-{Guid.NewGuid():N}", "MCP OAuth");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             const string legacyState = "legacy-state";
             var (legacyServer, legacyFlow) = (Guid.NewGuid(), Guid.NewGuid());
             await using var connection = new NpgsqlConnection(scoped);
@@ -230,8 +230,8 @@ public sealed class McpOAuthPostgreSqlTests
                 await legacy.ExecuteNonQueryAsync(token);
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using (var columns = new NpgsqlCommand("""
                 SELECT array_agg(column_name::text ORDER BY ordinal_position) FROM information_schema.columns
                 WHERE table_schema=@schema AND table_name='mcp_oauth_flows'

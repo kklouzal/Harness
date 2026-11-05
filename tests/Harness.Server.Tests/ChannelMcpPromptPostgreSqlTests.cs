@@ -16,7 +16,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ChannelMessagesRunMcpPromptsAndAdmitTheirMediaWithTheTurn()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-mcp-{Guid.NewGuid():N}", "Channel MCP"));
         var root = Directory.CreateTempSubdirectory("harness-channel-mcp-").FullName;
         await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026, prompts: true);

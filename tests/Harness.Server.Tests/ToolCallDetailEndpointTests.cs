@@ -11,9 +11,9 @@ public sealed class ToolCallDetailEndpointTests
     public async Task CallDetailsPreserveBothFormsAndRejectForeignOrMissingRows()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"call-detail-owner-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"call-detail-other-{Guid.NewGuid():N}", "Other"));
         try
         {
@@ -60,7 +60,7 @@ public sealed class ToolCallDetailEndpointTests
     public async Task CallDetailsKeepStorageBoundariesAndExplicitRetirement()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"call-detail-bounds-{Guid.NewGuid():N}", "Owner"));
         try
         {

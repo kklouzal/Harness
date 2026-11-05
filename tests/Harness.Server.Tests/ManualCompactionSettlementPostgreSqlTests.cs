@@ -13,7 +13,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(cs, "manual-settlement-" + Guid.NewGuid().ToString("N"), "Settlement owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var artifact = "test_compaction_settlement_" + Guid.NewGuid().ToString("N");
         var token = TestContext.Current.CancellationToken;
         try

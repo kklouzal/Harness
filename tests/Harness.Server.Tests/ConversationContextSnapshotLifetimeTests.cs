@@ -18,7 +18,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         }.ConnectionString;
         var configuration = CompactionConfiguration(
             connectionString, $"conversation-snapshot-{Guid.NewGuid():N}", "Snapshot owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var token = TestContext.Current.CancellationToken;

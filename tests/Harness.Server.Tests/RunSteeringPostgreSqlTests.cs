@@ -15,7 +15,7 @@ public sealed class RunSteeringPostgreSqlTests
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var applicationName = $"steer-lock-{Guid.NewGuid():N}";
         var scopedCs = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = applicationName }.ConnectionString;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(scopedCs, applicationName, "Steering Lock"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(scopedCs, applicationName, "Steering Lock"));
         try
         {
             await using var factory = new DatabaseApplicationFactory(scopedCs, owner);
@@ -68,7 +68,7 @@ public sealed class RunSteeringPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"steering-budget-{Guid.NewGuid():N}", "Steering Budget");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         try
         {
             await using var factory = new DatabaseApplicationFactory(cs, owner);
@@ -151,7 +151,7 @@ public sealed class RunSteeringPostgreSqlTests
     public async Task WebSteeringIsIdempotentAndProvidersWithoutAnySteeringCancelForRestart()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"run-steering-{Guid.NewGuid():N}", "Run Steering"));
         try
         {
@@ -291,7 +291,7 @@ public sealed class RunSteeringPostgreSqlTests
     public async Task HarnessLoopProvidersAcceptSteeringDurablyAndPromoteItWhenTheRunEndsFirst()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"boundary-steering-{Guid.NewGuid():N}", "Boundary Steering"));
         try
         {
@@ -377,7 +377,7 @@ public sealed class RunSteeringPostgreSqlTests
     public async Task PendingSteeringSurvivesCancellationAndClientOwnedTurns()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"boundary-cancel-{Guid.NewGuid():N}", "Boundary Cancel"));
         try
         {
@@ -449,7 +449,7 @@ public sealed class RunSteeringPostgreSqlTests
     public async Task IsolatedOccurrencesKeepTheRestartPolicyOnHarnessLoopProviders()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"boundary-isolated-{Guid.NewGuid():N}", "Boundary Isolated"));
         try
         {

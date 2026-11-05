@@ -20,7 +20,7 @@ public sealed partial class ConversationEventsTests
     public async Task CapturedProgressFromAnOlderBoundaryCannotBlockOrOverwriteTheNewerTurn(bool oldWasReset)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"sse-captured-progress-{Guid.NewGuid():N}", "SSE captured progress"));
         var barrier = new CapturedProgressWriteBarrier();
         try
@@ -101,7 +101,7 @@ public sealed partial class ConversationEventsTests
     public async Task ActualConversationStreamJoinsItsReadsTimerAndFirstCancellationReceipt(string scenario)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"sse-retirement-{Guid.NewGuid():N}", "SSE retirement"));
         using var probe = new ConversationRetirementProbe();
         using var foreign = new CancellationTokenSource();
@@ -394,7 +394,7 @@ public sealed partial class ConversationEventsTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"sse-maintenance-{Guid.NewGuid():N}", "SSE maintenance owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             await using var factory = new DatabaseApplicationFactory(cs, owner);
@@ -447,9 +447,9 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_HidesMissingAndAnotherUsersConversationsBeforeOpening()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var firstUser = await DatabaseInitializer.InitializeAsync(
+        var firstUser = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-owner-a-{Guid.NewGuid():N}", "SSE Owner A"));
-        var secondUser = await DatabaseInitializer.InitializeAsync(
+        var secondUser = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-owner-b-{Guid.NewGuid():N}", "SSE Owner B"));
 
         try
@@ -482,7 +482,7 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_WithoutToolOutputOmitsOnlyOlderSucceededOutput()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-tool-output-{Guid.NewGuid():N}", "SSE Tool Output User"));
         try
         {
@@ -540,7 +540,7 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_EmitsOrderedInitialSnapshotAndRelevantDurableUpdatesWithoutLeakage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-state-{Guid.NewGuid():N}", "SSE State User"));
 
         try
@@ -666,7 +666,7 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_ReportsAllAuthoritativeInteractiveSessionsForTheActiveRunOnly()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString, $"sse-interactive-{Guid.NewGuid():N}", "SSE Interactive User"));
         var runtime = new ObservabilityExecRuntime { SessionCount = 2 };
@@ -718,7 +718,7 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_PreservesLiveInteractiveSessionAcrossTransientRuntimeFailure()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString, $"sse-interactive-retry-{Guid.NewGuid():N}",
                 "SSE Interactive Retry User"));
@@ -776,7 +776,7 @@ public sealed partial class ConversationEventsTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"sse-scoped-goal-{Guid.NewGuid():N}", "Scoped Goal User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
@@ -831,7 +831,7 @@ public sealed partial class ConversationEventsTests
     public async Task CompactionHistoryPagesCoverTimestampTiesAndRejectForeignCursors()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"compaction-pages-{Guid.NewGuid():N}", "Compaction Pages"));
         try
         {
@@ -890,7 +890,7 @@ public sealed partial class ConversationEventsTests
     public async Task RestAndStreamAlwaysIncludeTheActiveCompactionWithinTheBoundedLifecycle()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString, $"sse-active-compaction-{Guid.NewGuid():N}",
                 "SSE Compaction User"));
@@ -958,7 +958,7 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_EmitsOwnedTransientDeltaAndResetBetweenDurableNotifications()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-delta-{Guid.NewGuid():N}", "SSE Delta User"));
         try
         {
@@ -1061,7 +1061,7 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_ReconnectIgnoresLastEventIdAndEmitsFreshSnapshotAndActiveResetBaselines()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-reconnect-{Guid.NewGuid():N}", "SSE Reconnect User"));
         try
         {
@@ -1119,7 +1119,7 @@ public sealed partial class ConversationEventsTests
     public async Task RestAndReconnectSnapshotsProjectAllNineToolsOnceInStableRunOrder()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-nine-tools-{Guid.NewGuid():N}", "SSE Nine Tools User"));
         try
         {
@@ -1164,7 +1164,7 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_EmitsFailedTerminalStateOnlyAfterFailureCommit()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-failure-{Guid.NewGuid():N}", "SSE Failure User"));
         try
         {
@@ -1206,7 +1206,7 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_EmitsNotifiedDurableStatePromptlyWhileDeltasRemainContinuouslyActive()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-cadence-{Guid.NewGuid():N}", "SSE Cadence User"));
         try
         {
@@ -1276,7 +1276,7 @@ public sealed partial class ConversationEventsTests
             ApplicationName = applicationName,
             Pooling = false
         }.ConnectionString;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(endpointConnectionString, $"sse-cancel-{Guid.NewGuid():N}", "SSE Cancel User"));
 
         try

@@ -538,7 +538,7 @@ public sealed class ConversationCompactionPostgreSqlTests
     public async Task PersistingToolPairSummaryAtomicallyInvalidatesNativeContinuation()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"tool-pair-continuation-{Guid.NewGuid():N}", "Owner"));
 
         try
@@ -631,7 +631,7 @@ public sealed class ConversationCompactionPostgreSqlTests
                              $"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
             var conversation = await InsertConversation(connection, owner.Id, "Owner agent");
@@ -667,10 +667,10 @@ public sealed class ConversationCompactionPostgreSqlTests
                 await insertCommand.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal(summarizedAt, await Scalar<DateTime>(connection,
                 "SELECT provider_pair_compacted_at FROM tool_executions WHERE id = @id", tool));
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal(summarizedAt, await Scalar<DateTime>(connection,
                 "SELECT provider_pair_compacted_at FROM tool_executions WHERE id = @id", tool));
 
@@ -716,9 +716,9 @@ public sealed class ConversationCompactionPostgreSqlTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var identityKey = $"compaction-{Guid.NewGuid():N}";
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, identityKey, "Owner"));
-        var initializedAgain = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var initializedAgain = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, identityKey, "Owner"));
         Assert.Equal(owner.Id, initializedAgain.Id);
 
@@ -788,9 +788,9 @@ public sealed class ConversationCompactionPostgreSqlTests
     public async Task SchemaRejectsInvalidParentPointerMetadataAndBounds()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"compaction-a-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"compaction-b-{Guid.NewGuid():N}", "Other"));
 
         try

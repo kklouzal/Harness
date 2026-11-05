@@ -69,7 +69,7 @@ public sealed class NodeEndpointsPostgreSqlTests
     private static async Task<Rig> RigAsync()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"nodes-{Guid.NewGuid():N}", "Node owner"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"nodes-{Guid.NewGuid():N}", "Node owner"));
         var workspace = Directory.CreateTempSubdirectory("harness-nodes-").FullName;
         var router = new FakeDeviceRouter();
         var factory = new DatabaseApplicationFactory(connectionString, owner, workspace, services =>

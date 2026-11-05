@@ -13,7 +13,7 @@ public sealed class ExecutionScopesPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"scope-restart-{Guid.NewGuid():N}", "Restart owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             await using var factory = new DatabaseApplicationFactory(cs, owner);
@@ -38,8 +38,8 @@ public sealed class ExecutionScopesPostgreSqlTests
             setup.Parameters.AddWithValue("conversation", conversation.Id);
             setup.Parameters.AddWithValue("compaction", compaction);
             var scope = (Guid)(await setup.ExecuteScalarAsync())!;
-            await DatabaseInitializer.InitializeAsync(configuration);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var verify = new NpgsqlCommand("SELECT active_compaction_id FROM execution_scopes WHERE id=@scope", connection);
             verify.Parameters.AddWithValue("scope", scope);
             Assert.Equal(compaction, await verify.ExecuteScalarAsync());
@@ -53,7 +53,7 @@ public sealed class ExecutionScopesPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"scope-authority-{Guid.NewGuid():N}", "Scope Authority User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
@@ -109,7 +109,7 @@ public sealed class ExecutionScopesPostgreSqlTests
     public async Task ScopePickerPreservesOrdinaryContinuationAfterIsolatedHistory()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
             $"scope-picker-{Guid.NewGuid():N}", "Scope Picker User"));
         try
         {

@@ -302,7 +302,7 @@ public sealed class MemoryWikiIntegrityTests
         private int ordinal;
         internal static async Task<Fixture> Create()
         {
-            var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 PostgreSqlFactAttribute.ConnectionString!, $"memory-integrity-{Guid.NewGuid():N}", "Memory integrity"));
             var fixture = new Fixture { Owner = owner.Id };
             try

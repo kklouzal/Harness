@@ -126,7 +126,7 @@ public sealed class GoalLedgerDynamicWorkerTests
             var configuration = PostgresTestSupport.Configuration(cs, "dynamic-worker", "Dynamic worker");
             try
             {
-                var owner = await DatabaseInitializer.InitializeAsync(configuration);
+                var owner = await TestDatabase.InitializeAsync(configuration);
                 var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
                     .GetDefaultChatAsync(owner.Id, TestContext.Current.CancellationToken));
                 if (providerType is not null) provider = provider with { Type = providerType };

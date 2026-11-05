@@ -56,7 +56,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task CommandTemplatesAreRevisionedAndResolveWithOwnerPrecedenceAndDiagnostics()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"command-templates-{Guid.NewGuid():N}", "Command Templates"));
         var root = Directory.CreateTempSubdirectory("harness-command-templates-").FullName;
         try
@@ -154,7 +154,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task WebCommandsRunBuiltInsAndAdmitExpandedTemplateTurns()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"web-commands-{Guid.NewGuid():N}", "Web Commands"));
         var root = Directory.CreateTempSubdirectory("harness-web-commands-").FullName;
         try
@@ -283,7 +283,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task SubagentChildTranscriptsNeitherListNorRunTemplates()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"child-commands-{Guid.NewGuid():N}", "Child Commands"));
         var root = Directory.CreateTempSubdirectory("harness-child-commands-").FullName;
         try
@@ -363,7 +363,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ConcurrentSeparateConversationRetriesReturnTheAdmittedTurn()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"separate-race-{Guid.NewGuid():N}", "Separate Race"));
         var root = Directory.CreateTempSubdirectory("harness-separate-race-").FullName;
         try
@@ -432,7 +432,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ChannelGenericCommandsKeepBuiltInsAndAdmitTemplateMessagesInOrder()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-registry-{Guid.NewGuid():N}", "Channel Registry"));
         var root = Directory.CreateTempSubdirectory("harness-channel-commands-").FullName;
         try
@@ -559,7 +559,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"command-kind-skip-{Guid.NewGuid():N}", "Command Kind Skip");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             async Task<Dictionary<string, (uint Oid, string Definition)>> ChecksAsync()
@@ -579,7 +579,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             }
             var installed = await ChecksAsync();
             Assert.Equal(["channel_inbound_events_content_by_kind_check", "channel_inbound_events_kind_check"], installed.Keys.Order());
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal(installed, await ChecksAsync());
 
             await using (var connection = new NpgsqlConnection(connectionString))
@@ -592,7 +592,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     """, connection);
                 await older.ExecuteNonQueryAsync();
             }
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             var replaced = await ChecksAsync();
             Assert.Equal(installed["channel_inbound_events_kind_check"].Definition, replaced["channel_inbound_events_kind_check"].Definition);
             Assert.Equal(installed["channel_inbound_events_content_by_kind_check"].Definition,
@@ -611,7 +611,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"command-kind-migration-{Guid.NewGuid():N}", "Command Kind Migration");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var accountId = Guid.NewGuid();
         var ids = new Dictionary<string, Guid>();
         try
@@ -650,7 +650,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
                 await transaction.CommitAsync();
             }
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             foreach (var (kind, name, content) in new[] { ("start_fresh", "new", (string?)null), ("cancel", "cancel", null),
                          ("status", "status", null), ("model", "model", "alternate-model"), ("think", "think", "high"), ("help", "help", null) })
             {

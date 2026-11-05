@@ -17,7 +17,7 @@ public sealed class ChannelAuthenticationSuspensionPostgreSqlTests
     public async Task EndpointOwnsNativeSuspensionThroughCanonicalCommitWithoutHoldingTheAccountLockAtAdmission(string operation)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs,
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
             "authentication-suspension-" + Guid.NewGuid().ToString("N"), "Authentication suspension fixture"));
         var plugin = new Plugin();
         try
@@ -77,7 +77,7 @@ public sealed class ChannelAuthenticationSuspensionPostgreSqlTests
     public async Task ConfigureRechecksRevisionAfterNativeStopAndNeverUsesRacedCredentials()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs,
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
             "authentication-suspension-race-" + Guid.NewGuid().ToString("N"), "Authentication race fixture"));
         var plugin = new Plugin();
         try
@@ -112,7 +112,7 @@ public sealed class ChannelAuthenticationSuspensionPostgreSqlTests
     public async Task NativeFailureAndRetirementFailureRemainFailClosedAndReturnNoPrivateDiagnostics()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs,
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
             "authentication-suspension-failure-" + Guid.NewGuid().ToString("N"), "Authentication failure fixture"));
         var plugin = new Plugin
         {

@@ -11,7 +11,7 @@ public sealed class RuntimeLifecyclePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"runtime-{Guid.NewGuid():N}", "Runtime Test");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
         using var signal = new ConversationWakeSignal();
         using var jobs = new ExecJobWakeSignal();
@@ -61,7 +61,7 @@ public sealed class RuntimeLifecyclePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"runtime-interrupted-{Guid.NewGuid():N}", "Runtime Interrupted");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid(); var job = Guid.NewGuid();
         using var signal = new ConversationWakeSignal();
         using var jobs = new ExecJobWakeSignal();

@@ -15,9 +15,9 @@ public sealed partial class ConversationEventsTests
     public async Task Stream_ListsSubagentsLiveAndChildConversationsAreReadableOnlyByTheirOwner()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(
+        var owner = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-subagents-{Guid.NewGuid():N}", "SSE Subagent Owner"));
-        var stranger = await DatabaseInitializer.InitializeAsync(
+        var stranger = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-subagents-other-{Guid.NewGuid():N}", "SSE Subagent Stranger"));
         try
         {

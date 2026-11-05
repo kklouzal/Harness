@@ -12,25 +12,27 @@ internal static class CompanionEndpoints
 
     internal static void MapCompanion(this WebApplication app)
     {
-        app.MapPost("/api/companion/enroll", (HttpContext context, CompanionEnrollmentService enrollment) =>
+        // Machine routes: each requires its own device or enrollment proof, never a browser session.
+        var machine = app.MapGroup("").AllowAnonymous();
+        machine.MapPost("/api/companion/enroll", (HttpContext context, CompanionEnrollmentService enrollment) =>
             GuardAsync(context, async () =>
             {
                 var request = await ReadBodyAsync<CompanionEnrollRequest>(context, CompanionProtocol.Errors.SetupInvalid);
                 return Results.Json(await enrollment.EnrollAsync(request, context.RequestAborted));
             }));
-        app.MapPost("/api/companion/certificate-challenges", (HttpContext context, CompanionEnrollmentService enrollment) =>
+        machine.MapPost("/api/companion/certificate-challenges", (HttpContext context, CompanionEnrollmentService enrollment) =>
             GuardAsync(context, async () =>
             {
                 var request = await ReadBodyAsync<CompanionChallengeRequest>(context, CompanionProtocol.Errors.CertificateInvalid);
                 return Results.Json(await enrollment.CreateChallengeAsync(request, context.RequestAborted));
             }));
-        app.MapPost("/api/companion/certificate-renewals", (HttpContext context, CompanionEnrollmentService enrollment) =>
+        machine.MapPost("/api/companion/certificate-renewals", (HttpContext context, CompanionEnrollmentService enrollment) =>
             GuardAsync(context, async () =>
             {
                 var request = await ReadBodyAsync<CompanionRenewalRequest>(context, CompanionProtocol.Errors.CertificateInvalid);
                 return Results.Json(await enrollment.RenewAsync(request, context.RequestAborted));
             }));
-        app.MapGet("/api/companion/trust", (HttpContext context, CompanionTrustView trust, CompanionInstanceStore instances) =>
+        machine.MapGet("/api/companion/trust", (HttpContext context, CompanionTrustView trust, CompanionInstanceStore instances) =>
             GuardAsync(context, async () =>
             {
                 var instance = await instances.GetInstanceAsync(context.RequestAborted);
@@ -38,8 +40,8 @@ internal static class CompanionEndpoints
                     ?? throw new CompanionRefusal(503, CompanionProtocol.Errors.ServerUnreachable, "The trust document is not ready yet.", true, 30);
                 return Results.Json(CompanionPublicTrust.Build(document, instance));
             }));
-        app.Map("/api/companion/connect", ConnectAsync);
-        app.MapGet("/api/companion/updates/manifest", (HttpContext context, string platform, string arch,
+        machine.Map("/api/companion/connect", ConnectAsync);
+        machine.MapGet("/api/companion/updates/manifest", (HttpContext context, string platform, string arch,
             CompanionClientAuthenticator authenticator, CompanionPayloadStore payloads) =>
             GuardAsync(context, async () =>
             {
@@ -52,7 +54,7 @@ internal static class CompanionEndpoints
                     manifest.Version, entry.Sha256, entry.Size, entry.Format,
                     manifest.ProtocolMin, manifest.ProtocolMax, entry.OsMinimum, manifest.LauncherContract));
             }));
-        app.MapGet("/api/companion/updates/{version}/{platform}/{arch}", (HttpContext context, string version, string platform, string arch,
+        machine.MapGet("/api/companion/updates/{version}/{platform}/{arch}", (HttpContext context, string version, string platform, string arch,
             CompanionClientAuthenticator authenticator, CompanionPayloadStore payloads) =>
             GuardAsync(context, async () =>
             {
@@ -63,7 +65,7 @@ internal static class CompanionEndpoints
                     throw new CompanionRefusal(404, CompanionProtocol.Errors.UpdateUnavailable, "Harness carries no such companion payload.");
                 return Results.File(payloads.PathOf(entry), "application/octet-stream", enableRangeProcessing: true);
             }));
-        app.MapPost("/api/companion/unregister", (HttpContext context, CompanionClientAuthenticator authenticator, CompanionDeviceManagement management) =>
+        machine.MapPost("/api/companion/unregister", (HttpContext context, CompanionClientAuthenticator authenticator, CompanionDeviceManagement management) =>
             GuardAsync(context, async () =>
             {
                 var device = await authenticator.AuthenticateAsync(context.Request, context.RequestAborted);

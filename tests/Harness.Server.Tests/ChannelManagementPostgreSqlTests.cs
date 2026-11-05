@@ -16,8 +16,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var ownerConfiguration = PostgresTestSupport.Configuration(
             connectionString, $"channels-owner-{Guid.NewGuid():N}", "Channels Owner");
-        var owner = await DatabaseInitializer.InitializeAsync(ownerConfiguration);
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(ownerConfiguration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channels-other-{Guid.NewGuid():N}", "Channels Other"));
         var plugin = new TestChannelPlugin();
 
@@ -680,8 +680,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var ownerConfiguration = PostgresTestSupport.Configuration(
             connectionString, $"cloak-follow-{Guid.NewGuid():N}", "Cloak Follow Owner");
-        var owner = await DatabaseInitializer.InitializeAsync(ownerConfiguration);
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(ownerConfiguration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"cloak-follow-other-{Guid.NewGuid():N}",
             "Cloak Follow Other"));
         try

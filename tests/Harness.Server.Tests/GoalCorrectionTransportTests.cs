@@ -16,7 +16,7 @@ public sealed class GoalCorrectionTransportTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-wire-{Guid.NewGuid():N}", "Goal wire");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         var run = Guid.NewGuid();
         var conversation = Guid.NewGuid();

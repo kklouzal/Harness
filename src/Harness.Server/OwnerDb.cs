@@ -1,0 +1,124 @@
+using System.Data;
+using Npgsql;
+
+/// <summary>
+/// One PostgreSQL transaction carrying a transaction-local owner, the only way application code
+/// reaches private tables (docs/architecture.md#private-data). Row-level security reads the owner
+/// through <c>harness.owner_user_id</c>, so a statement outside such a transaction sees no private
+/// row. Commands may be given <see cref="Transaction"/> or not: Npgsql runs every command on the
+/// connection inside it. The setting ends with the transaction, so it cannot leak through the pool.
+/// </summary>
+internal sealed class OwnerTransaction : IAsyncDisposable
+{
+    private readonly bool _commitOnDispose;
+    private bool _finished;
+
+    internal OwnerTransaction(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, bool commitOnDispose)
+    {
+        Connection = connection;
+        Transaction = transaction;
+        OwnerUserId = ownerUserId;
+        _commitOnDispose = commitOnDispose;
+    }
+
+    internal NpgsqlConnection Connection { get; }
+    internal NpgsqlTransaction Transaction { get; }
+    internal Guid OwnerUserId { get; }
+
+    internal async Task CommitAsync(CancellationToken cancellationToken)
+    {
+        await Transaction.CommitAsync(cancellationToken);
+        _finished = true;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            // An aborted transaction's COMMIT is a rollback. A scope opened for statements that would
+            // otherwise have committed one by one keeps their effects when a later step throws.
+            if (!_finished && _commitOnDispose)
+                await Transaction.CommitAsync(CancellationToken.None);
+        }
+        finally
+        {
+            await Transaction.DisposeAsync();
+            await Connection.DisposeAsync();
+        }
+    }
+}
+
+internal static class OwnerDb
+{
+    /// <summary>
+    /// A transaction for <paramref name="ownerUserId"/> that rolls back unless committed. Use this for
+    /// any operation with its own atomicity.
+    /// </summary>
+    internal static Task<OwnerTransaction> BeginAsync(
+        string connectionString, Guid ownerUserId, CancellationToken cancellationToken,
+        IsolationLevel isolationLevel = IsolationLevel.ReadCommitted) =>
+        OpenAsync(connectionString, ownerUserId, commitOnDispose: false, isolationLevel, cancellationToken);
+
+    /// <summary>
+    /// A scope for reads and for independent statements. It commits when disposed, because each
+    /// statement it replaces committed by itself; it needs no <see cref="OwnerTransaction.CommitAsync"/>.
+    /// </summary>
+    internal static Task<OwnerTransaction> ScopeAsync(
+        string connectionString, Guid ownerUserId, CancellationToken cancellationToken,
+        IsolationLevel isolationLevel = IsolationLevel.ReadCommitted) =>
+        OpenAsync(connectionString, ownerUserId, commitOnDispose: true, isolationLevel, cancellationToken);
+
+    /// <summary>Applies the owner to a transaction the caller already holds, for helpers that begin their own.</summary>
+    internal static async Task SetOwnerAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        if (ownerUserId == Guid.Empty)
+            throw new InvalidOperationException("A private database operation requires an owner.");
+        await using var command = new NpgsqlCommand("SELECT set_config('harness.owner_user_id', @owner, TRUE)", connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId.ToString("D"));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task<OwnerTransaction> OpenAsync(
+        string connectionString, Guid ownerUserId, bool commitOnDispose, IsolationLevel isolationLevel, CancellationToken cancellationToken)
+    {
+        if (ownerUserId == Guid.Empty)
+            throw new InvalidOperationException("A private database operation requires an owner.");
+        var connection = new NpgsqlConnection(connectionString);
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            var transaction = await connection.BeginTransactionAsync(isolationLevel, cancellationToken);
+            await SetOwnerAsync(connection, transaction, ownerUserId, cancellationToken);
+            return new OwnerTransaction(connection, transaction, ownerUserId, commitOnDispose);
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+}
+
+/// <summary>
+/// The deliberate non-content path: account lookup before login, session validation, instance
+/// configuration and routing metadata (spec 8.2). It sets no owner, so row-level security still
+/// denies every private table on this connection.
+/// </summary>
+internal static class SystemDb
+{
+    internal static async Task<NpgsqlConnection> OpenAsync(string connectionString, CancellationToken cancellationToken)
+    {
+        var connection = new NpgsqlConnection(connectionString);
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+}

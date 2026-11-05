@@ -1,5 +1,9 @@
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 
 namespace Harness.Server.Tests;
@@ -7,7 +11,8 @@ namespace Harness.Server.Tests;
 // The in-process host for endpoint tests. The server refuses to start without its web proxy
 // key and rejects API requests that lack it (ApiProxyKeyGate), so every test host is given
 // one and its clients send it the way the NGINX proxy does. WithWebHostBuilder copies
-// inherit both. ApiProxyKeyGateTests covers the gate itself.
+// inherit both. ApiProxyKeyGateTests covers the gate itself. Login stands aside the same way: requests
+// are the factory's test account, and AccountSessionPostgreSqlTests covers real sessions.
 public abstract class HarnessWebApplicationFactory : WebApplicationFactory<Program>
 {
     internal const string ProxyKey = "test-proxy-key-0123456789abcdefghijklmnopqrstuvwxyz";
@@ -20,6 +25,18 @@ public abstract class HarnessWebApplicationFactory : WebApplicationFactory<Progr
                 new KeyValuePair<string, string?>(ApiProxyKeyGate.ConfigurationKey, ProxyKey),
                 new KeyValuePair<string, string?>(ApiProxyKeyGate.CompanionConfigurationKey, CompanionProxyKey)
             ]));
+        builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IAntiforgery>();
+            services.AddSingleton<IAntiforgery, NoAntiforgery>();
+            services.AddAuthentication(options =>
+            {
+                options.DefaultScheme = TestAuthenticationHandler.SchemeName;
+                options.DefaultAuthenticateScheme = TestAuthenticationHandler.SchemeName;
+                options.DefaultChallengeScheme = AccountAuthentication.Scheme;
+                options.DefaultForbidScheme = AccountAuthentication.Scheme;
+            }).AddScheme<AuthenticationSchemeOptions, TestAuthenticationHandler>(TestAuthenticationHandler.SchemeName, null);
+        });
         return base.CreateHost(builder);
     }
 
@@ -27,5 +44,7 @@ public abstract class HarnessWebApplicationFactory : WebApplicationFactory<Progr
     {
         base.ConfigureClient(client);
         client.DefaultRequestHeaders.Add(ApiProxyKeyGate.HeaderName, ProxyKey);
+        client.DefaultRequestHeaders.Add(OwnerOriginGate.ForwardedProtoHeader, "https");
+        client.DefaultRequestHeaders.Add(AccountAuthentication.SessionContextHeaderName, TestAuthenticationHandler.SessionContext.ToString("D"));
     }
 }

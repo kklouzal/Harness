@@ -73,9 +73,9 @@ public sealed class InteractiveTerminalEventsTests
     public async Task Stream_HidesMissingAndAnotherUsersSessionsBeforeCallingTheRuntime()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"terminal-owner-{Guid.NewGuid():N}", "Terminal Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"terminal-other-{Guid.NewGuid():N}", "Terminal Other"));
         var runtime = new TerminalExecRuntime();
         try
@@ -114,7 +114,7 @@ public sealed class InteractiveTerminalEventsTests
     public async Task Stream_UsesReconnectCursorAndEmitsOneBoundedTerminalFrame()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"terminal-stream-{Guid.NewGuid():N}", "Terminal Stream"));
         var runtime = new TerminalExecRuntime { SummaryOutputBytes = 5 };
         runtime.Results.Enqueue(new InteractiveResult(
@@ -169,7 +169,7 @@ public sealed class InteractiveTerminalEventsTests
     public async Task Stream_HeartbeatsWhileQuietThenPublishesTerminalState()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"terminal-heartbeat-{Guid.NewGuid():N}", "Terminal Heartbeat"));
         var runtime = new TerminalExecRuntime();
         runtime.Results.Enqueue(Result(runtime.SessionId, "running", null));
@@ -201,7 +201,7 @@ public sealed class InteractiveTerminalEventsTests
     public async Task Stream_RejectsInvalidAndUnavailableCursorsBeforeOpeningSse()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"terminal-cursor-{Guid.NewGuid():N}", "Terminal Cursor"));
         var runtime = new TerminalExecRuntime { SummaryOutputBytes = 4 };
         try
@@ -237,7 +237,7 @@ public sealed class InteractiveTerminalEventsTests
     private static async Task VerifyBacklogAsync(bool partialUtf8)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"terminal-backlog-{Guid.NewGuid():N}", "Terminal Backlog"));
         var runtime = new TerminalExecRuntime { SummaryOutputBytes = partialUtf8 ? 2 : 4 };
         runtime.Results.Enqueue(new InteractiveResult(

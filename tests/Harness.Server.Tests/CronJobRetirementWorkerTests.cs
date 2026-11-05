@@ -377,7 +377,7 @@ public sealed class CronJobRetirementWorkerTests
                 var cs = new NpgsqlConnectionStringBuilder(administrative)
                 { SearchPath = $"{schema},public", Pooling = false }.ConnectionString;
                 var configuration = PostgresTestSupport.Configuration(cs, $"cron-retirement-{Guid.NewGuid():N}", "Cron retirement");
-                var owner = await DatabaseInitializer.InitializeAsync(configuration, TestContext.Current.CancellationToken);
+                var owner = await TestDatabase.InitializeAsync(configuration, TestContext.Current.CancellationToken);
                 fixture = new(administrative, schema, cs, configuration, owner);
                 fixture.Deadline.CancelAfter(TimeSpan.FromSeconds(60));
                 fixture.store = new(configuration, new ConversationDeletionSettlement(configuration,

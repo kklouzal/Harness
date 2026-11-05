@@ -1,27 +1,33 @@
 using Microsoft.Extensions.Primitives;
 
-// Harness has no cookies or sessions, yet a browser's network position is ambient authority: a
-// page from another site can send requests to the LAN address, and a rebinding domain can read
-// responses (docs/architecture.md#trust-boundaries). This gate sits beside ApiProxyKeyGate and
-// covers every owner /api route except the probes. Companion routes authenticate devices and
-// carry no browser ambient authority, so they stay outside it.
+// Host and browser-origin refusal for every owner /api route except the probes
+// (docs/architecture.md#trust-boundaries). It stops DNS rebinding and cross-site requests before
+// sessions are read, and refuses a request not on the configured scheme and port. It sits beside
+// ApiProxyKeyGate; neither authenticates a person. Companion routes authenticate devices and carry
+// no browser ambient authority, so they stay outside it.
 internal sealed class OwnerOriginGate
 {
     internal const string AllowedHostsKey = "ApiAccess:AllowedHosts";
     internal const string HostRefusedCode = "host_refused";
     internal const string CrossOriginRefusedCode = "cross_origin_refused";
     internal const string HostCheckUnavailableCode = "host_check_unavailable";
+    internal const string HttpsRequiredCode = "https_required";
+    internal const string ForwardedProtoHeader = "X-Forwarded-Proto";
     private const long ReportIntervalMilliseconds = 60_000;
     private static readonly string[] DefaultHosts = ["localhost", "127.0.0.1", "[::1]"];
 
     private readonly HashSet<string> _allowedHosts;
     private readonly IManagedHostnameSource _managedHostname;
     private readonly ILogger _logger;
+    private readonly string _scheme;
+    private readonly int _port;
     private long _unreported;
     private long _nextReportAt;
 
-    internal OwnerOriginGate(IEnumerable<string> allowedHosts, IManagedHostnameSource managedHostname, ILogger logger)
+    internal OwnerOriginGate(IEnumerable<string> allowedHosts, IManagedHostnameSource managedHostname, ILogger logger, Uri? publicOrigin = null)
     {
+        _scheme = publicOrigin?.Scheme ?? Uri.UriSchemeHttps;
+        _port = publicOrigin?.Port ?? 443;
         _allowedHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var host in DefaultHosts.Concat(allowedHosts)) _allowedHosts.Add(NormalizeHost(host));
         _managedHostname = managedHostname;
@@ -35,7 +41,19 @@ internal sealed class OwnerOriginGate
         var configured = section.Value is { Length: > 0 } list
             ? list.Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries)
             : section.GetChildren().Select(child => child.Value).OfType<string>();
-        return new OwnerOriginGate(configured, managedHostname, logger);
+        return new OwnerOriginGate(configured, managedHostname, logger, ReadPublicOrigin(configuration));
+    }
+
+    // Scheme and port of the one browser origin. HTTPS is required except on a loopback development origin.
+    internal static Uri? ReadPublicOrigin(IConfiguration configuration)
+    {
+        var value = configuration[AccountAuthentication.PublicOriginSetting];
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var origin) || origin.AbsolutePath != "/"
+            || (origin.Scheme != Uri.UriSchemeHttps && !(origin.Scheme == Uri.UriSchemeHttp && origin.IsLoopback)))
+            throw new InvalidOperationException(
+                $"Configuration '{AccountAuthentication.PublicOriginSetting}' must be an https origin, or http on a loopback address.");
+        return origin;
     }
 
     internal static bool IsCovered(PathString path) =>
@@ -49,6 +67,15 @@ internal sealed class OwnerOriginGate
         if (!IsCovered(request.Path))
         {
             await next(context);
+            return;
+        }
+
+        // Set by the proxy that passed ApiProxyKeyGate. A browser session never exists on another scheme,
+        // except that the public root certificate stays reachable before anyone can trust HTTPS.
+        if (!IsPublicTrustRoute(request.Path) && !string.Equals(request.Headers[ForwardedProtoHeader], _scheme, StringComparison.OrdinalIgnoreCase))
+        {
+            Report(context, HttpsRequiredCode);
+            await RefuseAsync(context, StatusCodes.Status403Forbidden, HttpsRequiredCode, "Use the HTTPS address for Harness.");
             return;
         }
 
@@ -82,6 +109,9 @@ internal sealed class OwnerOriginGate
         await next(context);
     }
 
+    private static bool IsPublicTrustRoute(PathString path) =>
+        path.Equals("/api/https/ca-certificate", StringComparison.OrdinalIgnoreCase);
+
     private static bool IsUnsafe(string method) =>
         HttpMethods.IsPost(method) || HttpMethods.IsPut(method)
         || HttpMethods.IsPatch(method) || HttpMethods.IsDelete(method);
@@ -90,20 +120,19 @@ internal sealed class OwnerOriginGate
     private static bool IsDeviceRoute(PathString path) =>
         path.StartsWithSegments("/api/devices", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsCrossSite(HttpRequest request, string host)
+    private bool IsCrossSite(HttpRequest request, string host)
     {
         var fetchSite = request.Headers["Sec-Fetch-Site"];
-        if (fetchSite.Count > 0) return !IsSameOriginFetch(fetchSite);
+        if (fetchSite.Count > 0 && !IsSameOriginFetch(fetchSite)) return true;
 
-        // Absent on the plain-HTTP origin, where browsers treat it as not trustworthy. Ports are
-        // ignored: Host has none by this point and Origin may. A request with neither header is a
-        // non-browser client and is admitted as it is today.
+        // Exact scheme, host and port. A request with neither header is a non-browser client; it still
+        // needs a session and an antiforgery token, so this admission grants it nothing.
         var origin = request.Headers.Origin;
         if (origin.Count == 0) return false;
-        if (origin.Count != 1
-            || !Uri.TryCreate(origin[0], UriKind.Absolute, out var parsed)
-            || parsed.Scheme is not ("http" or "https")) return true;
-        return !string.Equals(NormalizeHost(parsed.Host), host, StringComparison.OrdinalIgnoreCase);
+        if (origin.Count != 1 || !Uri.TryCreate(origin[0], UriKind.Absolute, out var parsed)) return true;
+        return !string.Equals(parsed.Scheme, _scheme, StringComparison.OrdinalIgnoreCase)
+            || parsed.Port != _port
+            || !string.Equals(NormalizeHost(parsed.Host), host, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsSameOriginFetch(StringValues value) =>

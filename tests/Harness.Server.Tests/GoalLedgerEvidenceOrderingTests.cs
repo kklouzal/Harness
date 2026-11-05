@@ -95,7 +95,7 @@ public sealed class GoalLedgerEvidenceOrderingTests
         {
             var configuration = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!,
                 $"ledger-order-{Guid.NewGuid():N}", "Ledger ordering owner");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             var fixture = new Fixture { Owner = owner.Id, Store = new(configuration) };
             try
             {

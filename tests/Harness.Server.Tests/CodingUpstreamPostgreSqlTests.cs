@@ -38,7 +38,7 @@ public sealed class CodingUpstreamPostgreSqlTests
     {
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"coding-upstream-{Guid.NewGuid():N}", "Upstream coding"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"coding-upstream-{Guid.NewGuid():N}", "Upstream coding"));
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-coding-upstream-" + Guid.NewGuid().ToString("N"));
         await using var git = await GitHttpFixture.StartAsync(Path.Combine(root, "github"), GitHubToken);
         await using var api = await FakeGitHubApi.StartAsync(git);

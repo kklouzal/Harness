@@ -15,7 +15,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"conversation-status-frame-{Guid.NewGuid():N}", "Compaction owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);

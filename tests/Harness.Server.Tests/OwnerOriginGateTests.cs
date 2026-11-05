@@ -24,12 +24,13 @@ public sealed class OwnerOriginGateTests
         new(allowed, managed ?? new Managed(new(true, "harness.example.test")), NullLogger.Instance);
 
     private static async Task<(int Status, bool Reached, string Body)> Run(
-        OwnerOriginGate gate, string method, string path, string host, string? fetchSite = null, string? origin = null)
+        OwnerOriginGate gate, string method, string path, string host, string? fetchSite = null, string? origin = null, string proto = "https")
     {
         var context = new DefaultHttpContext();
         context.Request.Method = method;
         context.Request.Path = path;
         context.Request.Host = new HostString(host);
+        context.Request.Headers[OwnerOriginGate.ForwardedProtoHeader] = proto;
         if (fetchSite is not null) context.Request.Headers["Sec-Fetch-Site"] = fetchSite;
         if (origin is not null) context.Request.Headers.Origin = origin;
         var body = new MemoryStream();
@@ -113,15 +114,34 @@ public sealed class OwnerOriginGateTests
     [InlineData("POST", "same-origin", null, "harness.example.test")]
     [InlineData("POST", "none", null, "harness.example.test")]
     [InlineData("DELETE", "same-origin", "https://harness.example.test", "harness.example.test")]
-    // The plain-HTTP origin sends no Sec-Fetch-Site; a non-default port compares by hostname only.
-    [InlineData("PUT", null, "http://172.16.8.18:8080", "172.16.8.18")]
-    [InlineData("POST", null, "http://localhost:5173", "localhost")]
+    [InlineData("PUT", null, "https://172.16.8.18", "172.16.8.18")]
     // Neither header: a non-browser client such as curl.
     [InlineData("POST", null, null, "localhost")]
     public async Task SameOriginAndNonBrowserRequestsPass(string method, string? fetchSite, string? origin, string host)
     {
         var result = await Run(Gate(null, "172.16.8.18"), method, "/api/settings", host, fetchSite, origin);
         Assert.True(result.Reached);
+    }
+
+    [Theory]
+    [InlineData("http://harness.example.test")] // Same host on the wrong scheme.
+    [InlineData("https://harness.example.test:8443")] // Same host on the wrong port.
+    public async Task TheExactOriginIsRequiredNotJustTheHostname(string origin)
+    {
+        var result = await Run(Gate(), "POST", "/api/settings", "harness.example.test", null, origin);
+        Assert.False(result.Reached);
+        Assert.Contains("cross_origin_refused", result.Body, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("GET", "/api/me")]
+    [InlineData("POST", "/api/auth/login")]
+    public async Task PlainHttpReachesNoRouteExceptThePublicRoot(string method, string path)
+    {
+        var refused = await Run(Gate(), method, path, "harness.example.test", proto: "http");
+        Assert.False(refused.Reached);
+        Assert.Contains("https_required", refused.Body, StringComparison.Ordinal);
+        Assert.True((await Run(Gate(), "GET", "/api/https/ca-certificate", "harness.example.test", proto: "http")).Reached);
     }
 
     [Theory]

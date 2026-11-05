@@ -124,14 +124,14 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             ALTER TABLE runs ADD CONSTRAINT runs_provider_context_usage_check CHECK(TRUE) NOT VALID;
             ALTER TABLE memory_consolidation_page_state ADD CONSTRAINT owned_operator_check CHECK(indexed_revision>0);
             """);
-        _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         await RejectAsync(fixture, "UPDATE runs SET prompt_tokens=1,completion_tokens=NULL,total_tokens=NULL WHERE id=@run", "runs_token_usage_check");
         await RejectAsync(fixture, "UPDATE runs SET provider_context_tokens=1,provider_context_maximum_tokens=NULL WHERE id=@run", "runs_provider_context_usage_check");
         var first = await fixture.ReadCanonicalOidsAsync();
         Assert.Equal(6, first.Count);
         Assert.True(await fixture.ScalarAsync<bool>("SELECT bool_and(convalidated) FROM pg_constraint WHERE conrelid=ANY(ARRAY['runs'::regclass,'conversation_goal_ledger_updates'::regclass,'memory_consolidation_page_state'::regclass]) AND conname=ANY(@names)", ("names", CanonicalNames)));
         Assert.True(await fixture.ScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='memory_consolidation_page_state'::regclass AND conname='owned_operator_check')"));
-        _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(first.OrderBy(pair => pair.Key), (await fixture.ReadCanonicalOidsAsync()).OrderBy(pair => pair.Key));
     }
 
@@ -154,7 +154,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             WHERE index_definition.indexrelid='reasoning_messages_conversation_order_idx'::regclass
             """);
         var before = await fixture.ReadIndexOidsAsync();
-        _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         var after = await fixture.ReadIndexOidsAsync();
         Assert.Equal(5, before.Count);
         Assert.Equal(before.Keys.Order(), after.Keys.Order());
@@ -181,7 +181,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
         await fixture.ExecuteAsync(mutation);
         var malformed = await fixture.ScalarAsync<string>(
             $"SELECT row_to_json(source)::text FROM {table} source WHERE " + (table == "runs" ? "id=@run" : table == "conversation_goal_ledger_updates" ? "id=@goal" : "page_id=@page"));
-        var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(fixture.Configuration));
+        var failure = await Assert.ThrowsAsync<PostgresException>(() => TestDatabase.InitializeAsync(fixture.Configuration));
         Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
         // PostgreSQL can identify the relation in its safe named diagnostic.
         Assert.Contains(constraint, failure.Message, StringComparison.Ordinal);
@@ -228,7 +228,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
             Fixture? fixture = null;
             try
             {
-                var owner = await DatabaseInitializer.InitializeAsync(settings);
+                var owner = await TestDatabase.InitializeAsync(settings);
                 await connection.OpenAsync();
                 fixture = new(baseString, schema, connection, settings, owner.Id,
                     Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());

@@ -14,7 +14,7 @@ public sealed class AgentStepLimitEndpointTests
     public async Task AgentsCreateUpdateAndListTheirOptionalStepLimit()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"agent-step-limit-{Guid.NewGuid():N}", "Agent Step Limit"));
         try
         {

@@ -120,7 +120,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             }
 
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-            var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, $"voice-context-other-{Guid.NewGuid():N}", "Voice context other owner"));
             Exception? primary = null;
             try

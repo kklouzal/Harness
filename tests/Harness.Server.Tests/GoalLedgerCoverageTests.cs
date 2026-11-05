@@ -259,7 +259,7 @@ public sealed class GoalLedgerCoverageTests
         {
             var configuration = PostgresTestSupport.Configuration(ConnectionString,
                 $"ledger-coverage-{Guid.NewGuid():N}", "Coverage owner");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             var fixture = new Fixture { Owner = owner.Id, Store = new(configuration) };
             await fixture.SqlAsync("""
                 INSERT INTO agents (id,owner_user_id,name,system_prompt)

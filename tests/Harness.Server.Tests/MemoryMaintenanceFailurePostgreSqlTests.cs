@@ -18,7 +18,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     public async Task UnreachableTensorFoldDreamIsTransportFailureWithAnOwnedDiagnostic()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-unreachable-{Guid.NewGuid():N}", "Maintenance Unreachable"));
         try
         {
@@ -61,7 +61,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     {
         const string modelText = "MODEL-AUTHORED-PRIVATE-TEXT";
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-validation-log-{Guid.NewGuid():N}", "Maintenance Validation Log"));
         try
         {
@@ -115,7 +115,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     public async Task ByteLimitedDreamSegmentCountsInstructionsBeforeGeneration()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-byte-segment-{Guid.NewGuid():N}", "Maintenance Byte Segment"));
         try
         {

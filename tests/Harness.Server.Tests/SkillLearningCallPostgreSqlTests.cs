@@ -91,7 +91,7 @@ public sealed class SkillLearningCallPostgreSqlTests
             var scoped = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = name }.ConnectionString;
             var configuration = PostgresTestSupport.Configuration(scoped, name, "Skill registration owner");
             var token = TestContext.Current.CancellationToken;
-            var owner = await DatabaseInitializer.InitializeAsync(configuration, token);
+            var owner = await TestDatabase.InitializeAsync(configuration, token);
             try
             {
                 var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var provider = Guid.NewGuid();

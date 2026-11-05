@@ -19,7 +19,7 @@ public sealed class MemoryIndexBackfillPostgreSqlTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString, $"backfill-sweep-{Guid.NewGuid():N}", "Backfill sweep");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
         var visible = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }; var hidden = Guid.NewGuid();
         var token = TestContext.Current.CancellationToken;

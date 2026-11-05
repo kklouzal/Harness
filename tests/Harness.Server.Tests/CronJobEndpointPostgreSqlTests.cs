@@ -14,7 +14,7 @@ public sealed class CronJobEndpointPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cron-text-{Guid.NewGuid():N}", "Cron Text Boundary User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
@@ -52,7 +52,7 @@ public sealed class CronJobEndpointPostgreSqlTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString, $"cron-node-{Guid.NewGuid():N}", "Cron Node User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var token = TestContext.Current.CancellationToken;
@@ -137,10 +137,10 @@ public sealed class CronJobEndpointPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"cron-api-{Guid.NewGuid():N}", "Cron API User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var otherConfiguration = PostgresTestSupport.Configuration(
             connectionString, $"cron-api-other-{Guid.NewGuid():N}", "Other Cron API User");
-        var other = await DatabaseInitializer.InitializeAsync(otherConfiguration);
+        var other = await TestDatabase.InitializeAsync(otherConfiguration);
         try
         {
             var handler = new ModelCatalogHandler();

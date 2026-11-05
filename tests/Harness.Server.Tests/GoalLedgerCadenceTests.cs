@@ -13,7 +13,7 @@ public sealed class GoalLedgerCadenceTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"ledger-concurrency-{Guid.NewGuid():N}", "Ledger concurrency owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<GoalLedgerProjection?>? first = null;
         Task<GoalLedgerProjection?>? same = null;
@@ -120,7 +120,7 @@ public sealed class GoalLedgerCadenceTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"ledger-native-cadence-{Guid.NewGuid():N}", "Native ledger cadence");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var root = Directory.CreateTempSubdirectory("harness-native-ledger-cadence-").FullName;
         var token = TestContext.Current.CancellationToken;
         try
@@ -336,7 +336,7 @@ public sealed class GoalLedgerCadenceTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"ledger-cadence-{Guid.NewGuid():N}", "Ledger cadence owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var root = Directory.CreateTempSubdirectory("harness-ledger-cadence-").FullName;
         try
         {

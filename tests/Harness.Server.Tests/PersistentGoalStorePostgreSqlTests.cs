@@ -13,7 +13,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs,
             $"goal-contract-retry-{Guid.NewGuid():N}", "Goal contract retry owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -42,9 +42,9 @@ public sealed class PersistentGoalStorePostgreSqlTests
                 await seed.ExecuteNonQueryAsync(token);
             }
 
-            await DatabaseInitializer.InitializeAsync(config, token);
+            await TestDatabase.InitializeAsync(config, token);
             Assert.Equal((2L, 1L), await Generations());
-            await DatabaseInitializer.InitializeAsync(config, token);
+            await TestDatabase.InitializeAsync(config, token);
             Assert.Equal((2L, 1L), await Generations());
 
             async Task<(long Dirty, long Failed)> Generations()
@@ -68,7 +68,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs,
             $"goal-runtime-retry-{Guid.NewGuid():N}", "Goal runtime retry owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -120,7 +120,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-config-fence-{Guid.NewGuid():N}", "Goal configuration owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -184,7 +184,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-rewind-{Guid.NewGuid():N}", "Goal rewind owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -276,7 +276,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-migration-{Guid.NewGuid():N}", "Goal migration owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -330,7 +330,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
                 await seed.ExecuteNonQueryAsync(token);
                 cases.Add((conversation, scope, user, cursor));
             }
-            await DatabaseInitializer.InitializeAsync(config);
+            await TestDatabase.InitializeAsync(config);
             var identities = new List<Guid>();
             for (var variant = 0; variant < cases.Count; variant++)
             {
@@ -362,7 +362,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
                 after = work.Scope;
             }
             Assert.All(cases, item => Assert.Contains(item.Scope, pending));
-            await DatabaseInitializer.InitializeAsync(config);
+            await TestDatabase.InitializeAsync(config);
             for (var variant = 0; variant < cases.Count; variant++)
             {
                 var item = cases[variant];
@@ -383,7 +383,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-migration-batch-{Guid.NewGuid():N}", "Goal batch owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         var conversation = Guid.NewGuid();
         var scopes = Enumerable.Range(0, 67).Select(_ => Guid.NewGuid()).ToArray();
@@ -418,7 +418,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
             // must neither admit unknown history nor clear an authoritative hold.
             for (var restart = 0; restart < 2; restart++)
             {
-                await DatabaseInitializer.InitializeAsync(config);
+                await TestDatabase.InitializeAsync(config);
                 await using var verify = new NpgsqlCommand("""
                     SELECT count(*),count(*) FILTER(WHERE ledger.initialized),
                         count(*) FILTER(WHERE ledger.failed_generation=ledger.dirty_generation),
@@ -452,7 +452,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-noop-{Guid.NewGuid():N}", "Goal no-op owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -490,7 +490,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-intent-proof-{Guid.NewGuid():N}", "Goal intent owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -546,7 +546,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-detail-proof-{Guid.NewGuid():N}", "Goal detail owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -592,7 +592,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-budget-commit-{Guid.NewGuid():N}", "Goal budget owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -633,7 +633,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-budget-race-{Guid.NewGuid():N}", "Goal budget race owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -722,7 +722,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-retired-lookup-{Guid.NewGuid():N}", "Goal retired lookup owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -798,7 +798,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-recall-bound-{Guid.NewGuid():N}", "Goal recall owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -828,7 +828,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-prefix-evidence-{Guid.NewGuid():N}", "Goal prefix owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -891,7 +891,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-alias-evidence-{Guid.NewGuid():N}", "Goal alias owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -956,7 +956,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-anchor-{Guid.NewGuid():N}", "Goal anchor owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -1017,7 +1017,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-closed-retention-{Guid.NewGuid():N}", "Goal closed retention owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -1106,7 +1106,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-no-defaults-{Guid.NewGuid():N}", "Goal no defaults owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -1177,7 +1177,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
     public async Task WorkingViewLoadsDependencyConstraintOwnersAndDetailLookupsWithoutAllHistory()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"goal-closure-{Guid.NewGuid():N}", "Goal closure owner"));
         var token = TestContext.Current.CancellationToken;
         try

@@ -448,7 +448,7 @@ public sealed class SkillLearningAuditPostgreSqlTests
             var name = $"skill-audit-{Guid.NewGuid():N}";
             var builder = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = name };
             var config = PostgresTestSupport.Configuration(builder.ConnectionString, name, "Skill audit test");
-            var owner = await DatabaseInitializer.InitializeAsync(config);
+            var owner = await TestDatabase.InitializeAsync(config);
             var ct = TestContext.Current.CancellationToken;
             var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
             var catalog = new SkillStore(config);

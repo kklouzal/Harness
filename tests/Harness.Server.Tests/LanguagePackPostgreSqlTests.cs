@@ -19,7 +19,7 @@ public sealed class LanguagePackPostgreSqlTests
     private static string ConnectionString => PostgreSqlFactAttribute.ConnectionString!;
 
     private static async Task<CurrentUser> InitializeAsync() =>
-        await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(ConnectionString,
+        await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(ConnectionString,
             $"language-packs-{Guid.NewGuid():N}", "Language packs"), CancellationToken.None);
 
     private static async Task ClearAsync()

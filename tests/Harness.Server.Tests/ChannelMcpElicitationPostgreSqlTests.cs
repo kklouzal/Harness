@@ -27,7 +27,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private static async Task RunElicitationFixtureAsync(string name, Func<ElicitationFixture, CancellationToken, Task> body)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-mcp-{name}-{Guid.NewGuid():N}", "Channel MCP"));
         using var calls = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         McpElicitationService? service = null;

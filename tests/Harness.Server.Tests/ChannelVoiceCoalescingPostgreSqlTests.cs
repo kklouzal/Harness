@@ -72,7 +72,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         bool coalescing = true, bool multiUser = true, bool requireAgentName = false)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"voice-coalescing-{name}-{Guid.NewGuid():N}", "Voice coalescing"));
         try
         {

@@ -808,9 +808,9 @@ public sealed partial class MemoryStorePostgreSqlTests
         internal static async Task<Fixture> CreateAsync()
         {
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-            var ownerA = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var ownerA = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, $"memory-a-{Guid.NewGuid():N}", "Memory A"));
-            var ownerB = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var ownerB = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, $"memory-b-{Guid.NewGuid():N}", "Memory B"));
             var fixture = new Fixture(
                 connectionString, ownerA.Id, ownerB.Id,

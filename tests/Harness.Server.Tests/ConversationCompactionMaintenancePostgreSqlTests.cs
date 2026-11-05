@@ -112,7 +112,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"manual-compaction-{Guid.NewGuid():N}", "Manual owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var changedSettings = false;
         try
         {
@@ -232,7 +232,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"compaction-recovery-{Guid.NewGuid():N}", "Recovery owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var (conversationId, runId) = await InsertConversationHistoryAsync(
@@ -292,7 +292,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"conversation-maintenance-{Guid.NewGuid():N}", "Compaction owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
 
         try
         {
@@ -416,7 +416,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"conversation-capacity-{Guid.NewGuid():N}", "Capacity owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
 
         try
         {
@@ -574,7 +574,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"dual-slot-maintenance-{Guid.NewGuid():N}", "Dual slot owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);
@@ -687,7 +687,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"legacy-slot-maintenance-{Guid.NewGuid():N}", "Legacy slot owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);
@@ -779,7 +779,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var configuration = CompactionConfiguration(
             connectionString, $"tool-pair-after-conversation-{Guid.NewGuid():N}",
             "Tool-pair owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
 
         try
         {
@@ -833,7 +833,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"active-suffix-{Guid.NewGuid():N}", "Suffix owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);
@@ -904,7 +904,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"completed-split-{Guid.NewGuid():N}", "Completed split owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);
@@ -1007,7 +1007,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"byte-batch-{Guid.NewGuid():N}", "Byte owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);
@@ -1132,7 +1132,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"large-token-{Guid.NewGuid():N}", "Large token owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);
@@ -1236,7 +1236,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"native-pressure-{Guid.NewGuid():N}", "Native pressure owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);
@@ -1300,7 +1300,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"boundary-savings-{Guid.NewGuid():N}", "Savings owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registry = new ProviderRegistryStore(configuration);

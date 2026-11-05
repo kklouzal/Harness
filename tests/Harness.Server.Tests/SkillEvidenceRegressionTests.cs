@@ -207,7 +207,7 @@ public sealed partial class SkillEvidenceRegressionTests
         internal static async Task<Fixture> Create()
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
-            var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs,
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
                 $"skill-evidence-{Guid.NewGuid():N}", "Skill evidence regression"));
             var connection = new NpgsqlConnection(cs);
             try

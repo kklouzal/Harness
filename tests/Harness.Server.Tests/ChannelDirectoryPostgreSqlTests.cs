@@ -14,7 +14,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
     public async Task DirectoryCapabilityWithoutAuthenticationWorksAfterCanonicalAccountEnable()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"directory-no-auth-{Guid.NewGuid():N}", "Directory without authentication"));
         var plugin = new DirectoryWithoutAuthenticationPlugin();
         Exception? primary = null;
@@ -123,7 +123,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await fixture.UpdateAccountAsync("type='test-directory-channel'");
 
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-            var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, $"directory-other-{Guid.NewGuid():N}", "Other directory owner"));
             Exception? primary = null;
             try
@@ -287,7 +287,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
         internal static async Task<DirectoryEndpointFixture> CreateAsync()
         {
             var connection = PostgreSqlFactAttribute.ConnectionString!;
-            var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connection, $"directory-owner-{Guid.NewGuid():N}", "Directory API fixture"));
             var fixture = new DirectoryEndpointFixture(connection, owner, new());
             try

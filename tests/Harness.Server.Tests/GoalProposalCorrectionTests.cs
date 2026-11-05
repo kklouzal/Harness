@@ -230,7 +230,7 @@ public sealed class GoalProposalCorrectionTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-correction-{Guid.NewGuid():N}", "Goal correction");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         var run = Guid.NewGuid();
         var conversation = Guid.NewGuid();

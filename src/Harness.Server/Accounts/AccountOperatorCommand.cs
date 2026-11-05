@@ -1,0 +1,64 @@
+using Microsoft.AspNetCore.Identity;
+
+/// <summary>
+/// Deployment-operator commands. Never reachable through Settings or an agent tool. They run in the
+/// server image with its restricted database authority and print only the one-time link.
+/// </summary>
+internal static class AccountOperatorCommand
+{
+    internal const string Bootstrap = "--bootstrap-admin";
+    internal const string Recover = "--recover-account";
+
+    internal static bool Handles(string[] args) => args.Length > 0 && args[0] is Bootstrap or Recover;
+
+    internal static async Task<int> RunAsync(string[] args)
+    {
+        var options = ParseOptions(args);
+        var configuration = new ConfigurationBuilder().AddEnvironmentVariables().Build();
+        if (!options.TryGetValue("--target", out var targetText) || !Guid.TryParse(targetText, out var target))
+            return Usage();
+
+        var hostname = new NoManagedHostname();
+        var links = new AccountLinks(configuration, hostname);
+        var store = new AccountStore(configuration, new PasswordHasher<HarnessAccount>(), TimeProvider.System, new AccountAuthorityRegistry());
+        InvitationIssued? issued;
+        if (args[0] == Bootstrap)
+        {
+            if (!options.TryGetValue("--username", out var username) || !AccountNames.IsValidUsername(username)) return Usage();
+            var display = options.GetValueOrDefault("--display-name") ?? username;
+            if (!AccountNames.IsValidDisplayName(display)) return Usage();
+            issued = await store.OperatorBootstrapAsync(target, username, display, CancellationToken.None);
+        }
+        else
+        {
+            issued = await store.OperatorRecoverAsync(target, CancellationToken.None);
+        }
+        if (issued is null)
+        {
+            await Console.Error.WriteLineAsync("The target account does not exist or is not eligible for this operation.");
+            return 2;
+        }
+        Console.WriteLine(await links.ActivationAsync(issued.Capability, CancellationToken.None));
+        await Console.Error.WriteLineAsync($"This link works once and expires at {issued.ExpiresAt:O}.");
+        return 0;
+    }
+
+    private static Dictionary<string, string> ParseOptions(string[] args)
+    {
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var index = 1; index + 1 < args.Length; index += 2) options[args[index]] = args[index + 1];
+        return options;
+    }
+
+    private static int Usage()
+    {
+        Console.Error.WriteLine($"Usage: {Bootstrap} --target <uuid> --username <name> [--display-name <name>] | {Recover} --target <uuid>");
+        return 64;
+    }
+
+    // The operator supplies Accounts:PublicOrigin; a command has no reason to read HTTPS automation state.
+    private sealed class NoManagedHostname : IManagedHostnameSource
+    {
+        public ValueTask<ManagedHostname> GetAsync(CancellationToken cancellationToken) => ValueTask.FromResult(new ManagedHostname(true, null));
+    }
+}

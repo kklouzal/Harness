@@ -14,7 +14,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task InboxAndTextDeliveryWakesAreIndependentAndRepliesWakeBothQueues()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-wakes-{Guid.NewGuid():N}", "Channel wakes"));
         DatabaseApplicationFactory? factory = null;
         HttpClient? client = null;
@@ -87,7 +87,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task SlowOutboxRouteDoesNotBlockOtherRoutesOrAllowSameRouteOvertaking()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-dispatch-concurrency-{Guid.NewGuid():N}", "Concurrent dispatch"));
         try
         {
@@ -147,7 +147,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task QuestionInteractionsMustMatchTheCurrentPendingQuestionAndCannotReopenAnsweredWork()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-question-correlation-{Guid.NewGuid():N}", "Question correlation"));
         try
         {
@@ -255,7 +255,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ProviderReceiptsAreDurableTerminalAndDoNotTurnTimeoutsIntoRetries()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-receipt-{Guid.NewGuid():N}", "Channel receipt"));
         try
         {
@@ -310,7 +310,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task NativeReplacementsPreserveAcknowledgedTailsAndPendingReceiptCapacity()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-replacement-budget-{Guid.NewGuid():N}", "Channel replacement budget"));
         try
         {
@@ -430,7 +430,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task EditedSourceRejectsStaleCompletionAndRetryResults()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-stale-results-{Guid.NewGuid():N}", "Channel stale results"));
         try
         {
@@ -485,7 +485,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task AttachmentFailureAfterNativeEditRetriesTheRevisedMessage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-edit-download-{Guid.NewGuid():N}", "Channel edit download"));
         try
         {
@@ -548,7 +548,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task NativeMutationsConvergeAcrossQueueAndRunningRunAndProjectOutboundFiles()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-mutations-{Guid.NewGuid():N}", "Channel Mutations"));
         try
         {
@@ -837,7 +837,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task VoiceAgentNameGateIgnoresUnaddressedSpeechBeforeBusyAdmission()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-voice-name-{Guid.NewGuid():N}", "Voice name gate"));
         Exception? primaryFailure = null;
         try
@@ -917,7 +917,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task VoiceAgentNameGateUsesCurrentFlagAndStillRequiresAnAllowedSpeaker()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-voice-name-current-{Guid.NewGuid():N}", "Current voice name gate"));
         Exception? primaryFailure = null;
         try
@@ -963,7 +963,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task VoiceAgentNameGateWaitsForAndUsesTheCommittedAgentRename()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-voice-name-rename-{Guid.NewGuid():N}", "Renamed voice agent"));
         Exception? primaryFailure = null;
         try
@@ -1041,7 +1041,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task EditedVoiceTranscriptRetriesItsOwnRevisionBeforeNameAdmission()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-voice-name-edit-{Guid.NewGuid():N}", "Edited voice transcript"));
         Exception? primaryFailure = null;
         try
@@ -1081,7 +1081,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task TextAdmissionDoesNotRequireTheVoiceAgentsName()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-text-name-{Guid.NewGuid():N}", "Text without name gate"));
         Exception? primaryFailure = null;
         try
@@ -1109,7 +1109,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task VoiceTurnsUseTheirOwnAdmissionAndPlaybackLedger()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-voice-{Guid.NewGuid():N}", "Channel Voice"));
         try
         {
@@ -1198,7 +1198,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task EveryAssistantBlockProjectsExactlyOnceInOrderWhileRunContinues()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-multi-reply-{Guid.NewGuid():N}", "Channel Multi Reply"));
         try
         {
@@ -1304,7 +1304,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task AssistantProjectionCheckpointPreventsHistoricalReplayOnUpgrade()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-cutover-{Guid.NewGuid():N}", "Channel Cutover"));
         try
         {
@@ -1374,7 +1374,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ChannelOriginFollowUpRunsProjectIndependentlyWithoutLeakingWebRuns()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-follow-up-{Guid.NewGuid():N}", "Channel Follow-up"));
         try
         {
@@ -1464,7 +1464,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ActivityReactionsTrackAuthorizedTurnAndCleanAfterDelivery()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-activity-{Guid.NewGuid():N}", "Channel Activity"));
         try
         {
@@ -1644,7 +1644,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task DirectTypingCarriesPeerIdentitySeparatelyFromDmConversationIdentity()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-dm-typing-{Guid.NewGuid():N}", "DM typing"));
         try
         {
@@ -1688,7 +1688,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task TypingTracksOnlyAuthorizedActiveChannelTurns()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-typing-{Guid.NewGuid():N}", "Channel Typing"));
         try
         {
@@ -1775,7 +1775,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task RichPresentationPreferencesIndependentlyControlThinkingAndTokenUsage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-presentation-{Guid.NewGuid():N}",
             "Channel Presentation"));
         try
@@ -1859,7 +1859,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task IngressAdmissionSerializationProjectionAndDeliveryAreDurable()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-transport-{Guid.NewGuid():N}", "Channel Transport"));
         try
         {
@@ -2063,7 +2063,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ChannelNewCommandRotatesWithoutDeletingAndQueuesAConfirmation()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-new-{Guid.NewGuid():N}", "Channel New"));
         try
         {
@@ -2122,7 +2122,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ChannelStatusAndCancelCommandsAuthorizeAndControlTheBoundRun()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-commands-{Guid.NewGuid():N}", "Channel Commands"));
         try
         {
@@ -2224,7 +2224,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ForumPostsCreateAndRotateIndependentHarnessConversations()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-forum-{Guid.NewGuid():N}", "Channel Forum"));
         try
         {
@@ -2317,7 +2317,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task AuthorizedNativeAttachmentsEnterCanonicalTurnStorageExactlyOnce()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-attachment-{Guid.NewGuid():N}",
             "Channel Attachment"));
         var workspaceRoot = Path.Combine(
@@ -2550,7 +2550,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task TopologyMaintenanceRetainsConfigurationWhileGatingDeletedRoutes()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"channel-topology-{Guid.NewGuid():N}",
             "Channel Topology"));
         try
@@ -2784,7 +2784,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task CloakBindingVisibilityTargetsAndSnapshotsAreBoundedAndExact()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"cloak-visibility-{Guid.NewGuid():N}",
             "Cloak Visibility"));
         try
@@ -2904,7 +2904,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task CloakConfigurationQueriesStopAtOverflowDetectionRows()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"cloak-config-bounds-{Guid.NewGuid():N}",
             "Cloak Configuration Bounds"));
         try
@@ -3054,7 +3054,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task CloakRuntimeConnectionTimestampTracksTheCurrentReadyEpoch()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"cloak-runtime-epoch-{Guid.NewGuid():N}",
             "Cloak Runtime Epoch"));
         try

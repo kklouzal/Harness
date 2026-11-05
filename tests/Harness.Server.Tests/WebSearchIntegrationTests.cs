@@ -120,7 +120,7 @@ public sealed class WebSearchEndpointTests
     public async Task SettingsUseTheServerOwnerAndNeverReturnKeysOrAcceptUnknownSecretFields()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, "brave-api-" + Guid.NewGuid(), "Search settings"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, "brave-api-" + Guid.NewGuid(), "Search settings"));
         using var fixture = new WebSearchServiceTests.Fixture();
         try
         {

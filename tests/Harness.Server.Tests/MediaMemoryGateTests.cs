@@ -162,7 +162,7 @@ public sealed class MediaMemoryGateTests
     public async Task ABusyServerAnswersRetryableUploadAndDownloadRefusalsAndRecovers()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"media-gate-{Guid.NewGuid():N}", "Media Gate"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"media-gate-{Guid.NewGuid():N}", "Media Gate"));
         var workspace = Directory.CreateTempSubdirectory("harness-media-gate-").FullName;
         try
         {

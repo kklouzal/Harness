@@ -168,8 +168,8 @@ public sealed class ProviderDeletionTests
 
         await AssertStatus(HttpStatusCode.NoContent, fixture.Delete());
         Assert.Equal(before, await fixture.Scalar<string>(HistoricalSnapshots));
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(before, await fixture.Scalar<string>(HistoricalSnapshots));
         Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM providers WHERE id=@old"));
         Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
@@ -206,8 +206,8 @@ public sealed class ProviderDeletionTests
             """;
         var before = await fixture.Scalar<string>(snapshots);
         await AssertStatus(HttpStatusCode.NoContent, fixture.Delete());
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(before, await fixture.Scalar<string>(snapshots));
         Assert.Equal("https://retired.invalid/", await fixture.Scalar<string>(
             "SELECT provider_configuration->>'baseUrl' FROM runs WHERE owner_user_id=@owner"));
@@ -383,7 +383,7 @@ public sealed class ProviderDeletionTests
     {
         var otherConfiguration = PostgresTestSupport.Configuration(
             fixture.ConnectionString, $"provider-deletion-other-{Guid.NewGuid():N}", "Other");
-        var other = await DatabaseInitializer.InitializeAsync(otherConfiguration);
+        var other = await TestDatabase.InitializeAsync(otherConfiguration);
         try
         {
             await using var factory = new DatabaseApplicationFactory(fixture.ConnectionString, other);
@@ -413,7 +413,7 @@ public sealed class ProviderDeletionTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"provider-deletion-{Guid.NewGuid():N}", "Deletion tests");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);

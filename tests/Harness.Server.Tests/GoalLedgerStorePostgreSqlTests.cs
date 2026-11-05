@@ -11,7 +11,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-budget-{Guid.NewGuid():N}", "Ledger budget test");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
@@ -55,7 +55,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-fit-{Guid.NewGuid():N}", "Ledger fit test");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
@@ -117,7 +117,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-output-{Guid.NewGuid():N}", "Ledger output test");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
@@ -225,7 +225,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-held-race-{Guid.NewGuid():N}", "Ledger held race");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -339,7 +339,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-catchup-{Guid.NewGuid():N}", "Ledger catch-up test");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
@@ -404,7 +404,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             cs, $"ledger-fetch-window-{Guid.NewGuid():N}", "Ledger fetch window test");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -441,7 +441,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"ledger-provider-fence-{Guid.NewGuid():N}", "Provider snapshot owner");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -512,7 +512,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"goal-edit-{Guid.NewGuid():N}", "Goal edit owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var (conversation, run) = await InsertRunningConversationAsync(
@@ -566,7 +566,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"goal-timeout-{Guid.NewGuid():N}", "Goal timeout owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registryStore = new ProviderRegistryStore(configuration);
@@ -621,7 +621,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"goal-observer-{Guid.NewGuid():N}", "Goal observer owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var registryStore = new ProviderRegistryStore(configuration);
@@ -765,7 +765,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"goal-ledger-{Guid.NewGuid():N}", "Goal ledger owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
         var firstRun = Guid.NewGuid();

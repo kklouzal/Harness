@@ -50,7 +50,7 @@ public sealed partial class AccountingTupleSchemaPostgreSqlTests
                 """, ("rows", rows));
 
             async Task RunBaselineAsync() => await (Task)baseline.Invoke(null, [fixture.Configuration, CancellationToken.None])!;
-            async Task RunCurrentAsync() => _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+            async Task RunCurrentAsync() => _ = await TestDatabase.InitializeAsync(fixture.Configuration);
             for (var warmup = 0; warmup < 2; warmup++)
             {
                 await RunBaselineAsync();

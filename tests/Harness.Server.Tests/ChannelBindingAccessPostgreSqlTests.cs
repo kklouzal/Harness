@@ -230,7 +230,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var id = binding.GetProperty("id").GetGuid();
             var before = (await ReadBindingAccessStateAsync(id)).GetRawText();
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-            var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, $"access-other-{Guid.NewGuid():N}", "Other access owner"));
             Exception? primary = null;
             try

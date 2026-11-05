@@ -11,7 +11,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task VoiceOutboxDoesNotSkipLockedQueuedHeadWhenAdministrativeDeleteRollsBack()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"voice-fifo-{Guid.NewGuid():N}", "Voice outbox FIFO"));
         DatabaseApplicationFactory? factory = null;
         Exception? primary = null;

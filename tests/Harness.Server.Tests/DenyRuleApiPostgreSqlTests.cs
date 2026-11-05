@@ -17,7 +17,7 @@ public sealed class DenyRuleApiPostgreSqlTests
     private static async Task<(CurrentUser Owner, DatabaseApplicationFactory Factory, HttpClient Client, string Workspace)> StartAsync(string prefix)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Rules fixture"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Rules fixture"));
         var workspace = Path.Combine(Path.GetTempPath(), "harness-tests", $"rules-{Guid.NewGuid():N}");
         Directory.CreateDirectory(workspace);
         var factory = new DatabaseApplicationFactory(cs, owner, workspace);
@@ -45,7 +45,7 @@ public sealed class DenyRuleApiPostgreSqlTests
                        TestContext.Current.CancellationToken))
                 Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
             // A later startup seeds nothing already given, including the deleted default.
-            var later = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"rules-other-{Guid.NewGuid():N}", "Other"));
+            var later = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"rules-other-{Guid.NewGuid():N}", "Other"));
             await PostgresTestSupport.DeleteUsers(cs, later.Id);
             using var again = await client.GetAsync("/api/rules", TestContext.Current.CancellationToken);
             Assert.Equal(DenyRuleDefaults.Global.Count - 1, (await Json(again)).GetProperty("rules").GetArrayLength());

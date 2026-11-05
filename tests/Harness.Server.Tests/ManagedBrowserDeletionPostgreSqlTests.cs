@@ -29,7 +29,7 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
     public async Task DeleteWaitsForBothProofsAndRetainsRowsUntilRetry(bool agent, bool settled, bool retired, bool hasFailure)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"browser-delete-{Guid.NewGuid():N}", "Browser deletion owner"));
         var workspace = Path.Combine(Path.GetTempPath(), $"harness-browser-delete-{Guid.NewGuid():N}");
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -105,7 +105,7 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
     public async Task MissingAuthorityNeverClosesBrowsersAndTransportFailurePreservesRows(bool agent, bool malformed)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"browser-delete-failure-{Guid.NewGuid():N}", "Browser deletion owner"));
         var runtime = new DeletionRuntime((_, _, _) =>
             Task.FromException<PlaywrightScopeCloseResult>(malformed
@@ -136,7 +136,7 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
     public async Task ParentDeletionRetainsLateChildAndClosesOnlyTheActualDelegatedTree()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"browser-delete-child-{Guid.NewGuid():N}", "Browser deletion owner",
             "http://stub/prefix/", "test-model", "1"));
         var physical = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -269,7 +269,7 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"cron-browser-delete-{Guid.NewGuid():N}", "Cron browser deletion");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var runtime = new DeletionRuntime((_, _, _) => Task.FromResult(operationalFailure
             ? new PlaywrightScopeCloseResult(true, true, 1, true, "private scheduled browser failure")
             : new PlaywrightScopeCloseResult(false, false, 1, true)));

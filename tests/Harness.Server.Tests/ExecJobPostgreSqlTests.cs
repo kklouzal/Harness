@@ -1218,7 +1218,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
     private static async Task<Fixture> CreateFixture()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"exec-job-{Guid.NewGuid():N}", "Exec Job User",
             "http://stub/prefix/", "test-model"));
         var agentId = Guid.NewGuid();

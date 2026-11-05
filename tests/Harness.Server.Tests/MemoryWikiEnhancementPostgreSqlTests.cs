@@ -405,8 +405,8 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         await using var f = await Fixture.Create();
         var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/database", "Database", "A preserved fact, not a new observation.", f.Token);
         await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "Queued original request.", f.Token);
-        await DatabaseInitializer.InitializeAsync(f.Configuration);
-        await DatabaseInitializer.InitializeAsync(f.Configuration);
+        await TestDatabase.InitializeAsync(f.Configuration);
+        await TestDatabase.InitializeAsync(f.Configuration);
         var current = (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, page.Id, f.Token))!;
         Assert.Equal(page, current);
         Assert.Equal(1, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).ReadyExplicit);
@@ -964,7 +964,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         internal static async Task<Fixture> Create()
         {
             var config = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!, $"wiki-enhancement-{Guid.NewGuid():N}", "Wiki enhancement");
-            var owner = await DatabaseInitializer.InitializeAsync(config);
+            var owner = await TestDatabase.InitializeAsync(config);
             var fixture = new Fixture { Owner = owner.Id, Configuration = config };
             try
             {

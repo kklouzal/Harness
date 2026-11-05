@@ -10,7 +10,7 @@ public sealed class SkillStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"skill-store-{Guid.NewGuid():N}", "Skill store tests");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
         const string evidence = "List zebra archive members before extraction; all extracted paths remained beneath the destination.";
@@ -99,7 +99,7 @@ public sealed class SkillStorePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"skill-modes-{Guid.NewGuid():N}", "Skill mode tests");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
         try
@@ -160,7 +160,7 @@ public sealed class SkillStorePostgreSqlTests
     public async Task ExactDuplicateBodiesAreSuppressedWhileFreshSupportCanReplaceRetiredMethodsAndShortToolsMatch()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs,
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
             $"skill-dedup-{Guid.NewGuid():N}", "Skill dedup"));
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var first = Guid.NewGuid(); var second = Guid.NewGuid();
@@ -214,7 +214,7 @@ public sealed class SkillStorePostgreSqlTests
     public async Task RetentionPreservesExactBoundaryAndRedactsOnlyExpiredRevisions()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-retention-{Guid.NewGuid():N}", "Retention tests"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-retention-{Guid.NewGuid():N}", "Retention tests"));
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
         var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
@@ -279,7 +279,7 @@ public sealed class SkillStorePostgreSqlTests
     private static async Task RetentionLifecycleAsync(bool correctExpiredSource)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-retention-flow-{Guid.NewGuid():N}", "Retention flow"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-retention-flow-{Guid.NewGuid():N}", "Retention flow"));
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
         var newerSource = Guid.NewGuid();

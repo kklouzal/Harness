@@ -14,9 +14,9 @@ public sealed class FeatureEndpointTests
     public async Task AttachmentMediaKindsDriveOnlySafeInlinePreviewResponses()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"media-attachments-{Guid.NewGuid():N}", "Media Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"media-attachments-other-{Guid.NewGuid():N}", "Other Media Owner"));
         var workspace = Path.Combine(Path.GetTempPath(), $"harness-media-{Guid.NewGuid():N}");
         try
@@ -90,9 +90,9 @@ public sealed class FeatureEndpointTests
     public async Task AttachmentsAreScopedClaimedWithTheTurnAndDownloadedFromCanonicalBytes()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"attachments-a-{Guid.NewGuid():N}", "Attachment Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"attachments-b-{Guid.NewGuid():N}", "Other Owner"));
         var workspace = Path.Combine(Path.GetTempPath(), $"harness-attachments-{Guid.NewGuid():N}");
         try
@@ -157,7 +157,7 @@ public sealed class FeatureEndpointTests
     public async Task StagingEnforcesTurnQuotaAndExplicitDeleteRemovesManagedCopy()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"attachment-quota-{Guid.NewGuid():N}", "Attachment Quota"));
         var workspace = Path.Combine(Path.GetTempPath(), $"harness-quota-{Guid.NewGuid():N}");
         try
@@ -202,8 +202,8 @@ public sealed class FeatureEndpointTests
     public async Task CreateTurn_IsAtomicOwnershipSafeAndSerializesConcurrentSubmissions()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"turn-a-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"turn-b-{Guid.NewGuid():N}", "Other"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"turn-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"turn-b-{Guid.NewGuid():N}", "Other"));
         try
         {
             await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
@@ -251,7 +251,7 @@ public sealed class FeatureEndpointTests
     public async Task CreateTurn_RequestId_ReplaysActiveAndTerminalRunWithoutAdditionalWrites()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"turn-replay-{Guid.NewGuid():N}", "Replay User"));
         try
         {
@@ -287,7 +287,7 @@ public sealed class FeatureEndpointTests
     public async Task CreateTurn_RequestId_ReplaysOriginalAfterCanonicalContentChanges()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"turn-original-{Guid.NewGuid():N}", "Original Request User"));
         try
         {
@@ -341,7 +341,7 @@ public sealed class FeatureEndpointTests
     public async Task CreateTurn_RequestId_RejectsDifferentContentWithoutWrites()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"turn-mismatch-{Guid.NewGuid():N}", "Mismatch User"));
         try
         {
@@ -371,9 +371,9 @@ public sealed class FeatureEndpointTests
     public async Task CreateTurn_RequestId_IsConversationScopedValidatedAndOptional()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"turn-scope-{Guid.NewGuid():N}", "Scope User"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"turn-scope-other-{Guid.NewGuid():N}", "Other User"));
         try
         {
@@ -434,7 +434,7 @@ public sealed class FeatureEndpointTests
     public async Task CreateTurn_ConcurrentMatchingRequestId_ReplaysOneAtomicInsert()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"turn-race-replay-{Guid.NewGuid():N}", "Race Replay User"));
         try
         {
@@ -470,7 +470,7 @@ public sealed class FeatureEndpointTests
     public async Task RemovedConversationUsageEndpoint_IsNotExposed()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"usage-removed-{Guid.NewGuid():N}", "Owner"));
         try
         {
@@ -488,7 +488,7 @@ public sealed class FeatureEndpointTests
     public async Task ListMessages_ReturnsRunIdForRunLinkedAssistantMessage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"message-run-{Guid.NewGuid():N}", "Owner"));
         try
         {
@@ -531,9 +531,9 @@ public sealed class FeatureEndpointTests
     public async Task ListReasoningMessages_IsOwnershipSafeAndPreservesRunSequenceOrder()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"reasoning-owner-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"reasoning-other-{Guid.NewGuid():N}", "Other"));
         try
         {
@@ -582,9 +582,9 @@ public sealed class FeatureEndpointTests
     public async Task ListReasoningMessages_MetadataModeOmitsContentAndReportsUtf8Bytes()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"reasoning-meta-owner-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"reasoning-meta-other-{Guid.NewGuid():N}", "Other"));
         try
         {
@@ -650,9 +650,9 @@ public sealed class FeatureEndpointTests
     public async Task ReasoningContent_ReturnsOnlyOwnedRowsOfTheConversationWithinBounds()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"reasoning-content-owner-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"reasoning-content-other-{Guid.NewGuid():N}", "Other"));
         try
         {
@@ -725,9 +725,9 @@ public sealed class FeatureEndpointTests
     public async Task ListToolExecutions_OutputlessModeOmitsOnlyOlderSucceededOutput()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"tool-output-owner-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"tool-output-other-{Guid.NewGuid():N}", "Other"));
         try
         {
@@ -797,9 +797,9 @@ public sealed class FeatureEndpointTests
     public async Task ToolOutput_ReturnsOnlyOwnedRowsOfTheConversationWithinBounds()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"tool-read-owner-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"tool-read-other-{Guid.NewGuid():N}", "Other"));
         try
         {
@@ -949,7 +949,7 @@ public sealed class FeatureEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var identityKey = $"features-{Guid.NewGuid():N}";
-        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, identityKey, "Feature User"));
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, identityKey, "Feature User"));
 
         try
         {
@@ -1115,8 +1115,8 @@ public sealed class FeatureEndpointTests
     public async Task DeleteAgent_IsOwnershipSafeRejectsActiveRunsAndCascadesAllHistory()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"agent-delete-a-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"agent-delete-b-{Guid.NewGuid():N}", "Other"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"agent-delete-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"agent-delete-b-{Guid.NewGuid():N}", "Other"));
         try
         {
             await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
@@ -1163,8 +1163,8 @@ public sealed class FeatureEndpointTests
     public async Task DeleteConversation_IsOwnershipSafeRejectsActiveRunsAndCascadesHistory()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"delete-a-{Guid.NewGuid():N}", "Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"delete-b-{Guid.NewGuid():N}", "Other"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"delete-a-{Guid.NewGuid():N}", "Owner"));
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"delete-b-{Guid.NewGuid():N}", "Other"));
         try
         {
             await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
@@ -1213,7 +1213,7 @@ public sealed class FeatureEndpointTests
     public async Task DeleteConversationAndAgentRejectActiveOrUnsettledExecJobsButAllowSettledTerminalJobs()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"delete-exec-{Guid.NewGuid():N}", "Owner"));
         try
         {
@@ -1269,7 +1269,7 @@ public sealed class FeatureEndpointTests
     public async Task ExecJobDetailsExposeRelativePathsAndReadOnlyTheOwningAgentWorkspace()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"exec-details-{Guid.NewGuid():N}", "Owner"));
         var root = Path.Combine(Path.GetTempPath(), "harness-exec-endpoint-tests", Guid.NewGuid().ToString("N"));
         try
@@ -1317,7 +1317,7 @@ public sealed class FeatureEndpointTests
     public async Task CancelExecJobRetainsOnlyRunningRaceTombstonesAndHasOneTerminalWinner()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"cancel-exec-{Guid.NewGuid():N}", "Owner"));
         var root = Path.Combine(Path.GetTempPath(), "harness-exec-cancel-tests", Guid.NewGuid().ToString("N"));
         try
@@ -1371,9 +1371,9 @@ public sealed class FeatureEndpointTests
     public async Task EveryOperationHidesAnotherUsersResources()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var firstUser = await DatabaseInitializer.InitializeAsync(
+        var firstUser = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"owner-a-{Guid.NewGuid():N}", "Owner A"));
-        var secondUser = await DatabaseInitializer.InitializeAsync(
+        var secondUser = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"owner-b-{Guid.NewGuid():N}", "Owner B"));
 
         try
@@ -1440,7 +1440,7 @@ public sealed class FeatureEndpointTests
             await create.ExecuteNonQueryAsync();
         var connectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
         { SearchPath = $"{schema},public", Pooling = false }.ConnectionString;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"cancel-{Guid.NewGuid():N}", "Cancel User"));
         try
         {
@@ -1475,7 +1475,7 @@ public sealed class FeatureEndpointTests
     public async Task CancelRun_TerminatesRunningAndNotYetStartedToolsTruthfully()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"cancel-tools-{Guid.NewGuid():N}", "Cancel Tools User"));
         try
         {
@@ -1544,7 +1544,7 @@ public sealed class FeatureEndpointTests
     public async Task ToolExecutions_AreOrderedVisibleToOwnerAndHiddenForMissingRun()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"tools-{Guid.NewGuid():N}", "Tool User"));
         try
         {
@@ -1588,7 +1588,7 @@ public sealed class FeatureEndpointTests
     public async Task ToolExecutions_ProjectAskUserQuestionWithoutRawProviderArguments()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString, $"ask-user-api-{Guid.NewGuid():N}", "Ask User API"));
         try
@@ -1652,7 +1652,7 @@ public sealed class FeatureEndpointTests
     public async Task ConversationToolExecutions_KeepPriorRunsVisibleInTranscriptOrder()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"conversation-tools-{Guid.NewGuid():N}", "Tool User"));
         try
         {
@@ -1683,7 +1683,7 @@ public sealed class FeatureEndpointTests
     public async Task Runs_ListGetAndRejectDuplicateActiveTurns_WithoutManualCreation()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"runs-{Guid.NewGuid():N}", "Run User"));
 
         try
@@ -1726,7 +1726,7 @@ public sealed class FeatureEndpointTests
     public async Task Messages_RejectQueuedAndRunningRuns_AndAcceptAfterTerminalRun()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"message-run-{Guid.NewGuid():N}", "Message Run User"));
 
         try
@@ -1762,7 +1762,7 @@ public sealed class FeatureEndpointTests
             ApplicationName = applicationName,
             MaxPoolSize = 10
         }.ConnectionString;
-        var user = await DatabaseInitializer.InitializeAsync(
+        var user = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(endpointConnectionString, $"race-{Guid.NewGuid():N}", "Race User"));
 
         try

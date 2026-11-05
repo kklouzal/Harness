@@ -30,7 +30,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task TextInputDuringAnActiveRunSteersItAtTheNextBoundaryOrStaysTheNextTurn()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-steering-{Guid.NewGuid():N}", "Channel Steering"));
         try
         {
@@ -133,7 +133,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task RevokedAccessOrDisabledBindingsKeepWaitingInputOutOfTheRun()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-steering-guards-{Guid.NewGuid():N}", "Channel Steering Guards"));
         try
         {

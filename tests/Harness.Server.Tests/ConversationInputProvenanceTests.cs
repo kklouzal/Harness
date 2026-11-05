@@ -12,7 +12,7 @@ public sealed class ConversationInputProvenanceTests
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var token = TestContext.Current.CancellationToken;
         var configuration = PostgresTestSupport.Configuration(cs, $"input-origin-{Guid.NewGuid():N}", "Input origin owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
         var run = Guid.NewGuid();

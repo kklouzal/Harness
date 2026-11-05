@@ -76,7 +76,7 @@ public sealed class SpeechProviderLiveSmokeTests(ITestOutputHelper output)
         {
             var configuration = PostgresTestSupport.Configuration(connectionString,
                 $"speech-live-{Guid.NewGuid():N}", "Speech integration fixture");
-            owner = await DatabaseInitializer.InitializeAsync(configuration);
+            owner = await TestDatabase.InitializeAsync(configuration);
             report["testOwnerId"] = owner.Id;
             var sttId = Guid.NewGuid();
             var ttsId = Guid.NewGuid();

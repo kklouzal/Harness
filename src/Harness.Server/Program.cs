@@ -12,6 +12,16 @@ if (args.Length > 0 && args[0] == ExecRuntimeHost.InvocationArgument)
     await ExecRuntimeHost.RunAsync(args);
     return;
 }
+if (AccountOperatorCommand.Handles(args))
+{
+    Environment.ExitCode = await AccountOperatorCommand.RunAsync(args);
+    return;
+}
+if (args.Length > 0 && args[0] == DatabaseInitializer.MigrateArgument)
+{
+    Environment.ExitCode = await DatabaseInitializer.RunMigrationAsync();
+    return;
+}
 // The root rotator's CronJob (docs/companion.md#root-rotator): holds none of the server's
 // configuration, so this returns before the web host reads any of it.
 if (args.Length > 0 && args[0] == RootRotatorHost.InvocationArgument)
@@ -29,7 +39,13 @@ builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(optio
     options.ValueLengthLimit = 16 * 1024;
 });
 builder.Services.AddApiErrors();
-builder.Services.AddSingleton<CurrentIdentity>();
+builder.Services.AddScoped<CurrentIdentity>();
+builder.Services.AddHarnessAccounts();
+builder.Services.AddSingleton<AccountLinks>();
+builder.Services.AddSingleton<AccountResetStore>();
+builder.Services.AddSingleton<AccountMailService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<AccountMailService>());
+builder.Services.AddSingleton<AccountLifecycle>();
 builder.Services.AddSingleton<DatabaseInitializationReadiness>();
 builder.Services.AddSingleton<RuntimeRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
@@ -383,12 +399,13 @@ app.Use(OwnerOriginGate.FromConfiguration(app.Configuration,
     app.Services.GetRequiredService<IManagedHostnameSource>(),
     app.Services.GetRequiredService<ILogger<OwnerOriginGate>>()).InvokeAsync);
 app.UseApiErrors();
+app.UseHarnessAccounts();
 // WebSockets exist for one route only: a device's control connection.
 app.UseWhen(
     context => string.Equals(context.Request.Path.Value, "/api/companion/connect", StringComparison.OrdinalIgnoreCase),
     branch => branch.UseWebSockets());
 
-app.MapGet("/api/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));
+app.MapGet("/api/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current })).AllowAnonymous();
 app.MapGet("/api/runtime", async (IExecRuntime execution, CancellationToken cancellationToken) =>
 {
     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -452,7 +469,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
             new { error = "The database is unavailable.", status = "not_ready", database = "unavailable" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
-});
+}).AllowAnonymous();
 
 app.MapGet("/api/provider/status", async (
     ProviderAdapterCatalog providerAdapters,
@@ -519,8 +536,6 @@ app.MapGet("/api/provider-plugins", (ProviderPluginDescriptorCatalog descriptors
 
 app.MapGet("/api/channel-plugins", (ChannelPluginDescriptorCatalog descriptors) =>
     Results.Ok(descriptors.All));
-
-app.MapGet("/api/me", (CurrentIdentity currentIdentity) => Results.Ok(currentIdentity.User));
 
 app.MapGet("/api/settings", async (
     IRuntimeSettingsStore store,
@@ -636,6 +651,7 @@ app.MapPut("/api/settings", async (
         : Results.Ok(updated with { GoalLedgerMode = goalLedgerSettings.Resolve(updated).WireMode });
 });
 
+app.MapAccounts();
 app.MapHarnessFeatures();
 app.MapCommandEndpoints();
 app.MapConversationTurnEdits();

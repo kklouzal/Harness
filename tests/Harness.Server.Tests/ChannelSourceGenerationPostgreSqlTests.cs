@@ -161,7 +161,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task MissedOldSteeringCannotCancelAnAcknowledgedNewerAbaEdit()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-aba-steer-{Guid.NewGuid():N}", "Channel ABA steering"));
         try
         {
@@ -214,7 +214,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task DelayedOldAttachmentCleanupCannotUnlinkNewGenerationStagedCopy()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-cleanup-generation-{Guid.NewGuid():N}", "Channel cleanup generation"));
         var workspaceRoot = Path.Combine(Path.GetTempPath(), $"harness-owned-generation-{Guid.NewGuid():N}");
         try

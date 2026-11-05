@@ -154,7 +154,7 @@ public sealed class SkillContextTests
     public async Task DispatchRechecksEligibilityPreservesHistoricalBytesAndAcceptsUseOnlyOnce()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-context-{Guid.NewGuid():N}", "Skill context"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-context-{Guid.NewGuid():N}", "Skill context"));
         var token = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid(); var anchor = Guid.NewGuid();
         const string evidence = "Validate a zebra archive by listing its members before extracting.";

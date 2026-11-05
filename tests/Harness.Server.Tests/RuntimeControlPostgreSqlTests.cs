@@ -26,7 +26,7 @@ public sealed class RuntimeControlPostgreSqlTests
             INSERT INTO runtime_settings(singleton, reserved_completion_tokens, revision)
             VALUES(TRUE, 7777, 23);
             """);
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         var migrated = await fixture.Store.GetAsync();
         Assert.Equal(7777, migrated.ReservedCompletionTokens);
         Assert.Equal(24, migrated.Revision);
@@ -40,7 +40,7 @@ public sealed class RuntimeControlPostgreSqlTests
         var deployment = new GoalLedgerSettings(GoalLedgerRolloutMode.Shadow, new HashSet<Guid>(), new HashSet<Guid>());
         Assert.Equal("shadow", deployment.Resolve(migrated).WireMode);
         Assert.Equal("active", (deployment with { Mode = GoalLedgerRolloutMode.Active }).Resolve(migrated).WireMode);
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(migrated, await fixture.Store.GetAsync());
     }
 
@@ -48,11 +48,11 @@ public sealed class RuntimeControlPostgreSqlTests
     public async Task DurableOverridesSurviveRestartAndOmittedFieldsWithoutLostUpdates()
     {
         await using var fixture = await Fixture.CreateAsync();
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         var initial = await fixture.Store.GetAsync();
         var updated = await Save(fixture.Store, initial, "active", true, true);
         Assert.NotNull(updated);
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         var restarted = await fixture.Store.GetAsync();
         Assert.Equal(updated, restarted);
         var configuredDisabled = new GoalLedgerSettings(GoalLedgerRolloutMode.Disabled, new HashSet<Guid>(), new HashSet<Guid>());
@@ -79,7 +79,7 @@ public sealed class RuntimeControlPostgreSqlTests
     public async Task ContextSqlMatchesModeResolutionAndConfiguredCanariesWithinOneConnection()
     {
         await using var fixture = await Fixture.CreateAsync();
-        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await TestDatabase.InitializeAsync(fixture.Configuration);
         var owner = Guid.NewGuid();
         var conversation = Guid.NewGuid();
         var deployment = new GoalLedgerSettings(GoalLedgerRolloutMode.ActiveCanary,

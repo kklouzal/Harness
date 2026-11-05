@@ -49,7 +49,7 @@ public sealed class GoalLedgerPendingWorkerTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"goal-defer-{Guid.NewGuid():N}", "Goal defer owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
         try
         {
@@ -110,7 +110,7 @@ public sealed class GoalLedgerPendingWorkerTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"goal-drain-{Guid.NewGuid():N}", "Goal Drain User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
         try
         {

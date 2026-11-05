@@ -12,7 +12,7 @@ public sealed partial class ConversationEventsTests
     public async Task SuccessfulBoundaryLookupIsBoundedAcrossLongFailedHistoryAndPreservesOwnedCursors()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"compaction-success-boundary-{Guid.NewGuid():N}", "Compaction success boundary fixture"));
         try
         {

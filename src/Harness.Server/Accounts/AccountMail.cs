@@ -1,0 +1,239 @@
+using System.Threading.Channels;
+using MailKit.Net.Smtp;
+using MailKit.Security;
+using MimeKit;
+using Npgsql;
+using NpgsqlTypes;
+
+internal sealed record AccountMailSettingsView(bool Configured, string? Host, int? Port, string? Username, bool HasPassword, string? FromAddress);
+
+internal abstract record AccountMailMessage(string To, string Capability);
+internal sealed record PasswordResetMail(string To, string Capability) : AccountMailMessage(To, Capability);
+internal sealed record EmailVerificationMail(string To, string Capability) : AccountMailMessage(To, Capability);
+
+/// <summary>
+/// Optional administrator-configured SMTP for account recovery, through an external service with verified
+/// TLS. Messages go through a bounded queue so a public response never waits on delivery. Without settings
+/// the self-service forgot-password feature is simply absent.
+/// </summary>
+internal sealed class AccountMailService(
+    IConfiguration configuration, CredentialProtector protector, AccountLinks links, ILogger<AccountMailService> logger) : BackgroundService
+{
+    private const string PasswordContext = "harness:account-mail-password:v1";
+    private const int MaximumPasswordBytes = 4096;
+    private string _connectionString => ConfigurationValue.Required(
+        configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+    private readonly Channel<AccountMailMessage> _queue = Channel.CreateBounded<AccountMailMessage>(
+        new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
+
+    internal async Task<bool> IsConfiguredAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM account_mail_settings)", connection);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    internal async Task<AccountMailSettingsView> GetSettingsAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT host, port, username, protected_password IS NOT NULL, from_address FROM account_mail_settings", connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new AccountMailSettingsView(true, reader.GetString(0), reader.GetInt32(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetBoolean(3), reader.GetString(4))
+            : new AccountMailSettingsView(false, null, null, null, false, null);
+    }
+
+    internal async Task SaveSettingsAsync(Guid actor, string host, int port, string? username, string? password, string fromAddress, CancellationToken cancellationToken)
+    {
+        byte[]? protectedPassword = null;
+        if (!string.IsNullOrEmpty(password))
+        {
+            if (!protector.Configured)
+                throw new InvalidOperationException("Saving an SMTP password requires the credential key (Upstream:CredentialKeyPath).");
+            protectedPassword = protector.Protect(System.Text.Encoding.UTF8.GetBytes(password), PasswordContext);
+        }
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO account_mail_settings (singleton, host, port, username, protected_password, from_address, updated_by, updated_at)
+            VALUES (TRUE, @host, @port, @username, @password, @from, @actor, clock_timestamp())
+            ON CONFLICT (singleton) DO UPDATE SET host=EXCLUDED.host, port=EXCLUDED.port, username=EXCLUDED.username,
+                protected_password=COALESCE(EXCLUDED.protected_password, account_mail_settings.protected_password),
+                from_address=EXCLUDED.from_address, updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at
+            """, connection);
+        command.Parameters.AddWithValue("host", host);
+        command.Parameters.AddWithValue("port", port);
+        command.Parameters.Add("username", NpgsqlDbType.Text).Value = string.IsNullOrWhiteSpace(username) ? DBNull.Value : username;
+        command.Parameters.Add("password", NpgsqlDbType.Bytea).Value = (object?)protectedPassword ?? DBNull.Value;
+        command.Parameters.AddWithValue("from", fromAddress);
+        command.Parameters.AddWithValue("actor", actor);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task ClearSettingsAsync(Guid actor, CancellationToken cancellationToken)
+    {
+        _ = actor;
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("DELETE FROM account_mail_settings", connection);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal void QueuePasswordReset(string to, string capability) => Queue(new PasswordResetMail(to, capability));
+
+    internal void QueueEmailVerification(string to, string capability) => Queue(new EmailVerificationMail(to, capability));
+
+    private void Queue(AccountMailMessage message)
+    {
+        if (!_queue.Writer.TryWrite(message) && logger.IsEnabled(LogLevel.Warning))
+            logger.LogWarning("Account mail queue is full; a recovery message was dropped.");
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await foreach (var message in _queue.Reader.ReadAllAsync(stoppingToken))
+        {
+            try
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                await SendAsync(message, deadline.Token);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+            {
+                // Never the address, link or body: those are credentials.
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning("Account mail delivery failed: {Reason}", exception.GetType().Name);
+            }
+        }
+    }
+
+    private async Task SendAsync(AccountMailMessage message, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT host, port, username, protected_password, from_address FROM account_mail_settings", connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return;
+        var host = reader.GetString(0);
+        var port = reader.GetInt32(1);
+        var username = reader.IsDBNull(2) ? null : reader.GetString(2);
+        var password = reader.IsDBNull(3) ? null : System.Text.Encoding.UTF8.GetString(protector.Unprotect(reader.GetFieldValue<byte[]>(3), PasswordContext, MaximumPasswordBytes));
+        var from = reader.GetString(4);
+
+        var (subject, body) = message switch
+        {
+            PasswordResetMail => ("Reset your Harness password",
+                $"Use this link within 30 minutes to choose a new password:\n\n{await links.PasswordResetAsync(message.Capability, cancellationToken)}\n\nIf you did not ask for this, you can ignore this message."),
+            _ => ("Confirm your Harness recovery address",
+                $"Use this link within 24 hours to confirm this address for account recovery:\n\n{await links.EmailVerificationAsync(message.Capability, cancellationToken)}")
+        };
+        var mime = new MimeMessage();
+        mime.From.Add(MailboxAddress.Parse(from));
+        mime.To.Add(MailboxAddress.Parse(message.To));
+        mime.Subject = subject;
+        mime.Body = new TextPart("plain") { Text = body };
+        using var client = new SmtpClient();
+        // Implicit TLS on 465, required STARTTLS otherwise. Certificates verify against the system store.
+        await client.ConnectAsync(host, port, port == 465 ? SecureSocketOptions.SslOnConnect : SecureSocketOptions.StartTls, cancellationToken);
+        if (username is not null) await client.AuthenticateAsync(username, password ?? "", cancellationToken);
+        await client.SendAsync(mime, cancellationToken);
+        await client.DisconnectAsync(true, cancellationToken);
+    }
+}
+
+/// <summary>One-time consumption of password-reset tokens and recovery-address verification.</summary>
+internal sealed class AccountResetStore(IConfiguration configuration, TimeProvider timeProvider)
+{
+    private static readonly TimeSpan EmailVerificationLifetime = TimeSpan.FromHours(24);
+    private string _connectionString => ConfigurationValue.Required(
+        configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+
+    internal async Task<bool> TryConsumeAsync(Guid userId, string token, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO password_reset_consumptions (token_hash, user_id) VALUES (@hash, @user)
+            ON CONFLICT (token_hash) DO NOTHING
+            """, connection);
+        command.Parameters.AddWithValue("hash", AccountCapability.Hash(token));
+        command.Parameters.AddWithValue("user", userId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    // The framework already rotated the stamp, which fails every session's revision check. Revoking
+    // the rows too keeps session lists honest and settles any pending native sign-in with them.
+    internal async Task AfterCredentialChangeAsync(Guid userId, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE user_sessions SET revoked_at=clock_timestamp() WHERE user_id=@user AND revoked_at IS NULL", connection);
+        command.Parameters.AddWithValue("user", userId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task<string> BeginEmailChangeAsync(Guid userId, string email, CancellationToken cancellationToken)
+    {
+        var capability = AccountCapability.Create();
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var retire = new NpgsqlCommand(
+            "UPDATE account_email_verifications SET consumed_at=clock_timestamp() WHERE user_id=@user AND consumed_at IS NULL", connection, transaction))
+        {
+            retire.Parameters.AddWithValue("user", userId);
+            await retire.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO account_email_verifications (token_hash, user_id, normalized_email, expires_at)
+            VALUES (@hash, @user, @email, @expires)
+            """, connection, transaction))
+        {
+            insert.Parameters.AddWithValue("hash", AccountCapability.Hash(capability));
+            insert.Parameters.AddWithValue("user", userId);
+            insert.Parameters.AddWithValue("email", email);
+            insert.Parameters.AddWithValue("expires", timeProvider.GetUtcNow() + EmailVerificationLifetime);
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return capability;
+    }
+
+    // Changing the address rotates the security stamp, which invalidates reset tokens sent to the old address.
+    internal async Task<bool> CompleteEmailChangeAsync(string capability, CancellationToken cancellationToken)
+    {
+        if (!AccountCapability.IsWellFormed(capability)) return false;
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        Guid userId;
+        string email;
+        await using (var claim = new NpgsqlCommand("""
+            UPDATE account_email_verifications SET consumed_at=clock_timestamp()
+            WHERE token_hash=@hash AND consumed_at IS NULL AND expires_at>@now
+            RETURNING user_id, normalized_email
+            """, connection, transaction))
+        {
+            claim.Parameters.AddWithValue("hash", AccountCapability.Hash(capability));
+            claim.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
+            await using var reader = await claim.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return false;
+            userId = reader.GetGuid(0);
+            email = reader.GetString(1);
+        }
+        await using (var update = new NpgsqlCommand("""
+            UPDATE users SET recovery_email=@email, normalized_recovery_email=lower(@email), recovery_email_confirmed=TRUE, updated_at=clock_timestamp()
+            WHERE id=@user AND state NOT IN ('deleting')
+            """, connection, transaction))
+        {
+            update.Parameters.AddWithValue("email", email);
+            update.Parameters.AddWithValue("user", userId);
+            if (await update.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        await using (var rotate = new NpgsqlCommand(
+            "UPDATE user_sessions SET security_stamp=@stamp WHERE user_id=@user AND revoked_at IS NULL; UPDATE user_credentials SET security_stamp=@stamp WHERE user_id=@user", connection, transaction))
+        {
+            rotate.Parameters.AddWithValue("stamp", Guid.NewGuid().ToString("N"));
+            rotate.Parameters.AddWithValue("user", userId);
+            await rotate.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+}

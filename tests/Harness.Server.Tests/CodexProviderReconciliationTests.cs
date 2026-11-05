@@ -229,7 +229,7 @@ public sealed class CodexProviderReconciliationTests
                 ["LlamaCpp:Model"] = $"{prefix}-model",
                 ["LlamaCpp:RequestTimeoutSeconds"] = "30"
             }).Build();
-        return DatabaseInitializer.InitializeAsync(configuration);
+        return TestDatabase.InitializeAsync(configuration);
     }
 
     private sealed class StubAccountService : ICodexAccountService

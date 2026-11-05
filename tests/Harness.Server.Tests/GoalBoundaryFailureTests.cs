@@ -12,7 +12,7 @@ public sealed class GoalBoundaryFailureTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"goal-warning-{Guid.NewGuid():N}", "Goal warning owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
@@ -38,7 +38,7 @@ public sealed class GoalBoundaryFailureTests
             await GoalLedgerRunWarnings.RecordAsync(connectionString, claim with { OwnerUserId = Guid.NewGuid() }, "Wrong owner", null, token);
             await GoalLedgerRunWarnings.RecordAsync(connectionString, claim, new string('x', 2000), null, token);
             await GoalLedgerRunWarnings.RecordAsync(connectionString, claim, "Later failure", null, token);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var verify = new NpgsqlCommand("SELECT status,error,goal_ledger_error FROM runs WHERE id=@run", connection);
             verify.Parameters.AddWithValue("run", run);
             await using var reader = await verify.ExecuteReaderAsync(token);

@@ -14,7 +14,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"conversation-multi-user-{Guid.NewGuid():N}", "Compaction owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var token = TestContext.Current.CancellationToken;

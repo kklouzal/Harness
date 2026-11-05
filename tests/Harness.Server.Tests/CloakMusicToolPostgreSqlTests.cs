@@ -12,7 +12,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"cloak-music-{Guid.NewGuid():N}", "Cloak music");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         try
         {
             await using var factory = new DatabaseApplicationFactory(cs, owner);

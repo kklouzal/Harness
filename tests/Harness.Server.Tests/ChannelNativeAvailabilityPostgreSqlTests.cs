@@ -48,7 +48,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Assert.False(await fixture.AvailableAsync()); // AFTER UPDATE sees the new denial, not old grant.
         await fixture.PermissionAsync(true, at.AddSeconds(3));
         Assert.False(await fixture.AvailableAsync());
-        _ = await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.False(await fixture.AvailableAsync());
         Assert.True(await fixture.ScalarAsync<bool>("SELECT NOT view_text AND observed_at=@at FROM channel_native_scope_permissions WHERE owner_user_id=@owner AND account_id=@account AND native_scope_id='server'", ("at", at.AddSeconds(4))));
     }
@@ -312,7 +312,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
             var config = PostgresTestSupport.Configuration(cs, "native-facts-" + Guid.NewGuid().ToString("N"), "Native facts");
-            var owner = await DatabaseInitializer.InitializeAsync(config);
+            var owner = await TestDatabase.InitializeAsync(config);
             var workspaceRoot = Path.Combine(Path.GetTempPath(), "harness-owned-native-facts-" + Guid.NewGuid().ToString("N"));
             var factory = new DatabaseApplicationFactory(cs, owner, workspaceRoot, configureServices: services =>
             { if (plugin is not null) services.AddSingleton<IChannelPlugin>(plugin); });

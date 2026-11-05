@@ -198,7 +198,7 @@ public sealed class InterruptedRunRecoveryTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"run-recovery-{Guid.NewGuid():N}", "Recovery Test");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var fixture = new Fixture(cs, config, owner.Id, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         try
         {

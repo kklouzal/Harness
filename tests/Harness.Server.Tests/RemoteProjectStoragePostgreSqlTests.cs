@@ -110,7 +110,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
     private static async Task<Harness> StartAsync(string prefix)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Remote storage fixture"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Remote storage fixture"));
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-remote-" + Guid.NewGuid().ToString("N"));
         var workspaces = Path.Combine(root, "workspaces");
         var credentials = Path.Combine(root, "credentials");

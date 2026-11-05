@@ -12,7 +12,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"scope-compaction-{Guid.NewGuid():N}", "Scope owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var (conversation, previousRun) = await InsertConversationHistoryAsync(connectionString, owner.Id);

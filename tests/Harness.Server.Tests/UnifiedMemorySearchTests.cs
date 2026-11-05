@@ -122,7 +122,7 @@ public sealed class UnifiedMemorySearchTests
     private static async Task WithScope(Func<string, Guid, Guid, Task> test)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"memory-unified-{Guid.NewGuid():N}", "Unified Memory"));
         var agent = Guid.NewGuid();
         try

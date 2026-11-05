@@ -45,7 +45,7 @@ public sealed class UpstreamPostgreSqlTests
     private static async Task<Harness> StartAsync(Action<IServiceCollection>? configureServices = null)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"upstream-{Guid.NewGuid():N}", "Upstream fixture"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"upstream-{Guid.NewGuid():N}", "Upstream fixture"));
         var root = Path.Combine(Path.GetTempPath(), "harness-upstream-" + Guid.NewGuid().ToString("N"));
         var git = await GitHttpFixture.StartAsync(Path.Combine(root, "github"), Token);
         var api = await FakeGitHubApi.StartAsync(git);

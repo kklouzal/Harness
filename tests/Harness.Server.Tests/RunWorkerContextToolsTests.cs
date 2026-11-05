@@ -1158,7 +1158,7 @@ public sealed partial class RunWorkerContextToolsTests
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(connectionString,
                 $"context-tools-{Guid.NewGuid():N}", "Context tools owner");
-            var user = await DatabaseInitializer.InitializeAsync(configuration);
+            var user = await TestDatabase.InitializeAsync(configuration);
             try
             {
                 var agent = Guid.NewGuid();

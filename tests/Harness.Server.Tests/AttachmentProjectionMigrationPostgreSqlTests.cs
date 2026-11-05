@@ -28,7 +28,7 @@ public sealed class AttachmentProjectionMigrationPostgreSqlTests
         try
         {
             var config = PostgresTestSupport.Configuration(cs, $"projection-v3-{Guid.NewGuid():N}", "Projection Migration");
-            var owner = await DatabaseInitializer.InitializeAsync(config);
+            var owner = await TestDatabase.InitializeAsync(config);
             await using (var connection = new NpgsqlConnection(cs))
             {
                 await connection.OpenAsync();
@@ -86,7 +86,7 @@ public sealed class AttachmentProjectionMigrationPostgreSqlTests
                 await seed.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(config);
+            await TestDatabase.InitializeAsync(config);
             await using var verify = new NpgsqlConnection(cs);
             await verify.OpenAsync();
             Assert.Equal(0L, await Scalar<long>(verify, "SELECT count(*) FROM memory_dream_pages WHERE id=@id", oldPage));
@@ -117,7 +117,7 @@ public sealed class AttachmentProjectionMigrationPostgreSqlTests
                 fresh.Parameters.AddWithValue("message", unfinished);
                 await fresh.ExecuteNonQueryAsync();
             }
-            await DatabaseInitializer.InitializeAsync(config);
+            await TestDatabase.InitializeAsync(config);
             Assert.Equal(1L, await Scalar<long>(verify, "SELECT count(*) FROM memory_dream_pages WHERE id=@id", unfinishedPage));
             Assert.Equal(3L, await Scalar<long>(verify, "SELECT count(*) FROM memory_dream_receipts WHERE source_message_id=@id AND projection_version=3", current));
         }

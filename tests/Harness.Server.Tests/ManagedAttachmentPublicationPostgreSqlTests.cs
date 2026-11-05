@@ -96,8 +96,8 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
                 await oldBound.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
             }
             var configuration = PostgresTestSupport.Configuration(connectionString, identityKey, "Attachment limit fixture");
-            await DatabaseInitializer.InitializeAsync(configuration, TestContext.Current.CancellationToken);
-            await DatabaseInitializer.InitializeAsync(configuration, TestContext.Current.CancellationToken);
+            await TestDatabase.InitializeAsync(configuration, TestContext.Current.CancellationToken);
+            await TestDatabase.InitializeAsync(configuration, TestContext.Current.CancellationToken);
             await using var factory = new DatabaseApplicationFactory(connectionString,
                 new(fixture.Identity.OwnerUserId, "Attachment limit fixture"), fixture.Workspace);
             using var client = factory.CreateClient();
@@ -637,7 +637,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             string? isolatedConnectionString = null, string? identityKey = null)
         {
             var cs = isolatedConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
-            var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 cs, identityKey ?? $"managed-publication-{Guid.NewGuid():N}", "Managed publication fixture"));
             var root = Directory.CreateTempSubdirectory("harness-managed-publication-");
             var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();

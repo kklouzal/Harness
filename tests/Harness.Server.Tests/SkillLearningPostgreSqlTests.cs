@@ -10,7 +10,7 @@ public sealed class SkillLearningPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-learning-{Guid.NewGuid():N}", "Skill learning tests");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
         try
@@ -94,7 +94,7 @@ public sealed class SkillLearningPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-no-candidate-{Guid.NewGuid():N}", "Skill no candidate tests");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
         try
@@ -137,7 +137,7 @@ public sealed class SkillLearningPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-partition-{Guid.NewGuid():N}", "Skill partition test");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
         try
@@ -185,7 +185,7 @@ public sealed class SkillLearningPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-exhaustion-{Guid.NewGuid():N}", "Skill exhaustion test");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var ct = TestContext.Current.CancellationToken;
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();

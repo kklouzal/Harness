@@ -18,7 +18,7 @@ public sealed class ContextEstimateEndpointTests
     public async Task ContextResetPreservesTranscriptAndStartsTheNextPromptFresh()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(
+        var owner = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString, $"context-reset-{Guid.NewGuid():N}", "Owner",
                 "http://provider.invalid/prefix/", "/models/gemma.gguf"));
@@ -61,7 +61,7 @@ public sealed class ContextEstimateEndpointTests
     public async Task CodexEstimateReturnsBoundedUnavailableInsteadOfUnsupportedProviderFailure()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(
+        var owner = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString, $"context-codex-{Guid.NewGuid():N}", "Owner"));
         var handler = CountingHandler.Available();
@@ -108,14 +108,14 @@ public sealed class ContextEstimateEndpointTests
     public async Task Estimate_IsOwnershipCheckedOrderedExactAndReturnsCandidateDelta()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(
+        var owner = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString,
                 $"context-owner-{Guid.NewGuid():N}",
                 "Owner",
                 "http://provider.invalid/prefix/",
                 "/models/gemma.gguf"));
-        var other = await DatabaseInitializer.InitializeAsync(
+        var other = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(
                 connectionString,
                 $"context-other-{Guid.NewGuid():N}",
@@ -245,7 +245,7 @@ public sealed class ContextEstimateEndpointTests
     public async Task Estimate_ValidatesCandidate_AndReturnsBounded503WhenCountingUnavailable()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(
+        var owner = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"context-errors-{Guid.NewGuid():N}", "Owner",
                 "http://provider.invalid/prefix/", "/models/gemma.gguf"));
         var handler = CountingHandler.UnavailableCounting();

@@ -141,7 +141,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var scoped = new NpgsqlConnectionStringBuilder(baseConnection) { SearchPath = $"{schema},public" };
             var configuration = PostgresTestSupport.Configuration(scoped.ConnectionString,
                 $"voice-name-schema-{Guid.NewGuid():N}", "Voice name schema fixture");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             var provider = await new ProviderRegistryStore(configuration).GetDefaultChatAsync(
                 owner.Id, TestContext.Current.CancellationToken);
             Assert.NotNull(provider);
@@ -184,7 +184,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await using (var legacy = new NpgsqlCommand(
                 "ALTER TABLE channel_bindings DROP COLUMN require_agent_name CASCADE", connection))
                 await legacy.ExecuteNonQueryAsync();
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await AssertVoiceNameColumnAsync(connection);
             Assert.False(await ReadStoredVoiceNameAsync(connection, voiceId));
             Assert.False(await ReadStoredVoiceNameAsync(connection, textId));
@@ -194,8 +194,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 enable.Parameters.AddWithValue("id", voiceId);
                 Assert.Equal(1, await enable.ExecuteNonQueryAsync());
             }
-            await DatabaseInitializer.InitializeAsync(configuration);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.True(await ReadStoredVoiceNameAsync(connection, voiceId));
             await using (var invalid = new NpgsqlCommand(
                 "UPDATE channel_bindings SET require_agent_name=TRUE WHERE id=@id", connection))
@@ -316,7 +316,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(connectionString,
                 $"voice-name-{Guid.NewGuid():N}", "Voice name fixture");
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             var plugin = inner ?? new TestChannelPlugin();
             var modelCatalog = new ModelCatalogHandler();
             var factory = new DatabaseApplicationFactory(connectionString, owner,

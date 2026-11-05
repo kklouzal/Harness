@@ -132,7 +132,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
     private static async Task<(Guid Owner, Guid Account, Guid Binding, Guid Conversation, Guid Child)> CreateCloakFenceFixtureAsync(string cs)
     {
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs,
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
             $"cloak-compaction-fence-{Guid.NewGuid():N}", "Cloak compaction fence"));
         try
         {

@@ -554,7 +554,7 @@ public sealed class GoalGuidanceStoreTests
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
             var config = PostgresTestSupport.Configuration(cs, "goal-delivery-" + Guid.NewGuid().ToString("N"), "Goal delivery fixture");
-            var owner = await DatabaseInitializer.InitializeAsync(config);
+            var owner = await TestDatabase.InitializeAsync(config);
             try
             {
                 var provider = await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, TestContext.Current.CancellationToken);

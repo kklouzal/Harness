@@ -23,7 +23,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task VoiceActivityStateShowsThinkingUntilTheSpokenReplyHasPlayed()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"voice-activity-{Guid.NewGuid():N}", "Voice activity state"));
         DatabaseApplicationFactory? factory = null;
         Exception? primary = null;

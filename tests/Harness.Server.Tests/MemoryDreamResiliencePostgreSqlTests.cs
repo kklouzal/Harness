@@ -177,7 +177,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     public async Task IncompleteConsolidationWindowDoesNotReopenForARevisionBeyondItsFrozenTarget()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-reopen-{Guid.NewGuid():N}", "Maintenance Reopen"));
         var agent = Guid.NewGuid();
         try
@@ -246,7 +246,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     public async Task InvalidCorrectedConsolidationPlanKeepsTheTargetAndTheWindowProceeds()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-keep-{Guid.NewGuid():N}", "Maintenance Keep"));
         var agent = Guid.NewGuid();
         try
@@ -304,7 +304,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     public async Task ConsolidationCorrectionThatCannotFitKeepsTheTargetWithoutAnotherGeneration()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-keep-fit-{Guid.NewGuid():N}", "Maintenance Keep Fit"));
         var agent = Guid.NewGuid();
         try
@@ -369,7 +369,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         CreateAgedDreamConversationAsync(params string[] contents)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"dream-resilience-{Guid.NewGuid():N}", "Dream Resilience"));
         try
         {

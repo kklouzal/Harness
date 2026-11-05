@@ -265,7 +265,7 @@ public sealed class ProviderRegistryTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var connection = await OpenAsync(schemaConnectionString);
             await using (var installLegacyAndOperatorChecks = new NpgsqlCommand("""
                 ALTER TABLE providers DROP CONSTRAINT providers_type_check;
@@ -279,9 +279,9 @@ public sealed class ProviderRegistryTests
                 """, connection))
                 await installLegacyAndOperatorChecks.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             var afterMigration = await ReadProviderCheckStructureAsync(connection);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             var afterRestart = await ReadProviderCheckStructureAsync(connection);
 
             Assert.Equal(afterMigration, afterRestart);
@@ -352,7 +352,7 @@ public sealed class ProviderRegistryTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var connection = await OpenAsync(schemaConnectionString);
             async Task<(string Table, string Name, bool Validated, string Definition)[]> ReadBoundedChecksAsync()
             {
@@ -388,7 +388,7 @@ public sealed class ProviderRegistryTests
             Assert.All(await ReadBoundedChecksAsync(), check =>
                 Assert.Contains(legacyBound, check.Definition, StringComparison.Ordinal));
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             var afterMigration = await ReadBoundedChecksAsync();
             var providerChecksAfterMigration = await ReadProviderCheckStructureAsync(connection);
             Assert.Equal(current, afterMigration);
@@ -396,7 +396,7 @@ public sealed class ProviderRegistryTests
             Assert.DoesNotContain(providerChecksAfterMigration,
                 check => check.Name.StartsWith("__harness_expected", StringComparison.Ordinal));
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Equal(afterMigration, await ReadBoundedChecksAsync());
             Assert.Equal(providerChecksAfterMigration, await ReadProviderCheckStructureAsync(connection));
 
@@ -575,7 +575,7 @@ public sealed class ProviderRegistryTests
         try
         {
             var emptyConfiguration = Configuration(connectionString, $"provider-empty-{Guid.NewGuid():N}", "Empty");
-            var empty = await DatabaseInitializer.InitializeAsync(emptyConfiguration);
+            var empty = await TestDatabase.InitializeAsync(emptyConfiguration);
             users.Add(empty.Id);
 
             await using (var connection = await OpenAsync(connectionString))
@@ -596,7 +596,7 @@ public sealed class ProviderRegistryTests
                 ("LlamaCpp:BaseUrl", "http://chat.invalid/root"),
                 ("LlamaCpp:Model", " chat-model "),
                 ("LlamaCpp:RequestTimeoutSeconds", "17"));
-            var chat = await DatabaseInitializer.InitializeAsync(chatConfiguration);
+            var chat = await TestDatabase.InitializeAsync(chatConfiguration);
             users.Add(chat.Id);
 
             await using (var connection = await OpenAsync(connectionString))
@@ -616,7 +616,7 @@ public sealed class ProviderRegistryTests
                 await edit.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(chatConfiguration);
+            await TestDatabase.InitializeAsync(chatConfiguration);
             await using (var connection = await OpenAsync(connectionString))
             {
                 var provider = Assert.Single(await ReadProvidersAsync(connection, chat.Id));
@@ -635,7 +635,7 @@ public sealed class ProviderRegistryTests
                 ("Compaction:BaseUrl", "https://compact.invalid/v1"),
                 ("Compaction:Model", "compact"),
                 ("Compaction:RequestTimeoutSeconds", "21"));
-            var distinct = await DatabaseInitializer.InitializeAsync(distinctConfiguration);
+            var distinct = await TestDatabase.InitializeAsync(distinctConfiguration);
             users.Add(distinct.Id);
 
             await using (var connection = await OpenAsync(connectionString))
@@ -659,7 +659,7 @@ public sealed class ProviderRegistryTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var identityKey = $"provider-independent-{Guid.NewGuid():N}";
-        var owner = await DatabaseInitializer.InitializeAsync(
+        var owner = await TestDatabase.InitializeAsync(
             Configuration(connectionString, identityKey, "Independent imports"));
         try
         {
@@ -689,7 +689,7 @@ public sealed class ProviderRegistryTests
                 ("Embeddings:Model", "background-model"),
                 ("Embeddings:RequestTimeoutSeconds", "21"),
                 ("Embeddings:Dimensions", "7"));
-            Assert.Equal(owner.Id, (await DatabaseInitializer.InitializeAsync(
+            Assert.Equal(owner.Id, (await TestDatabase.InitializeAsync(
                 backgroundConfiguration)).Id);
 
             await using (var connection = await OpenAsync(connectionString))
@@ -714,7 +714,7 @@ public sealed class ProviderRegistryTests
                 ("Embeddings:Model", "background-model"),
                 ("Embeddings:RequestTimeoutSeconds", "21"),
                 ("Embeddings:Dimensions", "7"));
-            await DatabaseInitializer.InitializeAsync(allSectionsConfiguration);
+            await TestDatabase.InitializeAsync(allSectionsConfiguration);
 
             await using (var connection = await OpenAsync(connectionString))
             {
@@ -760,7 +760,7 @@ public sealed class ProviderRegistryTests
                 ("Embeddings:RequestTimeoutSeconds", "21"),
                 ("Embeddings:Dimensions", "7"));
 
-            var owner = await DatabaseInitializer.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             users.Add(owner.Id);
 
             await using (var connection = await OpenAsync(connectionString))
@@ -775,7 +775,7 @@ public sealed class ProviderRegistryTests
                 Assert.Equal(7, providers.Single(provider => provider.Id == defaults.Embedding).EmbeddingDimensions);
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using (var connection = await OpenAsync(connectionString))
             {
                 Assert.Equal(2, (await ReadProvidersAsync(connection, owner.Id)).Count);
@@ -794,7 +794,7 @@ public sealed class ProviderRegistryTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var identityKey = $"provider-tensorfold-no-embedding-reuse-{Guid.NewGuid():N}";
-        var owner = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, identityKey,
+        var owner = await TestDatabase.InitializeAsync(Configuration(connectionString, identityKey,
             "TensorFold reuse isolation", ("LlamaCpp:BaseUrl", "https://shared.invalid/root"),
             ("LlamaCpp:Model", "shared-model"), ("LlamaCpp:RequestTimeoutSeconds", "20")));
         try
@@ -812,8 +812,8 @@ public sealed class ProviderRegistryTests
             var startup = Configuration(connectionString, identityKey, "TensorFold reuse isolation",
                 ("Embeddings:BaseUrl", "https://shared.invalid/root"), ("Embeddings:Model", "shared-model"),
                 ("Embeddings:RequestTimeoutSeconds", "20"), ("Embeddings:Dimensions", "3"));
-            await DatabaseInitializer.InitializeAsync(startup);
-            await DatabaseInitializer.InitializeAsync(startup);
+            await TestDatabase.InitializeAsync(startup);
+            await TestDatabase.InitializeAsync(startup);
             await using var verified = await OpenAsync(connectionString);
             var defaults = await ReadDefaultsAsync(verified, owner.Id);
             var providers = await ReadProvidersAsync(verified, owner.Id);
@@ -851,7 +851,7 @@ public sealed class ProviderRegistryTests
                 ("Embeddings:Model", "embedding-v1"),
                 ("Embeddings:RequestTimeoutSeconds", "20"),
                 ("Embeddings:Dimensions", "3"));
-            var owner = await DatabaseInitializer.InitializeAsync(initial);
+            var owner = await TestDatabase.InitializeAsync(initial);
             users.Add(owner.Id);
 
             Guid managedDefault;
@@ -876,7 +876,7 @@ public sealed class ProviderRegistryTests
                 ("Embeddings:Model", "shared-model"),
                 ("Embeddings:RequestTimeoutSeconds", "20"),
                 ("Embeddings:Dimensions", "4"));
-            await DatabaseInitializer.InitializeAsync(changedStartup);
+            await TestDatabase.InitializeAsync(changedStartup);
 
             await using (var connection = await OpenAsync(connectionString))
             {
@@ -1266,7 +1266,7 @@ public sealed class ProviderRegistryTests
         var identity = $"skill-provider-{Guid.NewGuid():N}";
         var configuration = Configuration(connectionString, identity, "skill-provider",
             ("LlamaCpp:BaseUrl", "https://skill-provider.invalid"), ("LlamaCpp:Model", "original"));
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var other = await InitializeConfiguredAsync(connectionString, "skill-provider-other");
         try
         {
@@ -1292,7 +1292,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{skills.Id}", Mutation(skills, enabled: false)));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{skills.Id}"));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-skill-learning"));
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             Assert.Null(await registry.GetDefaultSkillLearningAsync(owner.Id, CancellationToken.None));
             Assert.Equal(original.Id, (await registry.GetDefaultGoalLedgerAsync(owner.Id, CancellationToken.None))!.Id);
             Assert.DoesNotContain((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!, p => p.IsDefaultSkillLearning);
@@ -1806,7 +1806,7 @@ public sealed class ProviderRegistryTests
             ("LlamaCpp:BaseUrl", "https://migration.invalid/root"),
             ("LlamaCpp:Model", "migration-model"),
             ("LlamaCpp:RequestTimeoutSeconds", "37"));
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             Guid conversationId;
@@ -1873,8 +1873,8 @@ public sealed class ProviderRegistryTests
                 Assert.NotEqual(Guid.Empty, provider.Id);
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
 
             await using (var connection = await OpenAsync(connectionString))
             await using (var command = new NpgsqlCommand("""
@@ -1932,7 +1932,7 @@ public sealed class ProviderRegistryTests
     }
 
     private static Task<CurrentUser> InitializeConfiguredAsync(string connectionString, string prefix) =>
-        DatabaseInitializer.InitializeAsync(Configuration(
+        TestDatabase.InitializeAsync(Configuration(
             connectionString,
             $"{prefix}-{Guid.NewGuid():N}",
             prefix,

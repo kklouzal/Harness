@@ -16,9 +16,9 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task PushSubscriptionsAreBoundedAndEndpointOwnershipTransfers()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"push-owner-{Guid.NewGuid():N}", "Push Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"push-other-{Guid.NewGuid():N}", "Push Other"));
         var keys = P256Keys();
         var settings = new WebPushSettings(
@@ -147,7 +147,7 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task PostingStandaloneUserMessageAlsoClearsPendingQuestion()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"notification-message-{Guid.NewGuid():N}",
             "Notification Message User"));
         try
@@ -182,7 +182,7 @@ public sealed class UserNotificationsPostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"notification-reminder-{Guid.NewGuid():N}",
             "Notification Reminder User");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             ConversationResponse conversation;
@@ -260,9 +260,9 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task NotificationStateAndDismissalAreOwnerScoped()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"notification-owner-{Guid.NewGuid():N}", "Notification Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"notification-other-{Guid.NewGuid():N}", "Notification Other"));
         try
         {
@@ -325,7 +325,7 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task AdmittingUserTurnClearsPendingQuestionAndItsQueuedNotifications()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"notification-admission-{Guid.NewGuid():N}",
             "Notification Admission User"));
         try
@@ -418,7 +418,7 @@ public sealed class UserNotificationsPostgreSqlTests
             }.ConnectionString;
             var configuration = PostgresTestSupport.Configuration(
                 connectionString, $"notification-{Guid.NewGuid():N}", "Notification User");
-            var owner = await DatabaseInitializer.InitializeAsync(
+            var owner = await TestDatabase.InitializeAsync(
                 configuration, TestContext.Current.CancellationToken);
             var agentId = Guid.NewGuid();
             var conversationId = Guid.NewGuid();
@@ -459,7 +459,7 @@ public sealed class UserNotificationsPostgreSqlTests
                 await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
             }
 
-            _ = await DatabaseInitializer.InitializeAsync(
+            _ = await TestDatabase.InitializeAsync(
                 configuration, TestContext.Current.CancellationToken);
             Assert.Equal(executionId, await ReadPendingId(connectionString, conversationId));
 
@@ -474,7 +474,7 @@ public sealed class UserNotificationsPostgreSqlTests
                     TestContext.Current.CancellationToken));
             }
 
-            _ = await DatabaseInitializer.InitializeAsync(
+            _ = await TestDatabase.InitializeAsync(
                 configuration, TestContext.Current.CancellationToken);
             Assert.Null(await ReadPendingId(connectionString, conversationId));
         }
@@ -506,7 +506,7 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task QuestionBoundTurnRejectsStaleAnswersAndReplaysImmutableIdentity()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"question-turn-{Guid.NewGuid():N}", "Question Turn User"));
         try
         {
@@ -555,7 +555,7 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task IsolatedQuestionAndExplicitFollowUpStayWithinTheirOccurrence()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"scope-answer-{Guid.NewGuid():N}", "Scope Answer User"));
         try
         {
@@ -615,9 +615,9 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task AttentionPagesAreBoundedOwnerScopedAndReachEveryQuestion()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"attention-owner-{Guid.NewGuid():N}", "Attention Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"attention-other-{Guid.NewGuid():N}", "Attention Other"));
         var token = TestContext.Current.CancellationToken;
         try
@@ -755,7 +755,7 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task AttentionEventStreamSendsOnlyConstantInvalidations()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"attention-events-{Guid.NewGuid():N}", "Attention Events"));
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
@@ -796,9 +796,9 @@ public sealed class UserNotificationsPostgreSqlTests
     public async Task PendingQuestionReceiptIsTheExactOwnedQuestionRow()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"receipt-owner-{Guid.NewGuid():N}", "Receipt Owner"));
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"receipt-other-{Guid.NewGuid():N}", "Receipt Other"));
         var token = TestContext.Current.CancellationToken;
         try

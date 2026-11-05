@@ -10,7 +10,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task VoiceActivityLogRecordsATimelineAndKeepsThirtyDays()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"voice-log-{Guid.NewGuid():N}", "Voice activity log"));
         DatabaseApplicationFactory? factory = null;
         Exception? primary = null;

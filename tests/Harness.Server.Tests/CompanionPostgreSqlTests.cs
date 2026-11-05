@@ -88,7 +88,7 @@ public sealed class CompanionPostgreSqlTests
 
         private async Task InitializeAsync(bool withPayloads, bool kestrel)
         {
-            Owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            Owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 ConnectionString, $"companion-{Guid.NewGuid():N}", "Companion test"));
             PayloadRoot = Path.Combine(Path.GetTempPath(), "harness-companion-tests-" + Guid.NewGuid().ToString("N"));
             if (withPayloads) WritePayloads();
@@ -1131,7 +1131,7 @@ public sealed class CompanionPostgreSqlTests
                 "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name=@table AND column_name=@column)",
                 ("table", table), ("column", column)), $"{table}.{column}");
         // Running initialization again changes nothing and fails on nothing.
-        var repeat = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var repeat = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             fixture.ConnectionString, $"companion-repeat-{Guid.NewGuid():N}", "Repeat"));
         await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, repeat.Id);
     }

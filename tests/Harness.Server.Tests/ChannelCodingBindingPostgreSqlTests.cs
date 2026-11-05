@@ -68,7 +68,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
     private static async Task<Fixture> StartAsync(string prefix)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Coding binding fixture"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Coding binding fixture"));
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-coding-binding-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
@@ -347,7 +347,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         await using var fixture = await StartAsync("coding-binding-api");
         var agent = await CreateAgentAsync(fixture.Client);
         var project = await CreateProjectAsync(fixture, agent, "Service");
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             Fixture.ConnectionString, $"coding-binding-other-{Guid.NewGuid():N}", "Other owner"));
         fixture.ExtraUsers.Add(other.Id);
         var store = fixture.Service.Store;

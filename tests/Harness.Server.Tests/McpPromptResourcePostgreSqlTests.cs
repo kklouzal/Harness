@@ -18,7 +18,7 @@ public sealed class McpPromptResourcePostgreSqlTests
     private static async Task<(CurrentUser Owner, string ConnectionString, string Root)> OwnerAsync(string name)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        return (await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
+        return (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
             $"mcp-m3-{name}-{Guid.NewGuid():N}", "MCP M3")), connectionString,
             Directory.CreateTempSubdirectory("harness-mcp-m3-").FullName);
     }

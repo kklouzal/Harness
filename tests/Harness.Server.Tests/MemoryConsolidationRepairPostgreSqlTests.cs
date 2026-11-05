@@ -102,7 +102,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var cs = PostgreSqlFactAttribute.ConnectionString!;
             var config = PostgresTestSupport.Configuration(cs, "wiki-vector-repair-" + Guid.NewGuid().ToString("N"), "Vector repair owner");
             var token = TestContext.Current.CancellationToken;
-            var owner = await DatabaseInitializer.InitializeAsync(config, token);
+            var owner = await TestDatabase.InitializeAsync(config, token);
             try
             {
                 var agent = Guid.NewGuid(); await InsertAgent(cs, owner.Id, agent);

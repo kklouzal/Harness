@@ -34,7 +34,7 @@ public sealed class MediaCeilingMeasurementTests
         var report = Environment.GetEnvironmentVariable("HARNESS_MEDIA_CEILING_REPORT");
         Assert.SkipWhen(string.IsNullOrEmpty(report), "Set HARNESS_MEDIA_CEILING_REPORT for this opt-in measurement.");
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"ceiling-{Guid.NewGuid():N}", "Ceiling"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"ceiling-{Guid.NewGuid():N}", "Ceiling"));
         var workspace = Directory.CreateTempSubdirectory("harness-ceiling-").FullName;
         var lines = new StringBuilder();
         void Row(string step, long peakKilobytes, double seconds, string note = "") =>

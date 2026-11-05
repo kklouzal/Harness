@@ -11,7 +11,7 @@ public sealed class StorageGovernancePostgreSqlTests
     public async Task AttachedProjectionCannotCrossConversationOrAgentScope()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"attachment-scope-{Guid.NewGuid():N}", "Attachment Scope"));
         var firstAgent = Guid.NewGuid();
         var secondAgent = Guid.NewGuid();
@@ -74,7 +74,7 @@ public sealed class StorageGovernancePostgreSqlTests
         var identityKey = $"receipt-migration-{Guid.NewGuid():N}";
         var configuration = PostgresTestSupport.Configuration(
             connectionString, identityKey, "Receipt Migration");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
         var message = Guid.NewGuid();
@@ -118,7 +118,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 await command.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync();
@@ -139,7 +139,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 await insert.ExecuteNonQueryAsync();
             }
 
-            await DatabaseInitializer.InitializeAsync(configuration);
+            await TestDatabase.InitializeAsync(configuration);
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();
             Assert.Equal(1L, await ScalarAsync(verify, """
@@ -189,7 +189,7 @@ public sealed class StorageGovernancePostgreSqlTests
             await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await create.ExecuteNonQueryAsync();
             schemaCreated = true;
-            var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 connectionString, $"staged-governance-{Guid.NewGuid():N}", "Staged Governance"));
             foreach (var (id, name) in new[]
             {
@@ -355,7 +355,7 @@ public sealed class StorageGovernancePostgreSqlTests
     public async Task RetirementUsesCompletedStageEvenWhenLaterWorkFailedTheDrain()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"governance-{Guid.NewGuid():N}", "Governance"));
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
@@ -607,7 +607,7 @@ public sealed class StorageGovernancePostgreSqlTests
     public async Task SemanticRetirementAndConcurrentConversationDeletionDoNotDeadlock(bool messagesFirst)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"governance-race-{Guid.NewGuid():N}", "Governance race"));
         var agent = Guid.NewGuid();
         var kept = Guid.NewGuid();
@@ -782,7 +782,7 @@ public sealed class StorageGovernancePostgreSqlTests
     public async Task TerminalMaintenanceRunsArePrunedExceptReferencedNewestAndActiveRuns()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"governance-runs-{Guid.NewGuid():N}", "Governance runs"));
         var agent = Guid.NewGuid(); var dreamed = Guid.NewGuid(); var recent = Guid.NewGuid(); var message = Guid.NewGuid();
         var runs = new Dictionary<char, Guid>();

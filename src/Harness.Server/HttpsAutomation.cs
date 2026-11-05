@@ -922,7 +922,7 @@ internal static class HttpsAutomationEndpoints
         app.MapGet("/api/https", GetStatusAsync);
         app.MapPut("/api/https", ConfigureAsync);
         app.MapDelete("/api/https", DisableAsync);
-        app.MapGet("/api/https/ca-certificate", GetCaCertificateAsync);
+        app.MapGet("/api/https/ca-certificate", GetCaCertificateAsync).AllowAnonymous();
     }
 
     private static async Task<IResult> GetStatusAsync(

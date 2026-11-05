@@ -46,7 +46,7 @@ public sealed class CodingProjectsPostgreSqlTests
     private static async Task<Harness> StartAsync(string prefix)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Coding fixture"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Coding fixture"));
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-coding-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var clock = new ControlledClock(DateTimeOffset.UtcNow);
@@ -199,7 +199,7 @@ public sealed class CodingProjectsPostgreSqlTests
         SkipWithoutGit();
         await using var harness = await StartAsync("coding-import-owner");
         _ = await CreateAgentAsync(harness.Client);
-        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(harness.ConnectionString,
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(harness.ConnectionString,
             $"coding-import-other-{Guid.NewGuid():N}", "Other owner"));
         try
         {

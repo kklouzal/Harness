@@ -13,7 +13,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task CloakToolEligibilityTracksExactOwnerBindingChildAndCurrentAccountState()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"cloak-tools-scope-{Guid.NewGuid():N}", "Cloak scope"));
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"cloak-tools-scope-{Guid.NewGuid():N}", "Cloak scope"));
         try
         {
             await using var factory = new DatabaseApplicationFactory(cs, owner);
@@ -61,7 +61,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"cloak-tools-capture-{Guid.NewGuid():N}", "Cloak capture");
-        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var owner = await TestDatabase.InitializeAsync(config);
         var workspace = Directory.CreateTempSubdirectory("harness-cloak-workspace-").FullName;
         try
         {

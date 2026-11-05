@@ -11,7 +11,7 @@ public sealed class InlineOutputRecoveryPostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"inline-recovery-{Guid.NewGuid():N}", "Inline recovery");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
         try
         {

@@ -223,7 +223,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         {
             var scoped = new NpgsqlConnectionStringBuilder(connectionString) { SearchPath = $"{schema},public" }.ConnectionString;
             var config = PostgresTestSupport.Configuration(scoped, $"dream-retry-migration-{Guid.NewGuid():N}", "Retry Migration");
-            var owner = await DatabaseInitializer.InitializeAsync(config);
+            var owner = await TestDatabase.InitializeAsync(config);
             await using var scopedConnection = new NpgsqlConnection(scoped);
             await scopedConnection.OpenAsync(TestContext.Current.CancellationToken);
             var pageId = Guid.NewGuid();
@@ -241,7 +241,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 legacy.Parameters.AddWithValue("page", pageId);
                 await legacy.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
             }
-            await DatabaseInitializer.InitializeAsync(config);
+            await TestDatabase.InitializeAsync(config);
             await using (var initial = new NpgsqlCommand("SELECT stage_retry_stage IS NULL AND stage_retry_until_item IS NULL FROM memory_dream_pages WHERE id=@page;", scopedConnection))
             {
                 initial.Parameters.AddWithValue("page", pageId);
@@ -254,7 +254,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 rollback.Parameters.AddWithValue("page", pageId);
                 Assert.Equal(1, await rollback.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
             }
-            await DatabaseInitializer.InitializeAsync(config);
+            await TestDatabase.InitializeAsync(config);
             await using (var preserved = new NpgsqlCommand("SELECT stage_retry_stage=3 AND stage_retry_until_item=1 FROM memory_dream_pages WHERE id=@page;", scopedConnection))
             {
                 preserved.Parameters.AddWithValue("page", pageId);

@@ -112,7 +112,7 @@ public sealed class CompletedOutputPersistencePostgreSqlTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"ledger-output-{Guid.NewGuid():N}", "Ledger output");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
         try
         {

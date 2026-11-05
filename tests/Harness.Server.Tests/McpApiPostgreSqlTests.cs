@@ -20,7 +20,7 @@ public sealed class McpApiPostgreSqlTests
     private static async Task<(CurrentUser Owner, string ConnectionString)> OwnerAsync(string name)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        return (await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
+        return (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
             $"mcp-{name}-{Guid.NewGuid():N}", "MCP")), connectionString);
     }
 

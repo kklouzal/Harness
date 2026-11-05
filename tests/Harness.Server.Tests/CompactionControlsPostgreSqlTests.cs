@@ -19,7 +19,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(cs, $"controls-{Guid.NewGuid():N}", "Controls owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             Guid conversation;
@@ -86,7 +86,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(cs, $"spill-{Guid.NewGuid():N}", "Spill owner");
-        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         try
         {
             var (conversation, run) = await InsertConversationHistoryAsync(cs, owner.Id);

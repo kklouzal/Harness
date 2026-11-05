@@ -10,7 +10,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public async Task ANamelessVoiceSpeakerIsNamedFromTheirLatestStoredMessage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"known-names-{Guid.NewGuid():N}", "Known names"));
         DatabaseApplicationFactory? factory = null;
         Exception? primary = null;
