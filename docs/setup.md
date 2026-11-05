@@ -105,7 +105,7 @@ A database cannot detect wholesale rollback using only state rolled back with it
    psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/restore-fence.sql
    psql "$MIGRATION_CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/companion-restore-reset.sql
    ```
-4. Reconcile accounts by hand against what happened after the backup: a role, a disablement, a recovery address or a deletion made since then is not in the restored state. Use `--recover-account` and the account routes once Harness is up; until then, keep any account in doubt disabled with `UPDATE users SET state='disabled' WHERE id=...`. A deletion made after the backup has to be requested again, since its rows are back while its files are gone.
+4. Reconcile accounts by hand against what happened after the backup: a role, a disablement, a recovery address or a deletion made since then is not in the restored state. Use `--recover-account` and the account routes once Harness is up; until then, keep any account in doubt disabled with `UPDATE users SET state='disabled' WHERE id=...`. A deletion made after the backup has to be requested again, since its rows are back while its files are gone. An account created after the backup is the reverse: its rows are gone and its files stay under `workspaces/users/<uuid>` and `native/<uuid>` for you to remove.
 5. Start Harness. Startup reconciliation lists actual Pods, deletes any no row claims, and proves each restored generation ended before admitting anything.
 6. Sign in again and re-enroll each computer from the Devices page. Each gets a new device UUID.
 
