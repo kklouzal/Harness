@@ -190,6 +190,26 @@ internal sealed class CodexAppServerConnectionHost(
             state.Set(authenticated, verifiedAtDrops ?? connection.DroppedObserverMessageCount);
     }
 
+    /// <summary>An uncertain retirement left a possibly live credential writer: it blocks replacement until proved.</summary>
+    internal bool IsQuarantined
+    {
+        get { lock (_disposeGate) return _quarantinedCredentialConnection is not null; }
+    }
+
+    /// <summary>Drain closes an idle app-server (spec 13.4), which never pins a Pod. False means a lease still holds it.</summary>
+    internal async Task<bool> RetireIdleAsync(CancellationToken cancellationToken)
+    {
+        await _connectionGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_connection is null) return true;
+            if (_activeLeases != 0) return false;
+            await CloseConnectionAsync();
+            return true;
+        }
+        finally { _connectionGate.Release(); }
+    }
+
     internal async ValueTask ReleaseAsync(
         CodexAppServerConnection connection,
         bool retain)
@@ -506,32 +526,5 @@ internal sealed class CodexAppServerConnectionLease : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
             await _host.ReleaseAsync(Connection, _retain);
-    }
-}
-
-internal sealed class CodexAppServerWarmupService(
-    ICodexAccountService accountService,
-    ILogger<CodexAppServerWarmupService> logger) : BackgroundService
-{
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        try
-        {
-            await accountService.ReadAccountAsync(stoppingToken);
-        }
-        catch (Exception exception) when (exception is
-            CodexStartupAdmissionException
-            or CodexAuthenticationRequiredException
-            or ObjectDisposedException
-            or CodexAppServerProtocolException
-            or IOException
-            or TimeoutException
-            or InvalidOperationException
-            or System.ComponentModel.Win32Exception)
-        {
-            if (logger.IsEnabled(LogLevel.Information))
-                logger.LogInformation(exception,
-                    "Codex app-server was not retained during startup because authenticated Codex access is unavailable");
-        }
     }
 }

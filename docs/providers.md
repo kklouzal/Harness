@@ -344,7 +344,7 @@ choice, not a measured throughput limit; the reading it acts on can be up to 2 s
 
 ## Native Codex
 
-The shipped image pins `codex-cli 0.164.0`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools (including a run's selected [MCP tools](mcp.md#native-providers), whose changed snapshot starts a new thread) and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
+The native-worker image pins `codex-cli 0.164.0`, and each owner's worker runs it ([Native worker](execution.md#owner-pods)); each owner authenticates through the supported provider UI, and the private state persists in their native home. One authenticated app-server process per worker is shared lazily, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools (including a run's selected [MCP tools](mcp.md#native-providers), whose changed snapshot starts a new thread) and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
 
 Threads and turns run with no native execution environment, and the thread configuration turns
 off native shell, exec, image viewing, browser, web search, plugin, agent, goal, planning,
@@ -357,7 +357,7 @@ them one at a time in arrival order, the same order the Harness transcript recor
 
 Provider settings offers sign-in even when Codex is already authenticated. The native
 device-code flow can replace expired access or choose another account without deleting
-credentials. Removing a configured provider does not sign out the shared runtime or
+credentials. Removing a configured provider does not sign out the owner's account or
 remove its private persistent state. Managed sign-in and accepted native execution are
 mutually exclusive; ordinary conversations can still run concurrently.
 
@@ -557,8 +557,8 @@ process reuse and admission continue to use the server's authentication evidence
 
 ## Native Claude Code
 
-The server image pins the unmodified official Linux x64 Claude Code CLI to
-`2.1.311`. Harness invokes `-p` with bidirectional `stream-json`; `-d` is a debugging
+The native-worker image pins the unmodified official Linux x64 Claude Code CLI to
+`2.1.311`, and each owner's worker runs it ([Native worker](execution.md#owner-pods)). Harness invokes `-p` with bidirectional `stream-json`; `-d` is a debugging
 flag. The native CLI owns subscription authentication, token refresh and its private
 persistent account/session state. This provider does not extract subscription OAuth
 credentials for a generic Anthropic HTTP adapter.

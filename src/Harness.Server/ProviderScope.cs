@@ -96,18 +96,6 @@ internal static class ProviderScopeMigration
             pass_owners_pending integer NOT NULL DEFAULT 0 CHECK (pass_owners_pending >= 0),
             blocker text CHECK (char_length(blocker) <= 500)
         );
-        CREATE TABLE IF NOT EXISTS native_provider_status (
-            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-            kind text NOT NULL CHECK (kind IN ('codex', 'claude-code')),
-            authenticated boolean,
-            account_type text CHECK (char_length(account_type) <= 100),
-            display_identifier text CHECK (char_length(display_identifier) <= 320),
-            plan_type text CHECK (char_length(plan_type) <= 100),
-            models jsonb NOT NULL DEFAULT '[]'::jsonb,
-            refresh_failed boolean NOT NULL DEFAULT FALSE,
-            verified_at timestamptz,
-            PRIMARY KEY (owner_user_id, kind)
-        );
         """;
 
     // Simple keys: the union of "shared or own" cannot be a foreign key (spec 8.2), so the triggers below check it.

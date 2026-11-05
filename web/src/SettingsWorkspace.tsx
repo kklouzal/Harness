@@ -254,7 +254,7 @@ function useSettingsController({
   const {
     providerAccount, providerAccountError, providerAccountLoading, providerLogin, providerLoginCancelling, providerLoginError, providerLoginStarting,
     cancelProviderLogin, providerAuthorizationCode, providerAuthorizationCodeError, providerAuthorizationCodeInputRef, providerCodeSubmission,
-    pasteProviderAuthorizationCode, setProviderAuthorizationCode, setProviderAccountRevision, startProviderLogin, submitProviderAuthorizationCode,
+    pasteProviderAuthorizationCode, setProviderAuthorizationCode, verifyProviderAccount, startProviderLogin, submitProviderAuthorizationCode,
   } = useProviderSignIn({ active, authenticationPlugin, readAccountOnActivate: true, loadProviders, setProviderError })
   const selectedProviderFormModel = providerModelCatalog?.models.find((model) => model.id === providerForm.model) ?? null
   const visibleProviderFormErrors = Object.keys(providerFormErrors).length > 0
@@ -675,7 +675,7 @@ function useSettingsController({
     setHttpsCompanionHostname,
     setHttpsHostname,
     setHttpsNotice,
-    setProviderAccountRevision,
+    verifyProviderAccount,
     setProviderAuthorizationCode,
     pasteProviderAuthorizationCode,
     submitProviderAuthorizationCode,

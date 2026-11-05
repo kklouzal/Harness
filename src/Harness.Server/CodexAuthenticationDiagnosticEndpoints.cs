@@ -4,16 +4,16 @@ internal static class CodexAuthenticationDiagnosticEndpoints
         endpoints.MapGet("/api/provider-plugins/codex/authentication/diagnostics", ReadAsync);
 
     private static async Task<IResult> ReadAsync(
-        HttpContext context, CodexAuthenticationDiagnosticService service, CancellationToken cancellationToken)
+        HttpContext context, CodexWorkerProviderAdapter adapter, CurrentIdentity identity, CancellationToken cancellationToken)
     {
         context.Response.Headers.CacheControl = "no-store";
         try
         {
-            var result = await service.RunAsync(cancellationToken);
+            var result = await adapter.DiagnoseAsync(identity.User.Id, cancellationToken);
             return Results.Json(result, statusCode: result.State == "settled"
                 ? StatusCodes.Status200OK : StatusCodes.Status503ServiceUnavailable);
         }
-        catch (CodexDiagnosticCapacityException)
+        catch (ProviderAuthenticationCapacityException)
         {
             return Results.Json(new { error = "Codex is busy; authentication diagnosis requires an idle native host." },
                 statusCode: StatusCodes.Status429TooManyRequests);

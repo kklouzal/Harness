@@ -110,6 +110,8 @@ internal static class OwnerPodTemplate
                         image = settings.NativeImage,
                         env = identityEnv,
                         securityContext = hardened,
+                        // Idle measurements only so far (worker about 95 MiB, app-server about 95, each Claude session about 150): see the
+                        // multi-user ledger's MD22. Real inference with real contexts is staging's to measure before this is final.
                         resources = new
                         {
                             requests = new { cpu = "50m", memory = "128Mi" },

@@ -12,6 +12,11 @@ if (args.Length > 0 && args[0] == ExecRuntimeHost.InvocationArgument)
     await ExecRuntimeHost.RunAsync(args);
     return;
 }
+if (args.Length > 0 && args[0] == NativeWorkerHost.InvocationArgument)
+{
+    await NativeWorkerHost.RunAsync();
+    return;
+}
 if (AccountOperatorCommand.Handles(args))
 {
     Environment.ExitCode = await AccountOperatorCommand.RunAsync(args);
@@ -51,8 +56,6 @@ builder.Services.AddSingleton<ServerRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton<ProviderRetirementProcessor>();
 builder.Services.AddHostedService<ProviderMaintenanceWorker>();
-builder.Services.AddSingleton<NativeSignInSessions>();
-builder.Services.AddSingleton<NativeProviderStatusStore>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 // The coding store is the execution-root source: a conversation with a coding row runs in its
@@ -135,30 +138,20 @@ builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
 builder.Services.AddSingleton<OpenAiSpeechTransport>();
 builder.Services.AddSingleton<Automatic1111Transport>();
-builder.Services.AddSingleton(sp => CodexSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton<ICodexAuthenticationScopeStore, CodexAuthenticationScopeStore>();
-builder.Services.AddSingleton<ICodexVersionProbe, CodexVersionProbe>();
-builder.Services.AddSingleton<ICodexStartupAdmission, CodexStartupAdmission>();
-builder.Services.AddSingleton<ICodexAppServerProcessFactory, CodexAppServerProcessFactory>();
-builder.Services.AddSingleton<CodexAppServerClient>();
-builder.Services.AddSingleton<CodexAppServerConnectionHost>();
-builder.Services.AddSingleton(sp => new CodexAppServerRuntime(
-    sp.GetRequiredService<CodexAppServerConnectionHost>()));
-builder.Services.AddSingleton<ICodexAppServerRuntime>(sp => sp.GetRequiredService<CodexAppServerRuntime>());
-builder.Services.AddSingleton<CodexAccountService>();
-builder.Services.AddSingleton<ICodexAccountService>(sp => sp.GetRequiredService<CodexAccountService>());
-builder.Services.AddSingleton<CodexAuthenticationDiagnosticService>();
-builder.Services.AddHostedService<CodexAppServerWarmupService>();
-builder.Services.AddSingleton(sp => ClaudeCodeSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton<ClaudeCodeAccountAdmission>();
-builder.Services.AddSingleton<ClaudeCodeAccountService>();
-builder.Services.AddSingleton<IClaudeCodeAccountService>(sp => sp.GetRequiredService<ClaudeCodeAccountService>());
-builder.Services.AddSingleton<IClaudeCodeRuntime, ClaudeCodeRuntime>();
+// Native providers run only in each owner's Pod. These reach them through its typed bridge.
+builder.Services.AddSingleton<INativeProviderMetadata, NativeProviderMetadataStore>();
+builder.Services.AddSingleton<NativeLoginRegistry>();
+builder.Services.AddSingleton(sp => new CodexWorkerProviderAdapter(sp.GetRequiredService<IOwnerRuntimes>(), sp.GetRequiredService<INativeProviderMetadata>(),
+    sp.GetRequiredService<NativeLoginRegistry>(), sp.GetRequiredService<TimeProvider>(), sp.GetService<OwnerRuntimeSettings>()?.NativeImage));
+builder.Services.AddSingleton(sp => new ClaudeCodeWorkerProviderAdapter(sp.GetRequiredService<IOwnerRuntimes>(), sp.GetRequiredService<INativeProviderMetadata>(),
+    sp.GetRequiredService<NativeLoginRegistry>(), sp.GetRequiredService<TimeProvider>(), sp.GetService<OwnerRuntimeSettings>()?.NativeImage));
 builder.Services.AddSingleton<IProviderPlugin, LlamaCppProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, VllmProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, TensorFoldProviderAdapter>();
-builder.Services.AddSingleton<IProviderPlugin, CodexProviderAdapter>();
-builder.Services.AddSingleton<IProviderPlugin, ClaudeCodeProviderAdapter>();
+builder.Services.AddSingleton<NativeWorkerProviderAdapter>(sp => sp.GetRequiredService<CodexWorkerProviderAdapter>());
+builder.Services.AddSingleton<NativeWorkerProviderAdapter>(sp => sp.GetRequiredService<ClaudeCodeWorkerProviderAdapter>());
+builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<CodexWorkerProviderAdapter>());
+builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<ClaudeCodeWorkerProviderAdapter>());
 builder.Services.AddSingleton<IProviderPlugin, OpenAiSpeechToTextProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, OpenAiTextToSpeechProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, Automatic1111ProviderAdapter>();
@@ -485,7 +478,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
 app.MapGet("/api/provider/status", async (
     ProviderAdapterCatalog providerAdapters,
     IProviderRegistryReader providerRegistry,
-    NativeProviderStatusStore nativeStatuses,
+    INativeProviderMetadata nativeStatuses,
     CurrentIdentity currentIdentity,
     IRuntimeSettingsAccessor runtimeSettingsStore,
     TensorFoldServerStatsReader tensorFoldStats,
@@ -507,8 +500,8 @@ app.MapGet("/api/provider/status", async (
         {
             provider = provider.Type,
             model = provider.Model,
-            status = known.Authenticated switch { null => "unknown", true => "signed_in", false => "sign_in_required" },
-            verifiedAt = known.VerifiedAt,
+            status = FeatureEndpoints.LastKnownNativeStatus(known),
+            verifiedAt = known?.AccountVerifiedAt,
             contextMaximum = (int?)null,
             contextCapabilityStatus = "unavailable",
             compatibilityStatus = "unavailable",

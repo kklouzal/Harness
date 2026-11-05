@@ -130,6 +130,20 @@ public sealed class ProviderModelEndpointTests
     }
 
     // A passive read reports what is last known and starts nothing; the owner's explicit refresh lists live and remembers it.
+    private static async Task<string> RefreshAsync(HttpClient client)
+    {
+        using var refresh = await client.PostAsync("/api/account/providers/codex/refresh", null);
+        Assert.Equal(HttpStatusCode.OK, refresh.StatusCode);
+        return await refresh.Content.ReadAsStringAsync();
+    }
+
+    private static bool RefreshFailed(string view)
+    {
+        using var body = JsonDocument.Parse(view);
+        return body.RootElement.GetProperty("kinds").EnumerateArray().Single(kind => kind.GetProperty("kind").GetString() == ProviderTypes.Codex)
+            .GetProperty("status").GetProperty("refreshFailed").GetBoolean();
+    }
+
     [PostgreSqlFact]
     public async Task Codex_ReturnsParsedCapabilitiesWithExplicitlyNullContext()
     {
@@ -159,22 +173,19 @@ public sealed class ProviderModelEndpointTests
                 Assert.Empty(unknown.RootElement.GetProperty("models").EnumerateArray());
             }
             Assert.Empty(account.Requests);
+            Assert.False(RefreshFailed(await RefreshAsync(client)));
 
-            foreach (var read in new[] { "?refresh=true", "" })
+            for (var read = 0; read < 2; read++)
             {
-                using var response = await client.GetAsync($"/api/providers/{provider.Id}/models{read}");
+                using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
                 using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
                 Assert.Equal("available", body.RootElement.GetProperty("availability").GetString());
                 var model = body.RootElement.GetProperty("models")[0];
                 Assert.Equal("codex-id", model.GetProperty("id").GetString());
-                // The last-known record keeps what selection needs; the descriptive fields come with a live listing.
-                if (read.Length > 0)
-                {
-                    Assert.Equal("gpt-5-codex", model.GetProperty("name").GetString());
-                    Assert.Equal("Coding model", model.GetProperty("description").GetString());
-                }
+                Assert.Equal("gpt-5-codex", model.GetProperty("name").GetString());
+                Assert.Equal("Coding model", model.GetProperty("description").GetString());
                 Assert.Equal("GPT-5 Codex", model.GetProperty("displayName").GetString());
                 Assert.Equal(JsonValueKind.Null, model.GetProperty("contextMaximum").ValueKind);
                 Assert.Equal(["low", "high"], model.GetProperty("supportedReasoningEfforts")
@@ -217,7 +228,8 @@ public sealed class ProviderModelEndpointTests
             await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account, owner, connectionString);
             using var client = factory.CreateClient();
 
-            using var response = await client.GetAsync($"/api/providers/{provider.Id}/models?refresh=true");
+            await RefreshAsync(client);
+            using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
             using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
             Assert.Equal("available", body.RootElement.GetProperty("availability").GetString());
@@ -239,7 +251,7 @@ public sealed class ProviderModelEndpointTests
         await using var factory = new CatalogFactory(foreignProvider, new StubHandler(_ => Json("{}")), account);
         using var client = factory.CreateClient();
 
-        using var response = await client.GetAsync($"/api/providers/{foreignProvider.Id}/models?refresh=true");
+        using var response = await client.GetAsync($"/api/providers/{foreignProvider.Id}/models");
 
         Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
         Assert.Empty(account.Requests);
@@ -283,47 +295,67 @@ public sealed class ProviderModelEndpointTests
         Assert.DoesNotContain("ssssssss", text, StringComparison.Ordinal);
     }
 
-    [Fact]
+    [PostgreSqlFact]
     public async Task Codex_MalformedOrOversizedCatalogIsUnavailableWithoutProtocolDetail()
     {
-        var provider = Provider(ProviderTypes.Codex);
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"codex-malformed-{Guid.NewGuid():N}", "Codex malformed"));
+        var provider = Provider(ProviderTypes.Codex) with { OwnerUserId = owner.Id };
         var account = new StubCodexAccountService
         {
             ListModels = (_, _, _, _) => throw new CodexAppServerProtocolException(
                 "sensitive malformed upstream model body")
         };
-        await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account);
-        using var client = factory.CreateClient();
+        try
+        {
+            await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account, owner, connectionString);
+            using var client = factory.CreateClient();
 
-        using var response = await client.GetAsync($"/api/providers/{provider.Id}/models?refresh=true");
-        var text = await response.Content.ReadAsStringAsync();
-        using var body = JsonDocument.Parse(text);
+            var view = await RefreshAsync(client);
+            Assert.True(RefreshFailed(view));
+            using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
+            var read = await response.Content.ReadAsStringAsync();
+            using var body = JsonDocument.Parse(read);
 
-        Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
-        Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
-        Assert.DoesNotContain("malformed", text, StringComparison.Ordinal);
+            Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
+            Assert.DoesNotContain("sensitive", read, StringComparison.Ordinal);
+            Assert.DoesNotContain("malformed", read, StringComparison.Ordinal);
+            // The panel also lists every shared provider, whose names in this shared schema come from other tests' fixtures.
+            Assert.DoesNotContain("sensitive", view, StringComparison.Ordinal);
+            Assert.DoesNotContain("malformed upstream", view, StringComparison.Ordinal);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
-    [Fact]
+    [PostgreSqlFact]
     public async Task Codex_InvalidNormalizedModelMetadataIsUnavailable()
     {
-        var provider = Provider(ProviderTypes.Codex);
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"codex-invalid-{Guid.NewGuid():N}", "Codex invalid"));
+        var provider = Provider(ProviderTypes.Codex) with { OwnerUserId = owner.Id };
         var account = new StubCodexAccountService
         {
             ListModels = (_, _, _, _) => Task.FromResult(
                 new CodexAppServerProtocol.ModelListResponse(
                     [CodexModel(" padded-model-id ")], null))
         };
-        await using var factory = new CatalogFactory(
-            provider, new StubHandler(_ => Json("{}")), account);
-        using var client = factory.CreateClient();
+        try
+        {
+            await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account, owner, connectionString);
+            using var client = factory.CreateClient();
 
-        using var response = await client.GetAsync($"/api/providers/{provider.Id}/models?refresh=true");
-        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var view = await RefreshAsync(client);
+            Assert.True(RefreshFailed(view));
+            using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
-        Assert.Empty(body.RootElement.GetProperty("models").EnumerateArray());
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
+            Assert.Empty(body.RootElement.GetProperty("models").EnumerateArray());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
     [Theory]
@@ -349,8 +381,15 @@ public sealed class ProviderModelEndpointTests
         using var client = factory.CreateClient();
         var started = DateTime.UtcNow;
 
-        // A live read for both: a shared service on any read, a native provider on the owner's refresh.
-        using var response = await client.GetAsync($"/api/providers/{provider.Id}/models?refresh=true");
+        // HTTP discovery reads live on any read. A native provider's bound applies when it is read live for that provider.
+        if (providerType == ProviderTypes.Codex)
+        {
+            var live = factory.Services.GetRequiredService<CodexWorkerProviderAdapter>();
+            Assert.Null((await live.RefreshAsync(provider, TestContext.Current.CancellationToken)).Models);
+            Assert.InRange(DateTime.UtcNow - started, TimeSpan.Zero, TimeSpan.FromSeconds(3));
+            return;
+        }
+        using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
         Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
@@ -439,16 +478,13 @@ public sealed class ProviderModelEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
-                services.RemoveAll<ICodexStartupAdmission>();
-                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<CurrentIdentity>();
                 services.RemoveAll<IProviderRegistryReader>();
-                services.RemoveAll<ICodexAccountService>();
+                NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(accountService), durableMetadata: connectionString is not null);
                 services.RemoveAll<IRuntimeSettingsAccessor>();
                 services.AddSingleton(new CurrentIdentity(user ?? TestApplicationFactory.User));
                 services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(provider));
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
-                services.AddSingleton(accountService);
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
             });
@@ -493,7 +529,7 @@ public sealed class ProviderModelEndpointTests
             throw new NotSupportedException();
 
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false));
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
         public Task<CodexLoginCompletion> PollLoginCompletionAsync(

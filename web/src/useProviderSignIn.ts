@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent } from 'react'
+import { accountProviderPaths } from './accountApi.ts'
 import { ApiError, api, jsonRequest, providerAuthenticationFailureMessage } from './appApi.ts'
 import {
   decodeProviderAccount,
@@ -404,10 +405,19 @@ export function useProviderSignIn({ active, authenticationPlugin, readAccountOnA
     }
   }
 
+  // The owner asked for a live check, which may start their environment. Reading the account afterward stays passive.
+  function verifyProviderAccount() {
+    if (!authenticationPlugin) return
+    setProviderAccountLoading(true)
+    void api<unknown>(accountProviderPaths.refresh(authenticationPlugin.type), { method: 'POST' })
+      .catch(() => undefined)
+      .finally(() => setProviderAccountRevision((revision) => revision + 1))
+  }
+
   return {
     providerAccount, providerAccountError, providerAccountLoading, providerLogin, providerLoginCancelling, providerLoginError, providerLoginStarting,
     cancelProviderLogin, providerAuthorizationCode, providerAuthorizationCodeError, providerAuthorizationCodeInputRef, providerCodeSubmission,
-    pasteProviderAuthorizationCode, setProviderAuthorizationCode, setProviderAccountRevision, startProviderLogin, submitProviderAuthorizationCode,
+    pasteProviderAuthorizationCode, setProviderAuthorizationCode, verifyProviderAccount, startProviderLogin, submitProviderAuthorizationCode,
   }
 }
 

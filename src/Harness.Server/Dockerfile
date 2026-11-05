@@ -452,23 +452,16 @@ COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-au
 COPY --from=bash-parser /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/bash-parser
 COPY --from=cloak-adapter /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/cloak-adapter
 COPY --from=cloak-supervisor /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/cloak-supervisor
-COPY --from=codex /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/codex
-COPY --from=claude-code /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/claude-code
-COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
-COPY --from=codex /usr/local/bin/codex-code-mode-host /usr/local/bin/codex-code-mode-host
-COPY --from=codex /usr/local/bin/codex-resources /usr/local/bin/codex-resources
-COPY --from=claude-code /usr/local/bin/claude /usr/local/bin/claude
 COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
 COPY --from=cloak-adapter /cloak /app/CloakAdapter
 COPY --from=cloak-supervisor /usr/local/bin/harness-cloak-supervisor /usr/local/bin/harness-cloak-supervisor
 COPY --from=yt-dlp /opt/yt-dlp /opt/yt-dlp
 COPY --from=companion-payloads /opt/harness/companion /opt/harness/companion
 RUN ln -s /opt/yt-dlp/yt-dlp_linux /usr/local/bin/yt-dlp \
-    && mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/claude /var/lib/harness/channels/cloak /var/lib/harness/web-search \
+    && mkdir -p /var/lib/harness/workspaces /var/lib/harness/channels/cloak /var/lib/harness/web-search \
     && touch /var/lib/harness/web-search/.harness-volume \
     && chown -R $APP_UID:$APP_UID /var/lib/harness \
-    && chmod 0700 /var/lib/harness/codex /var/lib/harness/claude /var/lib/harness/channels/cloak /var/lib/harness/web-search
-ENV CODEX_HOME=/var/lib/harness/codex
+    && chmod 0700 /var/lib/harness/channels/cloak /var/lib/harness/web-search
 USER $APP_UID
 # The base image's ASPNETCORE_HTTP_PORTS=8080 is the server's listener.
 EXPOSE 8080

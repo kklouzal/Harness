@@ -1,4 +1,4 @@
-internal sealed class ClaudeCodeAccountAdmission
+internal sealed class ClaudeCodeAccountAdmission(ClaudeCodeAuthenticationJournal? journal = null)
 {
     internal const int ReaderCapacity = 64;
     private readonly SemaphoreSlim _turnstile = new(1, 1);
@@ -6,27 +6,63 @@ internal sealed class ClaudeCodeAccountAdmission
     private int _quarantined;
     private long _generation;
     private int _scopeState;
+    private readonly object _journalGate = new();
+    private bool _loaded = journal is null;
 
     internal bool IsQuarantined => Volatile.Read(ref _quarantined) != 0;
     internal long Generation => Interlocked.Read(ref _generation);
     internal void Quarantine() => Volatile.Write(ref _quarantined, 1);
 
+    // The journal is the one record across Pod replacement (spec 9.2.3). A process that cannot read it knows nothing about
+    // what a prior writer did, so that blocks use like an unresolved outcome does, and recovery needs an operator.
+    private void Load()
+    {
+        lock (_journalGate)
+        {
+            if (_loaded) return;
+            var state = journal!.Load();
+            Interlocked.Exchange(ref _generation, state.Generation);
+            // A process that ended mid-login left its outcome unknown: pending and unresolved are the same fact here.
+            Volatile.Write(ref _scopeState, (int)(state.Ready ? AuthenticationScopeState.Ready : AuthenticationScopeState.Unresolved));
+            _loaded = true;
+        }
+    }
+
+    /// <summary>The generation, or null while the outcome of a sign-in is unresolved. Launches nothing.</summary>
+    internal long? KnownGeneration
+    {
+        get
+        {
+            try
+            {
+                Load();
+                return !IsQuarantined && Volatile.Read(ref _scopeState) == (int)AuthenticationScopeState.Ready ? Generation : null;
+            }
+            catch (ProviderUnavailableException) { return null; }
+        }
+    }
+
     internal long RequireAvailableGeneration()
     {
         ThrowIfQuarantined();
+        Load();
         if (Volatile.Read(ref _scopeState) != (int)AuthenticationScopeState.Ready)
             throw new ProviderUnavailableException("Claude native authentication scope is unresolved; complete reauthentication before resuming execution.");
         return Generation;
     }
 
     // These transitions occur under the exclusive managed-login lease. A native
-    // login may publish credentials before its final exit result is observable.
+    // login may publish credentials before its final exit result is observable,
+    // so the durable marker precedes the launch, and a failure to write it refuses the login.
     internal void BeginManagedLogin()
     {
         ThrowIfQuarantined();
+        Load();
+        journal?.Publish(Generation, ready: false);
         Volatile.Write(ref _scopeState, (int)AuthenticationScopeState.Pending);
     }
 
+    // The durable record already says not ready, which is what this adds. Failing to rewrite it changes nothing.
     internal void LeaveManagedLoginUnresolved() =>
         Volatile.Write(ref _scopeState, (int)AuthenticationScopeState.Unresolved);
 
@@ -41,6 +77,7 @@ internal sealed class ClaudeCodeAccountAdmission
             Quarantine();
             throw new ProviderUnavailableException("Claude native account generation is exhausted.");
         }
+        journal?.Publish(Generation + 1, ready: true);
         Interlocked.Increment(ref _generation);
         Volatile.Write(ref _scopeState, (int)AuthenticationScopeState.Ready);
     }

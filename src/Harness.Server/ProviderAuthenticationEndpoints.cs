@@ -11,6 +11,7 @@ internal static class ProviderAuthenticationEndpoints
         this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet("/api/provider-plugins/{providerType}/authentication", ReadAsync);
+        // Starting or replacing a sign-in needs a recently confirmed password, for every role alike (spec 9.2.3).
         endpoints.MapPost("/api/provider-plugins/{providerType}/authentication/login", StartAsync)
             .WithMetadata(new RequireFreshAuthenticationAttribute());
         endpoints.MapGet("/api/provider-plugins/{providerType}/authentication/login/{loginId}", PollAsync);
@@ -19,37 +20,37 @@ internal static class ProviderAuthenticationEndpoints
         return endpoints;
     }
 
-    // A sign-in belongs to the browser session that started it; a stale or foreign identifier reads as absent.
-    private static Guid InitiatingSession(HttpContext context) =>
-        context.Items.TryGetValue(SessionTicketStore.AuthorityItem, out var item) && item is SessionAuthority authority
-            ? authority.SessionId : Guid.Empty;
+    private static ProviderAuthenticationActor Actor(HttpContext context, CurrentIdentity identity) => new(
+        identity.User.Id, (context.Items.TryGetValue(SessionTicketStore.AuthorityItem, out var item) ? item as SessionAuthority : null)?.SessionId);
 
+    private static IResult Status(ProviderAuthenticationStatus status) => Results.Ok(new
+    {
+        authenticated = status.Authenticated,
+        known = status.Known,
+        unresolved = status.Unresolved,
+        accountType = status.AccountType,
+        displayIdentifier = status.DisplayIdentifier,
+        planType = status.PlanType,
+        verifiedAt = status.VerifiedAt,
+        runtimeState = status.RuntimeState
+    });
+
+    // Passive: polled by open pages, so it reads what is known and starts nothing (spec 9.2.4).
     private static async Task<IResult> ReadAsync(
         string providerType,
         HttpContext context,
         ProviderAdapterCatalog adapters,
-        ProviderAuthenticationReconcilerCatalog reconcilers,
         CurrentIdentity identity,
         CancellationToken cancellationToken)
     {
         PreventCaching(context);
-        if (!ProviderScope.IsNative(providerType)) return Unsupported();
         if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
                 providerType, out var authentication))
             return Unsupported();
         try
         {
-            var status = ProviderResultContract.Validate(
-                await authentication!.GetAuthenticationStatusAsync(cancellationToken));
-            if (status.Authenticated)
-                await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
-            return Results.Ok(new
-            {
-                authenticated = status.Authenticated,
-                accountType = status.AccountType,
-                displayIdentifier = status.DisplayIdentifier,
-                planType = status.PlanType
-            });
+            return Status(ProviderResultContract.Validate(
+                await authentication!.GetAuthenticationStatusAsync(Actor(context, identity), cancellationToken)));
         }
         catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
     }
@@ -58,7 +59,6 @@ internal static class ProviderAuthenticationEndpoints
         string providerType,
         HttpContext context,
         ProviderAdapterCatalog adapters,
-        NativeSignInSessions signIns,
         CurrentIdentity identity,
         TimeProvider timeProvider,
         CancellationToken cancellationToken)
@@ -71,9 +71,8 @@ internal static class ProviderAuthenticationEndpoints
         try
         {
             var challenge = ProviderResultContract.Validate(
-                await authentication!.StartAuthenticationAsync(cancellationToken),
+                await authentication!.StartAuthenticationAsync(Actor(context, identity), cancellationToken),
                 timeProvider.GetUtcNow());
-            signIns.Bind(providerType, challenge.LoginId, identity.User.Id, InitiatingSession(context), challenge.ExpiresAt);
             return Results.Json(new
             {
                 challenge.LoginId,
@@ -99,7 +98,6 @@ internal static class ProviderAuthenticationEndpoints
         string loginId,
         int? waitSeconds,
         HttpContext context,
-        NativeSignInSessions signIns,
         ProviderAdapterCatalog adapters,
         ProviderAuthenticationReconcilerCatalog reconcilers,
         CurrentIdentity identity,
@@ -109,8 +107,7 @@ internal static class ProviderAuthenticationEndpoints
         if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
                 providerType, out var authentication))
             return Unsupported();
-        if (string.IsNullOrWhiteSpace(loginId)
-            || !signIns.IsBoundTo(providerType, loginId, identity.User.Id, InitiatingSession(context))) return Results.NotFound();
+        if (string.IsNullOrWhiteSpace(loginId)) return Results.NotFound();
         var boundedWait = waitSeconds ?? 0;
         if (boundedWait is < 0 or > MaxPollWaitSeconds)
             return Results.BadRequest(new { error = $"waitSeconds must be from 0 to {MaxPollWaitSeconds}." });
@@ -118,11 +115,11 @@ internal static class ProviderAuthenticationEndpoints
         {
             var completion = ProviderResultContract.Validate(
                 await authentication!.PollAuthenticationAsync(
-                    loginId, TimeSpan.FromSeconds(boundedWait), cancellationToken));
+                    Actor(context, identity), loginId, TimeSpan.FromSeconds(boundedWait), cancellationToken));
             if (IsSettled(completion.State))
             {
                 var status = ProviderResultContract.Validate(
-                    await authentication.GetAuthenticationStatusAsync(cancellationToken));
+                    await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
                 if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
                     return Unavailable();
                 if (status.Authenticated)
@@ -147,7 +144,6 @@ internal static class ProviderAuthenticationEndpoints
         string providerType,
         string loginId,
         HttpContext context,
-        NativeSignInSessions signIns,
         ProviderAdapterCatalog adapters,
         ProviderAuthenticationReconcilerCatalog reconcilers,
         CurrentIdentity identity,
@@ -157,16 +153,15 @@ internal static class ProviderAuthenticationEndpoints
         if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
                 providerType, out var authentication))
             return Unsupported();
-        if (string.IsNullOrWhiteSpace(loginId)
-            || !signIns.IsBoundTo(providerType, loginId, identity.User.Id, InitiatingSession(context))) return Results.NotFound();
+        if (string.IsNullOrWhiteSpace(loginId)) return Results.NotFound();
         try
         {
             var completion = ProviderResultContract.Validate(
-                await authentication!.CancelAuthenticationAsync(loginId, cancellationToken));
+                await authentication!.CancelAuthenticationAsync(Actor(context, identity), loginId, cancellationToken));
             if (IsSettled(completion.State))
             {
                 var status = ProviderResultContract.Validate(
-                    await authentication.GetAuthenticationStatusAsync(cancellationToken));
+                    await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
                 if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
                     return Unavailable();
                 if (status.Authenticated)
@@ -189,7 +184,6 @@ internal static class ProviderAuthenticationEndpoints
         string providerType,
         string loginId,
         HttpContext context,
-        NativeSignInSessions signIns,
         ProviderAdapterCatalog adapters,
         ProviderAuthenticationReconcilerCatalog reconcilers,
         CurrentIdentity identity,
@@ -199,8 +193,7 @@ internal static class ProviderAuthenticationEndpoints
         if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
                 providerType, out var authentication))
             return Unsupported();
-        if (string.IsNullOrWhiteSpace(loginId)
-            || !signIns.IsBoundTo(providerType, loginId, identity.User.Id, InitiatingSession(context))) return Results.NotFound();
+        if (string.IsNullOrWhiteSpace(loginId)) return Results.NotFound();
         try
         {
             // Bound the retained body even for chunked input; never log or persist
@@ -229,11 +222,11 @@ internal static class ProviderAuthenticationEndpoints
                 || !TextBounds.IsPersistable(code) || code != code.Trim() || code.Any(char.IsControl))
                 return InvalidCode();
             var completion = ProviderResultContract.Validate(
-                await authentication!.SubmitAuthenticationCodeAsync(loginId, code, cancellationToken));
+                await authentication!.SubmitAuthenticationCodeAsync(Actor(context, identity), loginId, code, cancellationToken));
             if (IsSettled(completion.State))
             {
                 var status = ProviderResultContract.Validate(
-                    await authentication.GetAuthenticationStatusAsync(cancellationToken));
+                    await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
                 if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
                     return Unavailable();
                 if (status.Authenticated)
@@ -273,32 +266,4 @@ internal static class ProviderAuthenticationEndpoints
     private static bool IsUnavailable(Exception exception) => exception is
         ProviderUnavailableException or ProviderProtocolException
         or Npgsql.NpgsqlException;
-}
-
-/// <summary>
-/// Which owner and browser session started each pending native sign-in (spec 9.2.3). Only that session may poll, answer or
-/// cancel it, Administrators included. In memory like the sign-in itself, and bounded: entries end with their flow's expiry.
-/// </summary>
-internal sealed class NativeSignInSessions(TimeProvider clock)
-{
-    private const int MaximumPending = 256;
-    private readonly object _gate = new();
-    private readonly Dictionary<(string Kind, string LoginId), (Guid Owner, Guid Session, DateTimeOffset ExpiresAt)> _pending = [];
-
-    internal void Bind(string kind, string loginId, Guid owner, Guid session, DateTimeOffset expiresAt)
-    {
-        lock (_gate)
-        {
-            var now = clock.GetUtcNow();
-            foreach (var expired in _pending.Where(item => item.Value.ExpiresAt <= now).Select(item => item.Key).ToArray()) _pending.Remove(expired);
-            if (_pending.Count >= MaximumPending) _pending.Remove(_pending.MinBy(item => item.Value.ExpiresAt).Key);
-            _pending[(kind, loginId)] = (owner, session, expiresAt);
-        }
-    }
-
-    internal bool IsBoundTo(string kind, string loginId, Guid owner, Guid session)
-    {
-        lock (_gate)
-            return _pending.TryGetValue((kind, loginId), out var bound) && bound.Owner == owner && bound.Session == session;
-    }
 }

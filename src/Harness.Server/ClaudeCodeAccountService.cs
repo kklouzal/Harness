@@ -14,6 +14,8 @@ internal interface IClaudeCodeAccountService
         CancellationToken cancellationToken = default);
     Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(string loginId, string authorizationCode,
         CancellationToken cancellationToken = default);
+    Task EraseAccountAsync(CancellationToken cancellationToken = default) =>
+        throw new UnsupportedProviderCapabilityException(ClaudeCodeProviderAdapter.ProviderTypeName, "Account erasure");
 }
 
 internal interface IClaudeCodeAuthenticationProcess : IAsyncDisposable
@@ -74,6 +76,11 @@ internal sealed class ClaudeCodeAccountService(
     // interleave with it (both need the gate and the exclusive account admission).
     private Task<ProviderAuthenticationStatus>? _statusRead;
 
+    /// <summary>Sign-ins still open, each of which pins the Pod (spec 13.3) until it settles or expires.</summary>
+    internal int PendingLoginCount { get { lock (_stateGate) return _sessions.Values.Count(session => !session.Completion.Task.IsCompleted); } }
+    /// <summary>Login processes whose retirement is not yet proved: possibly live credential writers.</summary>
+    internal int UnsettledWriterCount { get { lock (_stateGate) return _unsettled.Count; } }
+
     public async Task<ProviderAuthenticationStatus> ReadAuthenticationAsync(CancellationToken cancellationToken = default)
     {
         CheckAvailable();
@@ -114,6 +121,42 @@ internal sealed class ClaudeCodeAccountService(
         {
             lock (_stateGate) _statusRead = null;
         }
+    }
+
+    /// <summary>
+    /// The same gate and exclusive lease as a sign-in, so a pending login refuses it and running turns hold it off until the wait
+    /// runs out. The durable marker precedes the deletion: an interruption reads back as unresolved.
+    /// </summary>
+    public async Task EraseAccountAsync(CancellationToken cancellationToken = default)
+    {
+        CheckAvailable();
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!_nativeAccountGate.Wait(0))
+            throw new ProviderAuthenticationCapacityException(new InvalidOperationException("A native Claude account operation is active."));
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+            timeout.CancelAfter(_commandTimeout);
+            IDisposable writer;
+            try { writer = await _accountAdmission.AcquireExclusiveAsync(timeout.Token); }
+            catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && !_shutdown.IsCancellationRequested)
+            {
+                throw new ProviderAuthenticationCapacityException(exception);
+            }
+            using (writer)
+            {
+                settings.PrepareHome();
+                _accountAdmission.BeginManagedLogin();
+                try { NativeHomeErasure.Erase(settings.HomePath); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    _accountAdmission.LeaveManagedLoginUnresolved();
+                    throw new ProviderUnavailableException("The Claude account could not be completely erased. Sign in or try again.", exception);
+                }
+                _accountAdmission.CompleteManagedLogin();
+            }
+        }
+        finally { _nativeAccountGate.Release(); }
     }
 
     public async Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(CancellationToken cancellationToken = default)

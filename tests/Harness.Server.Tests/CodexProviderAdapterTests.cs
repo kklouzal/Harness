@@ -148,8 +148,7 @@ public sealed class CodexProviderAdapterTests
         var vllm = new VllmProviderAdapter(
             contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory),
             embeddingTransport);
-        var codex = new CodexProviderAdapter(
-            new RecordingRuntime(), new CodexSettings("/codex", "/codex-home", CodexSettings.DefaultRequiredVersion), new TestCodexAuthenticationScopeStore());
+        var codex = NativeAdapters.Codex(new TestOwnerRuntimes());
         var catalog = new ProviderAdapterCatalog([llamaCpp, vllm, codex]);
 
         Assert.Same(llamaCpp, catalog.ResolvePlugin(ProviderTypes.LlamaCpp));

@@ -252,7 +252,8 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         const string podUid = "pod-uid";
         await using var execution = await ComponentAsync(settings, owner, generation, OwnerRuntimeSettings.ComponentExecution, podUid, ExecRuntimeClient.ControlProtocolVersion);
         await using var native = await ComponentAsync(settings, owner, generation, OwnerRuntimeSettings.ComponentNative, podUid, NativeWorkerClient.ProtocolVersion);
-        var connector = new OwnerRuntimeConnector(settings, TimeProvider.System);
+        var instance = Guid.NewGuid();
+        var connector = new OwnerRuntimeConnector(settings, TimeProvider.System, _ => Task.FromResult(instance));
         await using var connection = await connector.ConnectAsync(owner, generation, podUid, Token);
         Assert.False(await connector.BothComponentsGoneAsync(owner, generation, Token));
 
@@ -268,7 +269,15 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseKestrel(options => options.ListenUnixSocket(settings.ControlSocketPath(owner, generation, component)));
         var app = builder.Build();
+        // Execution proves its identity by a read; the native worker by a handshake, which also binds the instance it is told.
         app.MapGet("/v1/identity", () => Results.Ok(new { owner, generation, podUid, protocol, runtime = RuntimeIdentity.Current }));
+        app.MapPost("/v1/handshake", async (HttpContext context) =>
+        {
+            var request = await JsonSerializer.DeserializeAsync<NativeHandshakeRequest>(context.Request.Body, NativeBridgeJson.Options, context.RequestAborted);
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync(JsonSerializer.Serialize(
+                new NativeWorkerIdentity(request!.InstanceId, owner, generation, podUid, protocol, RuntimeIdentity.Current, "codex", "claude"), NativeBridgeJson.Options));
+        });
         await app.StartAsync();
         return app;
     }
@@ -293,6 +302,14 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             using var client = factory.CreateClient();
             Assert.IsType<OwnerRuntimeCoordinator>(factory.Services.GetRequiredService<IOwnerRuntimes>());
             Assert.IsType<OwnerGenerationRecovery>(Assert.Single(factory.Services.GetServices<IOwnerRuntimeRecovery>()));
+
+            // AC79: the server resolves native kinds to its bridge adapters and has nothing that could launch a native CLI itself.
+            var catalog = factory.Services.GetRequiredService<ProviderAdapterCatalog>();
+            Assert.IsType<CodexWorkerProviderAdapter>(catalog.ResolvePlugin(ProviderTypes.Codex));
+            Assert.IsType<ClaudeCodeWorkerProviderAdapter>(catalog.ResolvePlugin(ProviderTypes.ClaudeCode));
+            foreach (var launcher in new[] { typeof(ICodexAppServerProcessFactory), typeof(ICodexAppServerRuntime), typeof(CodexAppServerConnectionHost), typeof(ICodexAccountService),
+                typeof(ICodexVersionProbe), typeof(CodexProviderAdapter), typeof(IClaudeCodeRuntime), typeof(IClaudeCodeAccountService), typeof(ClaudeCodeProviderAdapter), typeof(NativeWorkerOperations) })
+                Assert.Null(factory.Services.GetService(launcher));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

@@ -301,11 +301,17 @@ internal interface IProviderRuntimeSystemMessageCapability
             : throw new UnsupportedProviderCapabilityException(provider.Type, "Runtime-system probe with selected tools");
 }
 
+// Known is false when nothing has been verified yet: not signed in or out, just unverified. VerifiedAt says how
+// old a last-known answer is; a stopped runtime never turns one into a claim about the present (spec 9.2.4).
 internal sealed record ProviderAuthenticationStatus(
     bool Authenticated,
     string? AccountType,
     string? DisplayIdentifier = null,
-    string? PlanType = null);
+    string? PlanType = null,
+    bool Known = true,
+    DateTimeOffset? VerifiedAt = null,
+    string? RuntimeState = null,
+    bool Unresolved = false);
 
 internal interface IProviderAuthenticationCapability
 {
@@ -341,25 +347,47 @@ internal sealed record ProviderAuthenticationCompletion(
     ProviderAuthenticationCompletionState State,
     DateTimeOffset ExpiresAt);
 
+/// <summary>Who is acting on an account: the server's own view of the request, never anything a client named.</summary>
+internal sealed record ProviderAuthenticationActor(Guid OwnerUserId, Guid? SessionId);
+
 internal interface IProviderInteractiveAuthenticationCapability
 {
+    // A passive read: it never starts anything, and answers from what is already known.
     Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
+        ProviderAuthenticationActor actor,
         CancellationToken cancellationToken);
+    // An explicit owner request, which may start a runtime and always verifies.
+    Task<ProviderAuthenticationStatus> RefreshAuthenticationStatusAsync(
+        ProviderAuthenticationActor actor,
+        CancellationToken cancellationToken) =>
+        GetAuthenticationStatusAsync(actor, cancellationToken);
     Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(
+        ProviderAuthenticationActor actor,
         CancellationToken cancellationToken);
     Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(
+        ProviderAuthenticationActor actor,
         string loginId,
         TimeSpan wait,
         CancellationToken cancellationToken);
     Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(
+        ProviderAuthenticationActor actor,
         string loginId,
         CancellationToken cancellationToken);
     Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(
+        ProviderAuthenticationActor actor,
         string loginId,
         string authorizationCode,
         CancellationToken cancellationToken) =>
         throw new UnsupportedProviderCapabilityException("authentication", "Browser authorization code submission");
 }
+
+/// <summary>An owner explicitly asked for current facts. This may start a runtime; every passive read must not.</summary>
+internal interface IProviderLiveRefreshCapability
+{
+    Task<ProviderLiveRefresh> RefreshAsync(ProviderConfig provider, CancellationToken cancellationToken);
+}
+
+internal sealed record ProviderLiveRefresh(ProviderAuthenticationStatus Authentication, IReadOnlyList<ProviderModel>? Models);
 
 internal interface IProviderAuthenticationReconciler
 {

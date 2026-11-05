@@ -6826,7 +6826,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         ExecutionRootResolver? executionRoots = null,
         CodingRunHooks? coding = null,
         McpToolExecutor? mcpTools = null,
-        NodeToolService? nodeTools = null)
+        NodeToolService? nodeTools = null,
+        IProviderNativeContinuationCapability? providerNativeContinuation = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -6856,7 +6857,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         runtimeSettingsAccessor ??= new StaticRuntimeSettingsAccessor(4096);
         IProviderNativeContinuationCapability? nativeContinuation =
             (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0
-                ? new StaticNativeContinuationCapability()
+                ? providerNativeContinuation ?? new StaticNativeContinuationCapability()
                 : null;
 
         await RunWorker.ExecuteClaimedRunAsync(

@@ -134,8 +134,6 @@ internal sealed class DatabaseApplicationFactory(
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IHostedService>();
-            services.RemoveAll<ICodexStartupAdmission>();
-            services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
             services.RemoveAll<CurrentIdentity>();
             services.AddSingleton(new CurrentIdentity(user));
             services.RemoveAll<IOwnerRuntimes>();

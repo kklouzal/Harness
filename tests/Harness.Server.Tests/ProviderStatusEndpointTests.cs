@@ -55,26 +55,33 @@ public sealed class ProviderStatusEndpointTests
                 Assert.Equal("unavailable", body.RootElement.GetProperty("compatibilityStatus").GetString());
             }
 
-            var statuses = new NativeProviderStatusStore(configuration);
+            var statuses = new NativeProviderMetadataStore(configuration);
             var verifiedAt = new DateTimeOffset(2026, 11, 5, 12, 0, 0, TimeSpan.Zero);
-            await statuses.WriteAsync(owner.Id, ProviderTypes.Codex,
-                NativeProviderStatus.Unknown with { Authenticated = true, VerifiedAt = verifiedAt }, TestContext.Current.CancellationToken);
+            await statuses.SaveAccountAsync(owner.Id, ProviderTypes.Codex,
+                new NativeAuthStatusReply(true, null, null, null, 1, false), verifiedAt, TestContext.Current.CancellationToken);
             using (var body = await ReadAsync())
             {
                 Assert.Equal("signed_in", body.RootElement.GetProperty("status").GetString());
                 Assert.Equal(verifiedAt, body.RootElement.GetProperty("verifiedAt").GetDateTimeOffset());
             }
 
-            await statuses.WriteAsync(owner.Id, ProviderTypes.Codex,
-                NativeProviderStatus.Unknown with { Authenticated = false, VerifiedAt = verifiedAt }, TestContext.Current.CancellationToken);
+            await statuses.SaveAccountAsync(owner.Id, ProviderTypes.Codex,
+                new NativeAuthStatusReply(false, null, null, null, 1, false), verifiedAt.AddSeconds(1), TestContext.Current.CancellationToken);
             using (var body = await ReadAsync())
                 Assert.Equal("sign_in_required", body.RootElement.GetProperty("status").GetString());
             using (var perProvider = await client.GetAsync($"/api/providers/{provider.Id}/status"))
             using (var body = JsonDocument.Parse(await perProvider.Content.ReadAsStringAsync()))
                 Assert.Equal("sign_in_required", body.RootElement.GetProperty("status").GetString());
 
+            // An interrupted sign-in reads back as needing one, whatever the account was before.
+            await statuses.SaveAccountAsync(owner.Id, ProviderTypes.Codex,
+                new NativeAuthStatusReply(true, null, null, null, 2, true), verifiedAt.AddSeconds(2), TestContext.Current.CancellationToken);
+            using (var body = await ReadAsync())
+                Assert.Equal("sign_in_required", body.RootElement.GetProperty("status").GetString());
+
             Assert.Empty(handler.Requests);
             Assert.Equal(0, account.Reads);
+            Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
@@ -117,14 +124,16 @@ public sealed class ProviderStatusEndpointTests
     }
 
     // These probes would launch a native client, so a native provider's capabilities stay unverified until real use.
-    [Fact]
+    [PostgreSqlFact]
     public async Task NativeCapabilitiesStayUnverifiedAndProbeNothing()
     {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"codex-caps-{Guid.NewGuid():N}", "Codex capabilities"));
         var handler = new StubHandler(_ =>
             throw new InvalidOperationException("HTTP transport must not be used for Codex."));
         var provider = new ProviderConfig(
             Guid.NewGuid(),
-            TestApplicationFactory.User.Id,
+            owner.Id,
             "Codex subscription",
             ProviderTypes.Codex,
             null,
@@ -134,8 +143,25 @@ public sealed class ProviderStatusEndpointTests
             0);
         var account = new StaticCodexAccountService(new CodexAccountStatus(
             "chatgpt", "owner@example.invalid", "pro", true, true));
-        await using var factory = new ProviderFactory(handler, provider, account);
+        await using var factory = new ProviderFactory(handler, provider, account, owner, connectionString);
         using var client = factory.CreateClient();
+
+        // The capabilities read is passive: before anything is verified, none of this can be known.
+        using (var passive = await client.GetAsync($"/api/providers/{provider.Id}/capabilities"))
+        {
+            using var before = JsonDocument.Parse(await passive.Content.ReadAsStringAsync());
+            var names = before.RootElement.GetProperty("unverifiedCapabilityNames").EnumerateArray().Select(item => item.GetString()).ToArray();
+            Assert.Contains("health", names);
+            Assert.Contains("authentication", names);
+            Assert.Contains("modelCatalog", before.RootElement.GetProperty("unavailableCapabilityNames").EnumerateArray().Select(item => item.GetString()));
+        }
+        Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
+        Assert.Equal(0, account.Reads);
+
+        // An explicit refresh verifies what it can, and the next passive read reports its result.
+        using (var refresh = await client.PostAsync("/api/account/providers/codex/refresh", null))
+            Assert.Equal(HttpStatusCode.OK, refresh.StatusCode);
+        Assert.Contains(((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).Acquired, item => item.Purpose == OwnerRuntimePurpose.Native);
 
         using var response = await client.GetAsync(
             $"/api/providers/{provider.Id}/capabilities");
@@ -148,18 +174,23 @@ public sealed class ProviderStatusEndpointTests
             .GetProperty("unverifiedCapabilities").GetInt32();
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(ProviderCapabilities.None, verified);
-        Assert.Equal(ProviderCapabilities.None, unavailable);
         Assert.True(unverified.HasFlag(ProviderCapabilities.Health));
-        Assert.True(unverified.HasFlag(ProviderCapabilities.Authentication));
-        Assert.True(unverified.HasFlag(ProviderCapabilities.ModelCatalog));
+        Assert.True(verified.HasFlag(ProviderCapabilities.Authentication));
+        Assert.True(unavailable.HasFlag(ProviderCapabilities.ModelCatalog));
         Assert.True(unverified.HasFlag(ProviderCapabilities.Chat));
         Assert.True(unverified.HasFlag(ProviderCapabilities.InlineToolExecution));
+        Assert.Contains("authentication", body.RootElement
+            .GetProperty("verifiedCapabilityNames").EnumerateArray()
+            .Select(item => item.GetString()));
+        Assert.Contains("modelCatalog", body.RootElement
+            .GetProperty("unavailableCapabilityNames").EnumerateArray()
+            .Select(item => item.GetString()));
         Assert.Contains("inlineToolExecution", body.RootElement
             .GetProperty("unverifiedCapabilityNames").EnumerateArray()
             .Select(item => item.GetString()));
         Assert.Empty(handler.Requests);
-        Assert.Equal(0, account.Reads);
+        Assert.Equal(1, account.Reads);
+        await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
     }
 
     [Fact]
@@ -388,8 +419,6 @@ public sealed class ProviderStatusEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
-                services.RemoveAll<ICodexStartupAdmission>();
-                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<CurrentIdentity>();
                 services.RemoveAll<IProviderRegistryReader>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
@@ -406,10 +435,7 @@ public sealed class ProviderStatusEndpointTests
                         true,
                         0)));
                 if (codexAccountService is not null)
-                {
-                    services.RemoveAll<ICodexAccountService>();
-                    services.AddSingleton(codexAccountService);
-                }
+                    NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(codexAccountService), durableMetadata: connectionString is not null);
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
