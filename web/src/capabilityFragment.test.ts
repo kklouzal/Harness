@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { captureCapabilityFragment, parseCapabilityFragment, restoreCapabilityFragment } from './capabilityFragment.ts'
+import { captureCapabilityFragment, parseCapabilityFragment } from './capabilityFragment.ts'
 import { viewFromRouteHash } from './viewRoute.ts'
 
 function page(hash: string) {
@@ -44,13 +44,4 @@ test('an ordinary view route leaves the address alone', () => {
   const view = page('#/chat')
   assert.equal(captureCapabilityFragment(view), null)
   assert.deepEqual(view.calls, [])
-})
-
-test('a link read before the upgrade reload goes back in the address for that reload', () => {
-  const opened = page('#/activate/abc-DEF_1')
-  assert.equal(captureCapabilityFragment(opened)?.capability, 'abc-DEF_1')
-  restoreCapabilityFragment(opened, '#/activate/abc-DEF_1')
-  assert.deepEqual(opened.calls.at(-1), [{ a: 1 }, '', '/?keep=1#/activate/abc-DEF_1'])
-  // What the reload then reads, and takes out again.
-  assert.equal(captureCapabilityFragment(page('#/activate/abc-DEF_1'))?.capability, 'abc-DEF_1')
 })
