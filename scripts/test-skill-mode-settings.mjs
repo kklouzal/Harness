@@ -13,6 +13,8 @@ const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modul
 const name = `.skill-mode-check-${randomUUID()}.html`, htmlPath = root + '/web/' + name
 const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-skill-mode-'))
 const html = `<!doctype html><html><body><button id="show">Show settings</button><button id="hide">Hide settings</button><div id="root"></div><script type="module">
+import { sessionTransport } from '/src/sessionTransport.ts'
+sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
 import{createElement as h}from'react';import{createRoot}from'react-dom/client';import{SkillModeSettings}from'/src/SkillModeSettings.tsx';
 const root=createRoot(document.getElementById('root'));window.submits=0;function show(){root.render(h('form',{onSubmit:e=>{e.preventDefault();window.submits++}},h(SkillModeSettings)))}document.getElementById('show').onclick=show;document.getElementById('hide').onclick=()=>root.render(null);show();
 </script></body></html>`

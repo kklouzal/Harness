@@ -84,10 +84,13 @@ import {
   normalizeCandidateMessage,
   type ContextEstimate,
   type ContextEstimateIdentity,
+  type ContextSettings,
 } from './contextEstimate.ts'
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
+import { sessionEventSource } from './sessionEventStream.ts'
+import { sessionResourceUrl } from './sessionTransport.ts'
 import { createLinkedReadCancellation } from './readCancellation.ts'
 import type { AttentionView } from './ConversationRail.tsx'
 import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
@@ -138,7 +141,6 @@ import type {
   Message,
   ReasoningMessage,
   Run,
-  RuntimeSettings,
   ToolExecution,
 } from './appTypes.ts'
 import {
@@ -269,7 +271,7 @@ type ChatWorkspaceProps = {
   loadingConversations: boolean
   providers: ProviderRecord[]
   providerPlugins: ProviderPluginDescriptor[]
-  runtimeSettings: RuntimeSettings | null
+  contextSettings: ContextSettings | null
   contextControlRevision: number
   composerDrafts: Record<string, string>
   queuedTurnsByConversation: Record<string, QueuedTurn[]>
@@ -297,7 +299,7 @@ type CodingDialog =
  */
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
-  loadingAgents, loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
+  loadingAgents, loadingConversations, providers, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
   queuedTurnsByConversation, composerSession, initialQueues, attention, agentMutations, chatMode, switchChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
@@ -718,10 +720,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     () => captureContextEstimateSource({
       agent: selectedAgent, conversation: selectedConversation,
       provider: providers.find((provider) => provider.id === selectedConversation?.providerId) ?? null,
-      settings: runtimeSettings, messages, tools: toolExecutions, runs, compactions, goals: goalLedger,
+      settings: contextSettings, messages, tools: toolExecutions, runs, compactions, goals: goalLedger,
       acknowledgedControlRevision: contextControlRevision,
     }),
-    [selectedAgent, selectedConversation, providers, runtimeSettings, messages, toolExecutions, runs, compactions, goalLedger, contextControlRevision],
+    [selectedAgent, selectedConversation, providers, contextSettings, messages, toolExecutions, runs, compactions, goalLedger, contextControlRevision],
   )
   const contextResumeRunId = selectedConversationId ? resumeRuns[selectedConversationId] || undefined : undefined
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
@@ -1220,7 +1222,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
     const openEvents = () => { stopEvents = openReconnectingEventSource(
       // Older succeeded tool rows arrive with output sizes; their output is read on demand.
-      () => new EventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true`),
+      sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
         events.addEventListener('conversation-history-invalidated', (event) => {
@@ -3418,7 +3420,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                     const removing = pendingAttachmentRemovalsRef.current.includes(attachment.id)
                     return <li key={attachment.id} data-staged-upload-id={attachment.id}>
                       <strong>{attachment.fileName}</strong><small>{compactByteCount(attachment.byteLength)} · {attachment.mediaType ?? 'type unknown'}</small>
-                      <a href={`/api/attachments/${encodeURIComponent(attachment.id)}/content?download=true`} download>Inspect file</a>
+                      <a href={sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/content?download=true`)} download>Inspect file</a>
                       <button type="button" aria-label={`Add ${attachment.fileName} to ready files`}
                         disabled={selected || queued || linked || removing || stagedReview.loading}
                         onClick={() => addReviewedAttachment(attachment, stagedReview)}>{selected ? 'Already selected' : queued || linked ? 'Queued or sent' : removing ? 'Removal pending' : 'Add to ready files'}</button>
@@ -3495,7 +3497,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       project={codingDialog.project} />}
     {codingDialog.kind === 'settings' && settingsProject && <ProjectSettingsDialog agents={agents} close={() => setCodingDialog(null)}
       deleted={projectId => { codingProjects.removeProject(projectId); setCodingNotice({ tone: 'success', text: `Project “${settingsProject.name}” deleted.`, details: [] }) }}
-      initialTab={codingDialog.tab} openRules={project => { setCodingDialog(null); openProjectRules(project) }} project={settingsProject}
+      initialTab={codingDialog.tab} openRules={openProjectRules && (project => { setCodingDialog(null); openProjectRules(project) })} project={settingsProject}
       providers={enabledProviders} reloadUpstream={() => codingProjects.reloadUpstream(settingsProject.id)}
       saved={codingProjects.upsertProject} upstream={codingProjects.upstreams[settingsProject.id]}
       storageObserved={codingProjects.storageObserved}

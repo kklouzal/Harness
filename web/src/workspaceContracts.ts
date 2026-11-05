@@ -1,9 +1,8 @@
-import type { Agent, Conversation, CurrentUser, ExecutionScopes } from './appTypes.ts'
+import type { Agent, Conversation, ExecutionScopes } from './appTypes.ts'
 import { hasServerText, isRecord } from './jsonValues.ts'
 import { isAgentStepLimit } from './agentView.ts'
 
-// Workspace entity DTOs (FeatureEndpoints AgentResponse/ConversationResponse,
-// CurrentIdentity CurrentUser). Identifiers are server GUIDs; like the other
+// Workspace entity DTOs (FeatureEndpoints AgentResponse/ConversationResponse). Identifiers are server GUIDs; like the other
 // row decoders they are accepted as non-empty strings and always URL-encoded.
 
 const id = (value: unknown): value is string => typeof value === 'string' && value.length > 0
@@ -54,11 +53,6 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
 /** One agent's conversation list: every row must belong to that agent. */
 export function decodeConversations(value: unknown, agentId: string): Conversation[] {
   return decodeList(value, (item) => decodeConversation(item, agentId), (conversation) => conversation.id, 'Conversation list')
-}
-
-export function decodeCurrentUser(value: unknown): CurrentUser {
-  if (!isRecord(value) || !id(value.id) || !text(value.displayName)) throw new Error('Current user data is invalid.')
-  return { id: value.id, displayName: value.displayName }
 }
 
 /** ExecutionScopeEndpoints selects at most 101 canonical scope selectors. Keep

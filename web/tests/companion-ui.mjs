@@ -9,6 +9,9 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
+import { clientBootstrap, fixtureSessionContext, installSessionRoutes, installFetchEventStreams } from '../../scripts/session-test-fixture.mjs'
+
+const withContext = (path) => `${path}${path.includes('?') ? '&' : '?'}sessionContext=${fixtureSessionContext}`
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -79,6 +82,7 @@ async function open(browser, origin, width, height, s) {
   page.setDefaultTimeout(15_000)
   page.on('pageerror', (error) => s.errors.push(error.message))
   page.on('console', (message) => { if (message.type() === 'error' && /React|Warning/.test(message.text())) s.errors.push(message.text()) })
+  await page.addInitScript(installFetchEventStreams)
   await page.addInitScript(() => {
     window.EventSource = class extends EventTarget {
       static CONNECTING = 0; static OPEN = 1; static CLOSED = 2
@@ -174,6 +178,7 @@ async function open(browser, origin, width, height, s) {
     if (pathname === '/api/projects') return json([])
     return json({ error: `No fixture for ${method} ${pathname}` }, 404)
   })
+  await installSessionRoutes(page, { bootstrap: () => clientBootstrap({ https: { hostname: s.https.hostname, httpsUrl: s.https.httpsUrl, trust: s.https.trust, roots: s.support.roots } }) })
   return { page, context }
 }
 
@@ -246,13 +251,13 @@ try {
       await openRail(page)
       await page.getByRole('button', { name: /Add device/ }).click()
       await page.getByRole('heading', { name: 'What adding a computer means' }).waitFor()
-      for (const text of ['Anyone who can use this web UI can run commands on it', 'A command running on it can reach Harness', 'Its screen contents leave it', 'It will trust the Harness root', 'Keep it on your LAN', 'unsigned package', 'Windows 11', 'KDE Plasma X11', 'Edge, Chrome', rootPrint])
+      for (const text of ['Your Harness account can run commands on it', 'A command running on it can reach Harness', 'Its screen contents leave it', 'It will trust the Harness root', 'Keep it on your LAN', 'unsigned package', 'Windows 11', 'KDE Plasma X11', 'Edge, Chrome', rootPrint])
         assert.ok(await page.getByText(text, { exact: false }).count() > 0, text)
       await shot(page, `${label}-devices-add`)
       await page.getByRole('button', { name: 'Generate installer' }).click()
       const download = page.getByRole('link', { name: /Download HarnessCompanionSetup/ })
       await download.waitFor()
-      assert.equal(await download.getAttribute('href'), `/api/devices/enrollments/${enrollmentId}/setup`)
+      assert.equal(await download.getAttribute('href'), withContext(`/api/devices/enrollments/${enrollmentId}/setup`))
       assert.deepEqual(s.writes.find((write) => write.pathname === '/api/devices/enrollments')?.body, { platform: 'windows', architecture: 'x86_64', delivery: 'installer' })
       await page.getByText(/SmartScreen warns/).waitFor()
       assert.match(await page.locator('.devices-created').innerText(), /does not verify it/)
@@ -275,11 +280,11 @@ try {
       await page.getByRole('button', { name: /Add device/ }).click()
       await page.getByRole('radio', { name: 'Linux x64' }).check()
       const generic = page.getByRole('link', { name: linuxTarget.genericInstallerFileName })
-      assert.equal(await generic.getAttribute('href'), linuxTarget.genericInstallerPath)
+      assert.equal(await generic.getAttribute('href'), withContext(linuxTarget.genericInstallerPath))
       await page.getByRole('button', { name: 'Already installed? Download registration file' }).click()
       const file = page.locator('.devices-download')
       await file.waitFor()
-      assert.equal(await file.getAttribute('href'), `/api/devices/enrollments/${enrollmentId}/registration`)
+      assert.equal(await file.getAttribute('href'), withContext(`/api/devices/enrollments/${enrollmentId}/registration`))
       assert.deepEqual(s.writes.find((write) => write.pathname === '/api/devices/enrollments')?.body, { platform: 'linux', architecture: 'x86_64', delivery: 'registration' })
       s.list = { ...s.list, pending: [] }
       await page.getByText(/no longer waiting/).waitFor({ timeout: AFTER_NEXT_POLL_MS })
@@ -297,7 +302,7 @@ try {
       await page.getByRole('button', { name: /Add device/ }).click()
       await page.getByRole('heading', { name: 'Open this page over HTTPS' }).waitFor()
       assert.equal(await page.getByRole('link', { name: 'Open https://harness.example.internal/' }).getAttribute('href'), 'https://harness.example.internal/')
-      assert.equal(await page.getByRole('link', { name: 'Download root certificate' }).first().getAttribute('href'), '/api/https/ca-certificate?generation=1')
+      assert.equal(await page.getByRole('link', { name: 'Download root certificate' }).first().getAttribute('href'), withContext('/api/https/ca-certificate?generation=1'))
       await page.getByText(rootPrint, { exact: false }).first().waitFor()
       assert.equal(await page.getByRole('button', { name: 'Generate installer' }).isDisabled(), true)
       assert.equal(await page.getByRole('button', { name: 'Already installed? Download registration file' }).isDisabled(), true)
@@ -523,7 +528,7 @@ try {
       const banner = page.locator('.root-transition-banner')
       await banner.waitFor()
       assert.match(await banner.innerText(), /Browsers and phones without a companion need the new root by hand/)
-      assert.equal(await banner.getByRole('link', { name: 'Download new root' }).getAttribute('href'), '/api/https/ca-certificate?generation=2')
+      assert.equal(await banner.getByRole('link', { name: 'Download new root' }).getAttribute('href'), withContext('/api/https/ca-certificate?generation=2'))
       await banner.getByText('Details and fingerprint').click()
       await banner.getByText(newRootPrint).waitFor()
       assert.match(await banner.innerText(), /Computers with a companion follow on their own/)

@@ -1,5 +1,6 @@
 import { isRecord } from './jsonValues.ts'
 import { api, jsonRequest } from './appApi.ts'
+import type { ScopedStorage } from './accountStorage.ts'
 
 export type PendingUserQuestion = {
   conversationId: string
@@ -144,7 +145,7 @@ export function isHarnessNotification(value: unknown): value is HarnessNotificat
     isId(value.conversationTitle) && isId(value.agentName) && isTimestamp(value.createdAt)
 }
 
-export function readPushPreferences(storage: Storage): PushPreferences {
+export function readPushPreferences(storage: Pick<ScopedStorage, 'getItem'>): PushPreferences {
   try {
     const value: unknown = JSON.parse(storage.getItem(preferencesKey) ?? 'null')
     if (isRecord(value) && typeof value.notifyNeedsInput === 'boolean' &&
@@ -156,7 +157,7 @@ export function readPushPreferences(storage: Storage): PushPreferences {
   return defaultPushPreferences
 }
 
-export function writePushPreferences(storage: Storage, value: PushPreferences) {
+export function writePushPreferences(storage: Pick<ScopedStorage, 'setItem'>, value: PushPreferences) {
   storage.setItem(preferencesKey, JSON.stringify(value))
 }
 
@@ -239,39 +240,14 @@ function subscriptionUsesKey(subscription: PushSubscription, value: string): boo
   return bytes.length === expected.length && bytes.every((byte, index) => byte === expected[index])
 }
 
-// The service worker renews an expired/replaced browser subscription with the preferences
-// last accepted by the server; it cannot read localStorage, so they are mirrored where it
-// can (public/service-worker.js reads the same cache entry). Optional: without it the
-// next page load re-registers instead.
-const registeredPreferencesCache = 'harness-push-v1'
-const registeredPreferencesPath = '/harness-push-registered-preferences'
-
-export async function mirrorRegisteredPushPreferences(
-  preferences: PushPreferences | null,
-  storage: Pick<CacheStorage, 'open'> | undefined = globalThis.caches,
-): Promise<void> {
-  if (!storage) return
-  try {
-    const cache = await storage.open(registeredPreferencesCache)
-    if (preferences === null) await cache.delete(registeredPreferencesPath)
-    else await cache.put(registeredPreferencesPath, new Response(JSON.stringify({
-      notifyNeedsInput: preferences.notifyNeedsInput,
-      notifyTurnCompleted: preferences.notifyTurnCompleted,
-      notifyTurnFailed: preferences.notifyTurnFailed,
-    }), { headers: { 'Content-Type': 'application/json' } }))
-  } catch {
-    // Blocked or full storage: renewal falls back to next-load reconciliation.
-  }
-}
-
-async function removeSavedSubscription(subscription?: PushSubscription | null): Promise<void> {
+/** Unsubscribes the browser, then removes the server's association while this session can still reach it. */
+async function removeSavedSubscription(subscription: PushSubscription | null | undefined, storage: ScopedStorage): Promise<void> {
   let id: string | null = null
-  try { id = localStorage.getItem(subscriptionIdKey) } catch { /* The cache is optional. */ }
+  try { id = storage.getItem(subscriptionIdKey) } catch { /* The cache is optional. */ }
   // Invalidate the browser endpoint first. Neither blocked storage nor a failed
   // server cleanup may prevent the user's unsubscribe operation.
   if (subscription) await subscription.unsubscribe()
-  try { localStorage.removeItem(subscriptionIdKey) } catch { /* Best-effort local cache cleanup. */ }
-  await mirrorRegisteredPushPreferences(null)
+  try { storage.removeItem(subscriptionIdKey) } catch { /* Best-effort local cache cleanup. */ }
   const path = id ? pushSubscriptionPath(id) : null
   if (path) {
     const deadline = new AbortController()
@@ -285,6 +261,7 @@ async function removeSavedSubscription(subscription?: PushSubscription | null): 
 async function saveSubscription(
   subscription: PushSubscription,
   preferences: PushPreferences,
+  storage: ScopedStorage,
 ): Promise<string> {
   const serialized = subscription.toJSON()
   if (!serialized.endpoint || !serialized.keys?.p256dh || !serialized.keys.auth)
@@ -297,10 +274,9 @@ async function saveSubscription(
   }))
   if (!isId(result.id) || pushSubscriptionPath(result.id) === null)
     throw new Error('The server returned an invalid push subscription.')
-  await mirrorRegisteredPushPreferences(preferences)
   try {
-    localStorage.setItem(subscriptionIdKey, result.id)
-    writePushPreferences(localStorage, preferences)
+    storage.setItem(subscriptionIdKey, result.id)
+    writePushPreferences(storage, preferences)
   } catch {
     // The browser and server subscription succeeded; optional storage is not
     // grounds to report that notifications were never enabled.
@@ -308,9 +284,14 @@ async function saveSubscription(
   return result.id
 }
 
+/**
+ * Reconciles this browser with the signed-in account. A subscription this account did not record belongs to
+ * whoever enabled it here before, so it is retired rather than adopted (spec 17.3).
+ */
 export async function inspectPushState(
   configuration: PushConfiguration,
   preferences: PushPreferences,
+  storage: ScopedStorage,
 ): Promise<PushUiState> {
   if (!configuration.available || !configuration.publicKey || !window.isSecureContext ||
       !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window))
@@ -318,23 +299,26 @@ export async function inspectPushState(
   if (Notification.permission === 'denied') {
     const registration = await navigator.serviceWorker.getRegistration('/')
     const subscription = await registration?.pushManager.getSubscription()
-    await removeSavedSubscription(subscription)
+    await removeSavedSubscription(subscription, storage)
     return 'denied'
   }
   const registration = await registerHarnessServiceWorker()
   const subscription = await registration?.pushManager.getSubscription()
   if (!subscription) return 'disabled'
-  if (!subscriptionUsesKey(subscription, configuration.publicKey)) {
-    await removeSavedSubscription(subscription)
+  let recorded: string | null = null
+  try { recorded = storage.getItem(subscriptionIdKey) } catch { /* Unknowable, so not this account's. */ }
+  if (recorded === null || !subscriptionUsesKey(subscription, configuration.publicKey)) {
+    await removeSavedSubscription(subscription, storage)
     return 'disabled'
   }
-  await saveSubscription(subscription, preferences)
+  await saveSubscription(subscription, preferences, storage)
   return 'enabled'
 }
 
 export async function enablePush(
   configuration: PushConfiguration,
   preferences: PushPreferences,
+  storage: ScopedStorage,
 ): Promise<void> {
   if (!configuration.available || !configuration.publicKey || !window.isSecureContext)
     throw new Error('Desktop notifications require the configured HTTPS Harness origin.')
@@ -352,7 +336,7 @@ export async function enablePush(
   let existing = await pushSetupStep('Existing push subscription lookup',
     () => registration.pushManager.getSubscription())
   if (existing && !subscriptionUsesKey(existing, configuration.publicKey)) {
-    await pushSetupStep('Outdated push subscription removal', () => removeSavedSubscription(existing))
+    await pushSetupStep('Outdated push subscription removal', () => removeSavedSubscription(existing, storage))
     existing = null
   }
   const key = applicationServerKey(configuration.publicKey)
@@ -360,7 +344,7 @@ export async function enablePush(
     userVisibleOnly: true,
     applicationServerKey: key,
   }))
-  await pushSetupStep('Saving the push subscription in Harness', () => saveSubscription(subscription, preferences))
+  await pushSetupStep('Saving the push subscription in Harness', () => saveSubscription(subscription, preferences, storage))
 }
 
 async function pushSetupStep<T>(stage: string, operation: () => Promise<T>): Promise<T> {
@@ -376,17 +360,30 @@ async function pushSetupStep<T>(stage: string, operation: () => Promise<T>): Pro
   }
 }
 
-export async function updatePushPreferences(preferences: PushPreferences): Promise<void> {
+export async function updatePushPreferences(preferences: PushPreferences, storage: ScopedStorage): Promise<void> {
   const registration = await navigator.serviceWorker.getRegistration('/')
   const subscription = await registration?.pushManager.getSubscription()
   if (!subscription) throw new Error('Desktop notifications are not enabled in this browser.')
-  await saveSubscription(subscription, preferences)
+  await saveSubscription(subscription, preferences, storage)
 }
 
-export async function disablePush(): Promise<void> {
+export async function disablePush(storage: ScopedStorage): Promise<void> {
   const registration = await navigator.serviceWorker.getRegistration('/')
   const subscription = await registration?.pushManager.getSubscription()
-  await removeSavedSubscription(subscription)
+  await removeSavedSubscription(subscription, storage)
+}
+
+/** At logout: this account stops receiving delivery in this browser. */
+export async function retirePushDelivery(storage: ScopedStorage): Promise<void> {
+  if (!('serviceWorker' in navigator)) return
+  await disablePush(storage)
+}
+
+/** Closes what this application has showing in the OS, where the browser supports listing them. */
+export async function closeOutstandingNotifications(): Promise<void> {
+  if (!('serviceWorker' in navigator)) return
+  const registration = await navigator.serviceWorker.getRegistration('/')
+  for (const notification of await registration?.getNotifications() ?? []) notification.close()
 }
 
 /** GET /api/push/configuration: whether Web Push is configured, its VAPID

@@ -814,7 +814,7 @@ function ProblemsPane({ conversationId, problemsRevision }: CodingInspectorProps
     {data.status === 'loading' && <p className="muted pane-status" role="status">Reading problems…</p>}
     {data.status === 'failed' && <PaneError message={data.error} retry={restart} />}
     {loaded && !loaded.applies && <p className="muted pane-status">No installed language pack applies to this project, so it is not analysed.
-      Install one in Settings → Language packs, or check the language packs chosen in this project’s settings (General).</p>}
+      An Administrator installs them in Settings → Language packs; also check the language packs chosen in this project’s settings (General).</p>}
     {loaded?.applies && analysis === null && <p className="muted pane-status">Not analysed yet — analysis runs after a turn changes files;
       Re-run starts one now.</p>}
     {loaded && analysis && <>

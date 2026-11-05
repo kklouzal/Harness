@@ -13,6 +13,8 @@ const htmlPath = root + '/web/' + htmlName
 const html = `<!doctype html><html><head><link rel="stylesheet" href="/src/styles.css"></head><body>
 <button id="toggle">Expand/collapse</button><button id="image">Image</button><button id="video">Video</button><button id="audio">Audio</button><button id="old">Old</button><button id="broken">Broken</button><button id="slow">Slow</button><button id="slow-switch">Slow switch</button><main id="root"></main>
 <script type="module">
+import { sessionTransport } from '/src/sessionTransport.ts'
+sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
 import {createElement} from 'react';import{createRoot}from'react-dom/client';import{ToolMediaPreview}from'/src/toolMediaPreview.ts';
 const root=createRoot(document.getElementById('root'));let expanded=false;let id='image';
 function render(){root.render(createElement(ToolMediaPreview,{tool:{id,providerToolName:id==='audio'?'cloak_capture':'media_view',status:'succeeded'},expanded}));}
@@ -101,7 +103,7 @@ try {
   await page.waitForFunction(()=>document.querySelector('img')?.naturalWidth===64)
   await cancelPending('slow-switch', () => page.locator('#image').click())
   await page.waitForFunction(()=>document.querySelector('img')?.naturalWidth===64)
-  assert.equal(await page.locator('img').getAttribute('src'), '/api/tool-executions/image/media/content')
+  assert.equal(await page.locator('img').getAttribute('src'), '/api/tool-executions/image/media/content?sessionContext=fixture-context')
   assert.deepEqual(errors,[])
   console.log('Chromium preview smoke passed: collapsed lazy loading; exact image; playable WebM video and captured WAV without autoplay; old snapshot state; decode fallback; cancellation on collapse and keyed switch.')
 } catch (error) {

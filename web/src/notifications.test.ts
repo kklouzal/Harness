@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { sessionTransport } from './sessionTransport.ts'
 import test, { type TestContext } from 'node:test'
 import {
   decodePushConfiguration,
@@ -10,9 +11,13 @@ import {
   pushSubscriptionPath,
   updatePushPreferences,
   disablePush,
+  inspectPushState,
   defaultPushPreferences,
   enablePush,
 } from './notifications.ts'
+
+// These requests go through the session choke point, as every /api/ request does.
+sessionTransport.bind({ sessionContext: 'context-under-test', userId: 'user-under-test' })
 
 const pending = {
   conversationId: 'conversation-a', agentId: 'agent-a', runId: 'run-a',
@@ -102,7 +107,6 @@ function pushBrowser(context: TestContext, permission: NotificationPermission = 
     window: { isSecureContext: true, Notification: notification, PushManager: {} },
     Notification: notification,
     navigator: { serviceWorker },
-    localStorage: { getItem() { return null }, setItem() {}, removeItem() {} },
     fetch: async () => {
       calls.push('save')
       return new Response(JSON.stringify({ id: '12345678-1234-1234-1234-123456789abc' }),
@@ -120,9 +124,24 @@ function pushBrowser(context: TestContext, permission: NotificationPermission = 
   return { calls, notification, pushManager, serviceWorker, subscription }
 }
 
+function memoryStorage(initial: Record<string, string> = {}) {
+  const entries = new Map(Object.entries(initial))
+  return {
+    entries,
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => { entries.set(key, value) },
+    removeItem: (key: string) => { entries.delete(key) },
+  }
+}
+
+const blockedStorage = () => {
+  const blocked = () => { throw new DOMException('Storage blocked', 'SecurityError') }
+  return { getItem: blocked, setItem: blocked, removeItem: blocked }
+}
+
 test('push enable requests new permission synchronously before registration or network I/O', async (context) => {
   const browser = pushBrowser(context, 'default')
-  const enabling = enablePush(pushConfiguration, defaultPushPreferences)
+  const enabling = enablePush(pushConfiguration, defaultPushPreferences, memoryStorage())
   assert.deepEqual(browser.calls, ['permission'])
   await enabling
   assert.deepEqual(browser.calls, ['permission', 'register', 'lookup', 'subscribe', 'save'])
@@ -130,16 +149,16 @@ test('push enable requests new permission synchronously before registration or n
 
 test('push enable does not request already-granted permission again', async (context) => {
   const browser = pushBrowser(context)
-  await enablePush(pushConfiguration, defaultPushPreferences)
+  await enablePush(pushConfiguration, defaultPushPreferences, memoryStorage())
   assert.deepEqual(browser.calls, ['register', 'lookup', 'subscribe', 'save'])
 })
 
 test('push permission dismissal is distinguished from a blocked site without subscription work', async (context) => {
   const browser = pushBrowser(context, 'default')
   context.mock.method(browser.notification, 'requestPermission', async () => 'default')
-  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), /dismissed or suppressed/)
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences, memoryStorage()), /dismissed or suppressed/)
   browser.notification.permission = 'denied'
-  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), /blocked for this site/)
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences, memoryStorage()), /blocked for this site/)
   assert.deepEqual(browser.calls, [])
 })
 
@@ -147,7 +166,7 @@ test('granted site permission plus rejected push identifies the stage and preser
   const browser = pushBrowser(context)
   const rejection = new DOMException('Registration failed - permission denied', 'NotAllowedError')
   context.mock.method(browser.pushManager, 'subscribe', async () => { throw rejection })
-  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), (error: Error) => {
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences, memoryStorage()), (error: Error) => {
     assert.match(error.message, /Push subscription failed \(NotAllowedError:/)
     assert.match(error.message, /Website permission is granted/)
     assert.match(error.message, /operating-system notification settings/)
@@ -160,7 +179,7 @@ test('granted site permission plus rejected push identifies the stage and preser
 test('worker registration failures are not mislabeled as push permission failures', async (context) => {
   const browser = pushBrowser(context)
   context.mock.method(browser.serviceWorker, 'register', async () => { throw new Error('Worker unavailable') })
-  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), /Service-worker registration failed/)
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences, memoryStorage()), /Service-worker registration failed/)
   assert.deepEqual(browser.calls, [])
 })
 
@@ -168,7 +187,7 @@ test('a valid subscription is reused and server-save failures identify Harness',
   const browser = pushBrowser(context)
   context.mock.method(browser.pushManager, 'getSubscription', async () => browser.subscription)
   context.mock.method(globalThis, 'fetch', async () => { throw new Error('Connection unavailable') })
-  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), /Saving the push subscription in Harness failed/)
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences, memoryStorage()), /Saving the push subscription in Harness failed/)
   assert.deepEqual(browser.calls, ['register'])
 })
 
@@ -194,14 +213,10 @@ test('stored subscription IDs remain one encoded URL segment', () => {
 })
 
 test('notification controls settle when the service-worker registration disappeared', async (context) => {
-  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
-  const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
-  const removed: string[] = []
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
   context.after(() => {
-    if (navigatorDescriptor) Object.defineProperty(globalThis, 'navigator', navigatorDescriptor)
+    if (descriptor) Object.defineProperty(globalThis, 'navigator', descriptor)
     else Reflect.deleteProperty(globalThis, 'navigator')
-    if (storageDescriptor) Object.defineProperty(globalThis, 'localStorage', storageDescriptor)
-    else Reflect.deleteProperty(globalThis, 'localStorage')
   })
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
     serviceWorker: {
@@ -212,20 +227,16 @@ test('notification controls settle when the service-worker registration disappea
       },
     },
   } })
-  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
-    getItem() { return null },
-    removeItem(key: string) { removed.push(key) },
-  } })
-  await assert.rejects(updatePushPreferences(defaultPushPreferences),
+  const storage = memoryStorage({ 'harness-push-subscription-id-v1': 'not-a-uuid' })
+  await assert.rejects(updatePushPreferences(defaultPushPreferences, storage),
     /Desktop notifications are not enabled/)
-  await disablePush()
-  assert.deepEqual(removed, ['harness-push-subscription-id-v1'])
+  await disablePush(storage)
+  assert.equal(storage.entries.has('harness-push-subscription-id-v1'), false)
 })
 
 test('successful push registration is not undone by blocked optional storage', async (context) => {
   const browser = pushBrowser(context)
-  context.mock.method(globalThis.localStorage, 'setItem', () => { throw new DOMException('Storage blocked', 'SecurityError') })
-  await enablePush(pushConfiguration, defaultPushPreferences)
+  await enablePush(pushConfiguration, defaultPushPreferences, blockedStorage())
   assert.ok(browser.calls.includes('save'))
 })
 
@@ -235,9 +246,7 @@ test('browser unsubscribe happens despite blocked storage and precedes server cl
   Object.assign(browser.serviceWorker, { async getRegistration() {
     return { pushManager: { async getSubscription() { return { async unsubscribe() { unsubscribed = true; return true } } } } }
   } })
-  context.mock.method(globalThis.localStorage, 'getItem', () => { throw new DOMException('Storage blocked', 'SecurityError') })
-  context.mock.method(globalThis.localStorage, 'removeItem', () => { throw new DOMException('Storage blocked', 'SecurityError') })
-  await disablePush()
+  await disablePush(blockedStorage())
   assert.equal(unsubscribed, true)
   assert.equal(browser.calls.includes('save'), false)
 })
@@ -248,10 +257,10 @@ test('failed server cleanup cannot prevent successful browser unsubscribe', asyn
   Object.assign(browser.serviceWorker, { async getRegistration() {
     return { pushManager: { async getSubscription() { return { async unsubscribe() { calls.push('unsubscribe'); return true } } } } }
   } })
-  context.mock.method(globalThis.localStorage, 'getItem', () => '12345678-1234-1234-1234-123456789abc')
-  context.mock.method(globalThis.localStorage, 'removeItem', () => { calls.push('cache') })
+  const storage = memoryStorage({ 'harness-push-subscription-id-v1': '12345678-1234-1234-1234-123456789abc' })
+  context.mock.method(storage, 'removeItem', () => { calls.push('cache') })
   context.mock.method(globalThis, 'fetch', async () => { calls.push('server'); throw new Error('Offline') })
-  await disablePush()
+  await disablePush(storage)
   assert.deepEqual(calls, ['unsubscribe', 'cache', 'server'])
 })
 
@@ -261,33 +270,26 @@ test('browser unsubscribe failure remains visible and does not delete the saved 
   Object.assign(browser.serviceWorker, { async getRegistration() {
     return { pushManager: { async getSubscription() { return { async unsubscribe() { throw failure } } } } }
   } })
-  let cacheRemoved = false
-  context.mock.method(globalThis.localStorage, 'getItem', () => '12345678-1234-1234-1234-123456789abc')
-  context.mock.method(globalThis.localStorage, 'removeItem', () => { cacheRemoved = true })
-  await assert.rejects(disablePush(), (error) => error === failure)
-  assert.equal(cacheRemoved, false)
+  const storage = memoryStorage({ 'harness-push-subscription-id-v1': '12345678-1234-1234-1234-123456789abc' })
+  await assert.rejects(disablePush(storage), (error) => error === failure)
+  assert.equal(storage.entries.has('harness-push-subscription-id-v1'), true)
   assert.equal(browser.calls.includes('save'), false)
 })
 
-test('registered push preferences are mirrored where the service worker can renew with them', async () => {
-  const { mirrorRegisteredPushPreferences } = await import('./notifications.ts')
-  const entries = new Map<string, string>()
-  const storage = { async open(name: string) {
-    assert.equal(name, 'harness-push-v1')
-    return {
-      async put(path: string, response: Response) { entries.set(path, await response.text()) },
-      async delete(path: string) { return entries.delete(path) },
-    } as unknown as Cache
-  } }
-  await mirrorRegisteredPushPreferences({ notifyNeedsInput: false, notifyTurnCompleted: true, notifyTurnFailed: true,
-    extra: 'not mirrored' } as never, storage)
-  // Same path and shape the worker reads (public/service-worker.js registeredPreferences).
-  assert.deepEqual(JSON.parse(entries.get('/harness-push-registered-preferences')!),
-    { notifyNeedsInput: false, notifyTurnCompleted: true, notifyTurnFailed: true })
-  await mirrorRegisteredPushPreferences(null, storage)
-  assert.equal(entries.size, 0)
-  await mirrorRegisteredPushPreferences(null, { async open() { throw new DOMException('blocked', 'SecurityError') } })
-  await mirrorRegisteredPushPreferences(null, undefined)
+test('a browser subscription this account did not record is retired, never adopted', async (context) => {
+  const browser = pushBrowser(context)
+  let unsubscribed = 0
+  const existing = { ...browser.subscription, async unsubscribe() { unsubscribed += 1; return true } }
+  context.mock.method(browser.pushManager, 'getSubscription', async () => existing)
+  // Another account enabled notifications here: this account's scoped storage names no subscription.
+  assert.equal(await inspectPushState(pushConfiguration, defaultPushPreferences, memoryStorage()), 'disabled')
+  assert.equal(unsubscribed, 1)
+  assert.equal(browser.calls.includes('save'), false)
+  // The account that recorded it keeps it, and saves any endpoint the worker renewed.
+  const own = memoryStorage({ 'harness-push-subscription-id-v1': '12345678-1234-1234-1234-123456789abc' })
+  assert.equal(await inspectPushState(pushConfiguration, defaultPushPreferences, own), 'enabled')
+  assert.equal(unsubscribed, 1)
+  assert.equal(browser.calls.includes('save'), true)
 })
 
 test('push configuration follows the server contract: available exactly when a key is configured', () => {

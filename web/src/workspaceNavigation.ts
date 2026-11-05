@@ -3,7 +3,7 @@ import { workspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 
 export const WORKSPACE_NAVIGATION_KEY = 'harness.workspace-navigation.v1'
 
-export type SettingsSectionId = 'connections' | 'channels' | 'mcp' | 'runtime' | 'storage' | 'web-search' | 'rules' | 'commands' | 'language-packs'
+export type SettingsSectionId = 'connections' | 'accounts' | 'channels' | 'mcp' | 'runtime' | 'storage' | 'web-search' | 'rules' | 'commands' | 'language-packs'
 export type SettingsRegistryId = 'providers' | 'channels' | 'mcp'
 /** The Chat page's rail: ordinary conversations, or coding projects and their conversations. */
 export type ChatMode = 'conversation' | 'coding'
@@ -29,7 +29,7 @@ export type WorkspaceNavigation = {
 type StorageReader = Pick<Storage, 'getItem'>
 type StorageWriter = Pick<Storage, 'setItem'>
 
-const settingsSections: readonly SettingsSectionId[] = ['connections', 'channels', 'mcp', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs']
+const settingsSections: readonly SettingsSectionId[] = ['connections', 'accounts', 'channels', 'mcp', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs']
 const settingsRegistries: readonly SettingsRegistryId[] = ['providers', 'channels', 'mcp']
 const chatModes: readonly ChatMode[] = ['conversation', 'coding']
 

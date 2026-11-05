@@ -62,6 +62,6 @@ export type WorkspaceControls = Readonly<{
   resetConversationState: () => void
   /** Drops the chat owner's displayed exact context estimate. */
   setContextEstimate: (value: null) => void
-  /** Opens Settings → Rules filtered to one coding project. */
-  openProjectRules: (project: { id: string; name: string }) => void
+  /** Opens Settings → Rules filtered to one coding project; null for a User, who has no Settings. */
+  openProjectRules: ((project: { id: string; name: string }) => void) | null
 }>

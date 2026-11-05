@@ -17,6 +17,8 @@ const htmlPath = root + '/web/' + htmlName
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <main id="root"></main>
 <script type="module">
+import { sessionTransport } from '/src/sessionTransport.ts'
+sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
 import { createElement as h, StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { api } from '/src/appApi.ts'

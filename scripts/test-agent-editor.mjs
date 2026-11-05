@@ -21,6 +21,8 @@ const initialAgents = [
 ]
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <div id="root"></div><script type="module">
+import { sessionTransport } from '/src/sessionTransport.ts'
+sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
 import { createElement as h, StrictMode, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { AgentsWorkspace } from '/src/AgentsWorkspace.tsx'

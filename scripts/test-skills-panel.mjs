@@ -17,6 +17,8 @@ const skillB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const html = `<!doctype html><html><head><link rel="stylesheet" href="/src/styles.css"></head><body>
 <button id="library">Skill Library</button><button id="away">Leave library</button><main id="root"></main>
 <script type="module">
+import { sessionTransport } from '/src/sessionTransport.ts'
+sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
 import{createElement,StrictMode}from'react';import{createRoot}from'react-dom/client';import{SkillLibraryView}from'/src/SkillLibraryView.tsx';
 const root=createRoot(document.getElementById('root'));function show(open){root.render(createElement(StrictMode,null,open?createElement(SkillLibraryView):createElement('p',null,'Another workspace')));}
 document.getElementById('library').onclick=()=>show(true);document.getElementById('away').onclick=()=>show(false);show(false);window.ready=true;

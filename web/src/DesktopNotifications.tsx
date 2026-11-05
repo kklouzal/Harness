@@ -1,0 +1,136 @@
+import { useEffect, useMemo, useState } from 'react'
+import { api } from './appApi.ts'
+import { useAccountSession } from './AccountSessionContext.ts'
+import { scopedStorage, type ScopedStorage, type StorageScope } from './accountStorage.ts'
+import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import {
+  decodePushConfiguration,
+  defaultPushPreferences,
+  disablePush,
+  enablePush,
+  inspectPushState,
+  readPushPreferences,
+  updatePushPreferences,
+  writePushPreferences,
+  type PushConfiguration,
+  type PushPreferences,
+  type PushUiState,
+} from './notifications.ts'
+import { workspaceClasses } from './viewArchitecture.ts'
+
+// Where local storage is blocked, choices last for this page.
+const pushStorage = (scope: StorageScope): ScopedStorage => scopedStorage(() => window.localStorage, scope)
+
+/** At each sign-in: this browser's subscription is saved for the account, or retired if it is someone else's. */
+export async function reconcilePushDelivery(scope: StorageScope): Promise<void> {
+  const configuration = decodePushConfiguration(await api<unknown>('/api/push/configuration'))
+  const storage = pushStorage(scope)
+  await inspectPushState(configuration, readPushPreferences(storage), storage)
+}
+
+export function DesktopNotificationsCard() {
+  const { session } = useAccountSession()
+  const storage = useMemo(() => pushStorage(session.scope), [session.scope])
+  const [configuration, setConfiguration] = useState<PushConfiguration | null>(null)
+  const [preferences, setPreferences] = useState<PushPreferences>(() => {
+    try { return readPushPreferences(storage) } catch { return defaultPushPreferences }
+  })
+  const [state, setState] = useState<PushUiState>('checking')
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState<string | null>(null)
+
+  useEffect(() => {
+    let stopped = false
+    api<unknown>('/api/push/configuration')
+      .then(async (value) => {
+        if (stopped) return
+        let decoded: PushConfiguration
+        try {
+          decoded = decodePushConfiguration(value)
+        } catch (error) {
+          setState('error')
+          setStatus(error instanceof Error ? error.message : 'Desktop notification configuration is invalid.')
+          return
+        }
+        setConfiguration(decoded)
+        try {
+          const inspected = await inspectPushState(decoded, preferences, storage)
+          if (!stopped) setState(inspected)
+        } catch {
+          if (!stopped) setState('error')
+        }
+      })
+      .catch(() => { if (!stopped) setState('unavailable') })
+    return () => { stopped = true }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- Inspected once per mount; a preference edit saves by itself.
+  }, [])
+
+  async function enable() {
+    if (!configuration || busy) return
+    setBusy(true)
+    setStatus(null)
+    try {
+      await enablePush(configuration, preferences, storage)
+      setState('enabled')
+      setStatus('Desktop notifications enabled for this browser.')
+    } catch (error) {
+      setState('Notification' in window && Notification.permission === 'denied' ? 'denied' : 'error')
+      setStatus(error instanceof Error ? error.message : 'Desktop notifications could not be enabled.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function disable() {
+    if (busy) return
+    setBusy(true)
+    setStatus(null)
+    try {
+      await disablePush(storage)
+      setState('disabled')
+      setStatus('Desktop notifications disabled for this browser.')
+    } catch (error) {
+      setState('error')
+      setStatus(error instanceof Error ? error.message : 'Desktop notifications could not be disabled.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function save(next: PushPreferences) {
+    setPreferences(next)
+    try { writePushPreferences(storage, next) } catch { /* Still applies this session. */ }
+    if (state !== 'enabled') return
+    setBusy(true)
+    setStatus(null)
+    try {
+      await updatePushPreferences(next, storage)
+      setStatus('Notification preferences saved.')
+    } catch (error) {
+      setState('error')
+      setStatus(error instanceof Error ? error.message : 'Notification preferences could not be saved.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <section aria-labelledby="desktop-notifications-title" className={`${workspaceClasses.surface} desktop-notification-settings`}>
+    <WorkspaceSurfaceHeader description="No provider call is made by reminders." meta="Attention" title="Desktop notifications" titleId="desktop-notifications-title" />
+    <div>
+      <strong>{state === 'enabled' ? 'Enabled in this browser' : 'Optional browser notifications'}</strong>
+      <p>Harness always shows in-app attention badges and toasts. Web Push can also notify you when this page is closed; unanswered questions receive one reminder after 15 minutes. A notification only says there is something to review: opening Harness shows what, after you sign in.</p>
+      {state === 'unavailable' && <p className="muted">Closed-browser notifications require the configured HTTPS Harness address and a browser with Web Push support.</p>}
+      {state === 'denied' && <p className="error">Notifications are blocked in this browser’s site permissions.</p>}
+      {status && <p className={state === 'error' ? 'error' : 'workspace-success'} role="status">{status}</p>}
+    </div>
+    <fieldset disabled={busy || state === 'unavailable' || state === 'denied'}>
+      <legend>Notify me when</legend>
+      <label><input checked={preferences.notifyNeedsInput} onChange={(event) => void save({ ...preferences, notifyNeedsInput: event.target.checked })} type="checkbox" /> An agent needs input, including the one-time reminder</label>
+      <label><input checked={preferences.notifyTurnCompleted} onChange={(event) => void save({ ...preferences, notifyTurnCompleted: event.target.checked })} type="checkbox" /> A turn completes</label>
+      <label><input checked={preferences.notifyTurnFailed} onChange={(event) => void save({ ...preferences, notifyTurnFailed: event.target.checked })} type="checkbox" /> A turn fails or is cancelled</label>
+    </fieldset>
+    {state === 'enabled'
+      ? <button disabled={busy} onClick={() => void disable()} type="button">{busy ? 'Saving…' : 'Disable desktop notifications'}</button>
+      : <button className="primary-button" disabled={busy || state === 'checking' || state === 'unavailable' || state === 'denied'} onClick={() => void enable()} type="button">{busy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
+  </section>
+}

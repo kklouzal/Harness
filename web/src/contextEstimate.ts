@@ -2,6 +2,9 @@ import type { Agent, Conversation, ConversationCompaction, ConversationGoalLedge
 import type { ProviderRecord } from './providerRegistry.ts'
 import { toolOutputBytes } from './toolOutput.ts'
 
+/** The settings a context estimate depends on; the safe bootstrap carries them for every account. */
+export type ContextSettings = Pick<RuntimeSettings, 'revision' | 'goalLedgerMode'>
+
 type SourceValue = string | number | boolean | null | readonly SourceValue[]
 export type ContextEstimateSource = readonly SourceValue[]
 
@@ -12,7 +15,7 @@ export function captureContextEstimateSource(input: {
   agent: Agent | null
   conversation: Conversation | null
   provider: ProviderRecord | null
-  settings: RuntimeSettings | null
+  settings: ContextSettings | null
   messages: readonly Message[]
   tools: readonly ToolExecution[]
   runs: readonly Run[]

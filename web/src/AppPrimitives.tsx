@@ -14,6 +14,7 @@ import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import { useStableCallback } from './workspaceControls.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
+import { sessionResourceUrl } from './sessionTransport.ts'
 import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
 import { McpReceiptResourceLinks, type McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
@@ -985,7 +986,7 @@ export function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolC
 export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }) {
   const [failed, setFailed] = useState(false)
   if (!attachment.previewable || failed) return null
-  const source = `/api/attachments/${encodeURIComponent(attachment.id)}/preview`
+  const source = sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/preview`)
   if (attachment.kind === 'image') {
     return <img
       alt={attachment.fileName}

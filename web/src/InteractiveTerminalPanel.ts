@@ -8,6 +8,7 @@ import {
   type InteractiveTerminalEvent,
 } from './interactiveTerminal.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
+import { sessionEventSource } from './sessionEventStream.ts'
 import {
   terminalBinaryBytes, terminalTabLeavesFocus, terminalTextBytes, type TerminalStatus,
 } from './codingTerminal.ts'
@@ -211,7 +212,7 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
         }
 
         stopEvents = openReconnectingEventSource(
-          () => new EventSource(callbacks.current.eventsPath(cursor)),
+          sessionEventSource(() => callbacks.current.eventsPath(cursor)),
           (events) => {
             events.addEventListener('terminal-output', consume)
             events.addEventListener('terminal-state', consume)

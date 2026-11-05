@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -88,6 +89,7 @@ async function scenario(name, view, body, configure = () => {}) {
   page.on('console', message => {
     if (message.text().includes(submittedCredential) || message.text().includes(laterCredential)) errors.push('A synthetic credential literal was logged.')
   })
+  await page.addInitScript(installFetchEventStreams)
   await page.addInitScript(() => {
     // This audit targets HTTP editor ownership, not live event transport.
     const sources = []
@@ -342,6 +344,7 @@ async function scenario(name, view, body, configure = () => {}) {
     errors.push(`Unexpected API ${method} ${p}`)
     return json({ error: 'Unexpected fixture route.' }, 404)
   })
+  await installSessionRoutes(page)
   const holdNext = () => { const pending = gate(); state.nextWrite = pending; return pending }
   const submit = async button => {
     const dispatched = page.waitForRequest(request => isWrite(request.method(), new URL(request.url()).pathname))

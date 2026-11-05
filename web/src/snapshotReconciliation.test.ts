@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { sessionTransport } from './sessionTransport.ts'
 import test from 'node:test'
 import { reconcileReadMembership, reconcileToolExecutions, retainCoveredMembership, snapshotNeedsHistoryReconciliation } from './appState.ts'
 import { mergeOrdered } from './appApi.ts'
@@ -6,6 +7,9 @@ import type { ConversationCompaction, ReasoningMessage } from './appTypes.ts'
 import { loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import { mergeReasoningMessages } from './reasoningContent.ts'
 import { reconcileRuns } from './runStatus.ts'
+
+// These requests go through the session choke point, as every /api/ request does.
+sessionTransport.bind({ sessionContext: 'context-under-test', userId: 'user-under-test' })
 
 const stamp = '2026-10-11T00:00:00Z'
 const compaction = (id: string): ConversationCompaction => ({

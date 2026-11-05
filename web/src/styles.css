@@ -1898,8 +1898,17 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .subagent-link ul { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .subagent-link [role="alert"] { color: var(--color-error-text); }
 
-@media (max-width: 1279px) {
+@media (max-width: 1599px) {
   .brand span { display: none; }
+  .primary-navigation button { padding-inline: 0.5rem; }
+}
+
+/* Every section keeps its name in the bar as long as the names alone fit. */
+@media (min-width: 1280px) and (max-width: 1359px) {
+  .primary-navigation button .icon { display: none; }
+}
+
+@media (max-width: 1279px) {
   .primary-navigation button:not([aria-current="page"]) { padding-inline: 0.55rem; }
   .primary-navigation button:not([aria-current="page"]) .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
@@ -2182,3 +2191,21 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .devices-actions { text-align: left; white-space: normal; }
   .devices-table .status-chip, .devices-name { justify-self: start; }
 }
+
+/* Account session boundary: it adds no box until a suspended page hides everything inside it. */
+.account-session { display: contents; }
+.account-session[hidden] { display: none; }
+
+.auth-screen { display: grid; height: 100%; padding: var(--space-4); overflow-y: auto; place-items: center; }
+.auth-card { width: 100%; max-width: 26rem; padding: var(--space-6) var(--space-5); }
+.auth-card h1 { margin: var(--space-3) 0 var(--space-4); color: var(--color-text); font-size: var(--text-lg); font-weight: 600; }
+.auth-brand { display: flex; align-items: center; gap: var(--space-2); color: var(--color-muted); font-size: var(--text-sm); }
+.auth-actions { margin-top: var(--space-3); }
+.auth-card .error { margin-block: var(--space-2); }
+
+/* Settings → Accounts */
+.accounts-list { display: grid; gap: var(--space-2); margin: var(--space-3) 0 0; padding: 0; list-style: none; }
+.accounts-row { border: 1px solid var(--color-divider); border-radius: var(--radius-surface); }
+.accounts-row > summary { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-4); cursor: pointer; }
+.accounts-row-body { display: grid; gap: var(--space-3); padding: 0 var(--space-4) var(--space-4); }
+.accounts-audit > summary { cursor: pointer; }

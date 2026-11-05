@@ -1,3 +1,4 @@
+import { sessionTransport } from './sessionTransport.ts'
 import { sortByTimestampThenId } from './timestampOrder.ts'
 
 export class ApiError extends Error {
@@ -36,30 +37,31 @@ export class AcknowledgedResponseError extends Error {
 }
 
 export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void): Promise<T> {
-  const response = await fetch(path, init)
-  if (!response.ok) {
-    let detail = `${response.status} ${response.statusText}`
-    let code: string | null = null
-    let details: unknown = null
-    try {
-      const body = (await response.json()) as { error?: unknown; code?: unknown }
-      details = body
-      if (typeof body.error === 'string') detail = body.error
-      if (typeof body.code === 'string') code = body.code
-    } catch {
-      // Keep the HTTP status when the response has no JSON body.
+  return sessionTransport.exchange<T>(path, init ?? {}, async (response) => {
+    if (!response.ok) {
+      let detail = `${response.status} ${response.statusText}`
+      let code: string | null = null
+      let details: unknown = null
+      try {
+        const body = (await response.json()) as { error?: unknown; code?: unknown }
+        details = body
+        if (typeof body.error === 'string') detail = body.error
+        if (typeof body.code === 'string') code = body.code
+      } catch {
+        // Keep the HTTP status when the response has no JSON body.
+      }
+      throw new ApiError(detail, response.status, code, details)
     }
-    throw new ApiError(detail, response.status, code, details)
-  }
-  // Local, nonthrowing receipt bookkeeping only: 2xx acknowledges the HTTP
-  // request, not parsed configuration, certificate readiness or another effect.
-  onAcknowledged?.({ status: response.status, location: response.headers.get('Location') })
-  if (response.status === 204) return undefined as T
-  try {
-    return await response.json() as T
-  } catch (cause) {
-    throw new AcknowledgedResponseError(response.status, cause, response.headers.get('Location'))
-  }
+    // Local, nonthrowing receipt bookkeeping only: 2xx acknowledges the HTTP
+    // request, not parsed configuration, certificate readiness or another effect.
+    onAcknowledged?.({ status: response.status, location: response.headers.get('Location') })
+    if (response.status === 204) return undefined as T
+    try {
+      return await response.json() as T
+    } catch (cause) {
+      throw new AcknowledgedResponseError(response.status, cause, response.headers.get('Location'))
+    }
+  })
 }
 
 type RequestIdCrypto = { randomUUID?: () => string; getRandomValues?: (array: Uint8Array<ArrayBuffer>) => Uint8Array<ArrayBuffer> }

@@ -1,6 +1,7 @@
 // Registered companions and their setup material (docs/api.md#devices).
 import { compactByteCount } from './byteCount.ts'
 import { isRecord } from './jsonValues.ts'
+import { sessionResourceUrl } from './sessionTransport.ts'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -191,9 +192,9 @@ export function decodeCreatedSetup(value: unknown): CreatedSetup {
 }
 
 export const setupDownloadPath = (setup: Pick<PendingSetup, 'enrollmentId' | 'delivery'>): string =>
-  `/api/devices/enrollments/${encodeURIComponent(setup.enrollmentId)}/${setup.delivery === 'installer' ? 'setup' : 'registration'}`
+  sessionResourceUrl(`/api/devices/enrollments/${encodeURIComponent(setup.enrollmentId)}/${setup.delivery === 'installer' ? 'setup' : 'registration'}`)
 
-export const rootCertificatePath = (generation: number): string => `/api/https/ca-certificate?generation=${generation}`
+export const rootCertificatePath = (generation: number): string => sessionResourceUrl(`/api/https/ca-certificate?generation=${generation}`)
 
 const platformNames: Record<string, string> = { windows: 'Windows', linux: 'Linux', macos: 'macOS' }
 const architectureNames: Record<string, string> = { x86_64: 'x64', x64: 'x64', aarch64: 'ARM64', arm64: 'ARM64' }

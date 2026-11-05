@@ -69,7 +69,7 @@ export const trustPhaseLabels: Record<HttpsTrustStatus['phase'], string> = {
 }
 
 /** The new root's generation while a transition is under way, or null when there is none. */
-export function transitionRootGeneration(trust: HttpsTrustStatus | null | undefined): number | null {
+export function transitionRootGeneration(trust: Pick<HttpsTrustStatus, 'phase' | 'transitionGeneration' | 'downloadableGenerations'> | null | undefined): number | null {
   if (!trust || trust.phase === 'stable') return null
   const newest = trust.downloadableGenerations.length > 0 ? Math.max(...trust.downloadableGenerations) : null
   return trust.transitionGeneration ?? newest

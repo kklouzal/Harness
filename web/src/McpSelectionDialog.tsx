@@ -26,6 +26,7 @@ import {
   type McpSelectionDraft,
 } from './mcpRegistry.ts'
 import { conversationSelectionLockedNote } from './providerSelection.ts'
+import { useIsAdministrator } from './AccountSessionContext.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, useMcpHeaderSignIn } from './McpOAuthSignIn.tsx'
 
 /** The header control's latest read of the conversation's selection. */
@@ -107,7 +108,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
     {error && <p className="error" role="alert">{error}</p>}
     {loaded.error && <p className="error" role="alert">{view ? `The selection could not be refreshed: ${loaded.error}` : loaded.error}</p>}
     {!view && loaded.loading && <p className="muted" role="status">Loading MCP servers…</p>}
-    {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured. Add one in Settings → MCP servers; it then
+    {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured. An Administrator adds one in Settings → MCP servers; it then
       appears here for every conversation.</p>}
     {view && view.servers.length > 0 && <ul className="mcp-panel-servers" aria-label="MCP servers">
       {view.servers.map(server => <McpPanelServer disabled={!editable} draft={draft} expanded={expanded.has(server.serverId)} key={server.serverId}
@@ -139,6 +140,7 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
   const totals = mcpServerTotals(draft, server)
   const attention = enabled && server.status === 'failed'
   const signInRequired = server.status === 'sign_in_required'
+  const administrator = useIsAdministrator()
   return <li className={`mcp-panel-server${enabled ? '' : ' off'}`} aria-labelledby={`${id}-name`}>
     <div className="mcp-panel-server-heading">
       <label className="checkbox-label mcp-server-switch">
@@ -156,15 +158,19 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
     {attention && <p className="mcp-panel-warning">The server is failing{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until it is reachable.</p>}
     {(signInRequired || signIn !== null) && <div className="mcp-panel-signin">
       {signInRequired && signIn?.phase !== 'waiting' && <>
-        <p className="mcp-panel-warning">Sign-in required{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until you sign in.</p>
-        <button className="secondary-button" disabled={signInBusy} type="button" aria-label={`Sign in to ${server.name}`} onClick={onSignIn}>
-          {signIn?.phase === 'starting' ? 'Starting sign-in…' : 'Sign in'}</button>
+        {administrator
+          ? <>
+            <p className="mcp-panel-warning">Sign-in required{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until you sign in.</p>
+            <button className="secondary-button" disabled={signInBusy} type="button" aria-label={`Sign in to ${server.name}`} onClick={onSignIn}>
+              {signIn?.phase === 'starting' ? 'Starting sign-in…' : 'Sign in'}</button>
+          </>
+          : <p className="mcp-panel-warning">Sign-in required. Its tools cannot be called until an Administrator signs this server in; your selection here is kept.</p>}
       </>}
       {signIn?.phase === 'waiting' && <McpSignInWaiting disabled={false} flow={signIn.flow} onPaste={onPaste} server={signIn.server} />}
       {signIn?.phase === 'done' && <p className={signIn.tone === 'success' ? 'workspace-success' : 'error'} role={signIn.tone === 'success' ? 'status' : 'alert'}>{signIn.text}</p>}
     </div>}
     <div hidden={!expanded} id={`${id}-tools`}>
-      {server.tools.length === 0 ? <p className="muted mcp-panel-empty">This server lists no tools yet. Test it in Settings → MCP servers.</p> : <>
+      {server.tools.length === 0 ? <p className="muted mcp-panel-empty">This server lists no tools yet. An Administrator can test it in Settings → MCP servers.</p> : <>
         <div className="mcp-panel-shortcuts" role="group" aria-label={`${server.name} shortcuts`}>
           <button className="secondary-button" disabled={disabled} type="button" aria-label={`Select every ${server.name} tool`}
             onClick={() => onChange(withAllMcpTools(draft, server, true))}>All</button>

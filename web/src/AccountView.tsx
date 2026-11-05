@@ -1,0 +1,281 @@
+// Spec 17.1: one's own account. Panels for the personal Providers list and execution-environment status join
+// `accountPanels` when their routes exist; nothing is shown for them until then.
+import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useAccountSession } from './AccountSessionContext.ts'
+import { accountPaths, decodeOwnProfile, decodeOwnSessions, type OwnProfile, type OwnSession } from './accountApi.ts'
+import { AcknowledgedResponseError, api, failureText, jsonRequest } from './appApi.ts'
+import type { StorageGovernanceStatus } from './appTypes.ts'
+import { ConfirmButton, CountBadge, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
+import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
+import { readStorageGovernanceStatus } from './storageGovernance.ts'
+import { workspaceClasses } from './viewArchitecture.ts'
+
+const accountPanels = [
+  { id: 'profile', label: 'Profile and security', detail: 'Name, password and recovery' },
+  { id: 'sessions', label: 'Sessions', detail: 'Where you are signed in' },
+  { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications' },
+  { id: 'usage', label: 'Usage', detail: 'What your work stores' },
+] as const
+
+type AccountPanelId = typeof accountPanels[number]['id']
+
+const when = (value: string): string => new Date(value).toLocaleString()
+
+export function AccountView() {
+  const { session } = useAccountSession()
+  const [panel, setPanel] = useState<AccountPanelId>('profile')
+  const shown = accountPanels.find((item) => item.id === panel)!
+  return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
+    rail={<WorkspaceRail label="Account">
+      <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />
+      <div className={workspaceClasses.list}>
+        {accountPanels.map((item) => <button aria-current={panel === item.id ? 'true' : undefined} className={workspaceClasses.row} key={item.id} onClick={() => setPanel(item.id)} type="button">
+          <span><strong>{item.label}</strong><small>{item.detail}</small></span>
+        </button>)}
+      </div>
+    </WorkspaceRail>}>
+    <WorkspaceContent labelledBy="account-content-title">
+      <WorkspaceHeader eyebrow="Account" title={shown.label} titleId="account-content-title" />
+      <WorkspaceBody className="settings-body">
+        {panel === 'profile' && <ProfilePanel />}
+        {panel === 'sessions' && <SessionsPanel />}
+        {panel === 'notifications' && <DesktopNotificationsCard />}
+        {panel === 'usage' && <UsagePanel />}
+      </WorkspaceBody>
+    </WorkspaceContent>
+  </WorkspaceFrame>
+}
+
+function ProfilePanel() {
+  const { session, controller } = useAccountSession()
+  const [profile, setProfile] = useState<OwnProfile | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const value = decodeOwnProfile(await api<unknown>('/api/me', signal ? { signal } : {}))
+      if (!signal?.aborted) { setProfile(value); setError(null) }
+    } catch (failure) {
+      if (!signal?.aborted) setError(failureText(failure, 'Your account could not be read.'))
+    }
+  }, [])
+  useEffect(() => {
+    const abort = new AbortController()
+    void load(abort.signal)
+    return () => abort.abort()
+  }, [load])
+  const [signingOut, setSigningOut] = useState(false)
+  const [signOutError, setSignOutError] = useState<string | null>(null)
+  async function signOut() {
+    setSigningOut(true)
+    setSignOutError(null)
+    try {
+      await controller.signOut()
+    } catch (failure) {
+      setSigningOut(false)
+      setSignOutError(`You are still signed in: ${failureText(failure, 'Harness could not be reached.')}`)
+    }
+  }
+  return <>
+    {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
+    <DisplayNameForm current={session.user.displayName} username={session.user.username} role={session.user.role} />
+    <ChangePasswordForm username={session.user.username} />
+    {session.emailRecovery && <RecoveryEmailForm confirmed={profile?.recoveryEmailConfirmed ?? false} />}
+    <section className="cron-danger-zone">
+      <div><strong>Sign out of this browser</strong><p>Closes this page’s private content in every tab and removes this session’s unsent drafts. Durable work such as cron jobs keeps running.</p>
+        {signOutError && <p className="error" role="alert">{signOutError}</p>}</div>
+      <button className="danger-button" disabled={signingOut} onClick={() => void signOut()} type="button">{signingOut ? 'Signing out…' : 'Sign out'}</button>
+    </section>
+  </>
+}
+
+function DisplayNameForm({ current, username, role }: { current: string; username: string; role: string }) {
+  const { controller } = useAccountSession()
+  const [name, setName] = useState(current)
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState<{ text: string; failed: boolean } | null>(null)
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    setBusy(true)
+    setStatus(null)
+    try {
+      await api<void>('/api/account/profile', jsonRequest({ displayName: name }, 'PUT'))
+      await controller.revalidate()
+      setStatus({ text: 'Display name saved.', failed: false })
+    } catch (failure) {
+      setStatus({ text: failureText(failure, 'Your display name could not be saved.'), failed: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <section aria-labelledby="account-profile-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader description={`Signed in as ${username}. Role: ${role}.`} title="Profile" titleId="account-profile-title" />
+    <form onSubmit={(event) => void submit(event)}>
+      <label>Display name<input disabled={busy} maxLength={128} onChange={(event) => setName(event.target.value)} required value={name} /></label>
+      <FormStatus status={status} />
+      <div className="form-actions"><button disabled={busy || name.trim().length === 0 || name === current} type="submit">{busy ? 'Saving…' : 'Save name'}</button></div>
+    </form>
+  </section>
+}
+
+function FormStatus({ status }: { status: { text: string; failed: boolean } | null }) {
+  if (!status) return null
+  return status.failed ? <p className="error" role="alert">{status.text}</p> : <p className="workspace-success" role="status">{status.text}</p>
+}
+
+function ChangePasswordForm({ username }: { username: string }) {
+  const { controller } = useAccountSession()
+  const [current, setCurrent] = useState('')
+  const [next, setNext] = useState('')
+  const [repeat, setRepeat] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    if (next !== repeat) {
+      setError('The two new passwords differ.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    try {
+      await api<void>('/api/account/password', jsonRequest({ currentPassword: current, newPassword: next }))
+      // The server ended every session of this account, this one included.
+      await controller.sessionEndedByServer('Your password changed, and every session ended. Sign in with the new one.')
+    } catch (failure) {
+      setBusy(false)
+      setError(failureText(failure, 'Your password could not be changed.'))
+    }
+  }
+  return <section aria-labelledby="account-password-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader description="Changing it signs you out everywhere, this browser included." title="Password" titleId="account-password-title" />
+    <form onSubmit={(event) => void submit(event)}>
+      <input autoComplete="username" hidden readOnly type="text" value={username} />
+      <label>Current password<input autoComplete="current-password" disabled={busy} onChange={(event) => setCurrent(event.target.value)} required type="password" value={current} /></label>
+      <label>New password<input autoComplete="new-password" disabled={busy} onChange={(event) => setNext(event.target.value)} required type="password" value={next} /></label>
+      <label>Repeat the new password<input autoComplete="new-password" disabled={busy} onChange={(event) => setRepeat(event.target.value)} required type="password" value={repeat} /></label>
+      <p className="muted">Use at least 15 characters. A long phrase works well.</p>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="form-actions"><button disabled={busy || !current || !next || !repeat} type="submit">{busy ? 'Changing…' : 'Change password'}</button></div>
+    </form>
+  </section>
+}
+
+function RecoveryEmailForm({ confirmed }: { confirmed: boolean }) {
+  const [email, setEmail] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState<{ text: string; failed: boolean } | null>(null)
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    setBusy(true)
+    setStatus(null)
+    const sent = { text: 'Check that address for a confirmation link. The change applies once you open it.', failed: false }
+    try {
+      await api<void>('/api/account/recovery-email', jsonRequest({ email }, 'PUT'))
+      setStatus(sent)
+    } catch (failure) {
+      // 202 has no body to read, and is the route's success.
+      if (failure instanceof AcknowledgedResponseError && failure.status === 202) setStatus(sent)
+      else setStatus({ text: failureText(failure, 'That address could not be saved.'), failed: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <section aria-labelledby="account-recovery-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader description={confirmed ? 'A confirmed address can reset your password.' : 'No address is confirmed yet, so a forgotten password needs an Administrator.'} title="Recovery email" titleId="account-recovery-title" />
+    <form onSubmit={(event) => void submit(event)}>
+      <label>Address<input autoComplete="email" disabled={busy} maxLength={254} onChange={(event) => setEmail(event.target.value)} required type="email" value={email} /></label>
+      <FormStatus status={status} />
+      <div className="form-actions"><button disabled={busy || email.length === 0} type="submit">{busy ? 'Saving…' : 'Send confirmation'}</button></div>
+    </form>
+  </section>
+}
+
+function SessionsPanel() {
+  const { controller } = useAccountSession()
+  const [sessions, setSessions] = useState<OwnSession[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const value = decodeOwnSessions(await api<unknown>('/api/account/sessions', signal ? { signal } : {}))
+      if (!signal?.aborted) { setSessions(value); setError(null) }
+    } catch (failure) {
+      if (!signal?.aborted) setError(failureText(failure, 'Your sessions could not be read.'))
+    }
+  }, [])
+  useEffect(() => {
+    const abort = new AbortController()
+    void load(abort.signal)
+    return () => abort.abort()
+  }, [load])
+  async function act(work: () => Promise<unknown>, fallback: string) {
+    setBusy(true)
+    setError(null)
+    try {
+      await work()
+      await load()
+    } catch (failure) {
+      setError(failureText(failure, fallback))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const others = sessions?.filter((session) => !session.current).length ?? 0
+  return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader actions={<CountBadge count={sessions?.length ?? 0} label={`${sessions?.length ?? 0} active sessions`} />}
+      description="Ending a session signs out that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
+    {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
+    {sessions === null && !error && <p className="muted" role="status">Loading sessions…</p>}
+    {sessions?.length === 0 && <p className="muted">No active sessions are recorded.</p>}
+    {sessions && sessions.length > 0 && <table className="devices-table">
+      <caption className="visually-hidden">Your active sessions</caption>
+      <thead><tr><th scope="col">Session</th><th scope="col">Started</th><th scope="col">Last active</th><th scope="col">Ends by</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
+      <tbody>{sessions.map((session) => <tr key={session.id}>
+        <td data-label="Session">{session.clientLabel ?? 'Browser session'}{session.current && <span className="status-chip reachable"> This browser</span>}</td>
+        <td data-label="Started">{when(session.createdAt)}</td>
+        <td data-label="Last active">{when(session.lastInteractiveAt)}</td>
+        <td data-label="Ends by">{when(session.absoluteExpiresAt)}</td>
+        <td data-label="Actions" className="devices-actions">
+          {session.current
+            ? <button disabled={busy} onClick={() => void act(() => controller.signOut(), 'You could not be signed out.')} type="button">Sign out</button>
+            : <ConfirmButton className="danger-button" confirmLabel="Confirm end session" disabled={busy} label={`End session from ${when(session.createdAt)}`} message="End this session? That browser is signed out at its next request."
+              onConfirm={() => void act(() => api<void>(accountPaths.session(session.id), { method: 'DELETE' }), 'That session could not be ended.')}>End</ConfirmButton>}
+        </td>
+      </tr>)}</tbody>
+    </table>}
+    {others > 0 && <div className="form-actions">
+      <ConfirmButton className="danger-button" confirmLabel="Confirm sign out others" disabled={busy} message="Sign out every other browser? This one stays signed in."
+        onConfirm={() => void act(() => api<unknown>('/api/account/sessions/revoke-others', { method: 'POST' }), 'The other sessions could not be ended.')}>Sign out other sessions</ConfirmButton>
+    </div>}
+  </section>
+}
+
+function UsagePanel() {
+  const [usage, setUsage] = useState<StorageGovernanceStatus | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const load = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const value = readStorageGovernanceStatus(await api<unknown>('/api/storage', signal ? { signal } : {}))
+      if (!signal?.aborted) { setUsage(value); setError(null) }
+    } catch (failure) {
+      if (!signal?.aborted) setError(failureText(failure, 'Your usage could not be read.'))
+    }
+  }, [])
+  useEffect(() => {
+    const abort = new AbortController()
+    void load(abort.signal)
+    return () => abort.abort()
+  }, [load])
+  return <section aria-labelledby="account-usage-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader description="What your conversations, files and wiki store on this Harness." title="Your storage" titleId="account-usage-title" />
+    {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
+    {!usage && !error && <p className="muted" role="status">Loading usage…</p>}
+    {usage && <dl className="https-certificate-details">
+      <div><dt>Messages</dt><dd>{usage.messageCount.toLocaleString()} · {compactByteCount(usage.messageBytes)}</dd></div>
+      <div><dt>Attached files</dt><dd>{usage.attachedFileCount.toLocaleString()} · {compactByteCount(usage.attachedFileBytes)}</dd></div>
+      <div><dt>Unsent files</dt><dd>{usage.stagedFileCount.toLocaleString()} · {compactByteCount(usage.stagedFileBytes)}</dd></div>
+      <div><dt>Wiki pages</dt><dd>{usage.wikiPageCount.toLocaleString()} · {compactByteCount(usage.wikiBytes)}</dd></div>
+    </dl>}
+  </section>
+}

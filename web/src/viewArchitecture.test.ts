@@ -9,7 +9,7 @@ import {
 } from './viewArchitecture.ts'
 
 test('every current view follows the canonical rail-content workspace frame', () => {
-  assert.deepEqual(workspaceViewIds, ['chat', 'cron', 'agents', 'devices', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'help'])
+  assert.deepEqual(workspaceViewIds, ['chat', 'cron', 'agents', 'devices', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'account', 'help'])
   for (const viewId of workspaceViewIds) {
     assert.equal(workspaceViews[viewId].frame, 'rail-content')
     assert.ok(workspaceViews[viewId].label)

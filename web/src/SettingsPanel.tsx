@@ -34,6 +34,9 @@ import {
   CountBadge,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
+import { AccountsSettings } from './AccountsSettings.tsx'
+import { rootCertificatePath } from './devices.ts'
+import { sessionResourceUrl } from './sessionTransport.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
 
 /** Lazily loaded configuration surfaces share exactly one channel owner. */
@@ -87,7 +90,11 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
     />
     <nav aria-label="Settings sections" className="settings-navigation">
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'connections' ? 'true' : undefined} onClick={() => openSettingsSection('connections')} type="button">
-        <span><strong>Connections</strong><small>Accounts, HTTPS, and notifications</small></span>
+        <span><strong>Connections</strong><small>Provider accounts and HTTPS</small></span>
+        <span className="row-arrow" aria-hidden="true">›</span>
+      </button>
+      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'accounts' ? 'true' : undefined} onClick={() => openSettingsSection('accounts')} type="button">
+        <span><strong>Accounts</strong><small>Sign-ins, roles and audit</small></span>
         <span className="row-arrow" aria-hidden="true">›</span>
       </button>
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'runtime' ? 'true' : undefined} onClick={() => openSettingsSection('runtime')} type="button">
@@ -204,10 +211,10 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
         </section>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && <>
         <ManagedHttpsForm settings={settings} />
-        <DesktopNotificationsCard settings={settings} />
         </>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'mcp' && mcp.detail}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'accounts' && <AccountsSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'web-search' && <WebSearchSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'language-packs' && <LanguagePackSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents}
@@ -449,7 +456,7 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           <div className="form-actions">
             <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
             <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
-            {httpsAutomation.caCertificateAvailable && <a className="button-link" download href="/api/https/ca-certificate">Download Harness CA</a>}
+            {httpsAutomation.caCertificateAvailable && <a className="button-link" download href={sessionResourceUrl('/api/https/ca-certificate')}>Download Harness CA</a>}
             {httpsAutomation.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm disable" disabled={httpsSaving}
               message="Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address, and registered devices cannot reach Harness until HTTPS and a companion hostname are saved again. The private CA is retained so future certificates remain trusted."
               onConfirm={() => void disableHttps()}>Disable HTTPS</ConfirmButton>}
@@ -480,35 +487,9 @@ function CompanionHttpsStatus({ companion, trust }: { companion: HttpsCompanionS
       {trust?.rotatorLastRunAt && <div><dt>Root rotator last ran</dt><dd>{shownDate(trust.rotatorLastRunAt, '')}</dd></div>}
     </dl>
     {trust && trust.downloadableGenerations.length > 1 && <div className="form-actions">
-      {trust.downloadableGenerations.map((generation) => <a className="button-link" download href={`/api/https/ca-certificate?generation=${generation}`} key={generation}>Download root generation {generation}</a>)}
+      {trust.downloadableGenerations.map((generation) => <a className="button-link" download href={rootCertificatePath(generation)} key={generation}>Download root generation {generation}</a>)}
     </div>}
   </>
-}
-
-function DesktopNotificationsCard({ settings }: { settings: SettingsController }) {
-  const { disableDesktopNotifications, enableDesktopNotifications, pushBusy, pushPreferences, pushState,
-    pushStatus, saveDesktopNotificationPreferences } = settings
-  return (
-    <section aria-labelledby="desktop-notifications-title" className={`${workspaceClasses.surface} desktop-notification-settings`}>
-        <WorkspaceSurfaceHeader description="No provider call is made by reminders." meta="Attention" title="Desktop notifications" titleId="desktop-notifications-title" />
-        <div>
-          <strong>{pushState === 'enabled' ? 'Enabled in this browser' : 'Optional browser notifications'}</strong>
-          <p>Harness always shows in-app attention badges and toasts. Web Push can also notify you when this page is closed; unanswered questions receive one reminder after 15 minutes.</p>
-          {pushState === 'unavailable' && <p className="muted">Closed-browser notifications require the configured HTTPS Harness address and a browser with Web Push support.</p>}
-          {pushState === 'denied' && <p className="error">Notifications are blocked in this browser’s site permissions.</p>}
-          {pushStatus && <p className={pushState === 'error' ? 'error' : 'workspace-success'} role="status">{pushStatus}</p>}
-        </div>
-        <fieldset disabled={pushBusy || pushState === 'unavailable' || pushState === 'denied'}>
-          <legend>Notify me when</legend>
-          <label><input checked={pushPreferences.notifyNeedsInput} onChange={(event) => void saveDesktopNotificationPreferences({ ...pushPreferences, notifyNeedsInput: event.target.checked })} type="checkbox" /> An agent needs input, including the one-time reminder</label>
-          <label><input checked={pushPreferences.notifyTurnCompleted} onChange={(event) => void saveDesktopNotificationPreferences({ ...pushPreferences, notifyTurnCompleted: event.target.checked })} type="checkbox" /> A turn completes</label>
-          <label><input checked={pushPreferences.notifyTurnFailed} onChange={(event) => void saveDesktopNotificationPreferences({ ...pushPreferences, notifyTurnFailed: event.target.checked })} type="checkbox" /> A turn fails or is cancelled</label>
-        </fieldset>
-        {pushState === 'enabled'
-          ? <button disabled={pushBusy} onClick={() => void disableDesktopNotifications()} type="button">{pushBusy ? 'Saving…' : 'Disable desktop notifications'}</button>
-          : <button className="primary-button" disabled={pushBusy || pushState === 'checking' || pushState === 'unavailable' || pushState === 'denied'} onClick={() => void enableDesktopNotifications()} type="button">{pushBusy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
-    </section>
-  )
 }
 
 function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {

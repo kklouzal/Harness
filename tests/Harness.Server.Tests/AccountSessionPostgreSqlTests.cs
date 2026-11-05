@@ -465,6 +465,55 @@ public sealed class AccountSessionPostgreSqlTests
     public void ThePasswordPolicyCountsScalars(string password, bool valid) =>
         Assert.Equal(valid, HarnessPasswordValidator.Validate(password, "someone").Succeeded);
 
+    [PostgreSqlFact]
+    public async Task TheClientBootstrapIsSessionBoundAndHoldsOnlyTheSafeProjection()
+    {
+        await using var fixture = await StartAsync();
+        var (_, username) = await fixture.AccountAsync();
+        using var anonymous = fixture.Factory.NewBrowser();
+        using (var refused = await anonymous.Client.GetAsync("/api/client/bootstrap"))
+            Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
+
+        using var browser = await fixture.LoggedInAsync(username);
+        using (var stale = await browser.SendAsync(HttpMethod.Get, "/api/client/bootstrap", sendContext: false))
+            Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+
+        using var response = await browser.SendAsync(HttpMethod.Get, "/api/client/bootstrap");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+        var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(
+            ["contextSettings", "devices", "https", "instanceId", "languagePacks"],
+            body.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+        Assert.NotEqual(Guid.Empty, body.GetProperty("instanceId").GetGuid());
+        Assert.Equal(["goalLedgerMode", "revision"], body.GetProperty("contextSettings").EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+        Assert.Equal(0, body.GetProperty("devices").GetProperty("registered").GetInt32());
+        Assert.Equal(0, body.GetProperty("devices").GetProperty("onTransitionRoot").GetInt32());
+    }
+
+    [Fact]
+    public void TheBootstrapHttpsProjectionKeepsAddressesAndFailureDetailFromAUser()
+    {
+        var failure = "cert-manager in namespace harness: secret harness-root is unreadable";
+        var status = new HttpsAutomationStatus(
+            Supported: true, Configured: true, Hostname: "harness.example.internal", State: "ready", Message: "internal message",
+            HttpsUrl: "https://harness.example.internal/", ExternalAddress: "172.16.8.17", NotBefore: null, NotAfter: null, RenewAt: null,
+            CaCertificateAvailable: true, CaNotAfter: null, CertificateDurationDays: 825, CertificateRenewBeforeDays: 95,
+            Companion: new HttpsCompanionStatus("companion.internal", null, "https://companion.internal", "ready", null, "172.16.8.19", null, true, null, false),
+            Trust: new HttpsTrustStatus(1, "blocked", 2, null, null, failure, "rotator detail", null, null, false, [1, 2]));
+        var roots = new[] { new ClientBootstrapEndpoints.RootView(1, "aa") };
+
+        var forUser = JsonSerializer.Serialize(
+            ClientBootstrapEndpoints.ProjectHttps(status, roots, administrator: false), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        foreach (var hidden in new[] { failure, "rotator detail", "172.16.8.17", "172.16.8.19", "internal message", "companion.internal" })
+            Assert.DoesNotContain(hidden, forUser, StringComparison.Ordinal);
+        Assert.Contains("harness.example.internal", forUser, StringComparison.Ordinal);
+        Assert.Contains("\"phase\":\"blocked\"", forUser, StringComparison.Ordinal);
+
+        Assert.Equal(failure, ClientBootstrapEndpoints.ProjectHttps(status, roots, administrator: true).Trust!.Failure);
+        Assert.Null(ClientBootstrapEndpoints.ProjectHttps(status with { Trust = null }, roots, administrator: false).Trust);
+    }
+
     [Fact]
     public void MalformedUnicodeAndCommonPasswordsAreRefused()
     {

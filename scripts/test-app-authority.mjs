@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -30,6 +31,7 @@ try {
   const errors = [], counts = [], steering = [], httpsWrites = [], compactionRequests = []
   page.on('pageerror', error => errors.push(error.message))
   // Exercise authority even if an independently owned transport ignores abort.
+  await page.addInitScript(installFetchEventStreams)
   await page.addInitScript(() => {
     const nativeFetch = window.fetch.bind(window)
     window.fetch = (input, init) => {
@@ -222,6 +224,7 @@ try {
     errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
+  await installSessionRoutes(page)
   await page.goto(origin)
   const context = page.locator('.composer-status-text')
   await context.filter({ hasText: 'snapshot 100' }).waitFor()

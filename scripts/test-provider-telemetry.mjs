@@ -7,6 +7,8 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { fixtureStorageKey, installSessionRoutes } from './session-test-fixture.mjs'
+import { COMPOSER_SESSION_KEY } from '../web/src/composerSession.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -196,6 +198,7 @@ try {
     errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
+  await installSessionRoutes(page)
   const label = page.locator('.provider-metrics-status')
   const reload = async expected => {
     await page.goto(origin, { waitUntil: 'domcontentloaded' })
@@ -354,11 +357,11 @@ try {
   assert.equal(jobSettlementCount, 1)
   assert.equal(await page.getByRole('button', { name: 'Confirm stopped processes', exact: true }).count(), 0)
   checks.push('Process cleanup acknowledgment survives a failed canonical refresh; reload confirms released lease without command or POST replay')
-  await page.evaluate(({ conversationId }) => {
+  await page.evaluate(({ conversationId, composerKey }) => {
     const recovered = JSON.parse('{"version":2,"drafts":{},"queues":{"constructor":[{"id":"orphan-a","content":"Retain first orphan","phase":"failed"}],"__proto__":[{"id":"orphan-b","content":"Retain second orphan","phase":"failed"}]},"conversations":{}}')
     recovered.drafts[conversationId] = 'Preserved sibling draft after recovery'
-    sessionStorage.setItem('harness.composer-session.v1', JSON.stringify(recovered))
-  }, { conversationId })
+    sessionStorage.setItem(composerKey, JSON.stringify(recovered))
+  }, { conversationId, composerKey: fixtureStorageKey(COMPOSER_SESSION_KEY) })
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.getByRole('navigation', { name: 'Unsent work in other conversations' }).waitFor()
   assert.equal(await page.locator('#message').inputValue(), 'Preserved sibling draft after recovery')

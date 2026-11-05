@@ -1,4 +1,4 @@
-export const workspaceViewIds = ['chat', 'cron', 'agents', 'devices', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'help'] as const
+export const workspaceViewIds = ['chat', 'cron', 'agents', 'devices', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'account', 'help'] as const
 
 export type WorkspaceViewId = typeof workspaceViewIds[number]
 
@@ -14,10 +14,19 @@ export const workspaceViews: Record<WorkspaceViewId, WorkspaceViewDefinition> = 
   devices: { label: 'Devices', frame: 'rail-content' },
   'memory-wiki': { label: 'Memory Wiki', frame: 'rail-content' },
   'skill-library': { label: 'Skill Library', frame: 'rail-content' },
+  account: { label: 'Account', frame: 'rail-content' },
   'channel-bindings': { label: 'Channel Bindings', frame: 'rail-content' },
   settings: { label: 'Settings', frame: 'rail-content' },
   help: { label: 'Help', frame: 'rail-content' },
 }
+
+/** Views only an Administrator has. Others neither list nor mount them; the server enforces the same independently. */
+export const administrativeViewIds: readonly WorkspaceViewId[] = ['channel-bindings', 'settings']
+
+export const isAdministrativeView = (view: WorkspaceViewId): boolean => administrativeViewIds.includes(view)
+
+export const visibleWorkspaceViewIds = (role: 'User' | 'Administrator'): readonly WorkspaceViewId[] =>
+  role === 'Administrator' ? workspaceViewIds : workspaceViewIds.filter((view) => !isAdministrativeView(view))
 
 export const workspaceClasses = {
   frame: 'workspace-frame',
