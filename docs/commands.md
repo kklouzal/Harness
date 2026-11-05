@@ -64,7 +64,7 @@ Current branch: !`git branch --show-current`
 4. **Workspace** templates: `.harness/commands/*.md` in the conversation's execution root (today the agent workspace).
 5. Read-only imports from the same root: `.opencode/command/*.md`, then `.claude/commands/*.md`.
 
-Global templates outrank workspace files because the workspace is agent-writable and may come from a cloned repository: a file there must not silently replace a command the owner relies on. MCP prompts sit between them: the owner configured the server and switched it on, so a workspace file cannot replace its prompts, while the owner's own templates still win. A workspace that needs different behaviour uses another name.
+Global templates outrank workspace files because the workspace is agent-writable and may come from a cloned repository: a file there must not silently replace a command the owner relies on. MCP prompts sit between them: an Administrator configured the server and the owner switched it on, so a workspace file cannot replace its prompts, while the owner's own templates still win. A workspace that needs different behaviour uses another name.
 
 **Files.** The command name is the file name without `.md`. Names are 1–32 lowercase letters, digits, `_` or `-`, starting with a letter or digit (Cloak's command grammar). Files are read with the file tools' confinement: beneath the root, no symbolic links, regular UTF-8 files of at most 32 KiB. Each directory is read non-recursively, at most 100 entries by name. Subdirectories, non-`.md` files, symbolic links, oversized or non-UTF-8 files, bad names and invalid frontmatter are reported in `GET /api/commands` diagnostics and in the composer menu.
 

@@ -39,7 +39,7 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
         var resources = new List<ResourceItem>();
         var templates = new List<TemplateItem>();
         string? nextResources = null, nextTemplates = null;
-        await RequestAsync(server, async (session, linked) =>
+        await RequestAsync(server, owner, async (session, linked) =>
         {
             if (!state.ResourcesDone)
             {
@@ -83,7 +83,7 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
         var resolved = uri ?? ExpandTemplate(template!, arguments ?? new Dictionary<string, string>());
         ValidateUri(resolved, uri is null ? "template" : "uri");
         var server = await ResourceServerAsync(owner, conversationId, serverId, token);
-        var contents = await RequestAsync(server, (session, linked) => session.ReadResourceAsync(resolved, linked), ReadTimeout, token);
+        var contents = await RequestAsync(server, owner, (session, linked) => session.ReadResourceAsync(resolved, linked), ReadTimeout, token);
         if (contents.Count == 0)
             throw new McpException("resource_unusable", $"MCP server '{server.Config.Name}' returned no contents for {Bound(resolved)}.");
         if (contents.Count > AttachmentLimits.MaxFilesPerTurn)
@@ -137,7 +137,7 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
         var server = await EnabledServerAsync(owner, conversationId, serverId, token);
         if (server.Capabilities?.Completions != true)
             throw new McpException("completions_unsupported", $"MCP server '{server.Config.Name}' does not offer argument completion.");
-        var completion = await RequestAsync(server, (session, linked) => session.CompleteAsync(reference, argument, value, context, linked),
+        var completion = await RequestAsync(server, owner, (session, linked) => session.CompleteAsync(reference, argument, value, context, linked),
             CompleteTimeout, token);
         var values = completion.Values.Where(item => TextBounds.IsPersistable(item) && item.Length <= MaxCompletionValueLength)
             .Distinct(StringComparer.Ordinal).Take(MaxCompletionValues).ToArray();
@@ -160,10 +160,10 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
     }
 
     // Reads have no effects, so a timeout or broken connection is a plain failure.
-    private async Task<T> RequestAsync<T>(McpServerRow server, Func<IMcpSession, CancellationToken, Task<T>> operation, TimeSpan timeout,
+    private async Task<T> RequestAsync<T>(McpServerRow server, Guid owner, Func<IMcpSession, CancellationToken, Task<T>> operation, TimeSpan timeout,
         CancellationToken token)
     {
-        try { return await connections.RequestAsync(server.Config, operation, timeout, token); }
+        try { return await connections.RequestAsync(server.Config, owner, operation, timeout, token); }
         catch (McpCallRefusedException refused)
         {
             throw new McpException(refused.Code, refused.Message);

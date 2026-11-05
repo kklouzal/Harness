@@ -19,31 +19,51 @@ public sealed class McpOAuthIntegrationTests
         private readonly object gate = new();
         private McpOAuthCredential? credential;
         private byte[] version = [];
+        private long generation = 1;
         internal int Replacements;
 
         internal McpOAuthTokens? Tokens { get { lock (gate) return credential?.Tokens; } }
+        internal long Generation { get { lock (gate) return generation; } }
 
-        public Task<McpStore.OAuthSnapshot?> ReadOAuthAsync(Guid owner, Guid serverId, CancellationToken token)
+        public Task<McpStore.OAuthSnapshot?> ReadOAuthAsync(Guid serverId, CancellationToken token)
         {
-            lock (gate) return Task.FromResult(credential is null ? null : new McpStore.OAuthSnapshot(credential, version));
+            lock (gate) return Task.FromResult(credential is null ? null : new McpStore.OAuthSnapshot(credential, version, generation));
         }
 
-        public Task<bool> ReplaceOAuthTokensAsync(Guid owner, Guid serverId, byte[]? expected, McpOAuthTokens? tokens, CancellationToken token)
+        public Task<bool> ReplaceOAuthTokensAsync(Guid serverId, long expectedGeneration, byte[]? expected, McpOAuthTokens? tokens, CancellationToken token)
         {
             lock (gate)
             {
+                if (expectedGeneration != generation) return Task.FromResult(false);
                 if (expected is not null && (credential is null || !expected.AsSpan().SequenceEqual(version))) return Task.FromResult(false);
-                credential = credential?.Client is null && tokens is null ? null : new McpOAuthCredential(credential?.Client, tokens);
-                version = RandomNumberGenerator.GetBytes(16);
-                Replacements++;
+                Write(tokens);
                 return Task.FromResult(true);
             }
+        }
+
+        public Task<long?> InstallSignInAsync(Guid serverId, long revision, long expectedGeneration, Guid initiator, McpOAuthTokens tokens, CancellationToken token)
+        {
+            lock (gate)
+            {
+                if (expectedGeneration != generation) return Task.FromResult<long?>(null);
+                Write(tokens);
+                return Task.FromResult<long?>(++generation);
+            }
+        }
+
+        private void Write(McpOAuthTokens? tokens)
+        {
+            credential = credential?.Client is null && tokens is null ? null : new McpOAuthCredential(credential?.Client, tokens);
+            version = RandomNumberGenerator.GetBytes(16);
+            Replacements++;
         }
     }
 
     private static McpServerConfig Config(Uri url) => ReferenceConfig(url, auth: McpAuthKinds.OAuth);
 
-    // The owner's browser: follows the authorization URL to the redirect and hands its query back.
+    private static McpOAuthSignIn SignIn(McpServerConfig config) => new(config.Revision, Guid.NewGuid());
+
+    // The Administrator's browser: follows the authorization URL to the redirect and hands its query back.
     private static Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> Browser(
         Func<IReadOnlyDictionary<string, string?>, McpAuthorizationResponse>? alter = null) => async (request, token) =>
     {
@@ -89,7 +109,7 @@ public sealed class McpOAuthIntegrationTests
         var config = Config(server.Url);
         var store = new MemoryCredentialStore();
         var gates = new McpOAuthRefreshGates();
-        using var signIn = new McpOAuthTokenCache(store, gates, config.OwnerUserId, config.Id, forceAuthorization: true);
+        using var signIn = new McpOAuthTokenCache(store, gates, config.Id, store.Generation, SignIn(config));
         await using (var session = await ConnectAsync(config, Options(signIn, Browser())))
             Assert.Equal(["read", "write"], (await session.ListToolsAsync(TestContext.Current.CancellationToken)).Select(tool => tool.Name));
 
@@ -110,14 +130,14 @@ public sealed class McpOAuthIntegrationTests
         Assert.StartsWith("dcr-", tokens.ClientId);
 
         // A stored-token connection uses the tokens without the browser.
-        using var stored = new McpOAuthTokenCache(store, gates, config.OwnerUserId, config.Id, forceAuthorization: false);
+        using var stored = new McpOAuthTokenCache(store, gates, config.Id, store.Generation);
         await using (var session = await ConnectAsync(config, Options(stored, NoBrowser(stored))))
             Assert.Equal(2, (await session.ListToolsAsync(TestContext.Current.CancellationToken)).Count);
         Assert.Single(authorization.AuthorizeRequests);
         Assert.Single(authorization.Registrations);
 
         // Signing in again reuses the stored client registration: no second registration.
-        using var again = new McpOAuthTokenCache(store, gates, config.OwnerUserId, config.Id, forceAuthorization: true);
+        using var again = new McpOAuthTokenCache(store, gates, config.Id, store.Generation, SignIn(config));
         await using (await ConnectAsync(config, Options(again, Browser()))) { }
         Assert.Single(authorization.Registrations);
         Assert.Equal(2, authorization.AuthorizeRequests.Count);
@@ -132,7 +152,7 @@ public sealed class McpOAuthIntegrationTests
         authorization.AddClient("owner-client", "owner-secret", Redirect.AbsoluteUri);
         var config = Config(server.Url);
         var store = new MemoryCredentialStore();
-        using var tokens = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), config.OwnerUserId, config.Id, forceAuthorization: true);
+        using var tokens = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), config.Id, store.Generation, SignIn(config));
         await using (await ConnectAsync(config, Options(tokens, Browser(), new McpOAuthClient("owner-client", "owner-secret")))) { }
         Assert.Empty(authorization.Registrations);
         Assert.Equal("owner-client", Assert.Single(authorization.AuthorizeRequests)["client_id"]);
@@ -150,7 +170,7 @@ public sealed class McpOAuthIntegrationTests
         if (tampered == "iss") authorization.IssOverride = "http://attacker.test";
         var config = Config(server.Url);
         var store = new MemoryCredentialStore();
-        using var tokens = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), config.OwnerUserId, config.Id, forceAuthorization: true);
+        using var tokens = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), config.Id, store.Generation, SignIn(config));
         var failure = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(config, Options(tokens, Browser(query =>
             new McpAuthorizationResponse(query["code"]!, tampered == "state" ? query["state"] + "x" : query["state"]!, query["iss"])))));
         Assert.Contains(tampered == "state" ? "state" : "issuer", failure.ToString(), StringComparison.OrdinalIgnoreCase);
@@ -168,14 +188,14 @@ public sealed class McpOAuthIntegrationTests
         var store = new MemoryCredentialStore();
         var gates = new McpOAuthRefreshGates();
         authorization.AccessTokenLifetimeSeconds = 1;
-        using (var signIn = new McpOAuthTokenCache(store, gates, config.OwnerUserId, config.Id, forceAuthorization: true))
+        using (var signIn = new McpOAuthTokenCache(store, gates, config.Id, store.Generation, SignIn(config)))
         await using (await ConnectAsync(config, Options(signIn, Browser()))) { }
         authorization.AccessTokenLifetimeSeconds = 3600;
         authorization.RefreshDelay = TimeSpan.FromMilliseconds(300);
         await TestWait.UntilAsync(() => McpOAuthTokenCache.Expired(store.Tokens!, DateTimeOffset.UtcNow));
 
         var caches = Enumerable.Range(0, 4)
-            .Select(_ => new McpOAuthTokenCache(store, gates, config.OwnerUserId, config.Id, forceAuthorization: false)).ToArray();
+            .Select(_ => new McpOAuthTokenCache(store, gates, config.Id, store.Generation)).ToArray();
         try
         {
             var sessions = await Task.WhenAll(caches.Select(cache => ConnectAsync(config, Options(cache, NoBrowser(cache)))));
@@ -198,15 +218,15 @@ public sealed class McpOAuthIntegrationTests
     public async Task FailedRefreshesInvalidateOnlyTheTokensTheyRefreshed()
     {
         var store = new MemoryCredentialStore();
-        var (owner, server) = (Guid.NewGuid(), Guid.NewGuid());
+        var server = Guid.NewGuid();
         var token = TestContext.Current.CancellationToken;
         McpOAuthTokens Expired(string access) => new(access, "Bearer", "refresh-" + access, 60, "mcp:read",
             DateTimeOffset.UtcNow.AddHours(-1), "client", null, "none", "https://as.test");
-        await store.ReplaceOAuthTokensAsync(owner, server, null, Expired("first"), token);
+        await store.ReplaceOAuthTokensAsync(server, store.Generation, null, Expired("first"), token);
 
         // The expired tokens are handed out under the lease; the refresh fails and the SDK asks for
         // a browser: they are deleted because they are still the stored version.
-        using (var cache = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), owner, server, forceAuthorization: false))
+        using (var cache = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), server, store.Generation))
         {
             Assert.Equal("first", (await cache.GetAsync(token))!.AccessToken);
             await cache.AuthorizationNeededAsync(token);
@@ -215,27 +235,27 @@ public sealed class McpOAuthIntegrationTests
 
         // Another connection stored new tokens meanwhile: the failed refresh leaves them alone.
         var gates = new McpOAuthRefreshGates();
-        await store.ReplaceOAuthTokensAsync(owner, server, null, Expired("second"), token);
-        using (var cache = new McpOAuthTokenCache(store, gates, owner, server, forceAuthorization: false))
+        await store.ReplaceOAuthTokensAsync(server, store.Generation, null, Expired("second"), token);
+        using (var cache = new McpOAuthTokenCache(store, gates, server, store.Generation))
         {
             Assert.Equal("second", (await cache.GetAsync(token))!.AccessToken);
-            await store.ReplaceOAuthTokensAsync(owner, server, null, Expired("third") with { ObtainedAt = DateTimeOffset.UtcNow }, token);
+            await store.ReplaceOAuthTokensAsync(server, store.Generation, null, Expired("third") with { ObtainedAt = DateTimeOffset.UtcNow }, token);
             await cache.AuthorizationNeededAsync(token);
         }
         Assert.Equal("third", store.Tokens!.AccessToken);
 
         // A refresh result based on a version that was replaced meanwhile is discarded.
-        await store.ReplaceOAuthTokensAsync(owner, server, null, Expired("fourth"), token);
-        using (var cache = new McpOAuthTokenCache(store, gates, owner, server, forceAuthorization: false))
+        await store.ReplaceOAuthTokensAsync(server, store.Generation, null, Expired("fourth"), token);
+        using (var cache = new McpOAuthTokenCache(store, gates, server, store.Generation))
         {
             Assert.Equal("fourth", (await cache.GetAsync(token))!.AccessToken);
-            await store.ReplaceOAuthTokensAsync(owner, server, null, Expired("signed-in") with { ObtainedAt = DateTimeOffset.UtcNow }, token);
+            await store.ReplaceOAuthTokensAsync(server, store.Generation, null, Expired("signed-in") with { ObtainedAt = DateTimeOffset.UtcNow }, token);
             await cache.StoreAsync(Expired("refreshed") with { ObtainedAt = DateTimeOffset.UtcNow }, token);
         }
         Assert.Equal("signed-in", store.Tokens!.AccessToken);
         // The lease was released: a fresh cache can take it at once.
-        using var next = new McpOAuthTokenCache(store, gates, owner, server, forceAuthorization: false);
-        await store.ReplaceOAuthTokensAsync(owner, server, null, Expired("fifth"), token);
+        using var next = new McpOAuthTokenCache(store, gates, server, store.Generation);
+        await store.ReplaceOAuthTokensAsync(server, store.Generation, null, Expired("fifth"), token);
         Assert.Equal("fifth", (await next.GetAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token))!.AccessToken);
     }
 
@@ -243,18 +263,18 @@ public sealed class McpOAuthIntegrationTests
     public async Task ALeaseReleasedByItsLifetimeIsNoLongerHeld()
     {
         var store = new MemoryCredentialStore();
-        var (owner, server) = (Guid.NewGuid(), Guid.NewGuid());
+        var server = Guid.NewGuid();
         var token = TestContext.Current.CancellationToken;
         McpOAuthTokens Expired(string access) => new(access, "Bearer", "refresh-" + access, 60, "mcp:read",
             DateTimeOffset.UtcNow.AddHours(-1), "client", null, "none", "https://as.test");
-        await store.ReplaceOAuthTokensAsync(owner, server, null, Expired("first"), token);
+        await store.ReplaceOAuthTokensAsync(server, store.Generation, null, Expired("first"), token);
         var gates = new McpOAuthRefreshGates { LeaseLifetime = TimeSpan.FromSeconds(2) };
 
         // A connection takes the lease with the expired tokens and never finishes its refresh.
-        using var stalled = new McpOAuthTokenCache(store, gates, owner, server, forceAuthorization: false);
+        using var stalled = new McpOAuthTokenCache(store, gates, server, store.Generation);
         Assert.Equal("first", (await stalled.GetAsync(token))!.AccessToken);
         // Once the lease's lifetime passes, another connection takes it.
-        using var other = new McpOAuthTokenCache(store, gates, owner, server, forceAuthorization: false);
+        using var other = new McpOAuthTokenCache(store, gates, server, store.Generation);
         Assert.Equal("first", (await other.GetAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(10), token))!.AccessToken);
         // The first connection no longer holds it: it waits for the other's refresh instead of
         // handing out the expired tokens again (which would spend the refresh token twice).
@@ -272,11 +292,11 @@ public sealed class McpOAuthIntegrationTests
     public async Task RefreshedTokensAreStoredEvenWhenTheRequestIsCancelled()
     {
         var store = new MemoryCredentialStore();
-        var (owner, server) = (Guid.NewGuid(), Guid.NewGuid());
+        var server = Guid.NewGuid();
         var token = TestContext.Current.CancellationToken;
-        await store.ReplaceOAuthTokensAsync(owner, server, null, new("first", "Bearer", "refresh-first", 60, "mcp:read",
+        await store.ReplaceOAuthTokensAsync(server, store.Generation, null, new("first", "Bearer", "refresh-first", 60, "mcp:read",
             DateTimeOffset.UtcNow.AddHours(-1), "client", null, "none", "https://as.test"), token);
-        using var cache = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), owner, server, forceAuthorization: false);
+        using var cache = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), server, store.Generation);
         Assert.Equal("first", (await cache.GetAsync(token))!.AccessToken);
         // The authorization server already rotated the refresh token: losing the answer would lose the grant.
         await cache.StoreAsync(new("second", "Bearer", "refresh-second", 3600, "mcp:read", DateTimeOffset.UtcNow, "client", null, "none",
@@ -293,11 +313,11 @@ public sealed class McpOAuthIntegrationTests
         var config = Config(server.Url);
         var store = new MemoryCredentialStore();
         var gates = new McpOAuthRefreshGates();
-        using (var signIn = new McpOAuthTokenCache(store, gates, config.OwnerUserId, config.Id, forceAuthorization: true))
+        using (var signIn = new McpOAuthTokenCache(store, gates, config.Id, store.Generation, SignIn(config)))
         await using (await ConnectAsync(config, Options(signIn, Browser()))) { }
         Assert.Equal("mcp:read", store.Tokens!.Scope);
 
-        using var stored = new McpOAuthTokenCache(store, gates, config.OwnerUserId, config.Id, forceAuthorization: false);
+        using var stored = new McpOAuthTokenCache(store, gates, config.Id, store.Generation);
         string? stepUp;
         await using (var session = await ConnectAsync(config, Options(stored, NoBrowser(stored))))
         {
@@ -314,7 +334,7 @@ public sealed class McpOAuthIntegrationTests
         // The step-up tokens were not invalidated: they still work for other tools.
         Assert.Equal("mcp:read", store.Tokens!.Scope);
 
-        using var again = new McpOAuthTokenCache(store, gates, config.OwnerUserId, config.Id, forceAuthorization: true);
+        using var again = new McpOAuthTokenCache(store, gates, config.Id, store.Generation, SignIn(config));
         await using (var session = await ConnectAsync(config, Options(again, Browser(), addScope: stepUp)))
             Assert.False((await session.CallToolAsync("write", JsonSerializer.SerializeToElement(new { text = "b" }), null, null,
                 TestContext.Current.CancellationToken)).IsError);
@@ -337,15 +357,13 @@ public sealed class McpOAuthIntegrationTests
             address => address.Equals(IPAddress.Loopback) || allowAuthorizationServer && address.Equals(IPAddress.Parse("127.0.0.2")),
             (host, _) => Task.FromResult(host == "as.test" ? new[] { IPAddress.Parse("127.0.0.2") } : [IPAddress.Loopback]));
 
-        using (var refusedTokens = new McpOAuthTokenCache(new MemoryCredentialStore(), new McpOAuthRefreshGates(), config.OwnerUserId,
-            config.Id, forceAuthorization: true))
+        using (var refusedTokens = new McpOAuthTokenCache(new MemoryCredentialStore(), new McpOAuthRefreshGates(), config.Id, 1, SignIn(config)))
             await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(config, Options(refusedTokens, Browser()), Policy(false)));
         Assert.Equal(0, authorization.MetadataRequests);
         Assert.Empty(authorization.Registrations);
 
         // The same discovery reaches the authorization server once its address is allowed.
-        using var tokens = new McpOAuthTokenCache(new MemoryCredentialStore(), new McpOAuthRefreshGates(), config.OwnerUserId, config.Id,
-            forceAuthorization: true);
+        using var tokens = new McpOAuthTokenCache(new MemoryCredentialStore(), new McpOAuthRefreshGates(), config.Id, 1, SignIn(config));
         await using (await ConnectAsync(config, Options(tokens, async (request, token) =>
         {
             // The browser is not the server: it reaches the authorization server directly.

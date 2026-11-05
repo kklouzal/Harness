@@ -36,6 +36,8 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
         var binding = request.Binding;
         if (target is null)
             return Failed(binding, "not_found", $"MCP server '{binding.ServerName}' was removed from Settings; nothing was sent.");
+        if (!target.Server.Enabled)
+            return Failed(binding, "server_disabled", $"An Administrator disabled MCP server '{binding.ServerName}'; nothing was sent.");
         if (!target.Present)
             return Failed(binding, "not_found", $"MCP server '{binding.ServerName}' no longer advertises '{binding.ToolName}'; nothing was sent.");
         if (target.Kind != "tool") return await ResourceToolAsync(request, target, token);
@@ -46,7 +48,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
         var progress = request.Progress is null ? null : new ProgressLimiter(request.Progress);
         try
         {
-            result = await connections.CallAsync(target.Server, binding.ToolName, arguments.RootElement, progress is null ? null : progress.Report,
+            result = await connections.CallAsync(target.Server, request.OwnerUserId, binding.ToolName, arguments.RootElement, progress is null ? null : progress.Report,
                 elicitor, token);
         }
         catch (McpException failure)
@@ -91,7 +93,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
                 var uri = Text("uri")!;
                 if (uri.Length > McpResourceService.MaxUriLength)
                     return Failed(binding, "invalid_arguments", $"uri must be at most {McpResourceService.MaxUriLength} characters; nothing was sent.");
-                var contents = await connections.RequestAsync(server, (session, linked) => session.ReadResourceAsync(uri, linked),
+                var contents = await connections.RequestAsync(server, request.OwnerUserId, (session, linked) => session.ReadResourceAsync(uri, linked),
                     TimeSpan.FromSeconds(server.CallTimeoutSeconds), token);
                 // Binary images and audio take the media path (shown live when the model accepts them).
                 var items = contents.Select(item => item.Data is not null && item.MimeType is { } mime
@@ -108,7 +110,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
             string? next;
             if (templates)
             {
-                var page = await connections.RequestAsync(server, (session, linked) => session.ListResourceTemplatesAsync(cursor, linked),
+                var page = await connections.RequestAsync(server, request.OwnerUserId, (session, linked) => session.ListResourceTemplatesAsync(cursor, linked),
                     TimeSpan.FromSeconds(server.CallTimeoutSeconds), token);
                 listed = new JsonArray(page.Items.Take(McpResourceService.MaxPageItems).Select(McpResourceService.Template)
                     .OfType<McpResourceService.TemplateItem>().Select(item => (JsonNode)new JsonObject
@@ -124,7 +126,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
             }
             else
             {
-                var page = await connections.RequestAsync(server, (session, linked) => session.ListResourcesAsync(cursor, linked),
+                var page = await connections.RequestAsync(server, request.OwnerUserId, (session, linked) => session.ListResourcesAsync(cursor, linked),
                     TimeSpan.FromSeconds(server.CallTimeoutSeconds), token);
                 listed = new JsonArray(page.Items.Take(McpResourceService.MaxPageItems).Select(McpResourceService.Resource)
                     .OfType<McpResourceService.ResourceItem>().Select(item => (JsonNode)new JsonObject

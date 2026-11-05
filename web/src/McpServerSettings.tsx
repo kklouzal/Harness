@@ -63,7 +63,7 @@ const when = (timestamp: string) => new Date(timestamp).toLocaleString()
 const host = (url: string) => { try { return new URL(url).host } catch { return url } }
 
 /**
- * Settings → MCP servers: the owner's remote MCP server registry, its connection status, each
+ * Settings → MCP servers, for Administrators: the instance's remote MCP server registry, its connection status, each
  * server's advertised tools (defaults, read-only flags, pinned-definition review) and its prompts
  * (offered as slash commands) and resource counts. Like the
  * Channels registry it renders its own rail and detail through `children`. Unmounting stops every
@@ -303,8 +303,9 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
 
   async function approveTool(server: McpServer, tool: McpTool) {
     const result = await mutate(`tool:${tool.name}`, async signal => readMcpTool(await request<unknown>(mcpPaths.approve(server.id, tool.name),
-      { ...jsonRequest({ pendingSha256: tool.pendingSha256 }), signal })),
-    () => `${tool.name}: the changed definition is approved; conversations that use it see it from their next turn.`,
+      { ...jsonRequest({ pendingSha256: tool.pendingSha256 ?? tool.definitionSha256 }), signal })),
+    () => tool.pendingSha256 === null ? `${tool.name}: approved; it can now be selected in conversations.`
+      : `${tool.name}: the changed definition is approved; conversations that use it see it from their next turn.`,
     failure => `${tool.name}: ${failureText(failure, 'the definition was not approved.')} Reloading the tool list.`)
     if (result) adoptTool(server.id, result)
     else void loadTools(server.id)
@@ -335,6 +336,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
         </button>
         <div className="provider-badges">
           <span>{mcpTransportLabels[server.transport]}</span>
+          {!server.enabled && <span>Disabled</span>}
           {server.defaultEnabled && <span>On by default</span>}
           {server.allowPrivateNetwork && <span>Private network</span>}
         </div>
@@ -365,7 +367,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
         onReload={() => void loadServers()} />
       <section aria-labelledby="mcp-server-delete-title" className={`${workspaceClasses.surface} mcp-danger`}>
         <WorkspaceSurfaceHeader title="Delete server" titleId="mcp-server-delete-title"
-          description="Removes the server, its stored credential and its tools from every conversation." />
+          description="Removes the server, its stored credential and its tools for every account. A conversation that had it on shows it as removed." />
         <div className="settings-actions">
           <ConfirmButton key={selected.id} className="danger" confirmLabel="Confirm deletion" disabled={busyAny} label={`Delete ${selected.name}`}
             message={`Delete ${selected.name}? Its tools disappear from every conversation from the next turn and its stored credential is deleted. Past transcripts keep their tool calls.`}
@@ -485,15 +487,17 @@ function McpToolList({ server, state, busy, onChange, onApprove, onReload }: {
   const removed = all && tools ? all.length - tools.length : 0
   const defaults = tools ? mcpDefaultTotals(tools) : null
   const pending = tools?.filter(tool => tool.pendingDefinition !== null).length ?? 0
+  const held = tools?.filter(tool => tool.awaitingApproval && tool.pendingDefinition === null).length ?? 0
   return <section aria-labelledby="mcp-tools-title" className={workspaceClasses.surface} aria-busy={state?.loading ?? true}>
     <WorkspaceSurfaceHeader title="Tools" titleId="mcp-tools-title"
       description={tools ? `${toolCount(tools.length)} advertised · ${toolCount(defaults!.enabledTools)} on by default (${approximateTokens(defaults!.tokenEstimate)})` : undefined}
-      meta={pending > 0 ? <span className="tone-badge tone-warning">{pending} awaiting approval</span> : undefined}
+      meta={pending + held > 0 ? <span className="tone-badge tone-warning">{pending + held} awaiting approval</span> : undefined}
       actions={<button type="button" disabled={state?.loading ?? true} onClick={onReload}>Reload</button>} />
     {state?.loading && <p className="muted" role="status">Loading tools…</p>}
     {state?.error && <p className="error" role="alert">{state.error}</p>}
     {pending > 0 && <p className="storage-warning">The server changed {pending === 1 ? 'a tool definition' : `${pending} tool definitions`}. Conversations keep
       using the approved definition until you review the change and approve it.</p>}
+    {held > 0 && <p className="storage-warning">The server added {held === 1 ? 'a tool' : `${held} tools`} since the last refresh. No conversation can select {held === 1 ? 'it' : 'them'} until you approve {held === 1 ? 'it' : 'them'} or refresh the tools.</p>}
     {tools && tools.length === 0 && <p className="muted">No tools listed yet. Test the connection or refresh the tools.</p>}
     {tools && tools.length > 0 && <p className="muted">Tools discovered later start off everywhere. “On by default” applies to new conversations only;
       each conversation keeps its own selection.</p>}
@@ -580,6 +584,7 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
       <span className="mcp-tool-badges">
         {resourceTool && <span className="tone-badge">Resources · by Harness</span>}
         {tool.pendingDefinition && <span className="tone-badge tone-warning">Changed · awaiting approval</span>}
+        {tool.awaitingApproval && tool.pendingDefinition === null && <span className="tone-badge tone-warning">New · awaiting approval</span>}
         {tool.schemaError && <span className="tone-badge tone-danger">Not offered</span>}
         {tool.readOnly && <span className="tone-badge tone-info">Read-only</span>}
         <span className="mcp-token-estimate">{approximateTokens(tool.tokenEstimate)}</span>
@@ -609,6 +614,10 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
       {tool.annotations && <><p className="mcp-details-label">Annotations (hints from the server)</p>
         <KeyboardScrollable as="pre" className="mcp-code" label={`${tool.name} annotations`}>{JSON.stringify(tool.annotations, null, 2)}</KeyboardScrollable></>}
     </details>
+    {tool.awaitingApproval && tool.pendingDefinition === null && <div className="settings-actions">
+      <ConfirmButton key={server.id} confirmLabel="Confirm approval" disabled={disabled} label={`Approve the new tool ${tool.name}`}
+        message={`Approve ${tool.name}? Every account can then select it in its conversations.`} onConfirm={onApprove}>Approve tool</ConfirmButton>
+    </div>}
     {pendingDiff && <details className="mcp-details mcp-pending" open>
       <summary>Review the changed definition</summary>
       <p className="muted">Lines marked − are the approved definition the model sees now; lines marked + are what the server advertises instead.</p>
@@ -811,6 +820,8 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
         <Check checked={draft.trustAnnotations} id={`${id}-trust`} label="Trust this server’s annotations" onChange={trustAnnotations => set({ trustAnnotations })}
           help={<>Pre-fills “Read-only” from the server’s own <code>readOnlyHint</code> for tools it lists. Annotations are claims by the server, not
             guarantees; leave this off unless you trust it.</>} />
+        <Check checked={draft.enabled} id={`${id}-enabled`} label="Enabled for every account" onChange={enabled => set({ enabled })}
+          help="Off stops every account’s use of this server at once. Conversations keep their selection and show the server as disabled." />
         <Check checked={draft.defaultEnabled} id={`${id}-default`} label="Server on by default in new conversations" onChange={defaultEnabled => set({ defaultEnabled })}
           help="New conversations start with this server on and its “On by default” tools checked. Existing conversations keep their own selection." />
         <Check checked={draft.offerPrompts} id={`${id}-offer-prompts`} label="Offer prompts as commands" onChange={offerPrompts => set({ offerPrompts })}

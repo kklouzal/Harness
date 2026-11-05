@@ -5,6 +5,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -32,7 +33,21 @@ internal static class McpTestServices
     /// <summary>An in-process reference server's configuration for adapter tests (its ids are never read).</summary>
     internal static McpServerConfig ReferenceConfig(Uri url, bool allowPrivate = true, string transport = McpTransports.Auto,
         string auth = McpAuthKinds.None, int callTimeout = 120) =>
-        new(Guid.NewGuid(), Guid.NewGuid(), "ref", url, transport, auth, allowPrivate, false, false, 10, callTimeout, 32_768, null, 1);
+        new(Guid.NewGuid(), "ref", url, transport, auth, allowPrivate, false, false, 10, callTimeout, 32_768, null, 1);
+
+    /// <summary>Test teardown only, as the schema owner: production never deletes a server, it retires one.</summary>
+    internal static async Task RemoveServerAsync(string connectionString, string name)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM mcp_conversation_servers WHERE server_id IN (SELECT id FROM mcp_servers WHERE name=@name);
+            DELETE FROM mcp_elicitations WHERE server_id IN (SELECT id FROM mcp_servers WHERE name=@name);
+            DELETE FROM mcp_servers WHERE name=@name;
+            """, connection);
+        command.Parameters.AddWithValue("name", name);
+        await command.ExecuteNonQueryAsync();
+    }
 
     /// <summary>A connection through the production SDK adapter.</summary>
     internal static Task<IMcpSession> ConnectAsync(McpServerConfig config, McpStaticCredential? credential = null,

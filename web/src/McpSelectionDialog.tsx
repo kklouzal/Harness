@@ -155,7 +155,9 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
       <button aria-controls={`${id}-tools`} aria-expanded={expanded} aria-label={`${expanded ? 'Hide' : 'Show'} ${server.name} tools`}
         className="secondary-button mcp-expand" onClick={onToggle} type="button">{expanded ? 'Hide tools' : 'Tools'}</button>
     </div>
-    {attention && <p className="mcp-panel-warning">The server is failing{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until it is reachable.</p>}
+    {attention && <p className="mcp-panel-warning">The server is failing{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until it is reachable.
+      To retry your own connection now, send <code>/mcp reconnect {server.name}</code>.</p>}
+    {server.status === 'disabled' && <p className="mcp-panel-warning">{server.lastError ?? 'An Administrator disabled this server.'} Its tools cannot be called; your selection here is kept.</p>}
     {(signInRequired || signIn !== null) && <div className="mcp-panel-signin">
       {signInRequired && signIn?.phase !== 'waiting' && <>
         {administrator

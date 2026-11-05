@@ -80,6 +80,11 @@ internal sealed class McpReferenceServer : IAsyncDisposable
         set { lock (sync) templates = [.. value]; }
     }
 
+    // When set, a session's own resource listing; the handlers below publish the session they serve.
+    internal Func<string?, IReadOnlyList<Resource>>? ResourcesForSession { get; set; }
+    private readonly AsyncLocal<string?> servingSession = new();
+    internal string? ServingSession => servingSession.Value;
+
     internal ConcurrentQueue<GetPromptRequestParams> PromptRequests { get; } = new();
     internal ConcurrentQueue<string> ReadUris { get; } = new();
     internal ConcurrentQueue<CompleteRequestParams> CompleteRequests { get; } = new();
@@ -177,7 +182,7 @@ internal sealed class McpReferenceServer : IAsyncDisposable
             {
                 options.Handlers.ListResourcesHandler = (context, _) =>
                 {
-                    var page = server!.Page(server.Resources, context.Params?.Cursor);
+                    var page = server!.Page(server.ResourcesForSession?.Invoke(context.Server.SessionId) ?? server.Resources, context.Params?.Cursor);
                     return ValueTask.FromResult(new ListResourcesResult { Resources = page.Items, NextCursor = page.NextCursor });
                 };
                 options.Handlers.ListResourceTemplatesHandler = (context, _) =>
@@ -188,6 +193,7 @@ internal sealed class McpReferenceServer : IAsyncDisposable
                 options.Handlers.ReadResourceHandler = async (context, token) =>
                 {
                     server!.ReadUris.Enqueue(context.Params!.Uri);
+                    server.servingSession.Value = context.Server.SessionId;
                     return await server.ReadResource(context.Params.Uri, token);
                 };
             }
@@ -195,6 +201,7 @@ internal sealed class McpReferenceServer : IAsyncDisposable
                 options.Handlers.CompleteHandler = async (context, token) =>
                 {
                     server!.CompleteRequests.Enqueue(context.Params!);
+                    server.servingSession.Value = context.Server.SessionId;
                     return await server.Complete(context.Params!, token);
                 };
             options.Handlers.ListToolsHandler = (context, _) =>
@@ -212,6 +219,7 @@ internal sealed class McpReferenceServer : IAsyncDisposable
             options.Handlers.CallToolHandler = async (context, token) =>
             {
                 server!.CalledTools.Enqueue(context.Params!.Name);
+                server.Sessions.Add(context.Server);
                 return await server.Call(context.Params, context, token);
             };
         }).WithHttpTransport(options =>
@@ -258,6 +266,10 @@ internal sealed class McpReferenceServer : IAsyncDisposable
             catch (Exception) { }
         }
     }
+
+    /// <summary>Notifies one session that the tool list changed.</summary>
+    internal Task NotifyToolsChangedAsync(string sessionId) =>
+        Sessions.First(session => session.SessionId == sessionId).SendNotificationAsync(NotificationMethods.ToolListChangedNotification);
 
     public async ValueTask DisposeAsync()
     {

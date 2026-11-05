@@ -15,11 +15,12 @@ namespace Harness.Server.Tests;
 // The MCP API through the real application against in-process MCP servers: registry, write-only
 // credentials, pinning and review, selection materialization and locking, /mcp, and every response
 // checked against the web's wire contract (McpWireContract).
+[Collection(InstanceScope.Name)]
 public sealed class McpApiPostgreSqlTests
 {
     private static async Task<(CurrentUser Owner, string ConnectionString)> OwnerAsync(string name)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         return (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
             $"mcp-{name}-{Guid.NewGuid():N}", "MCP")), connectionString);
     }
@@ -359,13 +360,13 @@ public sealed class McpApiPostgreSqlTests
             var id = created.GetProperty("id").GetGuid();
             var store = factory.Services.GetRequiredService<McpStore>();
             var connections = factory.Services.GetRequiredService<McpConnectionManager>();
-            var first = (await store.GetConfigAsync(owner.Id, id, token))!;
+            var first = (await store.GetConfigAsync(id, token))!;
 
             // A server that answers initialize and then stalls its listing fails within the connect
             // timeout, and the connection it opened is closed.
             Volatile.Write(ref stall, 1);
             var started = System.Diagnostics.Stopwatch.StartNew();
-            var stalled = await Assert.ThrowsAsync<McpException>(() => connections.ReconnectAsync(first, token));
+            var stalled = await Assert.ThrowsAsync<McpException>(() => connections.TestAsync(first, token));
             Assert.True(started.Elapsed < TimeSpan.FromSeconds(30), $"the listing held the connection for {started.Elapsed}");
             Assert.Contains("within 2 s", stalled.Message, StringComparison.Ordinal);
             await TestWait.UntilAsync(() => !closed.IsEmpty);
@@ -380,13 +381,13 @@ public sealed class McpApiPostgreSqlTests
                 callTimeoutSeconds = 30,
                 credential = new { action = "keep" }
             }), HttpStatusCode.OK);
-            var second = (await store.GetConfigAsync(owner.Id, id, token))!;
+            var second = (await store.GetConfigAsync(id, token))!;
             Assert.Equal(2, second.Revision);
             int Initializations() => reference.Methods.Count(method => method == "initialize");
             var before = Initializations();
             // A configuration read before the change is refused before anything is sent: its
             // credential and URL may no longer belong together.
-            Assert.Equal("revision_conflict", (await Assert.ThrowsAsync<McpException>(() => connections.ReconnectAsync(first, token))).Code);
+            Assert.Equal("revision_conflict", (await Assert.ThrowsAsync<McpException>(() => connections.TestAsync(first, token))).Code);
             Assert.Equal(before, Initializations());
             await connections.RefreshAsync(second, token);
             var connected = Initializations();
@@ -444,10 +445,10 @@ public sealed class McpApiPostgreSqlTests
             var paused = await RefreshAsync();
             Assert.Equal("server_failed", paused.Code);
             Assert.Contains("/mcp reconnect down", paused.Message, StringComparison.Ordinal);
-            Assert.Equal(McpStatus.Failed, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+            Assert.Equal(McpStatus.Failed, connections.Status((await store.GetServerAsync(server.Id, token))!).Status);
             // Reconnect clears the pause and tries again at once.
-            Assert.Equal("connect_failed", (await Assert.ThrowsAsync<McpException>(() => connections.ReconnectAsync(server, token))).Code);
-            Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+            Assert.Equal("connect_failed", (await Assert.ThrowsAsync<McpException>(() => connections.TestAsync(server, token))).Code);
+            Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(server.Id, token))!).Status);
 
             // Failures older than ten minutes no longer count toward the pause.
             clock.Advance(TimeSpan.FromMinutes(11));
@@ -456,7 +457,7 @@ public sealed class McpApiPostgreSqlTests
                 clock.Advance(TimeSpan.FromSeconds(wait));
                 Assert.Equal("connect_failed", (await RefreshAsync()).Code);
             }
-            Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+            Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(server.Id, token))!).Status);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
@@ -492,7 +493,7 @@ public sealed class McpApiPostgreSqlTests
                 Assert.Equal("invalid_credential", refused.Code);
                 Assert.Contains("no saved credential", refused.Message, StringComparison.Ordinal);
             }
-            var (status, error) = connections.Status((await store.GetServerAsync(owner.Id, row.Config.Id, token))!);
+            var (status, error) = connections.Status((await store.GetServerAsync(row.Config.Id, token))!);
             Assert.Equal(McpStatus.Error, status);
             Assert.Contains("no saved credential", error, StringComparison.Ordinal);
             Assert.Equal("failed", McpStatus.Wire(status));

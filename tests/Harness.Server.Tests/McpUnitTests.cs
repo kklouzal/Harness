@@ -286,9 +286,9 @@ public sealed class McpUnitTests
         var workspace = Directory.CreateTempSubdirectory("harness-mcp-results-").FullName;
         try
         {
-            var server = new McpServerConfig(Guid.NewGuid(), Guid.NewGuid(), "files", new Uri("https://mcp.example/"),
+            var server = new McpServerConfig(Guid.NewGuid(), "files", new Uri("https://mcp.example/"),
                 McpTransports.Auto, McpAuthKinds.None, false, false, false, 30, 120, 2048, null, 1);
-            McpToolExecutor.Request Request(bool images = false, bool audio = false) => new(server.OwnerUserId, Guid.NewGuid(), Guid.NewGuid(),
+            McpToolExecutor.Request Request(bool images = false, bool audio = false) => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
                 Guid.NewGuid(), workspace,
                 new(server.Id, "files", "read", new string('a', 64)), "{}", images, audio);
             var token = TestContext.Current.CancellationToken;
@@ -457,9 +457,9 @@ public sealed class McpUnitTests
         var workspace = Directory.CreateTempSubdirectory("harness-mcp-items-").FullName;
         try
         {
-            var server = new McpServerConfig(Guid.NewGuid(), Guid.NewGuid(), "files", new Uri("https://mcp.example/"),
+            var server = new McpServerConfig(Guid.NewGuid(), "files", new Uri("https://mcp.example/"),
                 McpTransports.Auto, McpAuthKinds.None, false, false, false, 30, 120, 65_536, null, 1);
-            McpToolExecutor.Request Request() => new(server.OwnerUserId, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), workspace,
+            McpToolExecutor.Request Request() => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), workspace,
                 new(server.Id, "files", "read", new string('a', 64)), "{}", false, false);
             var token = TestContext.Current.CancellationToken;
 

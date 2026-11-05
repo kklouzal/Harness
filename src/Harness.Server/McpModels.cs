@@ -13,6 +13,7 @@ internal static class McpStatus
         Connecting => "connecting",
         Error or Failed => "failed",
         NeedsAuth => "sign_in_required",
+        Disabled => "disabled",
         _ => null
     };
 
@@ -21,9 +22,11 @@ internal static class McpStatus
     internal const string Connected = "connected";
     // The last attempt failed; the next use retries after its backoff.
     internal const string Error = "error";
-    // Five failures within ten minutes: no attempts until the owner reconnects.
+    // Five failures within ten minutes: no attempts until the session is reconnected.
     internal const string Failed = "failed";
     internal const string NeedsAuth = "needs_auth";
+    // Off or removed by an Administrator, for every owner. Never persisted: it comes from the configuration.
+    internal const string Disabled = "disabled";
 }
 
 internal static class McpAuthKinds
@@ -43,10 +46,13 @@ internal static class McpTransports
     internal static readonly string[] All = [Auto, StreamableHttp, Sse];
 }
 
-/// <summary>A server's connection-relevant configuration; <see cref="Revision"/> identifies it.</summary>
-internal sealed record McpServerConfig(Guid Id, Guid OwnerUserId, string Name, Uri Url, string Transport, string AuthKind,
+/// <summary>
+/// A shared server's connection-relevant configuration; <see cref="Revision"/> and <see cref="CredentialGeneration"/>
+/// identify it. It is instance configuration with no owner: whose session uses it is the caller's argument.
+/// </summary>
+internal sealed record McpServerConfig(Guid Id, string Name, Uri Url, string Transport, string AuthKind,
     bool AllowPrivateNetwork, bool TrustAnnotations, bool DefaultEnabled, int ConnectTimeoutSeconds, int CallTimeoutSeconds,
-    int ResultModelBytes, string? ProtocolEra, long Revision);
+    int ResultModelBytes, string? ProtocolEra, long Revision, long CredentialGeneration = 1, bool Enabled = true);
 
 /// <param name="Configured">A static credential is stored, or for <c>oauth</c> a pre-registered client.</param>
 /// <param name="HasToken">A bearer token is stored, or for <c>oauth</c> OAuth tokens (signed in).</param>
@@ -56,7 +62,7 @@ internal sealed record McpCredentialSummary(bool Configured, IReadOnlyList<strin
 internal sealed record McpServerRow(McpServerConfig Config, JsonElement? ServerInfo, string? Instructions, string LastStatus,
     string? LastError, DateTime? LastCheckedAt, DateTime CreatedAt, DateTime UpdatedAt, McpCredentialSummary Credential,
     int ToolCount, int PendingCount, int DefaultEnabledToolCount, bool OfferPrompts, McpServerFeatures? Capabilities,
-    int PromptCount, McpResourceCounts? ResourceCounts);
+    int PromptCount, McpResourceCounts? ResourceCounts, bool Retired = false);
 
 /// <summary>What a server advertised in its capabilities at the last connection (docs/mcp.md#prompts, #resources).</summary>
 internal sealed record McpServerFeatures(bool Prompts, bool Resources, bool Completions)
@@ -89,7 +95,7 @@ internal sealed record McpCredentialInput(string Action, IReadOnlyDictionary<str
 
 internal sealed record McpServerInput(string? Name, string? Url, string? Transport, string? AuthKind, bool? AllowPrivateNetwork,
     bool? TrustAnnotations, bool? DefaultEnabled, int? ConnectTimeoutSeconds, int? CallTimeoutSeconds, int? ResultModelBytes,
-    McpCredentialInput? Credential, bool? OfferPrompts = null);
+    McpCredentialInput? Credential, bool? OfferPrompts = null, bool? Enabled = null);
 
 /// <summary>Decrypted static credentials. Never logged, placed in URLs or arguments, or sent to a sandbox.</summary>
 internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> Headers, string? Token)
@@ -173,7 +179,7 @@ internal sealed record McpOAuthTokens(string AccessToken, string TokenType, stri
 }
 
 /// <summary>
-/// A server's stored OAuth credential (kind <c>oauth</c>): the owner's pre-registered client and/or
+/// A server's stored OAuth credential (kind <c>oauth</c>): the pre-registered client and/or
 /// the tokens. Never logged, placed in URLs or arguments, or sent to a sandbox.
 /// </summary>
 internal sealed record McpOAuthCredential(McpOAuthClient? Client, McpOAuthTokens? Tokens)
@@ -220,7 +226,7 @@ internal sealed record McpOAuthCredential(McpOAuthClient? Client, McpOAuthTokens
 }
 
 /// <summary>
-/// A non-interactive OAuth connection reached the browser step: the owner must sign in (again).
+/// A non-interactive OAuth connection reached the browser step: an Administrator must sign in (again).
 /// <see cref="Scope"/> is the scope the SDK asked for, which includes a step-up's added scopes.
 /// </summary>
 internal sealed class McpSignInRequiredException(string? scope, bool stepUp)
@@ -339,7 +345,7 @@ internal sealed class McpException(string code, string message, Exception? cause
         "revision_conflict" or "name_conflict" or "no_pending_change" or "pending_changed" or "conversation_busy"
             or "inherited_selection" or "server_off" or "resources_unsupported" or "completions_unsupported"
             or "not_oauth" or "oauth_unavailable" or "sign_in_stale" or "sign_in_expired" or "sign_in_denied"
-            or "elicitation_closed" => 409,
+            or "elicitation_closed" or "server_disabled" => 409,
         "attachment_limit" => 413,
         "credential_storage_unavailable" => 503,
         "connect_failed" or "server_failed" or "needs_auth" or "protocol_error" or "list_failed" or "request_failed"
