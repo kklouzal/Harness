@@ -8,7 +8,7 @@ internal static class ExecutionScopeEndpoints
     private static async Task<IResult> ReadAsync(Guid conversationId, CurrentIdentity identity,
         IConfiguration configuration, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner),

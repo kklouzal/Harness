@@ -44,6 +44,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
     /// <summary>The sign-in Pod mounts only the native home, so nothing about the owner's workspace is touched for it.</summary>
     internal void PrepareNativeHome(Guid owner)
     {
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Owner runtimes are Linux Pods.");
         RequireBacking();
         Directory.CreateDirectory(settings.ServerNativeHome(owner), OwnerOnly);
     }

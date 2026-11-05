@@ -213,7 +213,7 @@ internal static class AttentionPages
               AND te.status='succeeded' AND te.provider_tool_name='ask_user'
               AND {TranscriptVisibility.ToolSql("te")};
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation", conversationId);

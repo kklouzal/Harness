@@ -12,7 +12,7 @@ internal static class ToolCallDetails
         Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT tool.provider_tool_name, tool.provider_arguments_json,

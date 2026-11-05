@@ -190,7 +190,7 @@ internal static class ConversationMaintenanceFailures
             Guid conversationId, Guid? runId, IConfiguration configuration, CurrentIdentity identity,
             CancellationToken token) =>
         {
-            await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, token);
             var connection = ownerDb.Connection;
             await using var exists = new NpgsqlCommand("""
                 SELECT EXISTS(SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner)

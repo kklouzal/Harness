@@ -378,7 +378,7 @@ internal sealed class ChannelVoiceIngressWorker(
             // Atomic acceptance detaches retirement cancellation before durable
             // original-route input begins; accepted input survives a later move.
             var authority = await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, requestToken);
-            if (!authority.CanCollect || !contexts.TryAcceptSession(item.Account, item.Context, registration))
+            if (!authority.CanCollect || !contexts.TryAcceptSession(item.Account, item.Context!, registration))
             {
                 if (logger.IsEnabled(LogLevel.Information))
                     logger.LogInformation(

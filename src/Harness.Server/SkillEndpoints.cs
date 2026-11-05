@@ -79,7 +79,7 @@ internal static class SkillEndpoints
 
     private static async Task<bool> OwnsAgentAsync(IConfiguration configuration, Guid owner, Guid agent, CancellationToken ct)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), owner, ct);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, owner, ct);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner", connection);
         command.Parameters.AddWithValue("owner", owner);
@@ -90,7 +90,7 @@ internal static class SkillEndpoints
     private static async Task<IResult> ListAsync(Guid? agentId, Guid? after, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken ct)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, ct);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, ct);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT @agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
@@ -117,7 +117,7 @@ internal static class SkillEndpoints
     private static async Task<IResult> DetailAsync(Guid? agentId, Guid skillId, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken ct)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, ct);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, ct);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT s.id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason,s.agent_id,origin.name
@@ -147,7 +147,7 @@ internal static class SkillEndpoints
     private static async Task<IResult> ChangeAsync(Guid? agentId, Guid skillId, bool delete, IConfiguration configuration,
         CurrentIdentity identity, RunCancellationCoordinator cancellations, AssistantDeltaBroadcaster broadcaster, CancellationToken ct)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, ct);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, ct);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (agentId is { } requestingAgent)

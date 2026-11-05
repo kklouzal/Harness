@@ -220,7 +220,7 @@ internal sealed class ConversationContextService(
             """;
         }
 
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), ownerUserId, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, ownerUserId, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         // Resolve once: separate result sets must not switch occurrences if a

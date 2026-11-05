@@ -110,7 +110,7 @@ internal static class FeatureEndpoints
             ORDER BY p.owner_user_id IS NOT NULL, p.display_order, p.id;
             """;
         var result = new List<VisibleProviderResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
@@ -1005,7 +1005,7 @@ internal static class FeatureEndpoints
                     reasoningEffort, StringComparer.Ordinal)))
             return Invalid("The selected reasoning effort is not supported by the selected model.");
 
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
@@ -1130,7 +1130,7 @@ internal static class FeatureEndpoints
             """;
 
         var agents = new List<AgentResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
@@ -1168,7 +1168,7 @@ internal static class FeatureEndpoints
             RETURNING id, owner_user_id, name, system_prompt, step_limit;
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
@@ -1224,7 +1224,7 @@ internal static class FeatureEndpoints
             SELECT id, owner_user_id, name, system_prompt, step_limit FROM updated;
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", agentId);
@@ -1270,7 +1270,7 @@ internal static class FeatureEndpoints
             """;
 
         var conversations = new List<ConversationResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -1340,7 +1340,7 @@ internal static class FeatureEndpoints
                 UNION ALL SELECT 1 FROM subagent_tasks t JOIN conversations c ON c.id=t.child_conversation_id
                 WHERE c.agent_id=@agent_id AND c.owner_user_id=@owner_user_id AND t.settled_at IS NULL);
             """;
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await cronJobStore.LockScheduleForMutationAsync(
@@ -1421,7 +1421,7 @@ internal static class FeatureEndpoints
                 selected_model, reasoning_effort, NULL::uuid, NULL::uuid;
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
@@ -1468,7 +1468,7 @@ internal static class FeatureEndpoints
             """;
 
         var messages = new List<MessageResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -1534,7 +1534,7 @@ internal static class FeatureEndpoints
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -1586,7 +1586,7 @@ internal static class FeatureEndpoints
             ORDER BY created_at, id;
             """;
         var contents = new List<ReasoningContentResponse>(requested.Length);
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -1755,7 +1755,7 @@ internal static class FeatureEndpoints
             WHERE c.id=@conversation AND c.owner_user_id=@owner
             FOR UPDATE OF c, scope, p;
             """;
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using var read = new NpgsqlCommand(load, connection, transaction);
@@ -1931,7 +1931,7 @@ internal static class FeatureEndpoints
                 (SELECT t.parent_conversation_id FROM subagent_tasks t WHERE t.child_conversation_id = conversations.id);
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", conversationId);
@@ -2009,7 +2009,7 @@ internal static class FeatureEndpoints
                             AND (job.status IN ('queued','running')
                                 OR (job.started_at IS NOT NULL AND job.process_settled_at IS NULL))))));
             """;
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         // Lock bindings before conversations, matching channel rotation/update lock order.
@@ -2113,7 +2113,7 @@ internal static class FeatureEndpoints
             RETURNING id, conversation_id, run_id, role, content, created_at;
             """;
 
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
 
@@ -2189,7 +2189,7 @@ internal static class FeatureEndpoints
             """;
 
         var runs = new List<RunResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -2323,7 +2323,7 @@ internal static class FeatureEndpoints
             WHERE r.owner_user_id = @owner_user_id AND r.id = @run_id
               AND m.id = @message_id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), ownerUserId, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -2356,7 +2356,7 @@ internal static class FeatureEndpoints
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
 
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", runId);
@@ -2389,7 +2389,7 @@ internal static class FeatureEndpoints
             """;
 
         var executions = new List<ToolExecutionResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("run_id", runId);
@@ -2456,7 +2456,7 @@ internal static class FeatureEndpoints
             """;
 
         var executions = new List<ToolExecutionResponse>();
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -2502,7 +2502,7 @@ internal static class FeatureEndpoints
             ORDER BY requested_at, id;
             """;
         var outputs = new List<ToolOutputResponse>(requested.Length);
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -2558,7 +2558,7 @@ internal static class FeatureEndpoints
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
 
-        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var mutation = await RunCancellationPersistence.CancelInTransactionAsync(
@@ -2668,7 +2668,7 @@ internal static class FeatureEndpoints
             """;
         var rows = new List<ExecJobResponse>();
         var capacity = await execJobStore.ReadCapacityAsync(identity.User.Id, cancellationToken);
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation", conversationId);

@@ -310,8 +310,10 @@ public sealed partial class CronJobStorePostgreSqlTests
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
-                Assert.True(await PendingUserQuestionStore.ClearAsync(connection, null, owner.Id,
+                await using var transaction = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken);
+                Assert.True(await PendingUserQuestionStore.ClearAsync(connection, transaction, owner.Id,
                     queued.ConversationId.Value, question, TestContext.Current.CancellationToken));
+                await transaction.CommitAsync(TestContext.Current.CancellationToken);
             }
 
             Assert.False((await store.ProcessOneAsync(
