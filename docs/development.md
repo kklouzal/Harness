@@ -82,6 +82,7 @@ Run from the repository root on the actual intended checkout:
 ```bash
 dotnet restore Harness.slnx
 dotnet build Harness.slnx --no-restore
+(cd src/Harness.CloakAdapter && npm ci)  # CloakBridgeLifecycleTests drive the actual SDK
 dotnet test --solution Harness.slnx --no-build
 dotnet format Harness.slnx --verify-no-changes --no-restore
 bash scripts/test-exec-launcher
