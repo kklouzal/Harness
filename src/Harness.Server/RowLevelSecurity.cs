@@ -27,7 +27,7 @@ internal static class RowLevelSecurity
         "side_question_calls", "skill_revision_tombstones", "skill_source_tombstones", "skills", "subagent_tasks",
         "tool_executions", "user_notification_events", "user_skill_settings", "web_push_deliveries", "web_push_subscriptions",
         "managed_attachment_retirements", "channel_inbound_events", "channel_message_mutations",
-        "native_provider_metadata",
+        "native_provider_metadata", "memory_index_jobs",
     ];
 
     // Table, its foreign key column, parent table, parent key column.
@@ -56,7 +56,6 @@ internal static class RowLevelSecurity
         ("coding_turn_settlements", "run_id", "runs", "id"),
         ("conversation_compaction_payload_floors", "payload_compaction_id", "conversation_compactions", "id"),
         ("conversation_input_appends", "message_id", "messages", "id"),
-        ("memory_index_jobs", "source_message_id", "messages", "id"),
         ("memory_dream_page_messages", "page_id", "memory_dream_pages", "id"),
         ("skill_learning_calls", "job_id", "skill_learning_jobs", "id"),
         ("skill_revision_sources", "skill_id", "skills", "id"),
@@ -65,7 +64,10 @@ internal static class RowLevelSecurity
         ("tool_media_previews", "tool_execution_id", "tool_executions", "id"),
     ];
 
-    // Visible to every owner when instance-scoped (NULL owner), else only to their owner.
+    // Shared (NULL owner) rows are instance configuration: every owner reads them, and an owner transaction may lock
+    // them, because locking needs the UPDATE policy's USING (a selection holds the provider it names FOR SHARE). Only
+    // the instance context, a transaction with no owner, writes them, so an owner transaction, a User's or an
+    // Administrator's alike, cannot (spec 8.2). An owner's own rows follow the owner predicate.
     internal static readonly string[] MixedScopeTables = ["providers", "provider_defaults", "deny_rules", "deny_rule_seeds"];
 
     // No private content: instance configuration, routing metadata and authentication data.
@@ -82,15 +84,80 @@ internal static class RowLevelSecurity
         "channel_connection_maintenance",
     ];
 
-    // Only touches a table whose state differs: ALTER and DROP POLICY take exclusive locks, so a repeated
-    // migration must not block work when nothing changed.
-    private static string Policy(string table, string predicate) => $$"""
-        DO $policy$ BEGIN
-            IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '{{table}}'::regclass) THEN
-                ALTER TABLE {{table}} ENABLE ROW LEVEL SECURITY;
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '{{table}}'::regclass AND polname = 'harness_owner') THEN
-                CREATE POLICY harness_owner ON {{table}} USING ({{predicate}}) WITH CHECK ({{predicate}});
+    /// <summary>One policy as created: its command (pg_policy.polcmd) and its expressions.</summary>
+    internal sealed record PolicyDefinition(string Name, char Command, string? Using, string? Check)
+    {
+        internal string Clauses =>
+            $"FOR {Command switch { '*' => "ALL", 'r' => "SELECT", 'a' => "INSERT", 'w' => "UPDATE", 'd' => "DELETE", _ => throw new ArgumentOutOfRangeException(nameof(Command)) }}"
+            + (Using is null ? "" : $" USING ({Using})") + (Check is null ? "" : $" WITH CHECK ({Check})");
+    }
+
+    private const string OwnerPredicate = "owner_user_id = harness_current_owner()";
+    private const string SharedOrOwnerPredicate = "owner_user_id IS NULL OR owner_user_id = harness_current_owner()";
+    private const string ContextPredicate = "owner_user_id IS NOT DISTINCT FROM harness_current_owner()";
+
+    /// <summary>Every protected table and the exact policies it carries: no more, no fewer.</summary>
+    internal static IReadOnlyList<(string Table, PolicyDefinition[] Policies)> ProtectedTables() =>
+    [
+        .. OwnerColumnTables.Select(table => (table, Owned(OwnerPredicate))),
+        .. ParentTables.Select(entry => (entry.Table, Owned(
+            $"EXISTS (SELECT 1 FROM {entry.Parent} harness_parent WHERE harness_parent.{entry.ParentColumn} = {entry.Table}.{entry.Column})"))),
+        .. MixedScopeTables.Select(table => (table, new PolicyDefinition[]
+        {
+            new("harness_read", 'r', SharedOrOwnerPredicate, null),
+            new("harness_insert", 'a', null, ContextPredicate),
+            new("harness_update", 'w', SharedOrOwnerPredicate, ContextPredicate),
+            new("harness_delete", 'd', ContextPredicate, null),
+        })),
+    ];
+
+    private static PolicyDefinition[] Owned(string predicate) => [new("harness_owner", '*', predicate, predicate)];
+
+    // A policy is current when its command matches and its comment records the clauses it was created with, so a changed
+    // predicate replaces the policy on an upgraded schema too. Anything else on the table goes. The comment is written only
+    // here, by the migration role. Only a table whose state differs is touched: ALTER, CREATE and DROP POLICY take
+    // exclusive locks, so a repeated migration must not block work when nothing changed.
+    private static string Reconcile(string table, PolicyDefinition[] policies)
+    {
+        var sql = new System.Text.StringBuilder($$"""
+            DO $policy$ DECLARE stale name; BEGIN
+                IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '{{table}}'::regclass) THEN
+                    ALTER TABLE {{table}} ENABLE ROW LEVEL SECURITY;
+                END IF;
+                FOR stale IN SELECT polname FROM pg_policy WHERE polrelid = '{{table}}'::regclass
+                    AND polname <> ALL (ARRAY[{{string.Join(", ", policies.Select(policy => $"'{policy.Name}'"))}}]::name[]) LOOP
+                    EXECUTE format('DROP POLICY %I ON {{table}}', stale);
+                END LOOP;
+
+            """);
+        foreach (var policy in policies)
+            sql.Append($$"""
+                    IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '{{table}}'::regclass AND polname = '{{policy.Name}}'
+                        AND polcmd = '{{policy.Command}}' AND polpermissive AND polroles = '{0}'::oid[]
+                        AND obj_description(oid, 'pg_policy') = $clauses${{policy.Clauses}}$clauses$) THEN
+                        DROP POLICY IF EXISTS {{policy.Name}} ON {{table}};
+                        CREATE POLICY {{policy.Name}} ON {{table}} {{policy.Clauses}};
+                        COMMENT ON POLICY {{policy.Name}} ON {{table}} IS $clauses${{policy.Clauses}}$clauses$;
+                    END IF;
+
+                """);
+        sql.Append("""
+            END $policy$;
+
+            """);
+        return sql.ToString();
+    }
+
+    // A table that row-level security no longer protects keeps none of it: a policy that went with a dropped column
+    // (DROP COLUMN ... CASCADE) would otherwise leave security enabled and every row hidden from the serving role.
+    private static string Unprotect(string table) => $$"""
+        DO $policy$ DECLARE stale name; BEGIN
+            IF to_regclass('{{table}}') IS NULL THEN RETURN; END IF;
+            FOR stale IN SELECT polname FROM pg_policy WHERE polrelid = '{{table}}'::regclass LOOP
+                EXECUTE format('DROP POLICY %I ON {{table}}', stale);
+            END LOOP;
+            IF (SELECT relrowsecurity FROM pg_class WHERE oid = '{{table}}'::regclass) THEN
+                ALTER TABLE {{table}} DISABLE ROW LEVEL SECURITY;
             END IF;
         END $policy$;
 
@@ -98,18 +165,41 @@ internal static class RowLevelSecurity
 
     internal static string PoliciesSql()
     {
+        // Inlined into every policy: no SET clause, which would stop inlining, and PARALLEL SAFE, which a protected
+        // table's plans need to run in parallel. It uses built-ins only, schema-qualified, and is not SECURITY DEFINER.
         var sql = new System.Text.StringBuilder("""
             CREATE OR REPLACE FUNCTION harness_current_owner() RETURNS uuid
-                LANGUAGE sql STABLE SET search_path = public, pg_temp
-                AS $$ SELECT NULLIF(current_setting('harness.owner_user_id', TRUE), '')::uuid $$;
+                LANGUAGE sql STABLE PARALLEL SAFE
+                AS $$ SELECT NULLIF(pg_catalog.current_setting('harness.owner_user_id', TRUE), '')::pg_catalog.uuid $$;
+
+            -- An owner transaction may lock a shared row (harness_update's USING), and the policy's WITH CHECK refuses
+            -- any new row that stays shared. What it cannot see is the old row, so this refuses an owner taking one.
+            CREATE OR REPLACE FUNCTION harness_refuse_shared_row_claim() RETURNS trigger
+                LANGUAGE plpgsql AS $function$
+            BEGIN
+                IF harness_current_owner() IS NOT NULL THEN
+                    RAISE EXCEPTION 'Shared configuration is changed only outside an owner''s transaction.'
+                        USING ERRCODE = 'insufficient_privilege';
+                END IF;
+                RETURN NEW;
+            END $function$;
 
             """);
-        foreach (var table in OwnerColumnTables)
-            sql.Append(Policy(table, "owner_user_id = harness_current_owner()"));
-        foreach (var (table, column, parent, parentColumn) in ParentTables)
-            sql.Append(Policy(table, $"EXISTS (SELECT 1 FROM {parent} harness_parent WHERE harness_parent.{parentColumn} = {table}.{column})"));
         foreach (var table in MixedScopeTables)
-            sql.Append(Policy(table, "owner_user_id IS NULL OR owner_user_id = harness_current_owner()"));
+            sql.Append($$"""
+                DO $claim$ BEGIN
+                    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = '{{table}}'::regclass AND tgname = 'harness_refuse_shared_row_claim') THEN
+                        CREATE TRIGGER harness_refuse_shared_row_claim BEFORE UPDATE OF owner_user_id ON {{table}}
+                            FOR EACH ROW WHEN (OLD.owner_user_id IS NULL AND NEW.owner_user_id IS NOT NULL)
+                            EXECUTE FUNCTION harness_refuse_shared_row_claim();
+                    END IF;
+                END $claim$;
+
+                """);
+        foreach (var (table, policies) in ProtectedTables())
+            sql.Append(Reconcile(table, policies));
+        foreach (var table in UnprotectedTables)
+            sql.Append(Unprotect(table));
         return sql.ToString();
     }
 
@@ -124,7 +214,11 @@ internal static class RowLevelSecurity
                 EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO {quoted}', current_schema());
                 EXECUTE format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA %I TO {quoted}', current_schema());
             END $grants$;
-            REVOKE INSERT, UPDATE, DELETE ON harness_schema_version, provider_registry_imports FROM {quoted};
+            REVOKE INSERT, UPDATE, DELETE ON harness_schema_version, harness_schema_migrations, provider_registry_imports FROM {quoted};
+            -- The instance record: the serving process adopts a trust bundle's instance UUID and locks the row as the
+            -- shared-registry mutex (FOR UPDATE needs UPDATE on one column). The rollback fences are the operator's.
+            REVOKE INSERT, UPDATE, DELETE ON harness_instance FROM {quoted};
+            GRANT UPDATE (instance_id) ON harness_instance TO {quoted};
             REVOKE INSERT, UPDATE, DELETE ON channel_routes, channel_route_tombstones FROM {quoted};
             REVOKE UPDATE ON channel_event_receipts FROM {quoted};
             """;

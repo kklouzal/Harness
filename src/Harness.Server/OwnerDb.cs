@@ -25,6 +25,24 @@ internal sealed class OwnerTransaction : IAsyncDisposable
     internal NpgsqlTransaction Transaction { get; }
     internal Guid OwnerUserId { get; }
 
+    /// <summary>
+    /// The statements that follow run in the instance context, which writes shared configuration rows and sees no
+    /// private row, until <see cref="UseOwnerContextAsync"/>. Row-level security lets only this context write a shared
+    /// row (spec 8.2), so an Administrator's change to shared configuration that must be atomic with the owner's own
+    /// rows switches here; the caller has already authorized it.
+    /// </summary>
+    internal Task UseInstanceContextAsync(CancellationToken cancellationToken) => ApplyAsync("", cancellationToken);
+
+    /// <summary>Returns the transaction to its owner's context.</summary>
+    internal Task UseOwnerContextAsync(CancellationToken cancellationToken) => ApplyAsync(OwnerUserId.ToString("D"), cancellationToken);
+
+    private async Task ApplyAsync(string owner, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("SELECT set_config('harness.owner_user_id', @owner, TRUE)", Connection, Transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     internal async Task CommitAsync(CancellationToken cancellationToken)
     {
         await Transaction.CommitAsync(cancellationToken);
@@ -83,17 +101,6 @@ internal static class OwnerDb
         IsolationLevel isolationLevel = IsolationLevel.ReadCommitted) =>
         OpenAsync(connectionString, ownerUserId, commitOnDispose: true, isolationLevel, cancellationToken);
 
-    /// <summary>Applies the owner to a transaction the caller already holds, for helpers that begin their own.</summary>
-    internal static async Task SetOwnerAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, CancellationToken cancellationToken)
-    {
-        if (ownerUserId == Guid.Empty)
-            throw new InvalidOperationException("A private database operation requires an owner.");
-        await using var command = new NpgsqlCommand("SELECT set_config('harness.owner_user_id', @owner, TRUE)", connection, transaction);
-        command.Parameters.AddWithValue("owner", ownerUserId.ToString("D"));
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
     private static async Task<OwnerTransaction> OpenAsync(
         string connectionString, Guid ownerUserId, bool commitOnDispose, IsolationLevel isolationLevel, CancellationToken cancellationToken)
     {
@@ -104,8 +111,9 @@ internal static class OwnerDb
         {
             await connection.OpenAsync(cancellationToken);
             var transaction = await connection.BeginTransactionAsync(isolationLevel, cancellationToken);
-            await SetOwnerAsync(connection, transaction, ownerUserId, cancellationToken);
-            return new OwnerTransaction(connection, transaction, ownerUserId, commitOnDispose);
+            var scope = new OwnerTransaction(connection, transaction, ownerUserId, commitOnDispose);
+            await scope.UseOwnerContextAsync(cancellationToken);
+            return scope;
         }
         catch
         {

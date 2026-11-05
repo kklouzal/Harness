@@ -79,31 +79,258 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal(0L, reader.GetInt64(5));
     }
 
+    private sealed record PolicyState(string Table, string Name, char Command, string? Using, string? Check, string? Comment);
+
+    // Every policy in the schema as PostgreSQL deparses it, and which tables have row-level security on.
+    private async Task<(Dictionary<string, bool> Tables, List<PolicyState> Policies)> ReadPolicyStateAsync()
+    {
+        await using var connection = new NpgsqlConnection(Owner);
+        await connection.OpenAsync();
+        var tables = new Dictionary<string, bool>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT c.relname, c.relrowsecurity FROM pg_class c
+            WHERE c.relnamespace = current_schema()::regnamespace AND c.relkind IN ('r','p')
+            """, connection))
+        await using (var reader = await command.ExecuteReaderAsync())
+            while (await reader.ReadAsync()) tables[reader.GetString(0)] = reader.GetBoolean(1);
+        var policies = new List<PolicyState>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT c.relname, p.polname, p.polcmd, pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid),
+                   obj_description(p.oid, 'pg_policy')
+            FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
+            WHERE c.relnamespace = current_schema()::regnamespace ORDER BY 1, 2
+            """, connection))
+        await using (var reader = await command.ExecuteReaderAsync())
+            while (await reader.ReadAsync())
+                policies.Add(new(reader.GetString(0), reader.GetString(1), reader.GetChar(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5)));
+        return (tables, policies);
+    }
+
+    private static void AssertPoliciesAreExactlyTheDefinitions(Dictionary<string, bool> tables, List<PolicyState> policies)
+    {
+        var expected = RowLevelSecurity.ProtectedTables();
+        var protectedTables = expected.Select(entry => entry.Table).ToHashSet();
+        var unprotected = RowLevelSecurity.UnprotectedTables.ToHashSet();
+        Assert.Empty(protectedTables.Intersect(unprotected));
+        Assert.DoesNotContain(tables.Keys, table => !protectedTables.Contains(table) && !unprotected.Contains(table));
+        foreach (var (table, definitions) in expected)
+        {
+            Assert.True(tables.TryGetValue(table, out var enabled) && enabled, table);
+            Assert.Equal(
+                definitions.Select(policy => (policy.Name, policy.Command, policy.Clauses)).OrderBy(policy => policy.Name),
+                policies.Where(policy => policy.Table == table).Select(policy => (policy.Name, policy.Command, policy.Comment!)));
+        }
+        foreach (var table in unprotected.Where(tables.ContainsKey))
+        {
+            Assert.False(tables[table], table);
+            Assert.DoesNotContain(policies, policy => policy.Table == table);
+        }
+    }
+
     [PostgreSqlFact]
-    public async Task EveryTableIsClassifiedAndEveryPrivateTableHasItsPolicy()
+    public async Task EveryTableIsClassifiedAndCarriesExactlyItsPolicies()
+    {
+        await MigrateAsync();
+        var (tables, policies) = await ReadPolicyStateAsync();
+        AssertPoliciesAreExactlyTheDefinitions(tables, policies);
+        Assert.Contains(policies, policy => policy is { Table: "agents", Name: "harness_owner", Command: '*' }
+            && policy.Using == "(owner_user_id = harness_current_owner())" && policy.Check == policy.Using);
+    }
+
+    // Production's schema predates the reconciliation: its policies carry no record of their clauses, its mixed-scope tables
+    // one all-commands policy, and a table can have lost its owner column, and with it its policy, while security stayed on.
+    // Migration brings that to exactly what a fresh schema gets, and a second run changes nothing.
+    [PostgreSqlFact]
+    public async Task AnUpgradedSchemaConvergesOnTheCurrentPoliciesAndFunction()
+    {
+        await MigrateAsync();
+        var fresh = await ReadPolicyStateAsync();
+        await ExecuteAsOwnerRoleAsync("""
+            DO $production$ DECLARE policy record; BEGIN
+                FOR policy IN SELECT p.polname, c.relname FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
+                    WHERE c.relnamespace = current_schema()::regnamespace LOOP
+                    EXECUTE format('COMMENT ON POLICY %I ON %I IS NULL', policy.polname, policy.relname);
+                END LOOP;
+            END $production$;
+            DROP POLICY harness_read ON providers; DROP POLICY harness_insert ON providers;
+            DROP POLICY harness_update ON providers; DROP POLICY harness_delete ON providers;
+            CREATE POLICY harness_owner ON providers USING (owner_user_id IS NULL OR owner_user_id = harness_current_owner())
+                WITH CHECK (owner_user_id IS NULL OR owner_user_id = harness_current_owner());
+            DROP POLICY harness_owner ON agents;
+            CREATE POLICY harness_owner ON agents USING (true) WITH CHECK (true);
+            ALTER TABLE channel_accounts ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE channel_routes ENABLE ROW LEVEL SECURITY;
+            CREATE POLICY harness_owner ON channel_routes USING (false);
+            CREATE OR REPLACE FUNCTION harness_current_owner() RETURNS uuid
+                LANGUAGE sql STABLE SET search_path = public, pg_temp
+                AS $$ SELECT NULLIF(current_setting('harness.owner_user_id', TRUE), '')::uuid $$;
+            """);
+
+        await MigrateAsync();
+        var upgraded = await ReadPolicyStateAsync();
+        AssertPoliciesAreExactlyTheDefinitions(upgraded.Tables, upgraded.Policies);
+        Assert.Equal(fresh.Tables, upgraded.Tables);
+        Assert.Equal(fresh.Policies, upgraded.Policies);
+        Assert.Equal(1L, await CountAsOwnerRoleAsync("""
+            SELECT count(*) FROM pg_proc WHERE oid = 'harness_current_owner'::regproc
+                AND proconfig IS NULL AND proparallel = 's' AND provolatile = 's' AND NOT prosecdef
+            """));
+
+        // Nothing differs now, so nothing is replaced: the same policy rows survive another migration.
+        var before = await CountAsOwnerRoleAsync("SELECT sum(oid::bigint)::bigint FROM pg_policy");
+        await MigrateAsync();
+        Assert.Equal(before, await CountAsOwnerRoleAsync("SELECT sum(oid::bigint)::bigint FROM pg_policy"));
+    }
+
+    // The owner predicate is inlined into each policy: the plan evaluates current_setting itself, with no function call,
+    // so the qual is a plain stable expression and the plan may run in parallel.
+    [PostgreSqlFact]
+    public async Task TheOwnerFunctionIsInlinedIntoThePolicies()
+    {
+        await MigrateAsync();
+        var (alice, bob, _) = await TwoOwnersAsync();
+        try
+        {
+            await using var owner = await OwnerDb.BeginAsync(Runtime, alice, CancellationToken.None);
+            foreach (var sql in new[] { "SELECT * FROM agents", "SELECT * FROM skill_revisions", "SELECT * FROM providers" })
+            {
+                await using var explain = new NpgsqlCommand("EXPLAIN (VERBOSE, COSTS OFF) " + sql, owner.Connection, owner.Transaction);
+                var plan = new System.Text.StringBuilder();
+                await using (var reader = await explain.ExecuteReaderAsync())
+                    while (await reader.ReadAsync()) plan.AppendLine(reader.GetString(0));
+                Assert.Contains("current_setting('harness.owner_user_id'::text, true)", plan.ToString(), StringComparison.Ordinal);
+                Assert.DoesNotContain("harness_current_owner", plan.ToString(), StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(Owner, alice, bob);
+        }
+    }
+
+    // Spec 8.1: a privileged function fixes its search path and is not executable by everyone (ledger P0-8).
+    [PostgreSqlFact]
+    public async Task EverySecurityDefinerFunctionFixesItsSearchPathAndIsNotPublic()
     {
         await MigrateAsync();
         await using var connection = new NpgsqlConnection(Owner);
         await connection.OpenAsync();
-        var actual = new Dictionary<string, (bool Enabled, bool HasPolicy)>();
-        await using (var command = new NpgsqlCommand("""
-            SELECT c.relname, c.relrowsecurity, EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid)
-            FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
-            """, connection))
+        await using var command = new NpgsqlCommand("""
+            SELECT p.oid::regprocedure::text,
+                   EXISTS (SELECT 1 FROM unnest(p.proconfig) setting WHERE setting LIKE 'search\_path=%'),
+                   has_function_privilege('public', p.oid, 'EXECUTE')
+            FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef
+            """, connection);
+        var definers = new List<(string Function, bool SearchPath, bool Public)>();
         await using (var reader = await command.ExecuteReaderAsync())
-            while (await reader.ReadAsync()) actual[reader.GetString(0)] = (reader.GetBoolean(1), reader.GetBoolean(2));
-
-        var protectedTables = RowLevelSecurity.OwnerColumnTables
-            .Concat(RowLevelSecurity.ParentTables.Select(entry => entry.Table))
-            .Concat(RowLevelSecurity.MixedScopeTables).ToHashSet();
-        var unprotected = RowLevelSecurity.UnprotectedTables.ToHashSet();
-        Assert.Empty(protectedTables.Intersect(unprotected));
-        Assert.DoesNotContain(actual.Keys, table => !protectedTables.Contains(table) && !unprotected.Contains(table));
-        foreach (var table in protectedTables)
+            while (await reader.ReadAsync()) definers.Add((reader.GetString(0), reader.GetBoolean(1), reader.GetBoolean(2)));
+        Assert.NotEmpty(definers);
+        Assert.All(definers, definer =>
         {
-            Assert.True(actual.TryGetValue(table, out var state), table);
-            Assert.True(state.Enabled && state.HasPolicy, table);
+            Assert.True(definer.SearchPath, definer.Function);
+            Assert.False(definer.Public, definer.Function);
+        });
+    }
+
+    // Spec 8.2: shared configuration is read by every owner and written only outside any owner's transaction, so
+    // neither a User's nor an Administrator's owner transaction changes it; the database refuses, not only the role check.
+    [PostgreSqlFact]
+    public async Task SharedRowsAreReadAndLockedByOwnersButWrittenOnlyInTheInstanceContext()
+    {
+        await MigrateAsync();
+        var (alice, bob, agent) = await TwoOwnersAsync();
+        try
+        {
+            var provider = Guid.NewGuid();
+            var rule = Guid.NewGuid();
+            await ExecuteAsOwnerRoleAsync("""
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
+                VALUES (@provider, NULL, 'Shared', 'llama.cpp', 'http://provider.invalid/', 'm', 60, TRUE, 100, '{"baseUrl":"http://provider.invalid/"}');
+                INSERT INTO deny_rules (id, owner_user_id, scope, kind, effect, pattern, position)
+                VALUES (@rule, NULL, 'global', 'tool', 'deny', 'exec', 100);
+                INSERT INTO deny_rule_seeds (owner_user_id, target, default_key) VALUES (NULL, 'global', 'rls-fixture');
+                """, ("provider", provider), ("rule", rule));
+
+            foreach (var refused in new[]
+            {
+                "UPDATE providers SET name='Taken' WHERE id=@provider",
+                "INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration) "
+                    + "VALUES (gen_random_uuid(), NULL, 'Forged', 'llama.cpp', 'http://provider.invalid/', 'm', 60, TRUE, 101, '{\"baseUrl\":\"http://provider.invalid/\"}')",
+                "UPDATE provider_defaults SET unavailable_default_roles='{compaction}' WHERE owner_user_id IS NULL",
+                "UPDATE provider_defaults SET owner_user_id=@owner WHERE owner_user_id IS NULL",
+                "UPDATE deny_rules SET pattern='web_search' WHERE id=@rule",
+                "UPDATE deny_rules SET owner_user_id=@owner, scope='agent', agent_id=@agent WHERE id=@rule",
+                "INSERT INTO deny_rules (id, owner_user_id, scope, kind, effect, pattern, position) VALUES (gen_random_uuid(), NULL, 'global', 'tool', 'deny', 'exec', 101)",
+                "UPDATE deny_rule_seeds SET seeded_at=clock_timestamp() WHERE owner_user_id IS NULL",
+                "INSERT INTO deny_rule_seeds (owner_user_id, target, default_key) VALUES (NULL, 'global', 'forged')",
+            })
+            {
+                await using var owner = await OwnerDb.BeginAsync(Runtime, alice, CancellationToken.None);
+                await using var command = new NpgsqlCommand(refused, owner.Connection, owner.Transaction);
+                command.Parameters.AddWithValue("provider", provider);
+                command.Parameters.AddWithValue("rule", rule);
+                command.Parameters.AddWithValue("owner", alice);
+                command.Parameters.AddWithValue("agent", agent);
+                var exception = await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync());
+                Assert.True(exception.SqlState == PostgresErrorCodes.InsufficientPrivilege, $"{refused}: {exception.SqlState}");
+            }
+            await using (var owner = await OwnerDb.BeginAsync(Runtime, alice, CancellationToken.None))
+            {
+                foreach (var hidden in new[] { "DELETE FROM providers WHERE id=@provider", "DELETE FROM deny_rules WHERE id=@rule",
+                    "DELETE FROM provider_defaults WHERE owner_user_id IS NULL", "DELETE FROM deny_rule_seeds WHERE owner_user_id IS NULL" })
+                {
+                    await using var command = new NpgsqlCommand(hidden, owner.Connection, owner.Transaction);
+                    command.Parameters.AddWithValue("provider", provider);
+                    command.Parameters.AddWithValue("rule", rule);
+                    Assert.Equal(0, await command.ExecuteNonQueryAsync());
+                }
+                // A selection still holds the shared row it names.
+                await using var lockRow = new NpgsqlCommand("SELECT id FROM providers WHERE id=@provider FOR SHARE", owner.Connection, owner.Transaction);
+                lockRow.Parameters.AddWithValue("provider", provider);
+                Assert.Equal(provider, await lockRow.ExecuteScalarAsync());
+                await owner.CommitAsync(CancellationToken.None);
+            }
+
+            // The instance context writes shared rows, inside an owner's transaction too, and there sees and writes no private row.
+            await using (var owner = await OwnerDb.BeginAsync(Runtime, alice, CancellationToken.None))
+            {
+                await owner.UseInstanceContextAsync(CancellationToken.None);
+                await using (var update = new NpgsqlCommand("UPDATE deny_rules SET pattern='web_search' WHERE id=@rule", owner.Connection, owner.Transaction))
+                {
+                    update.Parameters.AddWithValue("rule", rule);
+                    Assert.Equal(1, await update.ExecuteNonQueryAsync());
+                }
+                Assert.Equal(0L, await CountAgentAsync(owner.Connection, owner.Transaction, agent));
+                await using (var forged = new NpgsqlCommand(
+                    "INSERT INTO deny_rules (id, owner_user_id, scope, agent_id, kind, effect, pattern, position) VALUES (gen_random_uuid(), @owner, 'agent', @agent, 'tool', 'deny', 'exec', 1)",
+                    owner.Connection, owner.Transaction))
+                {
+                    forged.Parameters.AddWithValue("owner", alice);
+                    forged.Parameters.AddWithValue("agent", agent);
+                    Assert.Equal(PostgresErrorCodes.InsufficientPrivilege, (await Assert.ThrowsAsync<PostgresException>(() => forged.ExecuteNonQueryAsync())).SqlState);
+                }
+            }
+            await using (var owner = await OwnerDb.BeginAsync(Runtime, alice, CancellationToken.None))
+            {
+                await owner.UseInstanceContextAsync(CancellationToken.None);
+                await owner.UseOwnerContextAsync(CancellationToken.None);
+                Assert.Equal(1L, await CountAgentAsync(owner.Connection, owner.Transaction, agent));
+            }
+            await using (var system = await SystemDbFor())
+            await using (var delete = new NpgsqlCommand("DELETE FROM providers WHERE id=@provider; DELETE FROM deny_rules WHERE id=@rule", system))
+            {
+                delete.Parameters.AddWithValue("provider", provider);
+                delete.Parameters.AddWithValue("rule", rule);
+                Assert.Equal(2, await delete.ExecuteNonQueryAsync());
+            }
+            Assert.Equal(1L, await CountAsOwnerRoleAsync("SELECT count(*) FROM deny_rule_seeds WHERE default_key='rls-fixture'"));
+        }
+        finally
+        {
+            await ExecuteAsOwnerRoleAsync("DELETE FROM deny_rule_seeds WHERE default_key='rls-fixture'");
+            await PostgresTestSupport.DeleteUsers(Owner, alice, bob);
         }
     }
 
@@ -291,15 +518,20 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
             Assert.NotEqual(0L, await CountAsOwnerRoleAsync("SELECT count(*) FROM skill_source_tombstones WHERE owner_user_id = @owner", ("owner", alice)));
             Assert.NotEqual(0L, await CountAsOwnerRoleAsync("SELECT count(*) FROM skill_revision_tombstones WHERE owner_user_id = @owner", ("owner", alice)));
 
-            await using (var connection = new NpgsqlConnection(Runtime))
+            if (ownerContext)
             {
-                await connection.OpenAsync(token);
-                await using var transaction = await connection.BeginTransactionAsync(token);
-                if (ownerContext) await OwnerDb.SetOwnerAsync(connection, transaction, alice, token);
-                await using var delete = new NpgsqlCommand("DELETE FROM users WHERE id = @id", connection, transaction);
+                await using var owner = await OwnerDb.BeginAsync(Runtime, alice, token);
+                await using var delete = new NpgsqlCommand("DELETE FROM users WHERE id = @id", owner.Connection, owner.Transaction);
                 delete.Parameters.AddWithValue("id", alice);
                 Assert.Equal(1, await delete.ExecuteNonQueryAsync(token));
-                await transaction.CommitAsync(token);
+                await owner.CommitAsync(token);
+            }
+            else
+            {
+                await using var system = await SystemDbFor();
+                await using var delete = new NpgsqlCommand("DELETE FROM users WHERE id = @id", system);
+                delete.Parameters.AddWithValue("id", alice);
+                Assert.Equal(1, await delete.ExecuteNonQueryAsync(token));
             }
             foreach (var table in new[] { "skills", "skill_source_tombstones", "skill_revision_tombstones", "messages", "conversations", "agents" })
                 Assert.Equal(0L, await CountAsOwnerRoleAsync($"SELECT count(*) FROM {table} WHERE owner_user_id = @owner", ("owner", alice)));
@@ -408,11 +640,26 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
             "DROP POLICY harness_owner ON agents",
             "TRUNCATE agents",
             "CREATE TABLE stolen (id int)",
-            "UPDATE harness_schema_version SET version=0"
+            "UPDATE harness_schema_version SET version=0",
+            // One-time conversions would run again.
+            "DELETE FROM harness_schema_migrations",
+            "INSERT INTO harness_schema_migrations (name) VALUES ('forged')",
+            "UPDATE harness_schema_migrations SET applied_at=clock_timestamp()",
+            // The rollback fences are the operator's (scripts/restore-fence.sql).
+            "UPDATE harness_instance SET restore_epoch=restore_epoch+1",
+            "UPDATE harness_instance SET recovery_cutoff=clock_timestamp()",
+            "DELETE FROM harness_instance",
         })
         {
             await using var command = new NpgsqlCommand(sql, connection);
-            await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync());
+            var refused = await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync());
+            Assert.True(refused.SqlState == PostgresErrorCodes.InsufficientPrivilege, $"{sql}: {refused.SqlState}");
         }
+        // What the serving process does write there: the shared-registry lock and the adopted instance UUID.
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using (var registryLock = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", connection, transaction))
+            Assert.Equal(1, await registryLock.ExecuteScalarAsync());
+        await using (var adopt = new NpgsqlCommand("UPDATE harness_instance SET instance_id=instance_id", connection, transaction))
+            Assert.Equal(1, await adopt.ExecuteNonQueryAsync());
     }
 }

@@ -187,6 +187,22 @@ public sealed class DenyRuleApiPostgreSqlTests
             // A global rule belongs to the instance, so the other Administrator now sees and governs it too.
             Assert.Equal(DenyRuleDefaults.Global.Count + 1, (await Json(await otherClient.GetAsync("/api/rules", TestContext.Current.CancellationToken)))
                 .GetProperty("rules").GetArrayLength());
+            // And back to this owner's agent, keeping its identity and history; the other Administrator no longer sees it.
+            using (var back = await client.PutAsJsonAsync($"/api/rules/{id}", new
+            { scope = "agent", agentId, kind = "tool", effect = "deny", pattern = "exec_interactive", expectedRevision = 3 }, TestContext.Current.CancellationToken))
+            {
+                Assert.Equal(HttpStatusCode.OK, back.StatusCode);
+                var returned = await Json(back);
+                Assert.Equal(id, returned.GetProperty("id").GetGuid());
+                Assert.Equal(4, returned.GetProperty("revision").GetInt64());
+                Assert.Equal(rule.GetProperty("createdAt").GetDateTime(), returned.GetProperty("createdAt").GetDateTime());
+            }
+            Assert.Equal(DenyRuleDefaults.Global.Count, (await Json(await otherClient.GetAsync("/api/rules", TestContext.Current.CancellationToken)))
+                .GetProperty("rules").GetArrayLength());
+            // A global rule is deleted in the instance context.
+            using (var global = await client.PutAsJsonAsync($"/api/rules/{id}", new
+            { scope = "global", kind = "tool", effect = "deny", pattern = "exec_interactive", expectedRevision = 4 }, TestContext.Current.CancellationToken))
+                Assert.Equal(HttpStatusCode.OK, global.StatusCode);
 
             using (var deleted = await client.DeleteAsync($"/api/rules/{id}", TestContext.Current.CancellationToken))
                 Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
