@@ -108,7 +108,7 @@ export function McpSelectionDialog({ conversationId, loaded, locked, subagent, r
     {error && <p className="error" role="alert">{error}</p>}
     {loaded.error && <p className="error" role="alert">{view ? `The selection could not be refreshed: ${loaded.error}` : loaded.error}</p>}
     {!view && loaded.loading && <p className="muted" role="status">Loading MCP servers…</p>}
-    {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured. Add one in Settings → MCP servers; it then
+    {view && view.servers.length === 0 && <p className="muted">No MCP servers are configured. An Administrator adds one in Settings → MCP servers; it then
       appears here for every conversation.</p>}
     {view && view.servers.length > 0 && <ul className="mcp-panel-servers" aria-label="MCP servers">
       {view.servers.map(server => <McpPanelServer disabled={!editable} draft={draft} expanded={expanded.has(server.serverId)} key={server.serverId}
@@ -170,7 +170,7 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle,
       {signIn?.phase === 'done' && <p className={signIn.tone === 'success' ? 'workspace-success' : 'error'} role={signIn.tone === 'success' ? 'status' : 'alert'}>{signIn.text}</p>}
     </div>}
     <div hidden={!expanded} id={`${id}-tools`}>
-      {server.tools.length === 0 ? <p className="muted mcp-panel-empty">This server lists no tools yet. Test it in Settings → MCP servers.</p> : <>
+      {server.tools.length === 0 ? <p className="muted mcp-panel-empty">This server lists no tools yet. An Administrator can test it in Settings → MCP servers.</p> : <>
         <div className="mcp-panel-shortcuts" role="group" aria-label={`${server.name} shortcuts`}>
           <button className="secondary-button" disabled={disabled} type="button" aria-label={`Select every ${server.name} tool`}
             onClick={() => onChange(withAllMcpTools(draft, server, true))}>All</button>

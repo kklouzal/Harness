@@ -1,7 +1,8 @@
 import { createElement, useEffect, useState } from 'react'
+import { ApiError, api } from './appApi.ts'
 import type { ToolExecution } from './appTypes.ts'
 import { GeneratedToolImage } from './generatedToolImage.ts'
-import { sessionFetch, sessionResourceUrl } from './sessionTransport.ts'
+import { sessionResourceUrl } from './sessionTransport.ts'
 
 type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
 export type ViewedMedia = { kind: 'image' | 'video' | 'audio'; mediaType: string; byteLength: number }
@@ -19,11 +20,15 @@ export function parseViewedMedia(value: unknown): ViewedMedia {
   return { kind: media.kind as ViewedMedia['kind'], mediaType: media.mediaType, byteLength: media.byteLength }
 }
 
-export async function loadViewedMedia(id: string, signal: AbortSignal, fetcher: (path: string, init: RequestInit) => Promise<Response> = sessionFetch): Promise<ViewedMedia | null> {
-  const response = await fetcher(`/api/tool-executions/${encodeURIComponent(id)}/media`, { signal, cache: 'no-store' })
-  if (response.status === 404) return null
-  if (!response.ok) throw new Error('Media preview could not be loaded.')
-  return parseViewedMedia(await response.json())
+export async function loadViewedMedia(id: string, signal: AbortSignal, request: typeof api = api): Promise<ViewedMedia | null> {
+  let value: unknown
+  try {
+    value = await request<unknown>(`/api/tool-executions/${encodeURIComponent(id)}/media`, { signal, cache: 'no-store' })
+  } catch (failure) {
+    if (failure instanceof ApiError && failure.status === 404) return null
+    throw new Error('Media preview could not be loaded.', { cause: failure })
+  }
+  return parseViewedMedia(value)
 }
 
 // The same list as the server's preview routes (`ToolMediaPreviews.OwnedPreview`). `desktop_act` has a

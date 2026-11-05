@@ -13,7 +13,10 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
-import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
+import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
+import { fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+
+const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -471,6 +474,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation, force
   page.on('console', (message) => {
     if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) state.errors.push('console: ' + message.text())
   })
+  await page.addInitScript(installFetchEventStreams)
   await page.addInitScript(pageSetup)
   await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [WORKSPACE_NAVIGATION_KEY, JSON.stringify(navigation)])
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
@@ -488,6 +492,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation, force
     state.errors.push(`unexpected API request: ${request.method()} ${url.pathname}${url.search}`)
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
+  await installSessionRoutes(page)
   await page.goto(origin + '/#/' + navigation.view)
   const emitState = async (conversationId, options) => {
     const match = `/conversations/${conversationId}/events`
@@ -1155,7 +1160,7 @@ try {
       await page.waitForFunction(() => document.querySelector('.tool-progress small')?.textContent === '7')
       assert.equal(await bubble.locator('progress').count(), 0, 'no bar without a total')
       // A reconnect may have missed reports: none survives it.
-      await page.evaluate((match) => [...window.__sources].reverse().find(source => source.url.includes(match))?.onopen?.(new Event('open')), events)
+      await page.evaluate((match) => [...window.__sources].reverse().find(source => source.url.includes(match))?.onerror?.(new Event('error')), events)
       await page.locator('.tool-progress').waitFor({ state: 'detached' })
       // The server's next snapshot follows the reconnect (the fixture's history reads list no runs).
       await page.waitForFunction(() => !document.querySelector('.tool-bubble'))

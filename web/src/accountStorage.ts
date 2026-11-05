@@ -13,12 +13,16 @@ const legacyKey = /^harness[.-]/
 export const scopedStorageKey = (scope: StorageScope, name: string): string =>
   `${SCOPED_PREFIX}${scope.instanceId}:${scope.userId}:${name}`
 
-/** The named-key interface the state modules read and write, confined to one account. */
-export function scopedStorage(storage: ScopedStorage, scope: StorageScope): ScopedStorage {
+/**
+ * The named-key interface the state modules read and write, confined to one account. A function is read at each use:
+ * merely touching `window.localStorage` throws where storage is blocked, and each use already tolerates that.
+ */
+export function scopedStorage(storage: ScopedStorage | (() => ScopedStorage), scope: StorageScope): ScopedStorage {
+  const area = typeof storage === 'function' ? storage : () => storage
   return {
-    getItem: (name) => storage.getItem(scopedStorageKey(scope, name)),
-    setItem: (name, value) => storage.setItem(scopedStorageKey(scope, name), value),
-    removeItem: (name) => storage.removeItem(scopedStorageKey(scope, name)),
+    getItem: (name) => area().getItem(scopedStorageKey(scope, name)),
+    setItem: (name, value) => area().setItem(scopedStorageKey(scope, name), value),
+    removeItem: (name) => area().removeItem(scopedStorageKey(scope, name)),
   }
 }
 

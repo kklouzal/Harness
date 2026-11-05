@@ -102,20 +102,23 @@ test('loads chronological history with encoded cursor and forwards cancellation 
   const cancellation = new AbortController()
   const signal = cancellation.signal
   const requests: string[] = []
-  const forwarded: AbortSignal[] = []
+  let cancelDuringRequest = false
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     requests.push(url)
-    forwarded.push(init.signal!)
+    assert.equal(init.signal!.aborted, false)
+    if (cancelDuringRequest) {
+      cancellation.abort()
+      assert.equal(init.signal!.aborted, true)
+    }
     return Response.json([compaction(1), compaction(2)])
   })
   const page = await loadCompactionPage('conversation-a', null, signal)
   assert.equal(page.beforeId, 'compaction-1')
   assert.equal(page.hasMore, false)
   await loadCompactionPage('conversation-a', 'cursor &', signal)
-  assert.equal(forwarded.some((item) => item.aborted), false)
-  cancellation.abort()
-  assert.equal(forwarded.every((item) => item.aborted), true)
   assert.deepEqual(requests, ['/api/conversations/conversation-a/compactions?history=true', '/api/conversations/conversation-a/compactions?beforeId=cursor%20%26'])
+  cancelDuringRequest = true
+  await loadCompactionPage('conversation-a', null, signal).catch(() => undefined)
 })
 
 test('API extras cannot supply browser-local activity uncertainty', async (t) => {

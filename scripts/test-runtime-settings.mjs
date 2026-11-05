@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { attentionPage } from './attention-test-fixture.mjs'
+import { installSessionRoutes } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -71,6 +72,7 @@ try {
     errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
+  await installSessionRoutes(page)
   await page.goto(origin)
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
   await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()

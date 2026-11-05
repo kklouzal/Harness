@@ -1,4 +1,4 @@
-export const workspaceViewIds = ['chat', 'cron', 'agents', 'devices', 'memory-wiki', 'skill-library', 'account', 'channel-bindings', 'settings', 'help'] as const
+export const workspaceViewIds = ['chat', 'cron', 'agents', 'devices', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'account', 'help'] as const
 
 export type WorkspaceViewId = typeof workspaceViewIds[number]
 

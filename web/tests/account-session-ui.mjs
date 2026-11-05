@@ -1,0 +1,542 @@
+// The production-built App in real Chromium against a fixture API that behaves like the account routes: one session
+// per browser (as one cookie would be), context, antiforgery and role checks, and event streams that end and
+// reconnect. It covers what crosses tabs and accounts. Never contacts a live service, and says nothing about the real
+// server. Run: npm run test:account-session.
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
+
+const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { build, preview } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+
+const instanceId = '99999999-0000-4000-8000-000000000000'
+const stamp = '2026-11-05T12:00:00Z'
+const accounts = {
+  alice: { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', username: 'alice', displayName: 'Alice Example', role: 'Administrator', password: 'alice-long-enough-password', secret: 'ALICE-PRIVATE-AGENT' },
+  bob: { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', username: 'bob', displayName: 'Bob Example', role: 'User', password: 'bob-long-enough-password-1', secret: 'BOB-PRIVATE-AGENT' },
+}
+const agentOf = (account) => `${account.id.slice(0, 8)}-0000-4000-8000-000000000001`
+const conversationOf = (account) => `${account.id.slice(0, 8)}-0000-4000-8000-000000000002`
+const providerId = '33333333-3333-4333-8333-333333333333'
+const attachmentId = '55555555-5555-4555-8555-555555555555'
+// Routes a User has no business calling (spec 7.1, 18), whichever view or controller would be the caller.
+const administrative = /^\/api\/(settings|https(?!\/ca-certificate)|goal-ledger|channel-|command-templates|rules|language-packs|web-search|mcp\/servers|admin\/)/
+
+const results = []
+const failures = []
+async function check(name, run) {
+  try { await run(); results.push(name) } catch (error) { failures.push(`${name}: ${error.message}`) }
+}
+
+function createServer() {
+  return {
+    account: null, context: null, token: 'token-anonymous', fresh: false, generation: 0,
+    emailRecovery: false,
+    log: [],
+    bootstrapHttps: null,
+    pendingAntiforgeryFailure: false,
+    freshRequired: true,
+    managed: [],
+    allowlists: new Map(),
+    signIn(account) {
+      this.generation += 1
+      this.account = account
+      this.context = `cccccccc-0000-4000-8000-${String(this.generation).padStart(12, '0')}`
+      this.token = `token-${this.generation}`
+      this.fresh = false
+    },
+    signOut() {
+      this.account = null
+      this.context = null
+      this.token = 'token-anonymous'
+    },
+    state() {
+      const { account } = this
+      return {
+        authenticated: account !== null,
+        user: account && { id: account.id, username: account.username, displayName: account.displayName, role: account.role },
+        sessionContext: this.context,
+        antiforgeryToken: this.token,
+        emailRecovery: this.emailRecovery,
+      }
+    },
+  }
+}
+
+const noContext = new Set(['/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate',
+  '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/recovery-email/verify'])
+const managedRow = (overrides) => ({ id: 'dddddddd-0000-4000-8000-000000000001', username: 'carol', displayName: 'Carol', role: 'User', state: 'pending', createdAt: stamp, activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [], ...overrides })
+
+async function handle(server, route, labels) {
+  const request = route.request(), url = new URL(request.url()), pathname = url.pathname, method = request.method()
+  if (!pathname.startsWith('/api/')) return route.continue()
+  const headers = request.headers()
+  const context = headers['x-harness-session-context'] ?? url.searchParams.get('sessionContext') ?? null
+  const tab = labels.get(request.frame().page()) ?? 'unknown'
+  const entry = { tab, method, pathname, search: url.search, context, antiforgery: headers['x-harness-antiforgery'] ?? null, status: 0, account: server.account?.username ?? null, at: Date.now(), body: method === 'GET' ? null : request.postData() }
+  server.log.push(entry)
+  const reply = (body, status = 200) => { entry.status = status; return route.fulfill({ status, json: body }) }
+  const empty = (status = 204) => { entry.status = status; return route.fulfill({ status }) }
+  const unsafe = !['GET', 'HEAD'].includes(method)
+
+  if (!noContext.has(pathname) && server.account && context !== server.context)
+    return reply({ error: 'This page belongs to an earlier session. Reload to continue.', code: 'session_context_mismatch' }, 409)
+  if (unsafe && headers['x-harness-antiforgery'] !== server.token)
+    return reply({ error: 'This page\'s security token is out of date. Reload and try again.', code: 'antiforgery_failed' }, 400)
+  if (unsafe && server.pendingAntiforgeryFailure) {
+    server.pendingAntiforgeryFailure = false
+    server.token = `${server.token}-rotated`
+    return reply({ error: 'This page\'s security token is out of date. Reload and try again.', code: 'antiforgery_failed' }, 400)
+  }
+
+  if (pathname === '/api/auth/state') return reply(server.state())
+  if (pathname === '/api/auth/login') {
+    const { username, password } = request.postDataJSON()
+    const account = accounts[username]
+    if (!account || account.password !== password) return reply({ error: 'That username and password did not work.', code: 'invalid_credentials' }, 401)
+    server.signIn(account)
+    return reply(server.state())
+  }
+  if (pathname === '/api/auth/activate' || pathname === '/api/auth/password-reset/complete' || pathname === '/api/auth/recovery-email/verify') {
+    const body = request.postDataJSON()
+    return body.capability === 'good-capability' ? empty() : reply({ error: 'This link is invalid or has expired.', code: 'capability_invalid' }, 400)
+  }
+  if (pathname === '/api/auth/password-reset/request') return empty()
+  if (!server.account) return reply({ error: 'Sign in to continue.', code: 'authentication_required' }, 401)
+  if (administrative.test(pathname) && server.account.role !== 'Administrator')
+    return reply({ error: 'This requires an Administrator.', code: 'administrator_required' }, 403)
+  if (pathname === '/api/auth/logout') { server.signOut(); return empty() }
+  if (pathname === '/api/auth/activity') return empty()
+  if (pathname === '/api/auth/reauthenticate') {
+    if (request.postDataJSON().password !== server.account.password) return reply({ error: 'That username and password did not work.', code: 'invalid_credentials' }, 401)
+    server.fresh = true
+    return empty()
+  }
+  if (pathname === '/api/client/bootstrap') return reply({
+    instanceId, contextSettings: { revision: 7, goalLedgerMode: 'disabled' }, languagePacks: [{ id: 'rust', language: 'Rust' }],
+    https: server.bootstrapHttps, devices: { registered: 2, onTransitionRoot: 1 },
+  })
+  if (pathname === '/api/agents') return reply([{ id: agentOf(server.account), ownerUserId: server.account.id, name: server.account.secret, systemPrompt: '' }])
+  if (pathname.endsWith('/conversations') && pathname.startsWith('/api/agents/')) {
+    if (!pathname.includes(agentOf(server.account))) return reply({ error: 'Not found.' }, 404)
+    return reply([{ id: conversationOf(server.account), ownerUserId: server.account.id, agentId: agentOf(server.account), title: `${server.account.secret} conversation`, providerId, providerName: 'Shared provider', selectedModel: 'small', reasoningEffort: null, projectId: null, parentConversationId: null }])
+  }
+  if (pathname.endsWith('/events') || pathname === '/api/notifications/events/v2') {
+    entry.status = 200
+    return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': fixture stream ends, as a dropped connection does\n\n' })
+  }
+  if (pathname.endsWith('/messages')) return reply([{ id: 'message-a', conversationId: conversationOf(server.account), runId: null, runSequence: null, role: 'user', content: `${server.account.secret} message`, createdAt: stamp,
+    attachments: [{ id: attachmentId, fileName: 'photo.png', kind: 'image', mediaType: 'image/png', previewable: true, byteLength: 4, sha256: 'f'.repeat(64), workspacePath: 'inbox/photo.png', createdAt: stamp }] }])
+  if (/\/api\/attachments\/.*\/(preview|content)$/.test(pathname)) { entry.status = 200; return route.fulfill({ status: 200, contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64') }) }
+  if (/\/execution-scopes$/.test(pathname)) return reply({ selectionRequired: false, scopes: [] })
+  if (/\/context-estimate$/.test(pathname)) return reply({ contextMaximum: 8192, currentPromptTokens: 10, promptTokens: 10, candidateMessageTokens: 0, availableTokens: 8000 })
+  if (/\/conversations\/[^/]+\/mcp$/.test(pathname)) return reply({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })
+  if (/\/conversations\/[^/]+\/(runs|tool-executions|compactions|reasoning-messages|exec-jobs|attachments)$/.test(pathname)) return reply([])
+  if (/\/conversations\/[^/]+\/node-selection$/.test(pathname)) return reply({ conversationId: conversationOf(server.account), source: 'web', editable: true, reason: null, hidden: true, scope: 'any_device', nodeId: null, node: null, options: [] })
+  if (pathname === '/api/provider/status') return reply({ provider: 'Shared provider', model: 'small', status: 'reachable', contextMaximum: 8192, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed', providerRuntime: null })
+  if (pathname === '/api/provider-plugins') return reply([])
+  if (pathname === '/api/providers') return reply([])
+  if (pathname === '/api/health/live') return reply({ status: 'live' })
+  if (pathname === '/api/health/ready') return reply({ status: 'ready', database: 'ready' })
+  if (pathname === '/api/push/configuration') return reply({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
+  if (pathname === '/api/notifications/state/v2') return reply(attentionPage(url))
+  if (pathname === '/api/me') return reply({ id: server.account.id, username: server.account.username, displayName: server.account.displayName, role: server.account.role, recoveryEmailConfirmed: false })
+  if (pathname === '/api/account/profile') {
+    server.account.displayName = request.postDataJSON().displayName
+    return empty()
+  }
+  if (pathname === '/api/account/sessions' && method === 'GET') return reply([
+    { id: 'eeeeeeee-0000-4000-8000-000000000001', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: null, current: true },
+    { id: 'eeeeeeee-0000-4000-8000-000000000002', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: null, current: false },
+  ])
+  if (pathname === '/api/devices/support') return reply({ available: false, code: 'hostname_missing', reason: 'Save a hostname in Settings > HTTPS first.', https: true, httpsUrl: null, companionUrl: null, payloadProblem: null, version: null, unsigned: true, targets: [], roots: [{ generation: 1, sha256: 'a'.repeat(64) }] })
+  if (pathname === '/api/devices') return reply({ devices: [], pending: [] })
+  // Administrator routes below.
+  if (pathname === '/api/admin/accounts' && method === 'GET') return reply([{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed])
+  if (pathname === '/api/admin/accounts' && method === 'POST') {
+    if (server.freshRequired && !server.fresh) return reply({ error: 'Confirm your password to continue.', code: 'fresh_authentication_required' }, 403)
+    const { username } = request.postDataJSON()
+    server.managed.push(managedRow({ username, displayName: username }))
+    return reply({ accountId: 'dddddddd-0000-4000-8000-000000000001', activationUrl: 'https://harness.example/#/activate/one-time-capability', expiresAt: '2099-01-01T00:00:00Z' }, 201)
+  }
+  if (/\/network-allowlist$/.test(pathname)) {
+    const { ranges } = request.postDataJSON()
+    if (ranges.some((range) => range === '0.0.0.0/0')) return reply({ error: 'Use public or private CIDR ranges: not 0.0.0.0/0, ::/0, loopback, link-local or multicast.' }, 400)
+    server.managed = server.managed.map((row) => ({ ...row, networkAllowlist: ranges }))
+    return empty()
+  }
+  if (pathname === '/api/admin/audit') return reply([])
+  if (pathname === '/api/admin/mail-settings') return reply({ configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null })
+  if (pathname === '/api/settings') return reply({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
+  if (pathname === '/api/goal-ledger/status') return reply({ mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null, providerReason: null, fallback: null })
+  if (pathname === '/api/https') return reply({ supported: true, configured: false, hostname: null, state: 'disabled', message: null, httpsUrl: null, externalAddress: null, notBefore: null, notAfter: null, renewAt: null, caCertificateAvailable: false, caNotAfter: null, certificateDurationDays: 825, certificateRenewBeforeDays: 95 })
+  if (pathname === '/api/skills/settings') return reply({ mode: 'disabled' })
+  return reply([])
+}
+
+const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-account-session-'))
+let browser, previewServer
+const server = createServer()
+const pageErrors = []
+const labels = new Map()
+
+async function tab(context, label, url) {
+  const page = await context.newPage()
+  page.setDefaultTimeout(15_000)
+  labels.set(page, label)
+  page.on('pageerror', (error) => pageErrors.push(`${label}: ${error.message}`))
+  if (url) await page.goto(url)
+  return page
+}
+
+const body = (page) => page.locator('body').innerText()
+const nav = (page, name) => page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name, exact: true })
+// The agent's name also sits in a hidden <option>; its conversation's heading is what a person sees.
+const shown = (page, account) => page.getByRole('heading', { name: `${account.secret} conversation` })
+const signInForm = (page) => page.getByRole('heading', { name: 'Sign in' })
+async function login(page, account) {
+  await page.getByLabel('Username').fill(account.username)
+  await page.getByLabel('Password').fill(account.password)
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await shown(page, account).waitFor()
+}
+async function signOutFromAccount(page) {
+  await nav(page, 'Account').click()
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+}
+const assertNoLeak = async (page, ...secrets) => {
+  const text = await page.evaluate(() => `${document.body.innerText} ${document.title} ${JSON.stringify({ ...sessionStorage })}`)
+  for (const secret of secrets) assert.equal(text.includes(secret), false, `The page still shows ${secret}`)
+}
+const sessionKeys = (page) => page.evaluate(() => Object.keys(sessionStorage))
+
+try {
+  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  previewServer = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
+  const origin = 'http://127.0.0.1:' + previewServer.httpServer.address().port
+  const context = await browser.newContext({ viewport: { width: 1400, height: 900 }, locale: 'en-US' })
+  await context.route('**/*', (route) => handle(server, route, labels))
+
+  const first = await tab(context, 'first')
+
+  await check('an anonymous visitor gets Login, and nothing private is requested or restored', async () => {
+    await first.goto(origin)
+    await first.evaluate(async () => {
+      // What the single-owner client left behind.
+      await caches.open('harness-push-v1')
+      sessionStorage.setItem('harness.composer-session.v1', JSON.stringify({ version: 2, drafts: { any: 'UNATTRIBUTED-DRAFT' }, queues: {}, conversations: {} }))
+      localStorage.setItem('harness-push-preferences-v1', '{"notifyNeedsInput":false}')
+    })
+    server.log.length = 0
+    await first.reload()
+    await signInForm(first).waitFor()
+    assert.deepEqual([...new Set(server.log.map((entry) => entry.pathname))], ['/api/auth/state'])
+    assert.equal(server.log[0].context, null)
+    assert.equal(await first.evaluate(() => sessionStorage.getItem('harness.composer-session.v1')), null)
+    assert.equal(await first.evaluate(() => localStorage.getItem('harness-push-preferences-v1')), null)
+    await first.waitForFunction(() => caches.has('harness-push-v1').then((present) => !present))
+    assert.equal(await first.getByRole('button', { name: 'Forgot password?' }).count(), 0, 'No recovery without mail')
+  })
+
+  await check('recovery is offered only when mail is configured, and says nothing about the account', async () => {
+    server.emailRecovery = true
+    await first.reload()
+    await first.getByRole('button', { name: 'Forgot password?' }).click()
+    await first.getByLabel('Username').fill('someone')
+    await first.getByRole('button', { name: 'Send reset link' }).click()
+    await first.getByText('If that account has a verified recovery address').waitFor()
+    assert.ok(server.log.some((entry) => entry.pathname === '/api/auth/password-reset/request' && entry.antiforgery === 'token-anonymous'))
+    server.emailRecovery = false
+    await first.reload()
+  })
+
+  await check('a wrong password stays generic, and login admits the account with its token and context', async () => {
+    await first.getByLabel('Username').fill('alice')
+    await first.getByLabel('Password').fill('wrong')
+    await first.getByRole('button', { name: 'Sign in', exact: true }).click()
+    await first.getByRole('alert').filter({ hasText: 'That username and password did not work.' }).waitFor()
+    await assertNoLeak(first, accounts.alice.secret, 'UNATTRIBUTED-DRAFT')
+    await login(first, accounts.alice)
+    await shown(first, accounts.alice).waitFor()
+    const after = server.log.filter((entry) => entry.pathname === '/api/agents')
+    assert.equal(after.at(-1).context, server.context)
+    await assertNoLeak(first, 'UNATTRIBUTED-DRAFT')
+  })
+
+  await check('an Administrator sees every section, and a media URL carries the session context', async () => {
+    for (const name of ['Chat', 'Cron', 'Agents', 'Memory Wiki', 'Skill Library', 'Account', 'Devices', 'Settings', 'Channel Bindings']) await nav(first, name).waitFor()
+    await first.locator('.attachment-image').first().waitFor({ state: 'attached' })
+    const sources = await first.locator('.attachment-image').evaluateAll((items) => items.map((item) => item.getAttribute('src')))
+    assert.ok(sources.every((source) => source.includes(`sessionContext=${server.context}`)), sources.join())
+    const link = await first.getByRole('link', { name: 'Download photo.png' }).first().getAttribute('href')
+    assert.ok(link.includes(`sessionContext=${server.context}`), link)
+  })
+
+  const second = await tab(context, 'second', origin)
+  const aliceContext = server.context
+  await check('a second tab shares the session, and drafts persist under this account only', async () => {
+    await shown(second, accounts.alice).waitFor()
+    await second.locator('#message').fill('ALICE-SECRET-DRAFT')
+    await second.waitForFunction(() => Object.entries(sessionStorage).some(([key, value]) => key.startsWith('harness:') && value.includes('ALICE-SECRET-DRAFT')))
+    const keys = await sessionKeys(second)
+    assert.ok(keys.every((key) => key.startsWith(`harness:${instanceId}:${accounts.alice.id}:`)), keys.join())
+  })
+
+  await check('Alice logs out in one tab: both tear down, with drafts, content and requests gone', async () => {
+    await signOutFromAccount(first)
+    await signInForm(first).waitFor()
+    await signInForm(second).waitFor()
+    const loggedOutAt = Date.now()
+    assert.ok(server.log.some((entry) => entry.pathname === '/api/auth/logout' && entry.method === 'POST' && entry.antiforgery !== null))
+    for (const page of [first, second]) {
+      await assertNoLeak(page, accounts.alice.secret, 'ALICE-SECRET-DRAFT', accounts.alice.displayName)
+      assert.deepEqual((await sessionKeys(page)).filter((key) => key.startsWith('harness:')), [])
+    }
+    await first.waitForTimeout(1_500)
+    const late = server.log.filter((entry) => entry.at > loggedOutAt + 250 && entry.context === aliceContext)
+    assert.deepEqual(late.map((entry) => entry.pathname), [], 'Nothing of the ended session keeps talking')
+  })
+
+  await check('Bob logs in: the other tab follows, and no Alice content is ever shown to him', async () => {
+    await login(first, accounts.bob)
+    await shown(second, accounts.bob).waitFor()
+    for (const page of [first, second]) await assertNoLeak(page, accounts.alice.secret, 'ALICE-SECRET-DRAFT', accounts.alice.displayName)
+    assert.notEqual(server.context, aliceContext)
+    const agentReads = server.log.filter((entry) => entry.pathname.includes(agentOf(accounts.alice)) && entry.account === 'bob')
+    assert.deepEqual(agentReads.map((entry) => entry.pathname), [], 'Bob’s session never asked for Alice’s resources')
+  })
+
+  const beforeUserViews = server.log.length
+  await check('a User has their own sections, never lists administrative ones, and never initializes them', async () => {
+    for (const name of ['Chat', 'Cron', 'Agents', 'Memory Wiki', 'Skill Library', 'Account', 'Devices']) await nav(first, name).waitFor()
+    for (const name of ['Settings', 'Channel Bindings']) assert.equal(await nav(first, name).count(), 0, name)
+    await first.goto(`${origin}/#/settings`)
+    await first.getByRole('heading', { name: 'Settings requires an Administrator' }).waitFor()
+    await first.goto(`${origin}/#/channel-bindings`)
+    await first.getByRole('heading', { name: 'Channel Bindings requires an Administrator' }).waitFor()
+    assert.equal(await first.locator('[data-view="settings"]').count(), 0, 'No Settings controller is mounted')
+    const reached = server.log.filter((entry) => entry.account === 'bob' && administrative.test(entry.pathname))
+    assert.deepEqual(reached.map((entry) => entry.pathname), [], 'No administrative request from any tab of this User')
+  })
+
+  await check('Devices has no Settings action for a User, and root notices use only the safe projection', async () => {
+    server.bootstrapHttps = { hostname: 'harness.example', httpsUrl: 'https://harness.example/', roots: [{ generation: 2, sha256: 'b'.repeat(64) }],
+      trust: { generation: 1, phase: 'blocked', transitionGeneration: 2, transitionCutoverAt: null, rootNotAfter: '2030-01-01T00:00:00Z', downloadableGenerations: [1, 2], failure: null } }
+    await first.goto(`${origin}/#/devices`)
+    await first.reload()
+    await first.getByRole('heading', { name: 'Devices are unavailable' }).waitFor()
+    await first.getByText('An Administrator needs to finish this Harness’s HTTPS setup first.').waitFor()
+    assert.equal(await first.getByRole('button', { name: 'Open Settings → HTTPS' }).count(), 0)
+    const banner = first.getByRole('alert', { name: 'Root certificate replacement' })
+    await banner.getByText('An Administrator can see why.').waitFor()
+    await first.locator('summary', { hasText: 'Details and fingerprint' }).click()
+    await banner.getByText('1 of your 2 registered computers have the new root.').waitFor()
+    const download = await banner.getByRole('link', { name: 'Download new root' }).getAttribute('href')
+    assert.ok(download.includes(`sessionContext=${server.context}`), download)
+    assert.deepEqual(server.log.slice(beforeUserViews).filter((entry) => entry.pathname === '/api/https').map((entry) => entry.pathname), [])
+    server.bootstrapHttps = null
+    await first.goto(`${origin}/#/chat`)
+    await shown(first, accounts.bob).waitFor()
+  })
+
+  await check('an old stream cannot reconnect: a tab that missed the switch is refused, then remounts for the new account', async () => {
+    // This tab never hears other tabs, so only the server's refusal can correct it.
+    const isolated = await context.newPage()
+    isolated.setDefaultTimeout(15_000)
+    labels.set(isolated, 'isolated')
+    await isolated.addInitScript(() => { window.BroadcastChannel = class { addEventListener() {} removeEventListener() {} postMessage() {} close() {} } })
+    await isolated.goto(origin)
+    await shown(isolated, accounts.bob).waitFor()
+    const bobContext = server.context
+    // Another tab's login replaces the browser's one session before this tab has heard anything.
+    server.signIn(accounts.alice)
+    await shown(isolated, accounts.alice).waitFor()
+    await shown(first, accounts.alice).waitFor()
+    await assertNoLeak(isolated, accounts.bob.secret)
+    const own = server.log.filter((entry) => entry.tab === 'isolated')
+    const refused = own.findIndex((entry) => entry.status === 409 && entry.context === bobContext)
+    assert.ok(refused >= 0, 'The old context was refused')
+    // Requests already on their way when the refusal arrived may still land; none may follow the new session's first.
+    const adopted = own.findIndex((entry) => entry.context === server.context)
+    assert.ok(adopted > refused, 'The new context appears only after the refusal')
+    assert.deepEqual(own.slice(adopted).filter((entry) => entry.context === bobContext).map((entry) => entry.pathname), [], 'Nothing more under the old context')
+    const streamsBefore = own.slice(0, adopted).filter((entry) => entry.pathname === '/api/notifications/events/v2')
+    assert.ok(streamsBefore.length > 0 && streamsBefore.every((entry) => entry.context === bobContext), 'A stream only ever sent the context it opened with')
+    await isolated.close()
+  })
+
+  await check('a pagehide hides private content at once, holds streams, and a restore reveals it only after the server confirms', async () => {
+    await first.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    assert.equal(await first.locator('.account-session').evaluate((element) => element.hidden), true)
+    assert.equal(await shown(first, accounts.alice).isVisible(), false)
+    const hiddenAt = Date.now()
+    await first.waitForTimeout(1_200)
+    assert.deepEqual(server.log.filter((entry) => entry.tab === 'first' && entry.at > hiddenAt + 200).map((entry) => entry.pathname), [], 'A suspended tab sends nothing')
+    await first.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+    await shown(first, accounts.alice).waitFor()
+    assert.equal(await first.locator('.account-session').evaluate((element) => element.hidden), false)
+    assert.ok(server.log.some((entry) => entry.tab === 'first' && entry.pathname === '/api/auth/state' && entry.at > hiddenAt))
+  })
+
+  await check('a page restored after another account signed in never reveals the old one', async () => {
+    await first.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    server.signIn(accounts.bob)
+    await first.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
+    await shown(first, accounts.bob).waitFor()
+    await assertNoLeak(first, accounts.alice.secret, accounts.alice.displayName)
+    server.signIn(accounts.alice)
+    await first.reload()
+    await shown(first, accounts.alice).waitFor()
+  })
+
+  await check('an administrator creates an account: fresh authentication prompts, the action is not replayed, the link shows once', async () => {
+    await second.close()
+    await first.goto(`${origin}/#/settings`)
+    await first.getByRole('button', { name: /^Accounts/ }).click()
+    await first.getByRole('heading', { name: 'Create an account' }).waitFor()
+    await first.locator('.accounts-row', { hasText: 'Alice Example' }).waitFor()
+    await first.getByRole('region', { name: 'Create an account' }).getByLabel('Username').fill('carol')
+    await first.getByRole('button', { name: 'Create account' }).click()
+    const prompt = first.getByRole('dialog', { name: 'Confirm your password' })
+    await prompt.waitFor()
+    await prompt.getByLabel('Password').fill('wrong')
+    await prompt.getByRole('button', { name: 'Confirm', exact: true }).click()
+    await prompt.getByRole('alert').waitFor()
+    await prompt.getByLabel('Password').fill(accounts.alice.password)
+    await prompt.getByRole('button', { name: 'Confirm', exact: true }).click()
+    await prompt.getByText('Password confirmed. Close this and repeat your action.').waitFor()
+    assert.equal(server.log.filter((entry) => entry.pathname === '/api/admin/accounts' && entry.method === 'POST').length, 1, 'Not retried by itself')
+    await prompt.getByRole('button', { name: 'Close', exact: true }).click()
+    await first.getByRole('button', { name: 'Create account' }).click()
+    const link = first.getByRole('textbox', { name: 'Activation link for carol' })
+    await link.waitFor()
+    assert.equal(await link.inputValue(), 'https://harness.example/#/activate/one-time-capability')
+    assert.equal(await first.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }).includes('one-time-capability')), false, 'The link is not stored')
+    await first.getByRole('button', { name: 'I have sent it' }).click()
+    assert.equal(await link.count(), 0)
+  })
+
+  await check('the network allowlist shows server-validated errors and saves valid ranges', async () => {
+    await first.locator('.accounts-row', { hasText: 'carol' }).locator('summary').click()
+    const row = first.locator('.accounts-row', { hasText: 'carol' })
+    await row.getByLabel('Network allowlist').fill('0.0.0.0/0')
+    await row.getByRole('button', { name: 'Save allowlist' }).click()
+    await row.getByRole('alert').filter({ hasText: 'not 0.0.0.0/0' }).waitFor()
+    await row.getByLabel('Network allowlist').fill('192.168.20.0/24\n')
+    await row.getByRole('button', { name: 'Save allowlist' }).click()
+    await row.getByText('Network allowlist saved.').waitFor()
+    assert.deepEqual(JSON.parse(server.log.filter((entry) => entry.pathname.endsWith('/network-allowlist')).at(-1).body), { ranges: ['192.168.20.0/24'] })
+    await first.getByText('Email recovery (SMTP)').waitFor()
+    await first.locator('.accounts-audit summary').click()
+    await first.getByText('No audit events are recorded yet.').waitFor()
+  })
+
+  await check('an antiforgery refusal refreshes the token, tells the person, and retries nothing', async () => {
+    await nav(first, 'Account').click()
+    await first.getByLabel('Display name').fill('Alice Renamed')
+    const puts = () => server.log.filter((entry) => entry.pathname === '/api/account/profile').length
+    const before = puts()
+    server.pendingAntiforgeryFailure = true
+    await first.getByRole('button', { name: 'Save name' }).click()
+    await first.getByRole('alert').filter({ hasText: 'security token is out of date' }).waitFor()
+    assert.equal(puts(), before + 1)
+    await first.waitForTimeout(300)
+    assert.equal(puts(), before + 1, 'The refused mutation is not replayed')
+    await first.getByRole('button', { name: 'Save name' }).click()
+    await first.getByText('Display name saved.').waitFor()
+    assert.equal(server.log.filter((entry) => entry.pathname === '/api/account/profile').at(-1).antiforgery, server.token)
+    assert.equal(await first.locator('.status-list').getByText('Alice Renamed').count(), 1, 'The shell follows without a remount')
+  })
+
+  await check('the Account page lists own sessions and shows no provider or runtime panel before their routes exist', async () => {
+    await first.getByRole('button', { name: /^Sessions/ }).click()
+    await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
+    await first.getByText('This browser').waitFor()
+    await first.getByRole('button', { name: 'Sign out other sessions' }).waitFor()
+    assert.equal(await first.getByRole('button', { name: /Providers|Execution/ }).count(), 0)
+  })
+
+  await check('a 401 tears the session down to Login with an explanation', async () => {
+    const before = server.context
+    server.signOut()
+    await first.getByRole('status').filter({ hasText: 'Your session has ended.' }).waitFor()
+    await signInForm(first).waitFor()
+    await assertNoLeak(first, accounts.alice.secret, 'Alice Renamed')
+    assert.notEqual(before, null)
+    accounts.alice.displayName = 'Alice Example'
+  })
+
+  for (const [route, heading, action, capabilityPath] of [
+    ['activate', 'Activate your account', 'Activate account', '/api/auth/activate'],
+    ['reset', 'Choose a new password', 'Set password', '/api/auth/password-reset/complete'],
+  ]) {
+    await check(`#/${route}: the capability leaves the URL before anything else, and only an explicit POST sends it`, async () => {
+      const link = await tab(context, route)
+      const start = server.log.length
+      await link.goto(`${origin}/#/${route}/bad-capability`)
+      await link.getByRole('heading', { name: heading }).waitFor()
+      assert.equal(new URL(link.url()).hash, '')
+      assert.equal(await link.evaluate(() => location.hash + location.search), '')
+      assert.deepEqual(server.log.slice(start).filter((entry) => JSON.stringify(entry).includes('bad-capability')), [], 'Not sent on load')
+      await link.getByLabel('New password', { exact: true }).fill('a-long-enough-password-1')
+      await link.getByLabel('Repeat it').fill('different')
+      await link.getByRole('button', { name: action }).click()
+      await link.getByRole('alert').filter({ hasText: 'The two passwords differ.' }).waitFor()
+      await link.getByLabel('Repeat it').fill('a-long-enough-password-1')
+      await link.getByRole('button', { name: action }).click()
+      await link.getByRole('alert').filter({ hasText: 'invalid or has expired' }).waitFor()
+      const posted = server.log.filter((entry) => entry.pathname === capabilityPath).at(-1)
+      assert.equal(posted.method, 'POST')
+      assert.equal(JSON.parse(posted.body).capability, 'bad-capability')
+      assert.equal(posted.search, '')
+      await link.goto(`${origin}/#/${route}/good-capability`)
+      await link.reload()
+      await link.close()
+    })
+  }
+
+  await check('#/verify-email: an already signed-in tab redeems only on request, then continues to its application', async () => {
+    server.signIn(accounts.bob)
+    const link = await tab(context, 'verify')
+    await link.goto(`${origin}/#/verify-email/good-capability`)
+    await link.getByRole('heading', { name: 'Confirm your recovery address' }).waitFor()
+    assert.equal(new URL(link.url()).hash, '')
+    await assertNoLeak(link, accounts.bob.secret, 'good-capability')
+    assert.equal(server.log.filter((entry) => entry.pathname === '/api/auth/recovery-email/verify' && entry.tab === 'verify').length, 0)
+    await link.getByRole('button', { name: 'Confirm address' }).click()
+    await link.getByText('Your recovery address is confirmed.').waitFor()
+    await link.getByRole('button', { name: 'Continue to Harness' }).click()
+    await shown(link, accounts.bob).waitFor()
+    await link.close()
+    server.signOut()
+  })
+
+  await check('a malformed capability link is removed and refused without being sent', async () => {
+    const link = await tab(context, 'malformed')
+    const start = server.log.length
+    await link.goto(`${origin}/#/activate/not%20a%20token`)
+    await link.getByRole('alert').filter({ hasText: 'invalid or has expired' }).waitFor()
+    assert.equal(new URL(link.url()).hash, '')
+    assert.deepEqual(server.log.slice(start).filter((entry) => entry.pathname === '/api/auth/activate'), [])
+    await link.close()
+  })
+
+  await check('no page error and no unsolicited activity report', async () => {
+    assert.deepEqual(pageErrors, [])
+    assert.equal(server.log.filter((entry) => entry.pathname === '/api/auth/activity').length, 0, 'Under five minutes of input in this run')
+  })
+} finally {
+  await browser?.close()
+  await previewServer?.close()
+  await fs.rm(output, { recursive: true, force: true })
+}
+
+console.log(JSON.stringify({ passed: results.length, failed: failures.length, checks: results, failures, environment: { productionBuild: true, mockedHttp: true, chromium: browser?.version?.() ?? null } }, null, 2))
+if (failures.length) process.exitCode = 1

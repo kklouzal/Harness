@@ -12,8 +12,12 @@ import { EventEmitter, once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
-import { COMPOSER_SESSION_KEY, encodeComposerSession } from '../web/src/composerSession.ts'
-import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
+import { fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+
+const COMPOSER_SESSION_KEY = fixtureStorageKey(COMPOSER_SESSION_NAME)
+const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
+import { COMPOSER_SESSION_KEY as COMPOSER_SESSION_NAME, encodeComposerSession } from '../web/src/composerSession.ts'
+import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 
 // The whole heading, exactly. Once the conversation's runs have loaded it also holds the last turn's timer, so an exact name
 // matched only if the wait saw the heading before they arrived, which left a load-dependent race in these two waits.
@@ -196,6 +200,7 @@ try {
     page.on('pageerror', (error) => state.errors.push(error.message))
     page.on('requestfailed', (request) => state.failed.push({ path: new URL(request.url()).pathname, error: request.failure()?.errorText }))
     if (clock) await page.clock.install()
+    await page.addInitScript(installFetchEventStreams)
     await page.addInitScript(pageSetup)
     if (storage) await page.addInitScript((entries) => { for (const [key, value] of entries) sessionStorage.setItem(key, value) }, storage)
     await page.route('**/*', async (route) => {
@@ -470,6 +475,7 @@ try {
       if (companion) return json(companion)
       return json({ error: 'Outside this fixture' }, 404)
     })
+    await installSessionRoutes(page)
     const gate = (pattern) => { let release; const promise = new Promise((resolve) => { release = resolve }); state.hold.set(pattern, promise)
       return () => { state.hold.delete(pattern); release() } }
     const counts = () => page.evaluate(() => ({ ...window.__renders }))

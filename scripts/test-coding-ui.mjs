@@ -9,7 +9,10 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
-import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
+import { clientBootstrap, fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+
+const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
+import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -32,11 +35,6 @@ let server, browser
 const project = (id, name, overrides = {}) => ({ id, name, defaultBranch: 'main', defaultAgentId: agentA, defaultProviderId: null,
   defaultModel: null, storageKind: 'local', storage: null, state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3,
   language: { packs: null, formatOnEdit: null }, revision: 1, createdAt: stamp(0), updatedAt: stamp(0), ...overrides })
-const languagePack = (id, language, installed) => ({ id, language, version: '2026.10.26', summary: `${language} diagnostics.`,
-  fileTypes: ['*.py'], features: { diagnostics: true, navigation: true, formatter: null, linters: [] }, requires: [], downloadBytes: 1_000,
-  components: [{ id: `${id}-server`, name: id, version: '1', licence: 'MIT', licenceUrl: 'https://example.invalid/licence',
-    sourceUrl: `https://example.invalid/${id}.tgz`, bytes: 1_000, sha256: 'a'.repeat(64) }], defaultIgnores: [], notes: '', idleSeconds: null, installed,
-  operation: null, lastError: null })
 const branch = (conversationId, projectId, agentId, title, slug, overrides = {}) => ({ conversationId, projectId, agentId, title,
   branchName: `harness/${slug}`, baseCommit: sha('a'), forkedFromCheckpointId: null, status: 'active',
   worktree: { state: 'present', error: null }, mode: 'build', modeRevision: 1, syncOperation: null, lastActivityAt: stamp(5),
@@ -353,8 +351,6 @@ async function route(state, request) {
   }
   if (agentList) return json(state.agentConversations[agentList[1]] ?? [])
 
-  if (p === '/api/language-packs') return json({ toolsVolume: { available: true, error: null }, packs: [
-    languagePack('python', 'Python', { version: '2026.10.26', installedAt: stamp(0), current: true }), languagePack('c-cpp', 'C and C++', null)] })
 
   // Coding projects.
   if (p === '/api/projects' && method === 'GET') {
@@ -648,6 +644,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
   page.on('console', (message) => {
     if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) state.errors.push('console: ' + message.text())
   })
+  await page.addInitScript(installFetchEventStreams)
   await page.addInitScript(pageSetup)
   if (navigation) await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [WORKSPACE_NAVIGATION_KEY, JSON.stringify(navigation)])
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
@@ -665,6 +662,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
     state.errors.push(`unexpected API request: ${request.method()} ${url.pathname}${url.search}`)
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
+  await installSessionRoutes(page, { bootstrap: () => clientBootstrap({ languagePacks: [{ id: 'python', language: 'Python' }] }) })
   await page.goto(origin + '/' + search + '#/chat')
   // The conversation's own stream (/api/conversations/{id}/events), not a terminal's under it.
   const emitState = async (conversationId, agentId) => {

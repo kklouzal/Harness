@@ -36,6 +36,11 @@ test('each account and instance reads only what it wrote', () => {
   assert.deepEqual([...storage.entries.keys()], ['harness:instance-1:alice:draft'])
 })
 
+test('blocked storage fails at each use, where it is tolerated, and not when the scope is made', () => {
+  const storage = scopedStorage(() => { throw new DOMException('Storage blocked', 'SecurityError') }, alice)
+  assert.throws(() => storage.getItem('draft'), /Storage blocked/)
+})
+
 test('a composer draft written for one account cannot be recovered by the next', () => {
   const storage = browserStorage()
   const session = decodeComposerSession(encodeComposerSession({ drafts: { c1: 'private words' }, queues: {}, conversations: { c1: { agentId: 'a1', title: 'T' } } }))

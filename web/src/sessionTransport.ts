@@ -130,12 +130,13 @@ export class SessionTransport {
   }
 
   /**
-   * Adds the session headers, classifies session refusals for the owner and discards a reply that outlived its
-   * session, even when its HTTP request succeeded. `binding` pins a stream to the session that opened it, so a
-   * reconnect is refused rather than silently adopting whoever is signed in now.
+   * One request and the reading of its reply: adds the session headers, classifies session refusals for the owner,
+   * and discards a reply that outlives its session even when its HTTP request succeeded. `binding` pins a stream to
+   * the session that opened it, so a reconnect is refused rather than silently adopting whoever is signed in now.
+   * The links between the signals last exactly as long as `read`.
    */
-  async fetch(path: string, init: RequestInit = {}, binding: SessionBinding | null = this.binding): Promise<Response> {
-    if (!path.startsWith('/api/')) return this.fetcher()(path, init)
+  async exchange<T>(path: string, init: RequestInit, read: (response: Response) => Promise<T>, binding: SessionBinding | null = this.binding): Promise<T> {
+    if (!path.startsWith('/api/')) return read(await this.fetcher()(path, init))
     const contextFree = contextFreeRoutes.has(routeOf(path))
     if (!contextFree) {
       if (!binding) throw new SessionEndedError()
@@ -145,16 +146,20 @@ export class SessionTransport {
     if (isUnsafeMethod(init.method) && this.antiforgeryToken !== null) headers.set(ANTIFORGERY_HEADER, this.antiforgeryToken)
     if (!contextFree) headers.set(SESSION_CONTEXT_HEADER, binding!.sessionContext)
     const owner = contextFree ? null : binding
-    const signal = owner
-      ? (init.signal ? AbortSignal.any([owner.signal, init.signal]) : owner.signal)
-      : init.signal
-    const response = await this.fetcher()(path, { ...init, headers, ...(signal ? { signal } : {}) })
-    if (owner && this.binding !== owner) {
-      void response.body?.cancel().catch(() => undefined)
-      throw new SessionEndedError()
+    const cancellation = linkSignals(owner?.signal ?? null, init.signal ?? null)
+    try {
+      const response = await this.fetcher()(path, { ...init, headers, ...(cancellation.signal ? { signal: cancellation.signal } : {}) })
+      if (owner && this.binding !== owner) {
+        void response.body?.cancel().catch(() => undefined)
+        throw new SessionEndedError()
+      }
+      if (!response.ok) await this.report(response, owner)
+      const value = await read(response)
+      if (owner && this.binding !== owner) throw new SessionEndedError()
+      return value
+    } finally {
+      cancellation.release()
     }
-    if (!response.ok) await this.report(response, owner)
-    return response
   }
 
   private async report(response: Response, binding: SessionBinding | null): Promise<void> {
@@ -173,9 +178,24 @@ export class SessionTransport {
   }
 }
 
-export const sessionTransport = new SessionTransport()
+/** The declared browser targets predate AbortSignal.any, and a long-lived signal must not retain a listener per request. */
+function linkSignals(owner: AbortSignal | null, caller: AbortSignal | null): { signal: AbortSignal | null; release: () => void } {
+  if (!owner || !caller) return { signal: owner ?? caller, release: () => undefined }
+  const linked = new AbortController()
+  const abort = () => linked.abort()
+  if (owner.aborted || caller.aborted) abort()
+  owner.addEventListener('abort', abort, { once: true })
+  caller.addEventListener('abort', abort, { once: true })
+  return {
+    signal: linked.signal,
+    release: () => {
+      owner.removeEventListener('abort', abort)
+      caller.removeEventListener('abort', abort)
+    },
+  }
+}
 
-export const sessionFetch = (path: string, init?: RequestInit): Promise<Response> => sessionTransport.fetch(path, init)
+export const sessionTransport = new SessionTransport()
 
 /** Adds the non-secret session context to a same-origin URL the browser itself will request. */
 export const sessionResourceUrl = (path: string): string => sessionTransport.resourceUrl(path)

@@ -89,6 +89,8 @@ export type SessionControllerEnvironment = {
   channel: SessionChannel
   /** Session storage, whose drafts and queues end with the session. */
   privateStorage(): EnumerableStorage
+  /** Removes the view and conversation an ended session's address named, so the next sign-in starts fresh. */
+  clearApplicationRoute(): void
   /** Commits a state change's unmount before returning, so nothing of an ended session can still write. */
   commitNow(update: () => void): void
   /** Retires this browser's push delivery while the session can still reach the server. Must not reject. */
@@ -228,6 +230,7 @@ export class AccountSessionController {
     this.endedAccount = ended.user.id
     this.environment.commitNow(() => this.publish({ view: { phase: 'loading' }, reauthentication: false }))
     try { removeSessionPrivateState(this.environment.privateStorage(), ended.scope) } catch { /* Blocked storage holds nothing to remove. */ }
+    this.environment.clearApplicationRoute()
   }
 
   /** Notifications outlive a page, so they end when this browser moves off that account, not with each session. */

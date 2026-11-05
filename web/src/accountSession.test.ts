@@ -36,6 +36,7 @@ function fixture(initial: unknown = signedOut(), overrides: Partial<SessionContr
     postLogout: async () => { log.push('logout') },
     channel: { post: (change) => posted.push(change), subscribe: (listener) => { receive = listener; return () => { receive = () => undefined } } },
     privateStorage: () => storage,
+    clearApplicationRoute: () => { log.push('route-cleared') },
     commitNow: (update) => { update(); log.push('committed') },
     retirePushDelivery: async () => { log.push('retire-push') },
     closeNotifications: async () => { log.push('close-notifications') },
@@ -121,7 +122,7 @@ async function controllerRefuses(transport: SessionTransport, code: string, stat
   const binding = transport.current()!
   refused.setRefusalListener((refusal) => (transport as unknown as { listener: (r: string, b: unknown) => void }).listener(refusal, binding))
   refused.bind({ sessionContext: binding.sessionContext, userId: binding.userId })
-  await refused.fetch('/api/anything', { method: 'POST' })
+  await refused.exchange('/api/anything', { method: 'POST' }, async (response) => response)
 }
 
 test('a context mismatch re-bootstraps into the new session without replaying anything', async () => {
@@ -207,6 +208,7 @@ test('sign-out retires delivery while authenticated, then ends everything and te
   assert.deepEqual(log.slice(0, 3), ['retire-push', 'close-notifications', 'logout'])
   assert.equal(binding.signal.aborted, true)
   assert.equal(storage.entries.has(draftKey), false)
+  assert.ok(log.includes('route-cleared'), 'The next account does not land on this one’s view')
   assert.deepEqual(posted, [{ type: 'harness-session-change', event: 'ended', sessionContext: null }])
   assert.equal(view(controller).phase, 'signed-out')
 })

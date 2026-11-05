@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { isConversationState } from '../web/src/appState.ts'
+import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -26,6 +27,7 @@ try {
     if (request.url().endsWith('/messages') && /abort|cancel/i.test(request.failure()?.errorText ?? '')) abortedHistoryReads.push(request.url())
   })
   page.on('pageerror', error => errors.push(error.message))
+  await page.addInitScript(installFetchEventStreams)
   await page.addInitScript(() => {
     // Vite8's declared target includes Safari16.4/Chrome111. AbortSignal.any is
     // newer, so exercise the supported listener-based cancellation path directly.
@@ -175,6 +177,7 @@ try {
     }
     return route.fulfill({ json: [] })
   })
+  await installSessionRoutes(page)
   await page.goto(origin)
   await page.getByText('Durable message 0', { exact: true }).waitFor()
   await emit('conversation-state', snapshot(false))

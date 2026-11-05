@@ -214,6 +214,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:wiki-search` | [`test-wiki-web-search.mjs`](../scripts/test-wiki-web-search.mjs) | Memory Wiki and Web Search settings in the App |
 | `npm run test:media` | [`test-media-previews.mjs`](../scripts/test-media-previews.mjs) | Tool media previews: image, video and audio, expand/collapse, broken and slow media (needs FFmpeg) |
 | `npm run test:companion` | [`web/tests/companion-ui.mjs`](../web/tests/companion-ui.mjs) | Devices page, node selection, media limits and root transition banner in a browser against an isolated fixture of the companion routes, at desktop and phone widths |
+| `npm run test:account-session` | [`web/tests/account-session-ui.mjs`](../web/tests/account-session-ui.mjs) | Login, capability links, two tabs switching accounts, a stream that missed the switch, page suspension, the User role's absent Settings and the Administrator account panel, in Chromium against a fixture API. Says nothing about the real server. |
 
 The NGINX proxy checks run from the repository root: `node scripts/test-upload-proxy.mjs`, `node scripts/test-web-compression.mjs` and `node scripts/test-web-proxy-key.mjs` (see Verification).
 
@@ -221,7 +222,7 @@ The NGINX proxy checks run from the repository root: `node scripts/test-upload-p
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.
 
-`test:live-snapshots` builds the actual App with isolated HTTP/EventSource fixtures. It verifies old edits/deletions, coalesced physical read cancellation, healthy SSE during held history, complete-to-partial reconnect, accepted turns preceding stale frames, same-conversation Reload, revealed summary pages and terminal/malformed runtime metadata. It removes the newer `AbortSignal.any` API to exercise the declared browser-compatible cancellation path. It contacts no provider or production database.
+`test:live-snapshots` builds the actual App with isolated HTTP and event-stream fixtures. It verifies old edits/deletions, coalesced physical read cancellation, healthy SSE during held history, complete-to-partial reconnect, accepted turns preceding stale frames, same-conversation Reload, revealed summary pages and terminal/malformed runtime metadata. It removes the newer `AbortSignal.any` API to exercise the declared browser-compatible cancellation path. It contacts no provider or production database.
 
 The retained `test:skills` command now tests the top-level Skill Library: lazy mounting, shared routes, origin display, explicit all-agent history enrollment, exact reviewed-revision activation, pagination, navigation cancellation, and cross-agent withdrawal messaging. It is not a test of live model quality or real database migration.
 

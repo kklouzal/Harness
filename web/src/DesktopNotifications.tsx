@@ -18,10 +18,8 @@ import {
 } from './notifications.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
-// An account's preference in a browser whose local storage may be blocked: then choices last for this page.
-function pushStorage(scope: StorageScope): ScopedStorage {
-  return scopedStorage(window.localStorage, scope)
-}
+// Where local storage is blocked, choices last for this page.
+const pushStorage = (scope: StorageScope): ScopedStorage => scopedStorage(() => window.localStorage, scope)
 
 /** At each sign-in: this browser's subscription is saved for the account, or retired if it is someone else's. */
 export async function reconcilePushDelivery(scope: StorageScope): Promise<void> {

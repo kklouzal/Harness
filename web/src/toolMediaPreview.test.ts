@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { ApiError, type api } from './appApi.ts'
 import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -60,14 +61,15 @@ test('metadata rejects mismatched types, executable formats and invalid sizes', 
 
 test('metadata fetch is scoped to tool id, uncached, cancellable and distinguishes absent snapshots', async () => {
   const controller = new AbortController()
-  const fetcher: typeof fetch = async (input, options) => {
-    assert.equal(input, '/api/tool-executions/view%2Fid/media')
+  const request = (async (path: string, options?: RequestInit) => {
+    assert.equal(path, '/api/tool-executions/view%2Fid/media')
     assert.equal(options?.signal, controller.signal)
     assert.equal(options?.cache, 'no-store')
-    return new Response(JSON.stringify({ kind: 'video', mediaType: 'video/mp4', byteLength: 10 }))
-  }
-  assert.equal((await loadViewedMedia('view/id', controller.signal, fetcher))?.kind, 'video')
-  assert.equal(await loadViewedMedia('old', controller.signal, async () => new Response(null, { status: 404 })), null)
-  await assert.rejects(() => loadViewedMedia('bad', controller.signal, async () => new Response(null, { status: 500 })))
-  await assert.rejects(() => loadViewedMedia('cancelled', controller.signal, async () => { throw new DOMException('Aborted', 'AbortError') }))
+    return { kind: 'video', mediaType: 'video/mp4', byteLength: 10 }
+  }) as typeof api
+  const refusing = (status: number) => (async () => { throw new ApiError('Refused', status) }) as typeof api
+  assert.equal((await loadViewedMedia('view/id', controller.signal, request))?.kind, 'video')
+  assert.equal(await loadViewedMedia('old', controller.signal, refusing(404)), null)
+  await assert.rejects(() => loadViewedMedia('bad', controller.signal, refusing(500)))
+  await assert.rejects(() => loadViewedMedia('cancelled', controller.signal, (async () => { throw new DOMException('Aborted', 'AbortError') }) as typeof api))
 })

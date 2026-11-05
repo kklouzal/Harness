@@ -84,7 +84,6 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
   onerror: ((event: Event) => void) | null = null
   onopen: ((event: Event) => void) | null = null
   private readonly abort = new AbortController()
-  private interrupted = false
 
   constructor(path: string, binding: SessionBinding | null, transport: SessionTransport) {
     super()
@@ -96,39 +95,33 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
   }
 
   private async run(path: string, binding: SessionBinding | null, transport: SessionTransport): Promise<void> {
+    // A suspension closes this connection. The owner's reconnect then waits in the transport for the outcome.
+    let interrupted = false
+    const stopWatching = transport.onSuspend(() => { interrupted = true; this.abort.abort() })
     try {
       if (!binding) throw new SessionEndedError()
       await transport.whenResumed(binding)
       if (this.abort.signal.aborted) return
-      // A suspension closes this connection. The owner's reconnect then waits in the transport for the outcome.
-      const stopWatching = transport.onSuspend(() => { this.interrupted = true; this.abort.abort() })
-      try {
-        const response = await transport.fetch(path, {
-          headers: { Accept: 'text/event-stream' },
-          cache: 'no-store',
-          signal: this.abort.signal,
-        }, binding)
-        if (this.abort.signal.aborted) {
-          void response.body?.cancel().catch(() => undefined)
-          if (this.interrupted) this.fail()
-          return
-        }
+      await transport.exchange(path, {
+        headers: { Accept: 'text/event-stream' },
+        cache: 'no-store',
+        signal: this.abort.signal,
+      }, async (response) => {
         const type = response.headers.get('Content-Type') ?? ''
         if (!response.ok || !response.body || !/^text\/event-stream\b/i.test(type)) {
           void response.body?.cancel().catch(() => undefined)
-          this.fail()
           return
         }
         this.onopen?.(new Event('open'))
         await this.read(response.body)
-        if (!this.abort.signal.aborted || this.interrupted) this.fail()
-      } finally {
-        stopWatching()
-      }
+      }, binding)
+      if (!this.abort.signal.aborted || interrupted) this.fail()
     } catch (failure) {
       // A connection of an ended session stays closed: nothing may reconnect it to whoever is signed in now.
       if (failure instanceof SessionEndedError) return
-      if (!this.abort.signal.aborted || this.interrupted) this.fail()
+      if (!this.abort.signal.aborted || interrupted) this.fail()
+    } finally {
+      stopWatching()
     }
   }
 

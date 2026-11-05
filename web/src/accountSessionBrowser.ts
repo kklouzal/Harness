@@ -53,8 +53,9 @@ export function createBrowserSessionController(capability: CapabilityLink | null
       },
     },
     privateStorage: () => window.sessionStorage,
+    clearApplicationRoute: () => window.history.replaceState(null, '', window.location.pathname),
     commitNow: (update) => flushSync(update),
-    retirePushDelivery: (scope: StorageScope) => withinBound(retirePushDelivery(scopedStorage(window.localStorage, scope))),
+    retirePushDelivery: (scope: StorageScope) => withinBound(retirePushDelivery(scopedStorage(() => window.localStorage, scope))),
     closeNotifications: () => withinBound(closeOutstandingNotifications()),
   }, capability)
   // Hidden synchronously, before the browser can store the page or stop running it.

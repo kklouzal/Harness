@@ -9,6 +9,10 @@ const bob = { sessionContext: 'bbbbbbbb-0000-4000-8000-000000000002', userId: 'b
 const encoder = new TextEncoder()
 const backoff = { initialMilliseconds: 1, maximumMilliseconds: 1, random: () => 0 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5))
+const until = async (reached: () => boolean) => {
+  for (let attempt = 0; attempt < 400 && !reached(); attempt += 1) await settle()
+  assert.ok(reached(), 'The expected connection activity did not happen.')
+}
 
 test('the parser follows the event-stream rules across any chunking', () => {
   const stream = ': comment\nevent: first\ndata: one\ndata: two\n\ndata:no space\r\n\r\nevent: named\rdata: cr\r\rid: 7\ndata: last\n\nevent: dropped\n\ndata: unterminated'
@@ -73,15 +77,15 @@ test('a stream sends the session context, delivers named events, and reconnects 
     () => lifecycle.push('disconnect'),
     backoff,
   )
-  await settle()
+  await until(() => lifecycle.length === 1)
   assert.deepEqual(lifecycle, ['open'])
   assert.equal(requests[0]!.context, alice.sessionContext)
   assert.equal(requests[0]!.accept, 'text/event-stream')
   first.send('event: notification\ndata: {"id":1}\n\n')
-  await settle()
+  await until(() => events.length === 1)
   assert.deepEqual(events, ['{"id":1}'])
   first.end()
-  await settle()
+  await until(() => lifecycle.length === 3)
   assert.deepEqual(lifecycle, ['open', 'disconnect', 'open'])
   assert.equal(requests[1]!.context, alice.sessionContext)
   stop()
@@ -96,7 +100,7 @@ test('an old stream never reconnects under whoever is signed in now', async () =
   // The owner's stop never runs here: only the pinned session keeps this from rebinding.
   openReconnectingEventSource(sessionEventSource('/api/notifications/events/v2', transport),
     () => undefined, () => lifecycle.push('open'), () => lifecycle.push('disconnect'), backoff)
-  await settle()
+  await until(() => lifecycle.length === 1)
   transport.bind(bob)
   first.end()
   await settle()
@@ -115,8 +119,7 @@ test('a refused or wrong response is a failure for the owner, not an open stream
   const lifecycle: string[] = []
   const stop = openReconnectingEventSource(sessionEventSource('/api/conversations/1/events', transport),
     () => undefined, () => lifecycle.push('open'), () => lifecycle.push('disconnect'), backoff)
-  await settle()
-  await settle()
+  await until(() => lifecycle.length === 3)
   assert.deepEqual(lifecycle, ['disconnect', 'disconnect', 'open'])
   stop()
 })
@@ -128,13 +131,13 @@ test('a suspension closes the stream, and it reopens only after the session is c
   const lifecycle: string[] = []
   const stop = openReconnectingEventSource(sessionEventSource('/api/notifications/events/v2', transport),
     () => undefined, () => lifecycle.push('open'), () => lifecycle.push('disconnect'), backoff)
-  await settle()
+  await until(() => lifecycle.length === 1)
   transport.suspend()
   await settle()
   assert.equal(requests[0]!.signal.aborted, true)
   assert.equal(requests.length, 1, 'Nothing reconnects while suspended')
   transport.resume()
-  await settle()
+  await until(() => lifecycle.length === 3)
   assert.equal(requests.length, 2)
   assert.deepEqual(lifecycle, ['open', 'disconnect', 'open'])
   stop()
@@ -147,10 +150,11 @@ test('a path function is read at each connection, as a resuming terminal cursor 
   let cursor = 1
   const stop = openReconnectingEventSource(sessionEventSource(() => `/api/terminal/events?cursor=${cursor}`, transport),
     () => undefined, () => undefined, () => undefined, backoff)
+  await until(() => requests.length === 1)
   await settle()
   cursor = 9
   first.end()
-  await settle()
+  await until(() => requests.length === 2)
   assert.deepEqual(requests.map((request) => request.path), ['/api/terminal/events?cursor=1', '/api/terminal/events?cursor=9'])
   stop()
 })

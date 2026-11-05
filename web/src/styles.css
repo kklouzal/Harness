@@ -1898,8 +1898,12 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .subagent-link ul { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .subagent-link [role="alert"] { color: var(--color-error-text); }
 
-@media (max-width: 1279px) {
+@media (max-width: 1599px) {
   .brand span { display: none; }
+  .primary-navigation button { padding-inline: 0.5rem; }
+}
+
+@media (max-width: 1279px) {
   .primary-navigation button:not([aria-current="page"]) { padding-inline: 0.55rem; }
   .primary-navigation button:not([aria-current="page"]) .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }

@@ -1,0 +1,68 @@
+// What every production-App browser fixture needs now that the App authenticates first: a signed-in
+// Administrator session (GET /api/auth/state and /api/client/bootstrap), and a bridge from the App's
+// fetch-based event streams to each script's in-page fake event source.
+
+export const fixtureInstanceId = '99999999-0000-4000-8000-000000000000'
+export const fixtureUserId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+export const fixtureSessionContext = 'cccccccc-0000-4000-8000-000000000000'
+
+/** A key in browser storage for the fixture's account (accountStorage.ts). */
+export const fixtureStorageKey = (name) => `harness:${fixtureInstanceId}:${fixtureUserId}:${name}`
+
+export const authState = (overrides = {}) => ({
+  authenticated: true,
+  user: { id: fixtureUserId, username: 'fixture', displayName: 'Fixture user', role: 'Administrator' },
+  sessionContext: fixtureSessionContext,
+  antiforgeryToken: 'fixture-antiforgery',
+  emailRecovery: false,
+  ...overrides,
+})
+
+export const clientBootstrap = (overrides = {}) => ({
+  instanceId: fixtureInstanceId,
+  contextSettings: { revision: 7, goalLedgerMode: 'disabled' },
+  languagePacks: [],
+  https: null,
+  devices: { registered: 0, onTransitionRoot: 0 },
+  ...overrides,
+})
+
+/** Register after a script's catch-all route: Playwright consults the newest match first. */
+export async function installSessionRoutes(page, { auth = authState, bootstrap = clientBootstrap } = {}) {
+  await page.route('**/api/auth/state', (route) => route.fulfill({ json: auth() }))
+  await page.route('**/api/client/bootstrap', (route) => route.fulfill({ json: bootstrap() }))
+  await page.route('**/api/auth/activity', (route) => route.fulfill({ status: 204 }))
+}
+
+/**
+ * Runs in the page (page.addInitScript). A request for an event stream becomes one instance of the script's fake
+ * `window.EventSource`: its dispatched messages are encoded onto the response body, its `onerror` fails the
+ * connection, and aborting the request closes it. Scripts drive those fakes as they drove a real source.
+ */
+export function installFetchEventStreams() {
+  const nativeFetch = window.fetch.bind(window)
+  const encoder = new TextEncoder()
+  window.fetch = (input, init = {}) => {
+    if (new Headers(init.headers).get('Accept') !== 'text/event-stream') return nativeFetch(input, init)
+    const source = new window.EventSource(typeof input === 'string' ? input : input.url)
+    let control
+    let ended = false
+    const body = new ReadableStream({ start(controller) { control = controller } })
+    const close = source.close.bind(source)
+    const end = (failure) => {
+      if (ended) return
+      ended = true
+      close()
+      control.error(failure)
+    }
+    source.dispatchEvent = (event) => {
+      if (!ended && event instanceof MessageEvent) control.enqueue(encoder.encode(`event: ${event.type}\n${String(event.data).split('\n').map((line) => `data: ${line}`).join('\n')}\n\n`))
+      return true
+    }
+    source.onerror = () => end(new TypeError('Fixture connection failed'))
+    const closeOnAbort = () => end(new DOMException('Aborted', 'AbortError'))
+    if (init.signal?.aborted) closeOnAbort()
+    else init.signal?.addEventListener('abort', closeOnAbort, { once: true })
+    return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }))
+  }
+}
