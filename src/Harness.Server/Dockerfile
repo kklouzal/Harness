@@ -390,6 +390,9 @@ ENV HARNESS_EXEC_TIME_ZONE=America/Phoenix
 # HTTP port beside that explicit endpoint; clearing it removes the startup override warning.
 ENV ASPNETCORE_HTTP_PORTS=
 USER $APP_UID
+# No diagnostics socket: Landlock does not cover connect(), /proc/net/unix names the socket, and a sandboxed command that reaches it
+# can attach a profiler to this PID 1, which holds the control token (measured in staging: it answered from inside the sandbox).
+ENV DOTNET_EnableDiagnostics=0
 ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-exec-runtime"]
 
 # One owner's native-provider worker: the published server and the pinned native CLIs, and none of the toolchains,
@@ -419,6 +422,8 @@ RUN mkdir -p /run/harness-native /var/lib/harness/native
 # Listens only on its Unix socket, like the execution runtime.
 ENV ASPNETCORE_HTTP_PORTS=
 USER $APP_UID
+# As in exec-runtime: the CLIs share this container with the worker that holds the control token.
+ENV DOTNET_EnableDiagnostics=0
 ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-native-worker"]
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS final
