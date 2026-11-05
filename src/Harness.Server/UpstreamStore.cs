@@ -194,6 +194,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         poll_error, merge_settled_at, created_at, updated_at, checks::text
         """;
 
+    private readonly OwnerRotation _pullRequestRotation = new();
+    private readonly OwnerRotation _fetchRotation = new();
+
     internal async Task<UpstreamSettings?> GetAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
@@ -207,13 +210,14 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     }
 
     /// <summary>Whether the project has an open pull request (advisory; <see cref="SaveAsync"/> decides under lock).</summary>
-    internal async Task<bool> HasOpenPullRequestsAsync(Guid projectId, CancellationToken cancellationToken)
+    internal async Task<bool> HasOpenPullRequestsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "SELECT EXISTS(SELECT 1 FROM project_pull_requests WHERE project_id=@project AND state='open')", connection);
+            "SELECT EXISTS(SELECT 1 FROM project_pull_requests WHERE project_id=@project AND owner_user_id=@owner AND state='open')", connection);
         command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
@@ -318,10 +322,10 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     }
 
     /// <param name="retryAt">For a failed fetch: when the scheduled fetch is retried instead of after the interval.</param>
-    internal async Task RecordFetchAsync(Guid projectId, string status, string? error, string? upstreamCommit,
+    internal async Task RecordFetchAsync(Guid ownerUserId, Guid projectId, string status, string? error, string? upstreamCommit,
         string? localCommit, Guid? leaseId, CancellationToken cancellationToken, DateTimeOffset? retryAt = null)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_upstreams SET last_fetch_at=clock_timestamp(), last_fetch_status=@status,
@@ -332,8 +336,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
                     ELSE clock_timestamp() + make_interval(secs => fetch_interval_seconds) END,
                 lease_id=CASE WHEN @lease::uuid IS NULL THEN lease_id ELSE NULL END,
                 lease_expires_at=CASE WHEN @lease::uuid IS NULL THEN lease_expires_at ELSE NULL END
-            WHERE project_id=@project AND (@lease::uuid IS NULL OR lease_id=@lease)
+            WHERE project_id=@project AND owner_user_id=@owner AND (@lease::uuid IS NULL OR lease_id=@lease)
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("project", projectId);
         command.Parameters.AddWithValue("status", status);
         command.Parameters.Add(Text("error", Bounded(error)));
@@ -405,9 +410,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     }
 
     /// <summary>A push landed (or was already there): the remote branch now holds <paramref name="commit"/>.</summary>
-    internal async Task RecordPushAsync(Guid conversationId, string commit, bool forced, CancellationToken cancellationToken)
+    internal async Task RecordPushAsync(Guid ownerUserId, Guid conversationId, string commit, bool forced, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_pull_requests SET pushed_commit=@commit, pushed_at=clock_timestamp(),
@@ -416,8 +421,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
                 pending_rewritten=CASE WHEN pending_commit=@commit THEN false ELSE pending_rewritten END,
                 next_push_at=CASE WHEN pending_commit=@commit THEN NULL ELSE next_push_at END,
                 push_error_code=NULL, push_error=NULL, updated_at=clock_timestamp()
-            WHERE conversation_id=@conversation
+            WHERE conversation_id=@conversation AND owner_user_id=@owner
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("commit", commit);
         command.Parameters.AddWithValue("forced", forced);
@@ -428,31 +434,33 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     /// The queued update <paramref name="pending"/> is already on GitHub (the remote branch holds a
     /// descendant of it): it is dropped, unless a newer commit was queued meanwhile.
     /// </summary>
-    internal async Task ClearPendingPushAsync(Guid conversationId, string pending, CancellationToken cancellationToken)
+    internal async Task ClearPendingPushAsync(Guid ownerUserId, Guid conversationId, string pending, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_pull_requests SET pending_commit=NULL, pending_rewritten=false, next_push_at=NULL,
                 push_error_code=NULL, push_error=NULL, updated_at=clock_timestamp()
-            WHERE conversation_id=@conversation AND pending_commit=@pending
+            WHERE conversation_id=@conversation AND owner_user_id=@owner AND pending_commit=@pending
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("pending", pending);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     /// <summary>A push failed. A retry time keeps the queued update; null waits for the next turn commit.</summary>
-    internal async Task RecordPushFailureAsync(Guid conversationId, string code, string message, DateTimeOffset? retryAt,
+    internal async Task RecordPushFailureAsync(Guid ownerUserId, Guid conversationId, string code, string message, DateTimeOffset? retryAt,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_pull_requests SET push_error_code=@code, push_error=@message,
                 next_push_at=CASE WHEN pending_commit IS NULL THEN NULL ELSE @retry END, updated_at=clock_timestamp()
-            WHERE conversation_id=@conversation
+            WHERE conversation_id=@conversation AND owner_user_id=@owner
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("code", code);
         command.Parameters.AddWithValue("message", Bounded(message)!);
@@ -461,11 +469,11 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     }
 
     /// <summary>Records the pull request GitHub reported; open ones are polled again at <paramref name="nextPollAt"/>.</summary>
-    internal async Task RecordPullRequestAsync(Guid conversationId, GitHubPullRequest pullRequest, string? etag,
+    internal async Task RecordPullRequestAsync(Guid ownerUserId, Guid conversationId, GitHubPullRequest pullRequest, string? etag,
         string? linkUrl, DateTimeOffset? nextPollAt, CancellationToken cancellationToken)
     {
         var state = pullRequest.Merged ? "merged" : pullRequest.State;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_pull_requests SET number=@number, html_url=@url, state=@state, head_commit=@head,
@@ -477,8 +485,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
                 next_push_at=CASE WHEN @state='open' THEN next_push_at ELSE NULL END,
                 merge_settled_at=CASE WHEN @state='merged' THEN merge_settled_at ELSE NULL END,
                 updated_at=clock_timestamp()
-            WHERE conversation_id=@conversation
+            WHERE conversation_id=@conversation AND owner_user_id=@owner
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("number", pullRequest.Number);
         command.Parameters.AddWithValue("url", pullRequest.HtmlUrl);
@@ -494,16 +503,17 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     }
 
     /// <summary>An unchanged (304) or failed poll; only the schedule and the poll error change.</summary>
-    internal async Task RecordPollAsync(Guid conversationId, string? errorCode, string? error, DateTimeOffset? nextPollAt,
+    internal async Task RecordPollAsync(Guid ownerUserId, Guid conversationId, string? errorCode, string? error, DateTimeOffset? nextPollAt,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_pull_requests SET next_poll_at=@next_poll, last_polled_at=clock_timestamp(),
                 poll_error_code=@code, poll_error=@error, updated_at=clock_timestamp()
-            WHERE conversation_id=@conversation
+            WHERE conversation_id=@conversation AND owner_user_id=@owner
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.Add(Text("code", errorCode));
         command.Parameters.Add(Text("error", Bounded(error)));
@@ -512,27 +522,29 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     }
 
     /// <summary>Stores the head commit's CI summary (serialized by the upstream service).</summary>
-    internal async Task RecordChecksAsync(Guid conversationId, string checksJson, CancellationToken cancellationToken)
+    internal async Task RecordChecksAsync(Guid ownerUserId, Guid conversationId, string checksJson, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
-            UPDATE project_pull_requests SET checks=@checks::jsonb, updated_at=clock_timestamp() WHERE conversation_id=@conversation
+            UPDATE project_pull_requests SET checks=@checks::jsonb, updated_at=clock_timestamp() WHERE conversation_id=@conversation AND owner_user_id=@owner
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("checks", checksJson);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task RecordMergeSettledAsync(Guid conversationId, CancellationToken cancellationToken)
+    internal async Task RecordMergeSettledAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_pull_requests SET merge_settled_at=clock_timestamp(), next_poll_at=NULL,
                 poll_error_code=NULL, poll_error=NULL, updated_at=clock_timestamp()
-            WHERE conversation_id=@conversation AND state='merged'
+            WHERE conversation_id=@conversation AND owner_user_id=@owner AND state='merged'
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -572,37 +584,45 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     }
 
     /// <summary>Claims due pull-request work: a queued push, a due poll, or an unsettled merge.</summary>
-    internal async Task<IReadOnlyList<UpstreamLease>> ClaimPullRequestsAsync(int limit, CancellationToken cancellationToken)
+    internal Task<IReadOnlyList<UpstreamLease>> ClaimPullRequestsAsync(int limit, CancellationToken cancellationToken) =>
+        _pullRequestRotation.ClaimUpToAsync(_connectionString, limit, ClaimPullRequestsAsync, cancellationToken);
+
+    private async Task<IReadOnlyList<UpstreamLease>> ClaimPullRequestsAsync(Guid ownerUserId, int limit, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_pull_requests p SET lease_id=gen_random_uuid(), lease_expires_at=clock_timestamp() + @lease
             FROM (SELECT conversation_id FROM project_pull_requests
-                  WHERE (lease_id IS NULL OR lease_expires_at < clock_timestamp())
+                  WHERE owner_user_id=@owner AND (lease_id IS NULL OR lease_expires_at < clock_timestamp())
                     AND (next_poll_at <= clock_timestamp() OR next_push_at <= clock_timestamp())
                   ORDER BY LEAST(COALESCE(next_poll_at, 'infinity'), COALESCE(next_push_at, 'infinity')), conversation_id
                   LIMIT @limit FOR UPDATE SKIP LOCKED) due
             WHERE p.conversation_id=due.conversation_id
             RETURNING p.conversation_id, p.owner_user_id, p.project_id, p.lease_id
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("lease", LeaseDuration);
         command.Parameters.AddWithValue("limit", limit);
         return await ReadLeasesAsync(command, cancellationToken);
     }
 
-    internal async Task<IReadOnlyList<UpstreamLease>> ClaimFetchesAsync(int limit, CancellationToken cancellationToken)
+    internal Task<IReadOnlyList<UpstreamLease>> ClaimFetchesAsync(int limit, CancellationToken cancellationToken) =>
+        _fetchRotation.ClaimUpToAsync(_connectionString, limit, ClaimFetchesAsync, cancellationToken);
+
+    private async Task<IReadOnlyList<UpstreamLease>> ClaimFetchesAsync(Guid ownerUserId, int limit, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_upstreams u SET lease_id=gen_random_uuid(), lease_expires_at=clock_timestamp() + @lease
             FROM (SELECT project_id FROM project_upstreams
-                  WHERE (lease_id IS NULL OR lease_expires_at < clock_timestamp()) AND next_fetch_at <= clock_timestamp()
+                  WHERE owner_user_id=@owner AND (lease_id IS NULL OR lease_expires_at < clock_timestamp()) AND next_fetch_at <= clock_timestamp()
                   ORDER BY next_fetch_at, project_id LIMIT @limit FOR UPDATE SKIP LOCKED) due
             WHERE u.project_id=due.project_id
             RETURNING u.project_id, u.owner_user_id, u.project_id, u.lease_id
             """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("lease", LeaseDuration);
         command.Parameters.AddWithValue("limit", limit);
         return await ReadLeasesAsync(command, cancellationToken);
@@ -610,11 +630,12 @@ internal sealed class UpstreamStore(IConfiguration configuration)
 
     internal async Task ReleasePullRequestAsync(UpstreamLease lease, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, lease.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "UPDATE project_pull_requests SET lease_id=NULL, lease_expires_at=NULL WHERE conversation_id=@key AND lease_id=@lease",
+            "UPDATE project_pull_requests SET lease_id=NULL, lease_expires_at=NULL WHERE conversation_id=@key AND owner_user_id=@owner AND lease_id=@lease",
             connection);
+        command.Parameters.AddWithValue("owner", lease.OwnerUserId);
         command.Parameters.AddWithValue("key", lease.Key);
         command.Parameters.AddWithValue("lease", lease.LeaseId);
         await command.ExecuteNonQueryAsync(cancellationToken);
@@ -623,13 +644,14 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     /// <summary>Releases a fetch lease that did not reach <see cref="RecordFetchAsync"/> (it then retries later).</summary>
     internal async Task ReleaseFetchAsync(UpstreamLease lease, DateTimeOffset retryAt, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, lease.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE project_upstreams SET lease_id=NULL, lease_expires_at=NULL,
                 next_fetch_at=CASE WHEN fetch_interval_seconds IS NULL THEN NULL ELSE @retry END
-            WHERE project_id=@key AND lease_id=@lease
+            WHERE project_id=@key AND owner_user_id=@owner AND lease_id=@lease
             """, connection);
+        command.Parameters.AddWithValue("owner", lease.OwnerUserId);
         command.Parameters.AddWithValue("key", lease.Key);
         command.Parameters.AddWithValue("lease", lease.LeaseId);
         command.Parameters.AddWithValue("retry", retryAt.UtcDateTime);
@@ -643,18 +665,6 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         while (await reader.ReadAsync(cancellationToken))
             leases.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3)));
         return leases;
-    }
-
-    private async Task<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken)
-    {
-        var connection = new NpgsqlConnection(_connectionString);
-        try { await connection.OpenAsync(cancellationToken); }
-        catch
-        {
-            await connection.DisposeAsync();
-            throw;
-        }
-        return connection;
     }
 
     private static bool SameRepository(GitHubRepository left, GitHubRepository right) =>

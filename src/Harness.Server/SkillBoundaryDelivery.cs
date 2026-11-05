@@ -240,7 +240,7 @@ internal sealed partial class SkillContextSession
         if (!native || string.IsNullOrWhiteSpace(thread)) return;
         if (threadId is not null && threadId != thread) throw new InvalidOperationException("Skill input crossed native thread identity.");
         threadId = thread;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE skill_context_deliveries SET native_thread_id=@thread
@@ -276,7 +276,7 @@ internal sealed partial class SkillContextSession
     private async Task MarkNativeUncertainAsync(CancellationToken token)
     {
         if (!native) return;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("UPDATE skill_context_deliveries SET native_uncertain=true WHERE scope_id=@scope AND window_key=@window", connection);
         command.Parameters.AddWithValue("scope", scopeId); command.Parameters.AddWithValue("window", windowKey);
@@ -292,7 +292,7 @@ internal sealed partial class SkillContextSession
         dispatched = [];
         outgoingDispatch = [];
         proposedDispatch = [];
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand("""

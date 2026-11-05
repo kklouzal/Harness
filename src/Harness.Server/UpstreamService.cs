@@ -182,7 +182,7 @@ internal sealed class UpstreamService(
             "remove" => null,
             _ => current?.CredentialCiphertext
         };
-        if (current is not null && repositoryChanged && await store.HasOpenPullRequestsAsync(projectId, cancellationToken))
+        if (current is not null && repositoryChanged && await store.HasOpenPullRequestsAsync(ownerUserId, projectId, cancellationToken))
             throw RepositoryChangeBlocked();
         // A new repository or default branch is fetched first, and the save waits for that check
         // under the project's network gate (no sync of the old settings moves main in between).
@@ -313,7 +313,7 @@ internal sealed class UpstreamService(
                 ciphertext is not null, token is null ? null : info.TokenExpiresAt), cancellationToken);
         if (status != UpstreamSaveStatus.Saved)
             throw new UpstreamException("settings_conflict", "This project already has an upstream.");
-        await store.RecordFetchAsync(projectId, "fast_forwarded", null, main.NewCommit, main.NewCommit, null, cancellationToken);
+        await store.RecordFetchAsync(ownerUserId, projectId, "fast_forwarded", null, main.NewCommit, main.NewCommit, null, cancellationToken);
         return new(info.DefaultBranch, main.NewCommit);
     }
 
@@ -332,12 +332,12 @@ internal sealed class UpstreamService(
                 var message = $"Invariant violation: local {project.LocalDefaultBranch} ({Short(main.OldCommit)}) has commits that are not on " +
                     $"{upstream.Repository.FullName} {upstream.DefaultBranch} ({Short(mirror.NewCommit)}). Harness never commits to the default " +
                     "branch, so something outside Harness changed it; it was left untouched. Inspect the project repository.";
-                await store.RecordFetchAsync(project.ProjectId, "diverged", message, mirror.NewCommit, main.OldCommit, leaseId, cancellationToken);
+                await store.RecordFetchAsync(project.OwnerUserId, project.ProjectId, "diverged", message, mirror.NewCommit, main.OldCommit, leaseId, cancellationToken);
                 return new(UpstreamSyncStatus.Diverged, mirror.NewCommit, main.OldCommit, message);
             }
             var forwarded = main.Flag != '=';
             if (forwarded) await directory.DefaultBranchUpdatedAsync(project.OwnerUserId, project.ProjectId, main.NewCommit, cancellationToken);
-            await store.RecordFetchAsync(project.ProjectId, forwarded ? "fast_forwarded" : "up_to_date", null, mirror.NewCommit,
+            await store.RecordFetchAsync(project.OwnerUserId, project.ProjectId, forwarded ? "fast_forwarded" : "up_to_date", null, mirror.NewCommit,
                 main.NewCommit, leaseId, cancellationToken);
             return new(forwarded ? UpstreamSyncStatus.FastForwarded : UpstreamSyncStatus.UpToDate, mirror.NewCommit, main.NewCommit,
                 forwarded
@@ -348,7 +348,7 @@ internal sealed class UpstreamService(
         {
             // A failed fetch (scheduled or interactive) is retried after the failure backoff or at
             // the rate-limit reset, not after the normal interval.
-            await store.RecordFetchAsync(project.ProjectId, "failed", $"{failure.Code}: {failure.Message}", null, null, leaseId,
+            await store.RecordFetchAsync(project.OwnerUserId, project.ProjectId, "failed", $"{failure.Code}: {failure.Message}", null, null, leaseId,
                 CancellationToken.None, failure.RetryAt ?? clock.GetUtcNow().Add(FailureBackoff));
             throw;
         }
@@ -394,7 +394,7 @@ internal sealed class UpstreamService(
             var read = await github.GetPullRequestAsync(upstream.Repository, token, number, null, cancellationToken);
             if (read.PullRequest is { Merged: true } merged)
             {
-                await store.RecordPullRequestAsync(conversationId, merged, null, null, clock.GetUtcNow(), cancellationToken);
+                await store.RecordPullRequestAsync(ownerUserId, conversationId, merged, null, null, clock.GetUtcNow(), cancellationToken);
                 wake.Signal();
                 throw Merged(merged.Number);
             }
@@ -425,7 +425,7 @@ internal sealed class UpstreamService(
             }
         }
         if (!created) pull = await RefreshBodyAsync(upstream, token, pull, branch, link, cancellationToken);
-        await store.RecordPullRequestAsync(conversationId, pull, null, conversationUrl, NextPoll(pull), cancellationToken);
+        await store.RecordPullRequestAsync(ownerUserId, conversationId, pull, null, conversationUrl, NextPoll(pull), cancellationToken);
         var saved = await store.GetPullRequestAsync(ownerUserId, conversationId, cancellationToken)
             ?? throw new InvalidOperationException("The pull request record disappeared while it was being written.");
         return new(View(saved), created, push.Outcome);
@@ -473,7 +473,7 @@ internal sealed class UpstreamService(
         {
             // The push landed: record it whatever the caller does, or a later rewrite would lease a
             // stale commit and be refused for good (remote_branch_changed).
-            await store.RecordPushAsync(record.ConversationId, tip, result.Outcome == UpstreamPushOutcome.Forced, CancellationToken.None);
+            await store.RecordPushAsync(record.OwnerUserId, record.ConversationId, tip, result.Outcome == UpstreamPushOutcome.Forced, CancellationToken.None);
             return result;
         }
         throw result.Outcome == UpstreamPushOutcome.RejectedStale || recorded is not null
@@ -585,7 +585,7 @@ internal sealed class UpstreamService(
                     pull = (await github.GetPullRequestAsync(upstream.Repository, token, number, null, cancellationToken)).PullRequest;
                     if (pull is not null && pull is not { State: "open", Merged: false })
                     {
-                        await store.RecordPullRequestAsync(record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
+                        await store.RecordPullRequestAsync(record.OwnerUserId, record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
                         if (pull.Merged && await store.GetPullRequestAsync(lease.OwnerUserId, lease.Key, cancellationToken) is { } mergedRecord)
                             await SettleMergeAsync(project, upstream, mergedRecord, cancellationToken);
                         return;
@@ -597,7 +597,7 @@ internal sealed class UpstreamService(
                 if (record.PushedCommit is { } landed && landed != pending
                     && await git.IsAncestorAsync(await git.OpenRepositoryAsync(project.ProjectId, cancellationToken), pending, landed,
                         cancellationToken))
-                    await store.ClearPendingPushAsync(record.ConversationId, pending, cancellationToken);
+                    await store.ClearPendingPushAsync(record.OwnerUserId, record.ConversationId, pending, cancellationToken);
                 else
                 {
                     await PushAsync(project, upstream, token, record, pending, record.PendingRewritten, cancellationToken);
@@ -614,7 +614,7 @@ internal sealed class UpstreamService(
                 {
                     if (await directory.FindConversationBranchAsync(lease.OwnerUserId, record.ConversationId, cancellationToken) is { } branch)
                         pull = await RefreshBodyAsync(upstream, token, pull, branch, record.LinkUrl, cancellationToken);
-                    await store.RecordPullRequestAsync(record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
+                    await store.RecordPullRequestAsync(record.OwnerUserId, record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
                 }
                 catch (UpstreamException failure)
                 {
@@ -628,11 +628,11 @@ internal sealed class UpstreamService(
             {
                 var read = await github.GetPullRequestAsync(upstream.Repository, token, prNumber, record.ETag, cancellationToken);
                 if (read.NotModified)
-                    await store.RecordPollAsync(record.ConversationId, null, null, clock.GetUtcNow().Add(PollInterval), cancellationToken);
+                    await store.RecordPollAsync(record.OwnerUserId, record.ConversationId, null, null, clock.GetUtcNow().Add(PollInterval), cancellationToken);
                 else
                 {
                     var pull = read.PullRequest!;
-                    await store.RecordPullRequestAsync(record.ConversationId, pull, read.ETag, null, NextPoll(pull), cancellationToken);
+                    await store.RecordPullRequestAsync(record.OwnerUserId, record.ConversationId, pull, read.ETag, null, NextPoll(pull), cancellationToken);
                     if (pull.Merged && await store.GetPullRequestAsync(lease.OwnerUserId, lease.Key, cancellationToken) is { } mergedRecord)
                         await SettleMergeAsync(project, upstream, mergedRecord, cancellationToken);
                 }
@@ -671,7 +671,7 @@ internal sealed class UpstreamService(
         var runs = await ReadChecksPartAsync(previous?.CheckRuns,
             etag => github.GetCheckRunsAsync(upstream.Repository, token, head, etag, cancellationToken));
         var next = new StoredChecks(head, statuses, runs);
-        if (next != stored) await store.RecordChecksAsync(record.ConversationId, JsonSerializer.Serialize(next, ChecksJson), cancellationToken);
+        if (next != stored) await store.RecordChecksAsync(record.OwnerUserId, record.ConversationId, JsonSerializer.Serialize(next, ChecksJson), cancellationToken);
     }
 
     private async Task<StoredChecksPart> ReadChecksPartAsync(StoredChecksPart? previous, Func<string?, Task<GitHubChecksRead>> read)
@@ -725,7 +725,7 @@ internal sealed class UpstreamService(
                 throw new UpstreamException("default_branch_diverged", sync.Message);
             await directory.MarkBranchMergedAsync(project.OwnerUserId, project.ProjectId, record.ConversationId, record.MergeCommit,
                 cancellationToken);
-            await store.RecordMergeSettledAsync(record.ConversationId, cancellationToken);
+            await store.RecordMergeSettledAsync(record.OwnerUserId, record.ConversationId, cancellationToken);
         }
         catch (UpstreamException failure)
         {
@@ -742,12 +742,12 @@ internal sealed class UpstreamService(
 
     private Task RecordPushFailureAsync(UpstreamPullRequestRecord record, UpstreamException failure, DateTimeOffset now,
         CancellationToken cancellationToken) =>
-        store.RecordPushFailureAsync(record.ConversationId, failure.Code, failure.Message,
+        store.RecordPushFailureAsync(record.OwnerUserId, record.ConversationId, failure.Code, failure.Message,
             PermanentPushFailures.Contains(failure.Code) ? null : failure.RetryAt ?? now.Add(FailureBackoff), cancellationToken);
 
     private Task RecordWorkFailureAsync(UpstreamPullRequestRecord record, UpstreamException failure, DateTimeOffset now,
         CancellationToken cancellationToken) =>
-        store.RecordPollAsync(record.ConversationId, failure.Code, failure.Message, failure.RetryAt ?? now.Add(FailureBackoff),
+        store.RecordPollAsync(record.OwnerUserId, record.ConversationId, failure.Code, failure.Message, failure.RetryAt ?? now.Add(FailureBackoff),
             cancellationToken);
 
     // ---- Helpers ----

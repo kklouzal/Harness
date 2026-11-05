@@ -612,11 +612,25 @@ internal sealed class SkillStore
         return await exists.ExecuteScalarAsync(cancellationToken) is null ? SkillActivationOutcome.NotFound : SkillActivationOutcome.Conflict;
     }
 
+    // Retention visits every account in any state (spec 8.3), a bounded batch per owner.
     internal async Task<int> RetireInactiveAsync(CancellationToken cancellationToken = default)
     {
         var sweepTime = _timeProvider.GetUtcNow().UtcDateTime;
         var cutoff = sweepTime - TimeSpan.FromDays(StorageGovernanceStore.MinimumAgeDays);
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var removed = 0;
+        foreach (var owner in _retentionRotation.Order(await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken)))
+        {
+            _retentionRotation.Visited(owner);
+            removed += await RetireInactiveAsync(owner, cutoff, cancellationToken);
+        }
+        return removed;
+    }
+
+    private readonly OwnerRotation _retentionRotation = new();
+
+    private async Task<int> RetireInactiveAsync(Guid owner, DateTime cutoff, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var reason = new NpgsqlCommand("SELECT set_config('harness.skill_cleanup','retention',true)", connection, transaction))
@@ -624,7 +638,7 @@ internal sealed class SkillStore
         var removed = 0;
         var lockedSkills = new List<Guid>();
         await using (var locks = new NpgsqlCommand("""
-            SELECT s.id FROM skills s WHERE
+            SELECT s.id FROM skills s WHERE s.owner_user_id=@owner AND (
                 (GREATEST(s.last_used_at,s.activated_at)<@cutoff AND NOT EXISTS(
                     SELECT 1 FROM skill_context_deliveries d JOIN runs r ON r.id=d.needed_run_id
                     WHERE d.skill_id=s.id AND r.status='running' AND r.execution_scope_id=d.scope_id))
@@ -632,10 +646,11 @@ internal sealed class SkillStore
                     AND old.revision IS DISTINCT FROM s.active_revision AND NOT EXISTS(
                         SELECT 1 FROM skill_context_deliveries d JOIN runs r ON r.id=d.needed_run_id
                         WHERE d.skill_id=s.id AND d.revision=old.revision
-                            AND r.status='running' AND r.execution_scope_id=d.scope_id))
+                            AND r.status='running' AND r.execution_scope_id=d.scope_id)))
             ORDER BY s.id LIMIT 100 FOR UPDATE OF s SKIP LOCKED;
             """, connection, transaction))
         {
+            locks.Parameters.AddWithValue("owner", owner);
             locks.Parameters.AddWithValue("cutoff", cutoff);
             await using var reader = await locks.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) lockedSkills.Add(reader.GetGuid(0));
@@ -691,34 +706,31 @@ internal sealed class SkillStore
         }
         await using (var receipts = new NpgsqlCommand("""
             WITH obsolete AS (SELECT receipt.skill_id,receipt.receipt FROM skill_use_receipts receipt JOIN runs r ON r.id=receipt.run_id
-                WHERE receipt.created_at<@cutoff AND r.completed_at<@cutoff AND r.status NOT IN ('queued','running')
+                WHERE r.owner_user_id=@owner AND receipt.created_at<@cutoff AND r.completed_at<@cutoff AND r.status NOT IN ('queued','running')
                 ORDER BY receipt.created_at,receipt.skill_id,receipt.receipt LIMIT 100 FOR UPDATE OF receipt SKIP LOCKED)
             DELETE FROM skill_use_receipts receipt USING obsolete o WHERE receipt.skill_id=o.skill_id AND receipt.receipt=o.receipt;
             """, connection, transaction))
         {
+            receipts.Parameters.AddWithValue("owner", owner);
             receipts.Parameters.AddWithValue("cutoff", cutoff);
             removed += await receipts.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
         // Snapshot retirement never holds skill locks while acquiring source job locks.
+        await using var jobScope = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         await using (var jobs = new NpgsqlCommand("""
-            WITH expired AS (SELECT id FROM exec_jobs WHERE learning_evidence_at<@cutoff AND learning_evidence IS NOT NULL
+            WITH expired AS (SELECT id FROM exec_jobs WHERE owner_user_id=@owner AND learning_evidence_at<@cutoff AND learning_evidence IS NOT NULL
                 ORDER BY learning_evidence_at,id LIMIT 100 FOR UPDATE SKIP LOCKED)
             UPDATE exec_jobs j SET learning_evidence=NULL FROM expired WHERE j.id=expired.id;
-            """, connection))
+            """, jobScope.Connection))
         {
+            jobs.Parameters.AddWithValue("owner", owner);
             jobs.Parameters.AddWithValue("cutoff", cutoff);
             removed += await jobs.ExecuteNonQueryAsync(cancellationToken);
         }
         return removed;
     }
 
-    private async Task<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken)
-    {
-        var connection = new NpgsqlConnection(_connectionString);
-        try { await connection.OpenAsync(cancellationToken); return connection; }
-        catch { await connection.DisposeAsync(); throw; }
-    }
     internal static SkillMode ParseMode(string? mode) => mode switch
     { "active" => SkillMode.Active, "shadow" => SkillMode.Shadow, null or "disabled" => SkillMode.Disabled, _ => throw new InvalidOperationException("Invalid persisted skill mode.") };
     private static void Scope(NpgsqlCommand command, Guid owner, Guid agent)

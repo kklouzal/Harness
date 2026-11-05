@@ -209,57 +209,87 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
               state=state || '{"Candidate":null,"Routines":[],"Unresolved":[],"Reads":[]}'::jsonb,
               failure_category='attempts_exhausted',updated_at=clock_timestamp()
             WHERE stage IN ('discovery','distill','review') AND attempts>=3
+              AND scope_id IN (SELECT id FROM execution_scopes WHERE owner_user_id=@owner)
             RETURNING id
         ) UPDATE skill_learning_calls SET status='unknown',completed_at=clock_timestamp()
           WHERE status='started' AND job_id IN (SELECT id FROM exhausted);
         """;
 
+    // Startup settlement of every account: calls in flight at the crash have an unknown outcome.
     internal async Task RecoverAsync(CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(ExhaustedAttemptsSql + """
-            UPDATE skill_learning_calls SET status='unknown',completed_at=clock_timestamp() WHERE status='started';
-            """, connection);
-        await command.ExecuteNonQueryAsync(token);
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(connectionString, token))
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+            await using var command = new NpgsqlCommand(ExhaustedAttemptsSql + """
+                UPDATE skill_learning_calls SET status='unknown',completed_at=clock_timestamp()
+                WHERE status='started' AND job_id IN (
+                    SELECT job.id FROM skill_learning_jobs job JOIN execution_scopes scope ON scope.id=job.scope_id
+                    WHERE scope.owner_user_id=@owner);
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            await command.ExecuteNonQueryAsync(token);
+        }
     }
 
     internal async Task<SkillLearningJob?> NextAsync(CancellationToken token) => (await SelectAsync(token)).Job;
 
+    private readonly OwnerRotation _rotation = new();
+
+    // Selection starts model work, so it visits active owners only, and returns the first job any yields.
     internal async Task<SkillLearningSelection> SelectAsync(CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
+        var progressed = false;
+        foreach (var owner in _rotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, token)))
+        {
+            _rotation.Visited(owner);
+            var selection = await SelectAsync(owner, token);
+            if (selection.Job is not null) return selection;
+            progressed |= selection.MadeProgress;
+        }
+        return new(null, progressed);
+    }
+
+    private async Task<SkillLearningSelection> SelectAsync(Guid owner, CancellationToken token)
+    {
         // Reconciliation is restart-safe and excludes historical scopes until explicitly requested.
+        await using (var scope = await OwnerDb.ScopeAsync(connectionString, owner, token))
         await using (var enroll = new NpgsqlCommand(ExhaustedAttemptsSql + """
             DELETE FROM skill_learning_jobs WHERE id IN (
                 SELECT id FROM skill_learning_jobs WHERE stage IN ('done','failed','stale')
+                  AND scope_id IN (SELECT id FROM execution_scopes WHERE owner_user_id=@owner)
                   AND updated_at<clock_timestamp()-interval '120 days' ORDER BY updated_at,id LIMIT 100);
             INSERT INTO skill_learning_scopes(scope_id,after_at,history_before)
             SELECT s.id,settings.learning_started_at,settings.learning_started_at FROM execution_scopes s
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
                 AND settings.mode<>'disabled' AND settings.learning_started_at IS NOT NULL
-            WHERE s.kind<>'legacy_unknown' AND NOT EXISTS(SELECT 1 FROM skill_learning_scopes cursor WHERE cursor.scope_id=s.id)
+            WHERE s.owner_user_id=@owner AND s.kind<>'legacy_unknown' AND NOT EXISTS(SELECT 1 FROM skill_learning_scopes cursor WHERE cursor.scope_id=s.id)
             ORDER BY s.id LIMIT 100
             ON CONFLICT DO NOTHING;
-            """, connection)) await enroll.ExecuteNonQueryAsync(token);
-        var reconciled = await ReconcileChangedPacketAsync(connection, token);
+            """, scope.Connection))
+        {
+            enroll.Parameters.AddWithValue("owner", owner);
+            await enroll.ExecuteNonQueryAsync(token);
+        }
+        var reconciled = await ReconcileChangedPacketAsync(owner, token);
+        await using (var scope = await OwnerDb.ScopeAsync(connectionString, owner, token))
         await using (var pending = new NpgsqlCommand("""
             SELECT j.id,s.owner_user_id,c.agent_id,s.conversation_id,s.id,j.evidence_epoch,j.stage,j.attempts,j.state::text,j.mode
             FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
             JOIN conversations c ON c.id=s.conversation_id
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
-            WHERE j.stage IN ('discovery','distill','review','publish') AND j.available_at<=clock_timestamp()
+            WHERE s.owner_user_id=@owner AND j.stage IN ('discovery','distill','review','publish') AND j.available_at<=clock_timestamp()
             ORDER BY j.available_at,j.id LIMIT 1;
-            """, connection))
+            """, scope.Connection))
         {
+            pending.Parameters.AddWithValue("owner", owner);
             await using var reader = await pending.ExecuteReaderAsync(token);
             if (await reader.ReadAsync(token)) return new(ReadJob(reader), true);
         }
         var progressed = reconciled;
         for (var scan = 0; scan < 32; scan++)
         {
-            var selected = await FreezeNextAsync(connection, token);
+            var selected = await FreezeNextAsync(owner, token);
             if (selected.Job is not null) return selected;
             if (!selected.MadeProgress) return new(null, progressed);
             progressed = true;
@@ -267,23 +297,26 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return new(null, progressed);
     }
 
-    private static async Task<bool> ReconcileChangedPacketAsync(NpgsqlConnection connection, CancellationToken token)
+    private async Task<bool> ReconcileChangedPacketAsync(Guid owner, CancellationToken token)
     {
-        Guid id, owner, conversation, scope;
+        Guid id, conversation, scope;
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var select = new NpgsqlCommand("""
-            SELECT j.id,s.owner_user_id,s.conversation_id,s.id
+            SELECT j.id,s.conversation_id,s.id
             FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode=j.mode
-            WHERE j.stage='stale' AND j.failure_category='source_changed'
+            WHERE s.owner_user_id=@owner AND j.stage='stale' AND j.failure_category='source_changed'
               AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs pending WHERE pending.scope_id=s.id AND pending.stage IN ('discovery','distill','review','publish'))
             ORDER BY j.updated_at,j.id LIMIT 1;
-            """, connection))
+            """, connection, transaction))
         {
+            select.Parameters.AddWithValue("owner", owner);
             await using var reader = await select.ExecuteReaderAsync(token);
             if (!await reader.ReadAsync(token)) return false;
-            id = reader.GetGuid(0); owner = reader.GetGuid(1); conversation = reader.GetGuid(2); scope = reader.GetGuid(3);
+            id = reader.GetGuid(0); conversation = reader.GetGuid(1); scope = reader.GetGuid(2);
         }
-        await using var transaction = await connection.BeginTransactionAsync(token);
         if (!await FenceAsync(connection, transaction, owner, conversation, token)) return false;
         long epoch;
         SkillLearningState previous;
@@ -324,9 +357,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return true;
     }
 
-    private async Task<SkillLearningSelection> FreezeNextAsync(NpgsqlConnection connection, CancellationToken token)
+    private async Task<SkillLearningSelection> FreezeNextAsync(Guid owner, CancellationToken token)
     {
-        Guid scope, owner, agent, conversation, afterId;
+        Guid scope, agent, conversation, afterId;
         DateTime afterAt;
         int afterKind;
         SkillUnresolved[] unresolved;
@@ -334,22 +367,25 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         bool historical;
         DateTime historyBefore;
         string mode;
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var select = new NpgsqlCommand("""
-            SELECT s.id,s.owner_user_id,c.agent_id,s.conversation_id
+            SELECT s.id,c.agent_id,s.conversation_id
             FROM skill_learning_scopes cursor JOIN execution_scopes s ON s.id=cursor.scope_id
             JOIN conversations c ON c.id=s.conversation_id
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
-            WHERE NOT EXISTS(SELECT 1 FROM skill_learning_jobs j WHERE j.scope_id=s.id AND j.stage IN ('discovery','distill','review','publish'))
+            WHERE s.owner_user_id=@owner AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs j WHERE j.scope_id=s.id AND j.stage IN ('discovery','distill','review','publish'))
               AND cursor.last_checked_at<clock_timestamp()-interval '1 minute'
             ORDER BY cursor.last_checked_at,s.id LIMIT 1;
-            """, connection))
+            """, connection, transaction))
         {
+            select.Parameters.AddWithValue("owner", owner);
             await using var reader = await select.ExecuteReaderAsync(token);
             if (!await reader.ReadAsync(token)) return new(null, false);
-            scope = reader.GetGuid(0); owner = reader.GetGuid(1); agent = reader.GetGuid(2); conversation = reader.GetGuid(3);
+            scope = reader.GetGuid(0); agent = reader.GetGuid(1); conversation = reader.GetGuid(2);
 
         }
-        await using var transaction = await connection.BeginTransactionAsync(token);
         if (!await FenceAsync(connection, transaction, owner, conversation, token)) return new(null, true);
         await using (var pending = new NpgsqlCommand("SELECT 1 FROM skill_learning_jobs WHERE scope_id=@scope AND stage IN ('discovery','distill','review','publish')", connection, transaction))
         {
@@ -563,7 +599,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<IReadOnlyList<SkillLearningEvidence>?> LoadEvidenceAsync(SkillLearningJob job, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, job.Owner, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return null;
@@ -703,7 +739,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     // mode, or stage must never be revived by foreground-pressure deferral.
     internal async Task DeferUndispatchedAsync(SkillLearningJob job, Guid call, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             WITH settled AS (
@@ -724,9 +760,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await command.ExecuteNonQueryAsync(token);
     }
 
-    internal async Task RecordCallAsync(Guid call, HarnessTextUsage? usage, bool success, CancellationToken token)
+    internal async Task RecordCallAsync(Guid owner, Guid call, HarnessTextUsage? usage, bool success, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE skill_learning_calls SET status=@status,prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total,completed_at=clock_timestamp()
@@ -741,7 +777,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task SaveAsync(SkillLearningJob job, string stage, SkillLearningState state, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, job.Owner, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return;
@@ -774,7 +810,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task DeferAsync(SkillLearningJob job, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp()+interval '30 seconds' WHERE id=@id AND stage=@stage", connection);
         command.Parameters.AddWithValue("id", job.Id); command.Parameters.AddWithValue("stage", job.Stage);
@@ -783,7 +819,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task FailAsync(SkillLearningJob job, string category, bool retry, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE skill_learning_jobs SET stage=CASE WHEN @retry AND attempts<3 THEN stage ELSE 'failed' END,
@@ -812,7 +848,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     // False when a row it needs was held by another writer; nothing was written.
     private async Task<bool> TryPublishAsync(SkillLearningJob job, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, job.Owner, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return true;
@@ -872,12 +908,6 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await using var command = new NpgsqlCommand("SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction);
         command.Parameters.AddWithValue("conversation", conversation); command.Parameters.AddWithValue("owner", owner);
         return await command.ExecuteScalarAsync(token) is not null;
-    }
-    private async Task<NpgsqlConnection> OpenAsync(CancellationToken token)
-    {
-        var connection = new NpgsqlConnection(connectionString);
-        try { await connection.OpenAsync(token); return connection; }
-        catch { await connection.DisposeAsync(); throw; }
     }
     private static SkillLearningJob ReadJob(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
         reader.GetGuid(3), reader.GetGuid(4), reader.GetInt64(5), reader.GetString(6), reader.GetInt32(7),
