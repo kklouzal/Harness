@@ -68,7 +68,7 @@ internal static class AttentionPages
         string? connectionString, Guid owner, AttentionCursor? cursor, Guid? agentId, Guid? conversationId,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken, IsolationLevel.RepeatableRead);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString!, owner, cancellationToken, IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         // One short read-only snapshot: the count, page, agent set and selected point agree.
         var transaction = ownerDb.Transaction;

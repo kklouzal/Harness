@@ -760,7 +760,7 @@ internal static class ConversationEvents
         var compactions = new List<ConversationCompactionResponse>();
         GoalLedgerState? goalLedger = null;
         Guid? goalScope = null;
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken, IsolationLevel.RepeatableRead);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString!, ownerUserId, cancellationToken, IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var capacity = await schedulingPolicy.ReadCapacityAsync(connection, transaction, ownerUserId, cancellationToken);

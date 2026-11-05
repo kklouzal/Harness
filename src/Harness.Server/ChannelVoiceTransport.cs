@@ -399,7 +399,7 @@ internal sealed class ChannelVoiceIngressWorker(
             if (transcription.Text.Length > 0)
             {
                 var utterance = (await WithKnownNamesAsync(item, roomOwner, requestToken)).Utterance;
-                contexts.Append(item.Account, item.Context, utterance, transcription.Text);
+                contexts.Append(item.Account, item.Context!, utterance, transcription.Text);
                 if (authority.CanTrigger)
                     await inbox.ReceiveAsync(item.Account, new(
                         utterance.EventKey, "message", "group",
