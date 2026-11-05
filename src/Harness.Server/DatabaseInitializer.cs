@@ -2011,6 +2011,9 @@ internal sealed class DatabaseInitializer(
             ON messages (run_id, owner_user_id, conversation_id)
             WHERE run_id IS NOT NULL;
 
+        -- Per-owner keyset scans of messages (the memory index sweep) must not walk other owners' rows.
+        CREATE INDEX IF NOT EXISTS messages_owner_id_idx ON messages (owner_user_id, id);
+
         CREATE UNIQUE INDEX IF NOT EXISTS messages_run_user_idx
             ON messages (run_id)
             WHERE run_id IS NOT NULL AND role = 'user';
@@ -5925,15 +5928,36 @@ internal sealed class DatabaseInitializer(
             UNIQUE (owner_user_id, endpoint),
             UNIQUE (id, owner_user_id)
         );
-        -- One browser endpoint must never receive notifications for two Harness
-        -- identities. Keep the most recently seen row when upgrading a database
-        -- that predates global endpoint ownership; dependent retries cascade.
-        DELETE FROM web_push_subscriptions older
-        USING web_push_subscriptions newer
-        WHERE older.endpoint=newer.endpoint
-          AND (older.updated_at, older.id) < (newer.updated_at, newer.id);
-        CREATE UNIQUE INDEX IF NOT EXISTS web_push_subscriptions_endpoint_idx
-            ON web_push_subscriptions (endpoint);
+        -- One browser endpoint must never receive notifications for two Harness identities. The endpoint's
+        -- current identity is routing metadata (a digest and an id, no content, no row-level security): the
+        -- last account to subscribe a browser claims it, and each owner's rows deliver only under their own
+        -- claim, so subscribing never touches another owner's private rows. Their superseded row is removed
+        -- in their own transaction. A database that predates claims has one row per endpoint.
+        CREATE TABLE IF NOT EXISTS web_push_endpoint_claims (
+            endpoint_sha256 bytea PRIMARY KEY CHECK (octet_length(endpoint_sha256)=32),
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
+        );
+        DO $push_claims$
+        BEGIN
+            IF to_regclass('web_push_subscriptions_endpoint_idx') IS NOT NULL THEN
+                INSERT INTO web_push_endpoint_claims (endpoint_sha256, owner_user_id)
+                SELECT sha256(convert_to(endpoint, 'UTF8')), owner_user_id FROM web_push_subscriptions
+                ON CONFLICT (endpoint_sha256) DO NOTHING;
+                DROP INDEX web_push_subscriptions_endpoint_idx;
+            END IF;
+        END
+        $push_claims$;
+        CREATE OR REPLACE FUNCTION harness_web_push_release_claim() RETURNS trigger LANGUAGE plpgsql AS $push_release$
+        BEGIN
+            DELETE FROM web_push_endpoint_claims
+            WHERE endpoint_sha256=sha256(convert_to(OLD.endpoint, 'UTF8')) AND owner_user_id=OLD.owner_user_id;
+            RETURN OLD;
+        END
+        $push_release$;
+        DROP TRIGGER IF EXISTS web_push_subscriptions_release_claim ON web_push_subscriptions;
+        CREATE TRIGGER web_push_subscriptions_release_claim AFTER DELETE ON web_push_subscriptions
+            FOR EACH ROW EXECUTE FUNCTION harness_web_push_release_claim();
 
         CREATE TABLE IF NOT EXISTS web_push_deliveries (
             event_id bigint NOT NULL REFERENCES user_notification_events (id) ON DELETE CASCADE,
@@ -6050,9 +6074,9 @@ internal sealed class DatabaseInitializer(
             configuration.GetConnectionString("PostgresMigration") ?? configuration.GetConnectionString("Postgres"),
             "ConnectionStrings:PostgresMigration");
 
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var guard = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", connection, transaction))
         {
             guard.Parameters.AddWithValue("key", MigrationLockKey);

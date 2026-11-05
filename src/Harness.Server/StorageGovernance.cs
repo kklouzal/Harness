@@ -194,8 +194,30 @@ internal sealed class StorageGovernanceStore
             reader.GetInt64(18), false, reader.GetInt64(19), reader.GetInt64(20));
     }
 
-    internal async Task<int> RetireSemanticIndexesAsync(
-        CancellationToken cancellationToken = default)
+    private readonly OwnerRotation _rotation = new();
+
+    // Retention visits every account in any state (spec 8.3), one owner's bounded work at a time. The
+    // rotation passes over an owner whose cleanup failed, so a retry reaches the others first.
+    private async Task<int> ForEachOwnerAsync(
+        Func<Guid, CancellationToken, Task<int>> operation, CancellationToken cancellationToken) =>
+        await VisitAsync(await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken), operation, cancellationToken);
+
+    private async Task<int> VisitAsync(
+        IReadOnlyList<Guid> owners, Func<Guid, CancellationToken, Task<int>> operation, CancellationToken cancellationToken)
+    {
+        var total = 0;
+        foreach (var owner in _rotation.Order(owners))
+        {
+            _rotation.Visited(owner);
+            total += await operation(owner, cancellationToken);
+        }
+        return total;
+    }
+
+    internal Task<int> RetireSemanticIndexesAsync(CancellationToken cancellationToken = default) =>
+        ForEachOwnerAsync(RetireSemanticIndexesAsync, cancellationToken);
+
+    private async Task<int> RetireSemanticIndexesAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string selectSql = """
             SELECT message.id, message.owner_user_id, conversation.agent_id, memory.memory_id
@@ -208,7 +230,7 @@ internal sealed class StorageGovernanceStore
             JOIN memory_dream_receipts receipt ON receipt.source_message_id=message.id
                 AND receipt.stage=3
             JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
-            WHERE message.created_at < @cutoff
+            WHERE message.owner_user_id=@owner_user_id AND message.created_at < @cutoff
               AND receipt.outcome='processed'
               AND receipt.content_hash=memory.content_hash
               AND receipt.projection_version=@projection_version
@@ -272,12 +294,13 @@ internal sealed class StorageGovernanceStore
         // page, without waiting: a source already being deleted is skipped, and a deleter
         // arriving later waits for this short transaction instead of forming a cycle with it.
         // The index job and vector rows keep the publication order (job, then cache).
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var candidates = new List<(Guid MessageId, Guid OwnerUserId, Guid AgentId, Guid MemoryId)>();
         await using (var select = new NpgsqlCommand(selectSql, connection, transaction))
         {
+            select.Parameters.AddWithValue("owner_user_id", ownerUserId);
             select.Parameters.AddWithValue("cutoff", Cutoff());
             select.Parameters.AddWithValue("limit", CleanupBatchSize);
             select.Parameters.AddWithValue(
@@ -311,23 +334,44 @@ internal sealed class StorageGovernanceStore
         CancellationToken cancellationToken = default)
     {
         var failures = new List<Exception>();
+        var completed = await VisitAsync(await RetirementOwnersAsync(cancellationToken),
+            (owner, token) => RemoveAbandonedStagedFilesAsync(owner, failures, token), cancellationToken);
+        if (failures.Count > 0)
+            throw new AggregateException("Staged sources were durably retired, but bounded physical cleanup has pending copies.", failures);
+        return completed;
+    }
+
+    // Retirement journal rows have no account foreign key and outlive a deleted account (spec 8.3), so
+    // this cleanup also visits every owner they name. The read projects only owner ids.
+    private async Task<IReadOnlyList<Guid>> RetirementOwnersAsync(CancellationToken cancellationToken)
+    {
+        var owners = new HashSet<Guid>(await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken));
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var journal = new NpgsqlCommand("SELECT DISTINCT owner_user_id FROM managed_attachment_retirements", connection);
+        await using var reader = await journal.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));
+        return [.. owners.Order()];
+    }
+
+    private async Task<int> RemoveAbandonedStagedFilesAsync(
+        Guid ownerUserId, List<Exception> failures, CancellationToken cancellationToken)
+    {
+        var failuresBefore = failures.Count;
         var pending = new List<ManagedAttachmentRetirement>();
         var completed = 0;
-        await using (var selection = new NpgsqlConnection(_connectionString))
-        {
-            await selection.OpenAsync(cancellationToken);
-            await using (var due = new NpgsqlCommand($"""
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+        await using (var due = new NpgsqlCommand($"""
             SELECT {ManagedAttachmentRetirements.ReceiptColumns} FROM managed_attachment_retirements
-            WHERE completed_at IS NULL AND available_at<=clock_timestamp() AND automatic_attempts<8
+            WHERE owner_user_id=@owner AND completed_at IS NULL AND available_at<=clock_timestamp() AND automatic_attempts<8
                 AND (last_error_code IS NULL OR last_error_code NOT IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed'))
             ORDER BY available_at,created_at,attachment_id LIMIT @limit;
-            """, selection))
-            {
-                due.Parameters.AddWithValue("limit", CleanupBatchSize);
-                await using var reader = await due.ExecuteReaderAsync(cancellationToken);
-                while (await reader.ReadAsync(cancellationToken))
-                    pending.Add(ManagedAttachmentRetirement.ReadReceipt(reader));
-            }
+            """, ownerDb.Connection))
+        {
+            due.Parameters.AddWithValue("owner", ownerUserId);
+            due.Parameters.AddWithValue("limit", CleanupBatchSize);
+            await using var reader = await due.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                pending.Add(ManagedAttachmentRetirement.ReadReceipt(reader));
         }
         foreach (var copy in pending)
         {
@@ -340,14 +384,16 @@ internal sealed class StorageGovernanceStore
         }
         var candidates = new List<ManagedAttachmentRetirement>();
         var current = new List<ManagedAttachmentRetirement>();
-        await using (var registration = new NpgsqlConnection(_connectionString))
+        await using (var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken))
         {
-            await registration.OpenAsync(cancellationToken);
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
             await using (var select = new NpgsqlCommand($"""
             SELECT {ManagedAttachmentRetirements.Columns} FROM message_attachments attachment
-            WHERE {StagedEligibilitySql} ORDER BY created_at,id LIMIT @limit;
-            """, registration))
+            WHERE attachment.owner_user_id=@owner AND {StagedEligibilitySql} ORDER BY created_at,id LIMIT @limit;
+            """, connection, transaction))
             {
+                select.Parameters.AddWithValue("owner", ownerUserId);
                 select.Parameters.AddWithValue("cutoff", Cutoff());
                 select.Parameters.AddWithValue("limit", CleanupBatchSize - pending.Count);
                 await using var reader = await select.ExecuteReaderAsync(cancellationToken);
@@ -355,22 +401,21 @@ internal sealed class StorageGovernanceStore
             }
             if (candidates.Count > 0)
             {
-                await using var transaction = await registration.BeginTransactionAsync(cancellationToken);
-                foreach (var owner in candidates.Select(copy => copy.OwnerUserId).Distinct().Order())
-                    await ManagedAttachmentRetirements.LockOwnerAsync(registration, transaction, owner, cancellationToken);
+                await ManagedAttachmentRetirements.LockOwnerAsync(connection, transaction, ownerUserId, cancellationToken);
                 await using (var locked = new NpgsqlCommand($"""
                 SELECT {ManagedAttachmentRetirements.Columns} FROM message_attachments attachment
-                WHERE id=ANY(@ids) AND {StagedEligibilitySql} ORDER BY created_at,id FOR UPDATE SKIP LOCKED;
-                """, registration, transaction))
+                WHERE attachment.owner_user_id=@owner AND id=ANY(@ids) AND {StagedEligibilitySql} ORDER BY created_at,id FOR UPDATE SKIP LOCKED;
+                """, connection, transaction))
                 {
+                    locked.Parameters.AddWithValue("owner", ownerUserId);
                     locked.Parameters.AddWithValue("ids", candidates.Select(copy => copy.Id).ToArray());
                     locked.Parameters.AddWithValue("cutoff", Cutoff());
                     await using var reader = await locked.ExecuteReaderAsync(cancellationToken);
                     while (await reader.ReadAsync(cancellationToken)) current.Add(ManagedAttachmentRetirement.Read(reader));
                 }
                 foreach (var copy in current)
-                    await ManagedAttachmentRetirements.RecordAsync(registration, transaction, copy, "abandoned", cancellationToken);
-                await ManagedAttachmentRetirements.CommitAsync(registration, transaction, _connectionString, current, cancellationToken);
+                    await ManagedAttachmentRetirements.RecordAsync(connection, transaction, copy, "abandoned", cancellationToken);
+                await ManagedAttachmentRetirements.CommitAsync(connection, transaction, _connectionString, current, cancellationToken);
             }
         }
         foreach (var copy in current)
@@ -382,22 +427,19 @@ internal sealed class StorageGovernanceStore
             }
             catch (AttachmentRetirementCleanupException failure) { failures.Add(failure); }
         }
-        if (failures.Count > 0)
-            throw new AggregateException("Staged sources were durably retired, but bounded physical cleanup has pending copies.", failures);
-        await using (var pruning = new NpgsqlConnection(_connectionString))
-        {
-            await pruning.OpenAsync(cancellationToken);
-            await using (var prune = new NpgsqlCommand("""
+        if (failures.Count > failuresBefore) return completed;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+        await using (var prune = new NpgsqlCommand("""
             WITH expired AS (SELECT attachment_id FROM managed_attachment_retirements
-                WHERE completed_at<@cutoff ORDER BY completed_at,attachment_id FOR UPDATE SKIP LOCKED LIMIT @limit)
+                WHERE owner_user_id=@owner AND completed_at<@cutoff ORDER BY completed_at,attachment_id FOR UPDATE SKIP LOCKED LIMIT @limit)
             DELETE FROM managed_attachment_retirements retirement USING expired
                 WHERE retirement.attachment_id=expired.attachment_id;
-            """, pruning))
-            {
-                prune.Parameters.AddWithValue("cutoff", Cutoff());
-                prune.Parameters.AddWithValue("limit", CleanupBatchSize);
-                await prune.ExecuteNonQueryAsync(cancellationToken);
-            }
+            """, ownerDb.Connection))
+        {
+            prune.Parameters.AddWithValue("owner", ownerUserId);
+            prune.Parameters.AddWithValue("cutoff", Cutoff());
+            prune.Parameters.AddWithValue("limit", CleanupBatchSize);
+            await prune.ExecuteNonQueryAsync(cancellationToken);
         }
         return completed;
     }
@@ -414,14 +456,16 @@ internal sealed class StorageGovernanceStore
               AND appended.receipt='channel:' || replace(event.id::text, '-', '') || ':' || event.turn_revision))
         """;
 
-    internal async Task<int> PruneDuplicateChannelPayloadsAsync(
-        CancellationToken cancellationToken = default)
+    internal Task<int> PruneDuplicateChannelPayloadsAsync(CancellationToken cancellationToken = default) =>
+        ForEachOwnerAsync(PruneDuplicateChannelPayloadsAsync, cancellationToken);
+
+    private async Task<int> PruneDuplicateChannelPayloadsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         var sql = $"""
             WITH candidates AS (
                 SELECT event.id
                 FROM channel_inbound_events event
-                WHERE event.content IS NOT NULL
+                WHERE event.owner_user_id=@owner AND event.content IS NOT NULL
                   AND event.created_at < @cutoff
                   AND event.activity_reaction_cleanup_required=FALSE
                   AND (event.status='ignored' OR (event.status='admitted'
@@ -445,52 +489,59 @@ internal sealed class StorageGovernanceStore
             FROM candidates
             WHERE event.id=candidates.id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("cutoff", Cutoff());
         command.Parameters.AddWithValue("limit", CleanupBatchSize);
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task<int> RemoveAppliedChannelTopologyEventsAsync(
-        CancellationToken cancellationToken = default)
+    internal Task<int> RemoveAppliedChannelTopologyEventsAsync(CancellationToken cancellationToken = default) =>
+        ForEachOwnerAsync(RemoveAppliedChannelTopologyEventsAsync, cancellationToken);
+
+    private async Task<int> RemoveAppliedChannelTopologyEventsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             DELETE FROM channel_topology_events event
             WHERE event.id IN (
                 SELECT candidate.id
                 FROM channel_topology_events candidate
-                WHERE candidate.status='applied' AND candidate.created_at < @cutoff
+                WHERE candidate.owner_user_id=@owner AND candidate.status='applied' AND candidate.created_at < @cutoff
                 ORDER BY candidate.created_at, candidate.id
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit);
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("cutoff", Cutoff());
         command.Parameters.AddWithValue("limit", CleanupBatchSize);
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task<int> RemoveTerminalChannelMessageMutationsAsync(
-        CancellationToken cancellationToken = default)
+    internal Task<int> RemoveTerminalChannelMessageMutationsAsync(CancellationToken cancellationToken = default) =>
+        ForEachOwnerAsync(RemoveTerminalChannelMessageMutationsAsync, cancellationToken);
+
+    private async Task<int> RemoveTerminalChannelMessageMutationsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             DELETE FROM channel_message_mutations mutation
             WHERE mutation.id IN (
                 SELECT candidate.id
                 FROM channel_message_mutations candidate
-                WHERE candidate.status IN ('applied','ignored')
+                WHERE candidate.owner_user_id=@owner AND candidate.status IN ('applied','ignored')
                   AND candidate.created_at < @cutoff
                 ORDER BY candidate.created_at, candidate.id
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit);
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("cutoff", Cutoff());
         command.Parameters.AddWithValue("limit", CleanupBatchSize);
         return await command.ExecuteNonQueryAsync(cancellationToken);
@@ -506,14 +557,17 @@ internal sealed class StorageGovernanceStore
     // continuation, scheduling and status read; per agent the newest consolidation that can
     // certify semantic retirement (RetireSemanticIndexesAsync). Older terminal runs only feed
     // gates of at most one day, which treat them like no run at all.
-    internal async Task<int> RemoveTerminalMaintenanceRunsAsync(CancellationToken cancellationToken = default)
+    internal Task<int> RemoveTerminalMaintenanceRunsAsync(CancellationToken cancellationToken = default) =>
+        ForEachOwnerAsync(RemoveTerminalMaintenanceRunsAsync, cancellationToken);
+
+    private async Task<int> RemoveTerminalMaintenanceRunsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             DELETE FROM memory_maintenance_runs run
             WHERE run.id IN (
                 SELECT candidate.id
                 FROM memory_maintenance_runs candidate
-                WHERE candidate.status IN ('succeeded','failed') AND candidate.completed_at < @cutoff
+                WHERE candidate.owner_user_id=@owner AND candidate.status IN ('succeeded','failed') AND candidate.completed_at < @cutoff
                   AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
                       WHERE receipt.maintenance_run_id=candidate.id)
                   AND NOT EXISTS (SELECT 1 FROM memory_write_candidates edit
@@ -543,12 +597,13 @@ internal sealed class StorageGovernanceStore
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit);
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
         var removed = 0;
         for (var batch = 0; batch < MaxMaintenanceRunBatchesPerPass; batch++)
         {
-            await using var command = new NpgsqlCommand(sql, connection);
+            // Each batch commits by itself, so its row locks end with the batch.
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("cutoff",
                 _timeProvider.GetUtcNow().UtcDateTime.AddDays(-MaintenanceRunRetentionDays));
             command.Parameters.AddWithValue("limit", CleanupBatchSize);

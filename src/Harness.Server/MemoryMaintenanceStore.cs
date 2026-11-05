@@ -64,7 +64,21 @@ internal sealed partial class MemoryMaintenanceStore
 
     internal MemoryMaintenanceStore(string connectionString) => _connectionString = connectionString;
 
+    private readonly OwnerRotation _claimRotation = new();
+    private readonly OwnerRotation _scheduleRotation = new();
+
+    // Schedule scans run once a minute at most. Only active owners get new runs: these start model work.
     internal async Task EnsureDueRunsAsync(CancellationToken cancellationToken = default)
+    {
+        foreach (var owner in _scheduleRotation.Order(
+                     await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken)))
+        {
+            _scheduleRotation.Visited(owner);
+            await EnsureDueRunsAsync(owner, cancellationToken);
+        }
+    }
+
+    private async Task EnsureDueRunsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         var sql = $"""
             INSERT INTO memory_maintenance_runs (
@@ -83,7 +97,8 @@ internal sealed partial class MemoryMaintenanceStore
                   AND previous.conversation_id=conversation.id
                   AND previous.kind='dream'
             ) schedule ON TRUE
-            WHERE NOT EXISTS (
+            WHERE conversation.owner_user_id=@owner_user_id
+              AND NOT EXISTS (
                     SELECT 1 FROM memory_maintenance_runs active
                     WHERE active.owner_user_id=conversation.owner_user_id
                       AND active.conversation_id=conversation.id
@@ -138,7 +153,7 @@ internal sealed partial class MemoryMaintenanceStore
             DO NOTHING;
 
             INSERT INTO agent_memory_wiki_state (owner_user_id, agent_id)
-            SELECT owner_user_id, id FROM agents
+            SELECT owner_user_id, id FROM agents WHERE owner_user_id=@owner_user_id
             ON CONFLICT (owner_user_id, agent_id) DO NOTHING;
 
             INSERT INTO memory_maintenance_runs (
@@ -177,7 +192,8 @@ internal sealed partial class MemoryMaintenanceStore
                 ORDER BY previous.created_at DESC, previous.id DESC
                 LIMIT 1
             ) continuation ON TRUE
-            WHERE NOT EXISTS (
+            WHERE agent.owner_user_id = @owner_user_id
+              AND NOT EXISTS (
                 SELECT 1 FROM memory_maintenance_runs active
                 WHERE active.owner_user_id = agent.owner_user_id
                   AND active.agent_id = agent.id
@@ -237,9 +253,10 @@ internal sealed partial class MemoryMaintenanceStore
                 WHERE kind='consolidate' AND status IN ('pending', 'processing')
             DO NOTHING;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("message_age", DreamMessageAge);
         command.Parameters.AddWithValue("stage_delay", DreamStageDelay);
         command.Parameters.AddWithValue("baseline_calls", BaselineConsolidationProviderCalls);
@@ -248,13 +265,17 @@ internal sealed partial class MemoryMaintenanceStore
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task<MaintenanceRun?> ClaimAsync(CancellationToken cancellationToken = default)
+    internal Task<MaintenanceRun?> ClaimAsync(CancellationToken cancellationToken = default) =>
+        _claimRotation.ClaimFirstAsync(_connectionString, ClaimAsync, cancellationToken);
+
+    private async Task<MaintenanceRun?> ClaimAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             WITH candidate AS (
                 SELECT queued.id
                 FROM memory_maintenance_runs queued
-                WHERE ((queued.status = 'pending'
+                WHERE queued.owner_user_id = @owner_user_id
+                  AND ((queued.status = 'pending'
                         AND queued.available_at <= clock_timestamp())
                     OR (queued.status = 'processing'
                         AND queued.locked_at < clock_timestamp() - interval '30 minutes'))
@@ -313,9 +334,10 @@ internal sealed partial class MemoryMaintenanceStore
                       run.chunk_count, run.consolidation_complete,
                       run.embedding_unavailable;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("consolidation_overdue", ConsolidationOverdueInterval);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
@@ -551,7 +573,7 @@ internal sealed partial class MemoryMaintenanceStore
               AND (kind='dream' OR provider_calls < provider_call_limit)
             RETURNING provider_calls;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);
@@ -598,7 +620,7 @@ internal sealed partial class MemoryMaintenanceStore
         CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Dream) return false;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE memory_maintenance_runs
@@ -937,7 +959,7 @@ internal sealed partial class MemoryMaintenanceStore
             || run.DatabasePages >= MaxConsolidationDatabasePagesPerDay) return 0;
         var remaining = Math.Min(ConsolidationIndexBatchSize,
             MaxConsolidationDatabasePagesPerDay - run.DatabasePages);
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return 0;
@@ -1672,7 +1694,7 @@ internal sealed partial class MemoryMaintenanceStore
         CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Consolidate) return false;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE memory_maintenance_runs
@@ -1751,7 +1773,7 @@ internal sealed partial class MemoryMaintenanceStore
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
               AND status = 'processing' AND lease_id = @lease_id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);
@@ -2351,7 +2373,7 @@ internal sealed partial class MemoryMaintenanceStore
         int? databasePageLimit = null,
         TimeSpan? delay = null)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);

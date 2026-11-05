@@ -8,6 +8,19 @@ internal sealed partial class MemoryEditQueue
 {
     internal async Task<TimeSpan> NextWakeDelayAsync(TimeSpan maximum, CancellationToken token)
     {
+        DateTime? earliest = null;
+        foreach (var owner in await AccountDirectory.ActiveOwnersAsync(_connectionString, token))
+            if (await NextDueAsync(owner, token) is { } due && (earliest is null || due < earliest)) earliest = due;
+        if (earliest is not { } at) return maximum;
+        var wait = at.ToUniversalTime() - DateTime.UtcNow;
+        // Avoid a hot loop for lock-contended ready heads; explicit enqueue wakes
+        // bypass this small reconciliation floor.
+        return wait < TimeSpan.FromMilliseconds(250) ? TimeSpan.FromMilliseconds(250)
+            : wait > maximum ? maximum : wait;
+    }
+
+    private async Task<DateTime?> NextDueAsync(Guid owner, CancellationToken token)
+    {
         // Use the same head priority as ClaimBatchAsync. A ready later edit may
         // not shorten the wait past an earlier backoff or live lease.
         const string sql = """
@@ -15,7 +28,7 @@ internal sealed partial class MemoryEditQueue
                 SELECT DISTINCT ON (owner_user_id,agent_id) owner_user_id,agent_id,
                        CASE WHEN status='processing' THEN locked_at + interval '30 minutes'
                             ELSE available_at END AS due
-                FROM memory_write_candidates WHERE status IN ('pending','processing')
+                FROM memory_write_candidates WHERE owner_user_id=@owner AND status IN ('pending','processing')
                 ORDER BY owner_user_id,agent_id,(origin='explicit') DESC,
                          CASE WHEN origin='explicit' THEN created_at ELSE effective_at END,created_at,id
             ), eligible AS (
@@ -26,16 +39,11 @@ internal sealed partial class MemoryEditQueue
             )
             SELECT min(due) FROM eligible;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
-        var due = await command.ExecuteScalarAsync(token);
-        if (due is not DateTime at) return maximum;
-        var wait = at.ToUniversalTime() - DateTime.UtcNow;
-        // Avoid a hot loop for lock-contended ready heads; explicit enqueue wakes
-        // bypass this small reconciliation floor.
-        return wait < TimeSpan.FromMilliseconds(250) ? TimeSpan.FromMilliseconds(250)
-            : wait > maximum ? maximum : wait;
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(token) as DateTime?;
     }
 
     internal async Task<MemoryQueueStatus> GetQueueStatusAsync(Guid owner, Guid agent, CancellationToken token)
@@ -382,7 +390,7 @@ internal sealed partial class MemoryMaintenanceStore
     internal async Task ValidateConsolidationPlanAsync(MaintenanceRun run, IReadOnlyList<MemoryWikiStore.WikiPage> pages,
         MemoryMaintenanceCoordinator.WikiConsolidationPlan plan, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, token);
         var connection = ownerDb.Connection;
         await MemoryWikiEditorial.ValidateFinalAsync(connection, null, run.OwnerUserId, run.AgentId,
             ConsolidationOperations(pages, plan.Deletes, plan.Updates), false, token);

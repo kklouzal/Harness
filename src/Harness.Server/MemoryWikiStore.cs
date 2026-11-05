@@ -321,11 +321,20 @@ internal sealed partial class MemoryEditQueue
         return receipt;
     }
 
+    private readonly OwnerRotation _claimRotation = new();
+
     internal async Task<IReadOnlyList<MemoryEditRequest>> ClaimBatchAsync(
         int limit,
         CancellationToken cancellationToken = default)
     {
         if (limit < 1) throw new ArgumentOutOfRangeException(nameof(limit));
+        return await _claimRotation.ClaimFirstAsync(
+            _connectionString, (owner, token) => ClaimBatchAsync(owner, limit, token), cancellationToken) ?? [];
+    }
+
+    private async Task<IReadOnlyList<MemoryEditRequest>?> ClaimBatchAsync(
+        Guid owner, int limit, CancellationToken cancellationToken)
+    {
         // A retrying earlier edit must not be overtaken by a later opposite edit.
         // Lock the owning agent only for this claim, never over provider work.
         // NO KEY UPDATE serializes claimers without blocking normal FK readers.
@@ -343,7 +352,8 @@ internal sealed partial class MemoryEditQueue
                          queued.created_at, queued.id
                 LIMIT 1
             ) head
-            WHERE ((head.status='pending' AND head.available_at <= statement_timestamp())
+            WHERE agent.owner_user_id=@owner_user_id
+              AND ((head.status='pending' AND head.available_at <= statement_timestamp())
                 OR (head.status='processing' AND head.locked_at < statement_timestamp() - interval '30 minutes'))
               AND NOT EXISTS (
                   SELECT 1 FROM memory_write_candidates active
@@ -403,16 +413,15 @@ internal sealed partial class MemoryEditQueue
                       queued.effective_at, queued.evidence_message_ids;
             """;
         var results = new List<MemoryEditRequest>();
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        Guid owner;
         Guid agent;
         await using (var select = new NpgsqlCommand(selectScopeSql, connection, transaction))
-        await using (var reader = await select.ExecuteReaderAsync(cancellationToken))
         {
-            if (!await reader.ReadAsync(cancellationToken)) return results;
-            owner = reader.GetGuid(0);
+            select.Parameters.AddWithValue("owner_user_id", owner);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
             agent = reader.GetGuid(1);
         }
         // Revoke expired ownership before starting a different batch. Otherwise
@@ -452,6 +461,7 @@ internal sealed partial class MemoryEditQueue
             }
         }
         await transaction.CommitAsync(cancellationToken);
+        if (results.Count == 0) return null;
         // Admission prioritizes intentional requests; in the model sequence,
         // admitted explicit edits are the final authority over dreamed material.
         return results.OrderBy(item => item.Origin == MemoryEditOrigin.Explicit)
