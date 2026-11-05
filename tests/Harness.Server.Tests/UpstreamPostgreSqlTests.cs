@@ -27,7 +27,7 @@ public sealed class UpstreamPostgreSqlTests
         internal required Guid ProjectId { get; init; }
         internal required string Seed { get; init; }
         internal string ProjectRepository => ProjectRepositoryOf(ProjectId);
-        internal string ProjectRepositoryOf(Guid project) => Path.Combine(Root, "projects", project.ToString("D"), "repo.git");
+        internal string ProjectRepositoryOf(Guid project) => RepositoryOf(Root, Owner.Id, project);
         internal string Upstream => Git.Repository("octo", "widgets");
         internal UpstreamService Service => Factory.Services.GetRequiredService<UpstreamService>();
 
@@ -41,6 +41,9 @@ public sealed class UpstreamPostgreSqlTests
             if (System.IO.Directory.Exists(Root)) System.IO.Directory.Delete(Root, recursive: true);
         }
     }
+
+    private static string RepositoryOf(string root, Guid owner, Guid project) =>
+        Path.Combine(root, WorkspaceSettings.UsersDirectory, owner.ToString("D"), "projects", project.ToString("D"), "repo.git");
 
     private static async Task<Harness> StartAsync(Action<IServiceCollection>? configureServices = null)
     {
@@ -57,7 +60,7 @@ public sealed class UpstreamPostgreSqlTests
         var project = Guid.NewGuid();
         directory.Projects[project] = new(project, owner.Id, "Demo Project", "main");
         await ProjectRowAsync(owner.Id, project, "Demo Project", seed);
-        FixtureGit.InitBare(Path.Combine(root, "projects", project.ToString("D"), "repo.git"));
+        FixtureGit.InitBare(RepositoryOf(root, owner.Id, project));
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
         {
             services.RemoveAll<IUpstreamProjectDirectory>();
