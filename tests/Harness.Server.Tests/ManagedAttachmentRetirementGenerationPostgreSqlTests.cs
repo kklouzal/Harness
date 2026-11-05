@@ -194,6 +194,7 @@ public sealed class ManagedAttachmentRetirementGenerationPostgreSqlTests
             await using var command = new NpgsqlCommand(ManagedAttachmentRetirements.SchemaSql, connection, transaction);
             await command.ExecuteNonQueryAsync();
             await transaction.CommitAsync();
+            await TestDatabase.GrantRuntimeAsync(connectionString, schema);
         }
         internal async Task<Guid> InsertAsync(string reason, long? revision, bool channelSource = true)
         {

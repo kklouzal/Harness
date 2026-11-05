@@ -35,7 +35,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await using var factory = CommandFactory(connectionString, owner, root);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
-            var created = await client.PostAsJsonAsync("/api/mcp/servers", new { name = "ref", url = reference.Url.AbsoluteUri, allowPrivateNetwork = true });
+            // The registry is instance-wide and this schema is shared: a name no other class uses.
+            await McpTestServices.RemoveServerAsync(connectionString, "chan");
+            var created = await client.PostAsJsonAsync("/api/mcp/servers", new { name = "chan", url = reference.Url.AbsoluteUri, allowPrivateNetwork = true });
             Assert.Equal(HttpStatusCode.Created, created.StatusCode);
             var serverId = JsonDocument.Parse(await created.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetGuid();
             Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync($"/api/mcp/servers/{serverId}/test", new { expectedRevision = 1 })).StatusCode);
@@ -55,20 +57,20 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 return receipt;
             }
 
-            var missing = await ProcessAsync(Envelope("missing", "allowed", "/ref-pic"));
+            var missing = await ProcessAsync(Envelope("missing", "allowed", "/chan-pic"));
             Assert.Equal(("failed", "mcp_prompt_arguments_missing"), (await ScalarAsync<string>(connectionString,
                     "SELECT status FROM channel_inbound_events WHERE id=@id", missing.Id),
                 await ScalarAsync<string>(connectionString, "SELECT disposition FROM channel_inbound_events WHERE id=@id", missing.Id)));
-            Assert.StartsWith("/ref-pic needs the argument topic.", await ScalarAsync<string>(connectionString,
+            Assert.StartsWith("/chan-pic needs the argument topic.", await ScalarAsync<string>(connectionString,
                 "SELECT content FROM channel_outbox WHERE source_event_id=@id", missing.Id), StringComparison.Ordinal);
 
-            var pic = await ProcessAsync(Envelope("pic", "allowed", "/ref-pic the harbour"));
+            var pic = await ProcessAsync(Envelope("pic", "allowed", "/chan-pic the harbour"));
             var run = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", pic.Id);
             var content = await ScalarAsync<string>(connectionString, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run);
-            Assert.StartsWith("[Harness command /ref-pic · MCP server 'ref' prompt 'pic']\n", content, StringComparison.Ordinal);
+            Assert.StartsWith("[Harness command /chan-pic · MCP server 'chan' prompt 'pic']\n", content, StringComparison.Ordinal);
             Assert.Contains("Describe the harbour", content, StringComparison.Ordinal);
-            Assert.Contains("[Attached the image as ref-pic-2.png (image/png,", content, StringComparison.Ordinal);
-            Assert.Equal("ref-pic-2.png", await ScalarAsync<string>(connectionString, """
+            Assert.Contains("[Attached the image as chan-pic-2.png (image/png,", content, StringComparison.Ordinal);
+            Assert.Equal("chan-pic-2.png", await ScalarAsync<string>(connectionString, """
                 SELECT a.original_file_name FROM message_attachments a
                 JOIN messages m ON m.id=a.message_id WHERE m.run_id=@id AND a.source_channel_event_id IS NOT NULL
                 """, run));

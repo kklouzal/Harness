@@ -183,7 +183,10 @@ public sealed class GoalSummaryObservationTests
 
     private static async Task Verify(string scenario)
     {
-        await using var fixture = await Fixture.Create(scenario);
+        // Repeated initialization runs the schema path again, which only a schema of the test's own may do.
+        await using var schema = scenario == "bootstrap" ? new PrivatePostgresSchema() : null;
+        if (schema is not null) await schema.InitializeAsync();
+        await using var fixture = await Fixture.Create(scenario, schema?.ConnectionString);
         var plugin = fixture.Plugin;
         plugin.BeforeSummary = async () =>
         {
@@ -320,9 +323,9 @@ public sealed class GoalSummaryObservationTests
         internal long SeedProgress { get; private set; }
         internal CancellationToken Token => TestContext.Current.CancellationToken;
 
-        internal static async Task<Fixture> Create(string scenario)
+        internal static async Task<Fixture> Create(string scenario, string? ownConnectionString = null)
         {
-            var cs = InstanceScope.ConnectionString!;
+            var cs = ownConnectionString ?? InstanceScope.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(cs, $"goal-summary-{Guid.NewGuid():N}", "Goal summary tests");
             var owner = await TestDatabase.InitializeAsync(configuration);
             try

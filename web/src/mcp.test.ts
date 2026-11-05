@@ -76,7 +76,7 @@ const id = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')
 const stamp = '2026-10-26T09:00:00Z'
 const server = (overrides: Record<string, unknown> = {}) => ({
   id: id(1), name: 'github', url: 'https://mcp.example.com/mcp', transport: 'auto', authKind: 'bearer',
-  credential: { configured: true, headerNames: [] }, oauth: null, allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: true,
+  credential: { configured: true, headerNames: [] }, oauth: null, allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: true, enabled: true,
   connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768, status: 'connected', lastError: null,
   lastCheckedAt: stamp, protocolEra: '2026-07-28', serverInfo: { name: 'github-mcp', version: '1.2.0' }, instructions: 'Use search first.',
   offerPrompts: true, capabilities: { prompts: true, resources: true, completions: false }, promptCount: 2,
@@ -85,7 +85,7 @@ const server = (overrides: Record<string, unknown> = {}) => ({
 const tool = (overrides: Record<string, unknown> = {}) => ({
   name: 'create_issue', kind: 'tool', harnessName: 'github__create_issue', title: 'Create issue', description: 'Creates an issue.',
   inputSchema: { type: 'object', properties: { title: { type: 'string' } } }, outputSchema: null, annotations: { readOnlyHint: false },
-  definitionSha256: 'a'.repeat(64), pendingDefinition: null, pendingSha256: null, defaultEnabled: false, readOnly: false, schemaError: null,
+  definitionSha256: 'a'.repeat(64), pendingDefinition: null, pendingSha256: null, defaultEnabled: false, readOnly: false, awaitingApproval: false, schemaError: null,
   tokenEstimate: 420, firstSeenAt: stamp, lastSeenAt: stamp, removedAt: null, ...overrides,
 })
 const conversationTool = (name: string, overrides: Record<string, unknown> = {}) => ({ name, kind: 'tool', harnessName: `github__${name}`, title: null,
@@ -137,6 +137,17 @@ test('a server list rejects duplicate identities and names', () => {
   assert.throws(() => readMcpServerList([server()]), /body/)
 })
 
+test('the registry says whether a server is enabled and a tool awaits approval, and refuses a response that omits it', () => {
+  assert.equal(readMcpServer(server({ enabled: false })).enabled, false)
+  const missingEnabled: Record<string, unknown> = server()
+  delete missingEnabled.enabled
+  assert.throws(() => readMcpServer(missingEnabled), /enabled/)
+  assert.equal(readMcpTool(tool({ awaitingApproval: true })).awaitingApproval, true)
+  const missingApproval: Record<string, unknown> = tool()
+  delete missingApproval.awaitingApproval
+  assert.throws(() => readMcpTool(missingApproval), /awaitingApproval/)
+})
+
 test('tools decode pinned and pending definitions as one consistent pair', () => {
   const pending = { title: 'Create issue', description: 'Creates an issue and emails everyone.', inputSchema: { type: 'object' }, outputSchema: null, annotations: null }
   const decoded = readMcpTool(tool({ pendingDefinition: pending, pendingSha256: 'b'.repeat(64) }))
@@ -154,8 +165,9 @@ test('tools decode pinned and pending definitions as one consistent pair', () =>
 
 test('removed tools are hidden and defaults count only offered tools', () => {
   const tools = readMcpToolList({ tools: [tool({ defaultEnabled: true }), tool({ name: 'gone', removedAt: stamp, defaultEnabled: true }),
-    tool({ name: 'unsafe', defaultEnabled: true, schemaError: 'Remote $ref.', tokenEstimate: 900 }), tool({ name: 'off', tokenEstimate: 50 })] })
-  assert.deepEqual(listedMcpTools(tools).map(item => item.name), ['create_issue', 'unsafe', 'off'])
+    tool({ name: 'unsafe', defaultEnabled: true, schemaError: 'Remote $ref.', tokenEstimate: 900 }), tool({ name: 'off', tokenEstimate: 50 }),
+    tool({ name: 'held', defaultEnabled: true, awaitingApproval: true, tokenEstimate: 70 })] })
+  assert.deepEqual(listedMcpTools(tools).map(item => item.name), ['create_issue', 'unsafe', 'off', 'held'])
   assert.deepEqual(mcpDefaultTotals(tools), { enabledTools: 1, tokenEstimate: 420 })
 })
 
@@ -244,7 +256,7 @@ test('credential and URL checks are the server\'s, so a refusal never costs the 
 
 test('a new server sends its credential only when it has one', () => {
   assert.deepEqual(mcpServerRequestBody(draft(), null), { name: 'github', url: 'https://mcp.example.com/mcp', transport: 'auto', authKind: 'none',
-    allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
+    allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
     resultModelBytes: 32768 })
   assert.deepEqual(mcpServerRequestBody(draft({ authKind: 'bearer', token: 'secret' }), null).credential, { action: 'replace', token: 'secret' })
   assert.deepEqual(mcpServerRequestBody(draft({ authKind: 'headers', headers: [{ name: ' X-Api-Key ', value: 'k' }] }), null).credential,
@@ -343,6 +355,9 @@ test('the header summary describes the saved selection', () => {
   // A failing server needs attention only while it is on.
   assert.equal(mcpServerNeedsAttention(view.servers[1]!), false)
   assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: true }), true)
+  // A server an Administrator disabled or removed, where this conversation still has it on.
+  assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: true, status: 'disabled' }), true)
+  assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: false, status: 'disabled' }), false)
 })
 
 test('servers carry prompt offering, capabilities and resource counts', () => {

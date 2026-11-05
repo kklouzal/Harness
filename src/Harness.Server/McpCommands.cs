@@ -3,9 +3,10 @@ using System.Text;
 /// <summary>
 /// <c>/mcp</c> on every surface (web composer and Cloak, one native command): lists this
 /// conversation's MCP servers and switches servers and tools on or off with the same rules as the
-/// API (refused while work is queued or running), and reconnects a server. Not offered in a subagent
-/// child transcript (docs/commands.md: only /stop, /status and /help there): its selection is the
-/// parent's, and a reconnect replaces the owner's shared connection under the parent run's calls.
+/// API (refused while work is queued or running), and reconnects the owner's own session of a server,
+/// which reaches neither another owner nor the shared configuration. Not offered in a subagent child
+/// transcript (docs/commands.md: only /stop, /status and /help there): its selection is the parent's,
+/// and a reconnect replaces the owner's session under the parent run's calls.
 /// Dependencies are resolved on first use: the registry is built at startup.
 /// </summary>
 internal sealed class McpCommands(IServiceProvider services) : ICommandModule
@@ -52,15 +53,14 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
     }
 
     private async Task<McpSelectionStore.View> ViewAsync(CommandRoute route, CancellationToken token) =>
-        await Selections.GetAsync(route.OwnerUserId, route.ConversationId,
-            await McpEndpoints.StatusLookupAsync(Store, Connections, route.OwnerUserId, token), token)
+        await Selections.GetAsync(route.OwnerUserId, route.ConversationId, row => Connections.ConsumerStatus(row, route.OwnerUserId), token)
         ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
 
     private async Task<CommandResult> ListAsync(CommandRoute route, CancellationToken token)
     {
         var view = await ViewAsync(route, token);
         if (view.Servers.Count == 0)
-            return CommandResult.Completed("mcp_servers", "No MCP servers are configured. Add one in Settings → MCP servers.");
+            return CommandResult.Completed("mcp_servers", "No MCP servers are configured. An Administrator adds one in Settings → MCP servers.");
         var text = new StringBuilder("MCP servers in this conversation:\n");
         foreach (var server in view.Servers)
             text.Append(server.Enabled ? "● " : "○ ").Append(server.Name).Append(" — ").Append(server.Enabled ? "on" : "off")
@@ -109,14 +109,13 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
     }
 
     private async Task UpdateAsync(CommandRoute route, IReadOnlyList<McpSelectionStore.ServerChange> changes, CancellationToken token) =>
-        _ = await Selections.UpdateAsync(route.OwnerUserId, route.ConversationId, changes,
-                await McpEndpoints.StatusLookupAsync(Store, Connections, route.OwnerUserId, token), token)
+        _ = await Selections.UpdateAsync(route.OwnerUserId, route.ConversationId, changes, row => Connections.ConsumerStatus(row, route.OwnerUserId), token)
             ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
 
     private async Task<CommandResult> StatusAsync(CommandRoute route, string serverName, CancellationToken token)
     {
         var server = Find(await ViewAsync(route, token), serverName);
-        var row = await Store.GetServerAsync(route.OwnerUserId, server.ServerId, token)
+        var row = await Store.GetServerAsync(server.ServerId, token)
             ?? throw new McpException("server_not_found", $"MCP server '{serverName}' was removed.");
         return CommandResult.Completed("mcp_status",
             $"{server.Name}: {Label(server.Status)}{(server.LastError is { } error ? $" — {TextBounds.BoundDiagnostic(error, 400)}" : "")}\n" +
@@ -126,16 +125,16 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
 
     private async Task<CommandResult> ReconnectAsync(CommandRoute route, string serverName, CancellationToken token)
     {
-        var config = await Store.FindConfigByNameAsync(route.OwnerUserId, serverName, token)
+        var config = await Store.FindConfigByNameAsync(serverName, token)
             ?? throw new McpException("server_not_found", $"No MCP server is named '{TextBounds.BoundDiagnostic(serverName, 40)}'. Use /mcp to list them.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(ReconnectDeadline);
-        try { await Connections.ReconnectAsync(config, deadline.Token); }
+        try { await Connections.ReconnectAsync(config, route.OwnerUserId, deadline.Token); }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
             return CommandResult.Failed("mcp_connect_failed", $"MCP server '{config.Name}' did not connect within {ReconnectDeadline.TotalSeconds:0} s.");
         }
-        var row = await Store.GetServerAsync(route.OwnerUserId, config.Id, token);
+        var row = await Store.GetServerAsync(config.Id, token);
         return CommandResult.Completed("mcp_reconnected",
             $"MCP server '{config.Name}' is connected{(row is null ? "" : $" with {row.ToolCount} tools ({row.PendingCount} awaiting review)")}.",
             conversationChanged: true);

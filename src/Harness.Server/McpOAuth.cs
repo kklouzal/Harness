@@ -9,7 +9,7 @@ using Npgsql;
 /// Harness registers and the optional client ID metadata document (CIMD) URL. The callback is the
 /// explicit <c>Mcp:OAuth:RedirectUri</c>, otherwise the managed HTTPS hostname
 /// (<see cref="IHttpsAutomation"/>) with <see cref="CallbackPath"/>; without either, sign-in is
-/// unavailable. Only the owner's browser needs to reach it; the paste-the-address fallback covers a
+/// unavailable. Only the Administrator's browser needs to reach it; the paste-the-address fallback covers a
 /// browser that cannot.
 /// </summary>
 internal sealed class McpOAuthSettings
@@ -46,7 +46,7 @@ internal sealed class McpOAuthSettings
     /// <summary>The CIMD URL; null (the default) leaves client identity to pre-registration or dynamic registration.</summary>
     internal Uri? ClientMetadataUrl { get; }
 
-    /// <summary>Where a URL may send the owner's browser: https, or http to a loopback host.</summary>
+    /// <summary>Where a URL may send a person's browser: https, or http to a loopback host.</summary>
     internal static bool IsBrowserUrl(Uri url) =>
         url.IsAbsoluteUri && (url.Scheme == Uri.UriSchemeHttps || url.Scheme == Uri.UriSchemeHttp && url.IsLoopback)
         && url.Host.Length > 0;
@@ -75,23 +75,25 @@ internal sealed class McpOAuthSettings
 }
 
 /// <summary>
-/// Process-wide refresh coordination for stored OAuth tokens: one refresh per server at a time, so
-/// connections that see an expired token at once never spend the same rotating refresh token twice.
-/// A lease is held from handing out the expired tokens until the refreshed ones are stored, the
+/// Process-wide refresh coordination for a shared OAuth credential: one refresh per server and credential
+/// generation, whichever owners' connections see the expired token at once, so none spends the same rotating
+/// refresh token twice (spec 9.3). The server runs as one replica, so a process-wide lease covers every
+/// connection; the store's check on the version that was refreshed backs it. A lease is held from handing out the expired tokens until the refreshed ones are stored, the
 /// refresh is given up, or <see cref="LeaseLifetime"/> passes (then it is released and no longer held).
 /// </summary>
 internal sealed class McpOAuthRefreshGates
 {
     internal static readonly TimeSpan DefaultLeaseLifetime = TimeSpan.FromMinutes(2);
     internal static readonly TimeSpan LeaseWait = TimeSpan.FromSeconds(60);
-    private readonly ConcurrentDictionary<(Guid Owner, Guid Server), SemaphoreSlim> gates = new();
+    private readonly ConcurrentDictionary<(Guid Server, long Generation), SemaphoreSlim> gates = new();
 
     /// <summary>How long a lease is held at most (tests shorten it).</summary>
     internal TimeSpan LeaseLifetime { get; init; } = DefaultLeaseLifetime;
 
-    internal async Task<Lease> AcquireAsync(Guid owner, Guid server, CancellationToken token)
+    internal async Task<Lease> AcquireAsync(Guid server, long generation, CancellationToken token)
     {
-        var gate = gates.GetOrAdd((owner, server), _ => new SemaphoreSlim(1, 1));
+        // A credential change leaves one idle gate behind; generations change by an Administrator's hand.
+        var gate = gates.GetOrAdd((server, generation), _ => new SemaphoreSlim(1, 1));
         if (!await gate.WaitAsync(LeaseWait, token))
             throw new McpException("connect_failed", "Another connection is still refreshing this server's OAuth tokens; try again shortly.");
         return new Lease(gate, LeaseLifetime);
@@ -124,25 +126,31 @@ internal sealed class McpOAuthRefreshGates
 /// <summary>The persistence the token cache needs (production: <see cref="McpStore"/>).</summary>
 internal interface IMcpOAuthCredentialStore
 {
-    Task<McpStore.OAuthSnapshot?> ReadOAuthAsync(Guid owner, Guid serverId, CancellationToken token);
-    Task<bool> ReplaceOAuthTokensAsync(Guid owner, Guid serverId, byte[]? expected, McpOAuthTokens? tokens, CancellationToken token);
+    Task<McpStore.OAuthSnapshot?> ReadOAuthAsync(Guid serverId, CancellationToken token);
+    Task<bool> ReplaceOAuthTokensAsync(Guid serverId, long generation, byte[]? expected, McpOAuthTokens? tokens, CancellationToken token);
+    Task<long?> InstallSignInAsync(Guid serverId, long revision, long generation, Guid initiator, McpOAuthTokens tokens, CancellationToken token);
 }
 
+/// <summary>What a browser sign-in's connection must still hold when its tokens are stored.</summary>
+internal sealed record McpOAuthSignIn(long Revision, Guid Initiator);
+
 /// <summary>
-/// One connection's view of its server's stored tokens (the SDK's token cache). Tokens are served
-/// with their lifetime shortened by a small margin so refresh happens before the server rejects
-/// them. An expired token is handed out only under the server's refresh lease; what the SDK then
-/// stores replaces the stored tokens only while they are still the version it refreshed, and when
-/// the refresh fails (the SDK asks for a browser sign-in) that version is deleted only if it is
-/// still stored. A sign-in connection (<c>forceAuthorization</c>) first sees only the stored client
-/// registration, so the SDK runs the authorization code flow even when valid tokens exist.
+/// One connection's view of the shared credential's tokens (the SDK's token cache), for one credential generation:
+/// a change of generation leaves it with nothing to serve. Tokens are served with their lifetime shortened by a
+/// small margin so refresh happens before the server rejects them. An expired token is handed out only under the
+/// generation's refresh lease; what the SDK then stores replaces the stored tokens only while they are still the
+/// version it refreshed, and when the refresh fails (the SDK asks for a browser sign-in) that version is deleted
+/// only if it is still stored. A sign-in connection (<paramref name="signIn"/>) first sees only the stored client
+/// registration, so the SDK runs the authorization code flow even when valid tokens exist; its tokens start the
+/// next generation.
 /// </summary>
-internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAuthRefreshGates gates, Guid owner, Guid server,
-    bool forceAuthorization) : IMcpTokenCache, IDisposable
+internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAuthRefreshGates gates, Guid server, long generation,
+    McpOAuthSignIn? signIn = null) : IMcpTokenCache, IDisposable
 {
     private readonly SemaphoreSlim sync = new(1, 1);
     private McpStore.OAuthSnapshot? current;
-    private bool forced = forceAuthorization;
+    private McpOAuthSignIn? pendingSignIn = signIn;
+    private long generation = generation;
     private McpOAuthRefreshGates.Lease? lease;
     private byte[]? leaseVersion;
 
@@ -159,10 +167,10 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
 
     public async ValueTask<McpOAuthTokens?> GetAsync(CancellationToken token)
     {
-        if (forced)
+        if (pendingSignIn is not null)
         {
             // Only the client registration: no usable access or refresh token.
-            var stored = (await store.ReadOAuthAsync(owner, server, token))?.Credential.Tokens;
+            var stored = (await store.ReadOAuthAsync(server, token))?.Credential.Tokens;
             return stored is null ? null : stored with
             {
                 AccessToken = "",
@@ -176,12 +184,12 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
         await sync.WaitAsync(token);
         try
         {
-            current = await store.ReadOAuthAsync(owner, server, token);
+            current = await ReadCurrentAsync(token);
             if (current?.Credential.Tokens is not { } tokens) return null;
             if (!Expired(Served(tokens), DateTimeOffset.UtcNow) || HoldsLease()) return Served(tokens);
-            var acquired = await gates.AcquireAsync(owner, server, token);
+            var acquired = await gates.AcquireAsync(server, generation, token);
             // Another connection may have refreshed while this one waited.
-            current = await store.ReadOAuthAsync(owner, server, token);
+            current = await ReadCurrentAsync(token);
             if (current?.Credential.Tokens is not { } latest)
             {
                 acquired.Dispose();
@@ -198,6 +206,10 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
         finally { sync.Release(); }
     }
 
+    // Tokens of another generation are not this connection's to use.
+    private async Task<McpStore.OAuthSnapshot?> ReadCurrentAsync(CancellationToken token) =>
+        await store.ReadOAuthAsync(server, token) is { } snapshot && snapshot.Generation == generation ? snapshot : null;
+
     // The SDK's cancellation does not stop storing: the authorization server may already have rotated
     // the refresh token, so the new tokens are persisted within a bound of their own.
     private static readonly TimeSpan StoreTimeout = TimeSpan.FromSeconds(10);
@@ -208,11 +220,16 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
         await sync.WaitAsync(bounded.Token);
         try
         {
-            // A browser sign-in replaces whatever is stored; a refresh only the version it refreshed.
-            var expected = forced ? null : leaseVersion ?? current?.Version;
-            forced = false;
-            await store.ReplaceOAuthTokensAsync(owner, server, expected, tokens, bounded.Token);
-            current = await store.ReadOAuthAsync(owner, server, bounded.Token);
+            // A browser sign-in starts the next generation; a refresh replaces only the version it refreshed.
+            if (pendingSignIn is { } signIn)
+            {
+                generation = await store.InstallSignInAsync(server, signIn.Revision, generation, signIn.Initiator, tokens, bounded.Token)
+                    ?? throw new McpException("sign_in_stale",
+                        "The MCP server or the account that started this sign-in changed, so its tokens were not stored. Start the sign-in again.");
+                pendingSignIn = null;
+            }
+            else await store.ReplaceOAuthTokensAsync(server, generation, leaseVersion ?? current?.Version, tokens, bounded.Token);
+            current = await ReadCurrentAsync(bounded.Token);
             ReleaseLease();
         }
         finally { sync.Release(); }
@@ -228,7 +245,7 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
         try
         {
             if (HoldsLease() && leaseVersion is not null)
-                await store.ReplaceOAuthTokensAsync(owner, server, leaseVersion, null, token);
+                await store.ReplaceOAuthTokensAsync(server, generation, leaseVersion, null, token);
             ReleaseLease();
         }
         finally { sync.Release(); }
@@ -257,7 +274,10 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
 /// selects the client and builds the authorization URL; Harness records a durable flow (the state's
 /// SHA-256 and an expiry of at most ten minutes) and returns the URL for the browser. The callback route or the pasted address completes it once: Harness consumes the flow
 /// by state, then the SDK checks state and the RFC 9207 <c>iss</c> and redeems the code with PKCE
-/// and the resource indicator. The resulting connection becomes the server's connection.
+/// and the resource indicator. The resulting connection becomes the discovery session and its tokens the
+/// next credential generation. A flow belongs to the Administrator's session that started it and to the
+/// configuration and generation it started under (spec 9.3): an unrelated browser neither completes nor
+/// consumes it, and a stale one stores nothing.
 /// </summary>
 internal sealed class McpOAuthService(McpStore store, McpConnectionManager connections, McpOAuthSettings settings)
 {
@@ -267,12 +287,15 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
 
     internal sealed record PendingFlow(Guid FlowId, DateTimeOffset ExpiresAt);
 
+    /// <summary>The Administrator's session starting or completing a sign-in.</summary>
+    internal readonly record struct Initiator(Guid UserId, Guid SessionId);
+
     /// <summary>The server's sign-in waiting for the browser, if any.</summary>
-    internal PendingFlow? Pending(Guid owner, Guid serverId) => flows.Values
-        .Where(flow => flow.Owner == owner && flow.ServerId == serverId && flow.AuthorizationUrl is not null && !flow.Settled)
+    internal PendingFlow? Pending(Guid serverId) => flows.Values
+        .Where(flow => flow.ServerId == serverId && flow.AuthorizationUrl is not null && !flow.Settled)
         .Select(flow => new PendingFlow(flow.Id, flow.ExpiresAt)).FirstOrDefault();
 
-    internal async Task<StartResult> StartAsync(McpServerConfig server, CancellationToken token)
+    internal async Task<StartResult> StartAsync(McpServerConfig server, Initiator initiator, CancellationToken token)
     {
         if (server.AuthKind != McpAuthKinds.OAuth)
             throw new McpException("not_oauth", $"MCP server '{server.Name}' does not use OAuth sign-in.");
@@ -280,13 +303,13 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
         if (store.CredentialStorageUnavailable() is { } storage) throw new McpException("credential_storage_unavailable", storage);
         var (redirect, unavailable) = await settings.RedirectAsync(token);
         if (redirect is null) throw new McpException("oauth_unavailable", unavailable!);
-        foreach (var previous in flows.Values.Where(flow => flow.Owner == server.OwnerUserId && flow.ServerId == server.Id))
+        foreach (var previous in flows.Values.Where(flow => flow.ServerId == server.Id))
             previous.Cancel();
-        var flow = new Flow(this, server);
+        var flow = new Flow(this, server, initiator);
         flows[flow.Id] = flow;
         flow.Completion = Task.Run(async () =>
         {
-            try { await connections.SignInAsync(server, flow.Authorize, redirect, flow.Cancellation.Token); }
+            try { await connections.SignInAsync(server, initiator.UserId, flow.Authorize, redirect, flow.Cancellation.Token); }
             finally
             {
                 flow.Settle();
@@ -316,9 +339,9 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
     }
 
     /// <summary>Cancels the server's sign-in (sign-out, server change or deletion).</summary>
-    internal void Cancel(Guid owner, Guid serverId)
+    internal void Cancel(Guid serverId)
     {
-        foreach (var flow in flows.Values.Where(flow => flow.Owner == owner && flow.ServerId == serverId)) flow.Cancel();
+        foreach (var flow in flows.Values.Where(flow => flow.ServerId == serverId)) flow.Cancel();
     }
 
     /// <summary>
@@ -326,17 +349,21 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
     /// query). The flow is consumed by its state first, so a response is used at most once; then the
     /// SDK validates state and iss and exchanges the code. Returns the signed-in server's id.
     /// </summary>
-    internal async Task<Guid> CompleteAsync(Guid owner, Guid? serverId, string? state, string? code, string? issuer, string? error,
+    internal async Task<Guid> CompleteAsync(Initiator initiator, Guid? serverId, string? state, string? code, string? issuer, string? error,
         string? errorDescription, CancellationToken token)
     {
         if (string.IsNullOrEmpty(state) || state.Length > 2048)
             throw McpException.InvalidField("state", "The authorization response has no state; paste the complete address from the browser.");
-        var consumed = await ConsumeAsync(owner, state, token)
+        var consumed = await ConsumeAsync(initiator, state, token)
             ?? throw new McpException("sign_in_stale", "This sign-in is unknown or was already used. Start the sign-in again.");
         if (serverId is { } expected && consumed.ServerId != expected)
             throw new McpException("sign_in_stale", "This sign-in belongs to another MCP server. Start the sign-in again.");
         if (!consumed.Current)
             throw new McpException("sign_in_stale", "This sign-in expired (sign-ins last ten minutes). Start it again.");
+        // A callback for a server that was changed or replaced since cannot overwrite its credential.
+        if (await store.GetConfigAsync(consumed.ServerId, token) is not { } config || config.Revision != consumed.Revision
+            || config.CredentialGeneration != consumed.Generation)
+            throw new McpException("sign_in_stale", "The MCP server changed after this sign-in started. Start it again.");
         if (!flows.TryGetValue(consumed.Id, out var flow) || flow.Settled)
             throw new McpException("sign_in_stale", "This sign-in is no longer active (it was cancelled, replaced or Harness restarted). Start it again.");
         if (!string.IsNullOrEmpty(error))
@@ -369,38 +396,42 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
         return (query["code"], query["state"], query["iss"], query["error"], query["error_description"]);
     }
 
-    private sealed record Consumed(Guid Id, Guid ServerId, bool Current);
+    private sealed record Consumed(Guid Id, Guid ServerId, bool Current, long Revision, long Generation);
 
-    private async Task<Consumed?> ConsumeAsync(Guid owner, string state, CancellationToken token)
+    // Only its initiating session can use a flow up; for anyone else it does not exist.
+    private async Task<Consumed?> ConsumeAsync(Initiator initiator, string state, CancellationToken token)
     {
-        await using var ownerDb = await store.ScopeAsync(owner, token);
-        var connection = ownerDb.Connection;
+        await using var connection = await SystemDb.OpenAsync(store.ConnectionString, token);
         await using var command = new NpgsqlCommand("""
             UPDATE mcp_oauth_flows SET consumed_at=clock_timestamp()
-            WHERE state_sha256=@state AND owner_user_id=@owner AND consumed_at IS NULL
-            RETURNING id, server_id, expires_at > clock_timestamp()
+            WHERE state_sha256=@state AND initiated_by_user_id=@user AND initiating_session_id=@session AND consumed_at IS NULL
+            RETURNING id, server_id, expires_at > clock_timestamp(), configuration_revision, credential_generation
             """, connection);
         command.Parameters.AddWithValue("state", Sha256(state));
-        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("user", initiator.UserId);
+        command.Parameters.AddWithValue("session", initiator.SessionId);
         await using var reader = await command.ExecuteReaderAsync(token);
-        return await reader.ReadAsync(token) ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetBoolean(2)) : null;
+        return await reader.ReadAsync(token) ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetBoolean(2), reader.GetInt64(3), reader.GetInt64(4)) : null;
     }
 
     private async Task RecordAsync(Flow flow, string state, CancellationToken token)
     {
-        await using var ownerDb = await store.ScopeAsync(flow.Owner, token);
-        var connection = ownerDb.Connection;
+        await using var connection = await SystemDb.OpenAsync(store.ConnectionString, token);
         // Each server keeps only its unexpired flows.
         await using var command = new NpgsqlCommand("""
             DELETE FROM mcp_oauth_flows WHERE server_id=@server AND (expires_at < clock_timestamp() OR consumed_at IS NOT NULL);
-            INSERT INTO mcp_oauth_flows(id, owner_user_id, server_id, state_sha256, created_at, expires_at)
-            SELECT @id, @owner, @server, @state, now.at, now.at + @lifetime
+            INSERT INTO mcp_oauth_flows(id, initiated_by_user_id, initiating_session_id, server_id, configuration_revision,
+                credential_generation, state_sha256, created_at, expires_at)
+            SELECT @id, @user, @session, @server, @revision, @generation, @state, now.at, now.at + @lifetime
             FROM (SELECT clock_timestamp() AS at) now
             RETURNING expires_at
             """, connection);
         command.Parameters.AddWithValue("id", flow.Id);
-        command.Parameters.AddWithValue("owner", flow.Owner);
+        command.Parameters.AddWithValue("user", flow.Initiator.UserId);
+        command.Parameters.AddWithValue("session", flow.Initiator.SessionId);
         command.Parameters.AddWithValue("server", flow.ServerId);
+        command.Parameters.AddWithValue("revision", flow.Revision);
+        command.Parameters.AddWithValue("generation", flow.Generation);
         command.Parameters.AddWithValue("state", Sha256(state));
         command.Parameters.AddWithValue("lifetime", McpOAuthSettings.FlowLifetime);
         flow.ExpiresAt = new DateTimeOffset((DateTime)(await command.ExecuteScalarAsync(token))!, TimeSpan.Zero);
@@ -409,13 +440,15 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
     private static string Sha256(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 
     /// <summary>One sign-in attempt: the SDK's browser step, waiting for the response.</summary>
-    private sealed class Flow(McpOAuthService owner, McpServerConfig server)
+    private sealed class Flow(McpOAuthService service, McpServerConfig server, Initiator initiator)
     {
         private readonly TaskCompletionSource<McpAuthorizationResponse> response = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int settled;
         internal Guid Id { get; } = Guid.NewGuid();
-        internal Guid Owner => server.OwnerUserId;
+        internal Initiator Initiator => initiator;
         internal Guid ServerId => server.Id;
+        internal long Revision => server.Revision;
+        internal long Generation => server.CredentialGeneration;
         internal int ConnectTimeoutSeconds => server.ConnectTimeoutSeconds;
         internal CancellationTokenSource Cancellation { get; } = new(McpOAuthSettings.FlowLifetime + TimeSpan.FromMinutes(1));
         internal TaskCompletionSource<Uri> UrlReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -434,7 +467,7 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
                 throw new McpException("sign_in_failed", $"MCP server '{server.Name}' asked for a second sign-in in one attempt; start the sign-in again.");
             var query = HttpUtility.ParseQueryString(url.Query);
             var state = query["state"] ?? throw new McpException("sign_in_failed", "The authorization request carries no state.");
-            await owner.RecordAsync(this, state, token);
+            await service.RecordAsync(this, state, token);
             UrlReady.TrySetResult(url);
             var remaining = ExpiresAt - DateTimeOffset.UtcNow;
             try { return await response.Task.WaitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, token); }

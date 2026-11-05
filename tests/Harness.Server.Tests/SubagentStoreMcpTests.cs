@@ -16,12 +16,13 @@ public sealed partial class SubagentStoreTests
             var owner = f.Parent.OwnerUserId;
             var store = new McpStore(PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused"),
                 new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
-            var server = await store.CreateServerAsync(owner, new("ref", "https://mcp.example/mcp", null, null, null, null, true,
+            await McpTestServices.RemoveServerAsync(f.ConnectionString, "subagent-ref");
+            var server = await store.CreateServerAsync(owner, new("subagent-ref", "https://mcp.example/mcp", null, null, null, null, true,
                 null, null, null, null), f.Token);
             var id = server.Config.Id;
-            await store.ReconcileToolsAsync(owner, id, server.Config.Revision, [new McpAdvertisedTool("echo", null, "Echo.",
+            await store.ReconcileToolsAsync(id, server.Config.Revision, [new McpAdvertisedTool("echo", null, "Echo.",
                 JsonSerializer.SerializeToElement(new { type = "object", properties = new { text = new { type = "string" } } }), null, null)], f.Token);
-            await store.UpdateToolAsync(owner, id, "echo", true, null, f.Token);
+            await store.UpdateToolAsync(id, "echo", true, null, f.Token);
             // The parent predates the server; give it a selection directly (its run is active).
             await f.Execute("""
                 INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled) VALUES(@conversation, @owner, @server, TRUE);
@@ -38,7 +39,8 @@ public sealed partial class SubagentStoreTests
             var view = (await selections.GetAsync(owner, child.Conversation, _ => (McpStatus.Unknown, null), f.Token))!;
             Assert.True(view.ReadOnly);
             Assert.Equal(f.Parent.ConversationId, view.InheritedFrom);
-            var entry = Assert.Single(view.Servers);
+            // The registry is the instance's: other tests' servers may appear beside this one.
+            var entry = view.Servers.Single(candidate => candidate.ServerId == id);
             Assert.True(entry.Enabled);
             Assert.True(Assert.Single(entry.Tools).Enabled);
             Assert.Equal("inherited_selection", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(owner,
@@ -47,7 +49,7 @@ public sealed partial class SubagentStoreTests
             Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(owner,
                 f.Parent.ConversationId, [new(id, false, null)], _ => (McpStatus.Unknown, null), f.Token))).Code);
             var snapshot = (string)(await f.Scalar("SELECT harness_mcp_run_tools(@owner, @child)::text", ("child", child.Conversation)))!;
-            Assert.Equal("ref__echo", JsonDocument.Parse(snapshot).RootElement[0].GetProperty("harness_name").GetString());
+            Assert.Equal("subagent-ref__echo", JsonDocument.Parse(snapshot).RootElement[0].GetProperty("harness_name").GetString());
         });
     }
 }

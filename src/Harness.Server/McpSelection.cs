@@ -39,10 +39,9 @@ internal sealed record McpRunCatalog(IReadOnlyList<HarnessToolDefinition> Tools,
             FROM unnest(@servers, @tools, @shas) WITH ORDINALITY AS wanted(server_id, tool_name, sha, position)
             JOIN mcp_tool_definitions d ON d.server_id=wanted.server_id AND d.tool_name=wanted.tool_name
                 AND d.definition_sha256=wanted.sha
-            JOIN mcp_servers s ON s.id=d.server_id AND s.owner_user_id=@owner
+            JOIN mcp_servers s ON s.id=d.server_id
             ORDER BY wanted.position
             """, connection, transaction);
-        command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("servers", entries.Select(entry => entry.ServerId).ToArray());
         command.Parameters.AddWithValue("tools", entries.Select(entry => entry.ToolName).ToArray());
         command.Parameters.AddWithValue("shas", entries.Select(entry => entry.DefinitionSha256).ToArray());
@@ -114,7 +113,11 @@ internal sealed record McpRunCatalog(IReadOnlyList<HarnessToolDefinition> Tools,
         [property: System.Text.Json.Serialization.JsonPropertyName("instructions")] string Instructions);
 }
 
-/// <summary>Per-conversation MCP selection (docs/mcp.md#selection): API reads and the run-safe update.</summary>
+/// <summary>
+/// Per-conversation MCP selection (docs/mcp.md#selection): API reads and the run-safe update. Its view is the
+/// consumption projection a User gets: names, approved definitions and the owner's own session status, never a
+/// server's address, credential or the administrative status text.
+/// </summary>
 internal sealed class McpSelectionStore(McpStore store)
 {
     internal sealed record ToolView(string Name, string HarnessName, string? Title, string? Description, bool Enabled,
@@ -138,7 +141,9 @@ internal sealed class McpSelectionStore(McpStore store)
             SELECT count(*) FROM mcp_conversation_servers cs
             JOIN mcp_conversation_tools ct ON ct.conversation_id=cs.conversation_id AND ct.server_id=cs.server_id AND ct.enabled
             JOIN mcp_server_tools t ON t.server_id=ct.server_id AND t.tool_name=ct.tool_name
+            JOIN mcp_servers s ON s.id=t.server_id AND s.enabled
             WHERE cs.conversation_id=@conversation AND cs.enabled AND t.removed_at IS NULL AND t.schema_error IS NULL
+              AND t.approved_at IS NOT NULL
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         return (long)(await command.ExecuteScalarAsync(token))!;
@@ -147,7 +152,7 @@ internal sealed class McpSelectionStore(McpStore store)
     internal sealed record ServerChange(Guid ServerId, bool? Enabled, IReadOnlyList<ToolChange>? Tools);
 
     /// <returns>The view, or null when the conversation is not the owner's.</returns>
-    internal async Task<View?> GetAsync(Guid owner, Guid conversationId, Func<McpServerConfig, (string Status, string? Error)> status,
+    internal async Task<View?> GetAsync(Guid owner, Guid conversationId, Func<McpServerRow, (string Status, string? Error)> status,
         CancellationToken token)
     {
         await using var ownerDb = await store.ScopeAsync(owner, token);
@@ -155,10 +160,10 @@ internal sealed class McpSelectionStore(McpStore store)
     }
 
     private static async Task<View?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
-        Guid conversationId, Func<McpServerConfig, (string Status, string? Error)> status, CancellationToken token)
+        Guid conversationId, Func<McpServerRow, (string Status, string? Error)> status, CancellationToken token)
     {
         if (await ResolveAsync(connection, transaction, owner, conversationId, lockRow: false, token) is not { } target) return null;
-        var servers = await McpStore.ListServersAsync(connection, transaction, owner, token);
+        var servers = (await McpStore.ListServersAsync(connection, transaction, token)).ToList();
         var selectedServers = new Dictionary<Guid, bool>();
         var selectedTools = new Dictionary<(Guid, string), bool>();
         await using (var command = new NpgsqlCommand("""
@@ -172,13 +177,17 @@ internal sealed class McpSelectionStore(McpStore store)
             await reader.NextResultAsync(token);
             while (await reader.ReadAsync(token)) selectedTools[(reader.GetGuid(0), reader.GetString(1))] = reader.GetBoolean(2);
         }
+        // A removed server stays visible, unavailable, where this conversation still has it on.
+        var present = servers.Select(server => server.Config.Id).ToHashSet();
+        var stranded = selectedServers.Where(entry => entry.Value && !present.Contains(entry.Key)).Select(entry => entry.Key).ToArray();
+        if (stranded.Length > 0) servers.AddRange(await McpStore.ListRetiredAsync(connection, transaction, stranded, token));
         var tools = new Dictionary<Guid, List<McpStore.ToolRow>>();
         await using (var command = new NpgsqlCommand($"""
-            SELECT server_id, {McpStore.ToolColumns} FROM mcp_server_tools WHERE owner_user_id=@owner
+            SELECT server_id, {McpStore.ToolColumns} FROM mcp_server_tools WHERE server_id=ANY(@servers)
             ORDER BY server_id, harness_name, tool_name
             """, connection, transaction))
         {
-            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("servers", servers.Select(server => server.Config.Id).ToArray());
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
             {
@@ -195,17 +204,20 @@ internal sealed class McpSelectionStore(McpStore store)
             foreach (var tool in tools.GetValueOrDefault(server.Config.Id) ?? [])
             {
                 var enabled = selectedTools.GetValueOrDefault((server.Config.Id, tool.Name));
+                // A tool automatic discovery found is nobody's choice until an Administrator approves it.
+                if (!tool.Approved) continue;
                 // Removed tools disappear, except where this conversation still has them on.
                 if (tool.RemovedAt is not null && !enabled) continue;
-                var unavailable = tool.RemovedAt is not null ? "The server no longer advertises this tool."
+                var unavailable = !server.Config.Enabled && !server.Retired ? "An Administrator disabled this MCP server."
+                    : tool.RemovedAt is not null ? "The server no longer advertises this tool."
                     : tool.SchemaError;
-                // The server's own title and description, as the owner reviewed them.
+                // The server's own title and description, as an Administrator reviewed them.
                 var pinned = McpAdvertisedTool.FromDefinition(tool.Pinned);
                 toolViews.Add(new(tool.Name, tool.HarnessName, McpApiText.Title(pinned.Title), McpApiText.Description(pinned.Description),
                     enabled, tool.ReadOnly, tool.TokenEstimate ?? 0, tool.PendingSha256 is not null, unavailable, tool.Kind));
             }
             var advertised = serverEnabled ? toolViews.Where(tool => tool.Enabled && tool.UnavailableReason is null).ToArray() : [];
-            var (liveStatus, liveError) = status(server.Config);
+            var (liveStatus, liveError) = status(server);
             views.Add(new(server.Config.Id, server.Config.Name, liveStatus, liveError, serverEnabled, toolViews,
                 advertised.Length, advertised.Sum(tool => tool.TokenEstimate), server.Capabilities, server.OfferPrompts));
         }
@@ -244,7 +256,7 @@ internal sealed class McpSelectionStore(McpStore store)
     /// races a change; a subagent child's own selection is read-only.
     /// </summary>
     internal async Task<View?> UpdateAsync(Guid owner, Guid conversationId, IReadOnlyList<ServerChange> changes,
-        Func<McpServerConfig, (string Status, string? Error)> status, CancellationToken token)
+        Func<McpServerRow, (string Status, string? Error)> status, CancellationToken token)
     {
         await using var ownerDb = await store.BeginAsync(owner, token);
         var connection = ownerDb.Connection;
@@ -259,13 +271,18 @@ internal sealed class McpSelectionStore(McpStore store)
         var before = await CountEnabledAsync(connection, transaction, conversationId, token);
         foreach (var change in changes)
         {
-            await using (var server = new NpgsqlCommand("SELECT 1 FROM mcp_servers WHERE id=@server AND owner_user_id=@owner FOR SHARE",
+            // Switching off always works; nothing new can reference a server that is off or removed (spec 9.4).
+            await using (var server = new NpgsqlCommand("SELECT enabled AND retired_at IS NULL FROM mcp_servers WHERE id=@server FOR SHARE",
                 connection, transaction))
             {
                 server.Parameters.AddWithValue("server", change.ServerId);
-                server.Parameters.AddWithValue("owner", owner);
-                if (await server.ExecuteScalarAsync(token) is null)
-                    throw McpException.InvalidField("servers", $"MCP server {change.ServerId} was not found.", "invalid_selection");
+                switch (await server.ExecuteScalarAsync(token))
+                {
+                    case null:
+                        throw McpException.InvalidField("servers", $"MCP server {change.ServerId} was not found.", "invalid_selection");
+                    case false when change.Enabled == true || change.Tools?.Any(tool => tool.Enabled) == true:
+                        throw new McpException("server_disabled", "An Administrator disabled or removed this MCP server, so it cannot be switched on.");
+                }
             }
             await using (var upsert = new NpgsqlCommand("""
                 INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled)
@@ -283,7 +300,7 @@ internal sealed class McpSelectionStore(McpStore store)
             await using var toolUpsert = new NpgsqlCommand("""
                 WITH wanted AS (SELECT * FROM unnest(@names, @enabled) AS w(tool_name, enabled)),
                 known AS (SELECT w.tool_name, w.enabled FROM wanted w
-                    JOIN mcp_server_tools t ON t.server_id=@server AND t.tool_name=w.tool_name),
+                    JOIN mcp_server_tools t ON t.server_id=@server AND t.tool_name=w.tool_name AND t.approved_at IS NOT NULL),
                 written AS (
                     INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
                     SELECT @conversation, @owner, @server, tool_name, enabled FROM known

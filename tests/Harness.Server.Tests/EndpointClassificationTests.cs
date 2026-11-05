@@ -27,6 +27,7 @@ public sealed class EndpointClassificationTests
         "GET /api/client/upgrade",
         "GET /api/companion/trust",
         "GET /api/https/ca-certificate",
+        "GET /api/mcp/oauth/client-metadata",
         "POST /api/auth/activate",
         "POST /api/auth/login",
         "POST /api/auth/password-reset/complete",
@@ -337,8 +338,9 @@ public sealed class EndpointClassificationTests
         "PUT /api/channel-bindings/{bindingId}/allowed-users",
     ];
 
-    // Administrator by the spec. MCP configuration is converted after providers, and adds the gate then.
-    private static readonly string[] AdministratorLaterMcp =
+    // MCP servers, credentials, sign-in, trust and approval are instance configuration (spec 9.1, 9.3). A User consumes
+    // them through the conversation routes in the User list above.
+    private static readonly string[] McpConfiguration =
     [
         "DELETE /api/mcp/servers/{id}",
         "GET /api/mcp/oauth/callback",
@@ -355,12 +357,6 @@ public sealed class EndpointClassificationTests
         "POST /api/mcp/servers/{id}/tools/{toolName}/approve",
         "PUT /api/mcp/servers/{id}",
         "PUT /api/mcp/servers/{id}/tools/{toolName}",
-    ];
-
-    // Public by the spec, gated today; the MCP conversion marks it.
-    private static readonly string[] PublicLaterMcp =
-    [
-        "GET /api/mcp/oauth/client-metadata",
     ];
 
     private static string Normalize(string pattern) => System.Text.RegularExpressions.Regex.Replace(pattern, "{([^}:]+)(:[^}]*)?}", "{$1}");
@@ -391,7 +387,7 @@ public sealed class EndpointClassificationTests
         using var factory = Factory(AccountRoles.Administrator);
         var routes = Registered(factory.Services);
         string[][] all = [Health, Public, Machine, User, SharedOrOwnNative, OwnNative, OwnNativeFresh, Administrator, AdministratorFresh,
-            CloakConnections, CloakBindings, AdministratorLaterMcp, PublicLaterMcp];
+            CloakConnections, CloakBindings, McpConfiguration];
         var classified = all.SelectMany(list => list).ToArray();
         Assert.Equal(classified.Length, classified.Distinct(StringComparer.Ordinal).Count());
         var unclassified = routes.Keys.Except(classified, StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
@@ -406,7 +402,7 @@ public sealed class EndpointClassificationTests
         Assert.NotNull(authorization.FallbackPolicy);
         Assert.Contains(authorization.FallbackPolicy!.Requirements, requirement => requirement is Microsoft.AspNetCore.Authorization.Infrastructure.DenyAnonymousAuthorizationRequirement);
 
-        foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings))
+        foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings).Concat(McpConfiguration))
             Assert.True(HasPolicy(routes[route], AccountPolicies.Administrator), route);
         foreach (var route in User.Concat(SharedOrOwnNative).Concat(OwnNative).Concat(OwnNativeFresh))
             Assert.False(HasPolicy(routes[route], AccountPolicies.Administrator), route);
@@ -419,11 +415,13 @@ public sealed class EndpointClassificationTests
     {
         await using var factory = Factory(AccountRoles.User);
         using var client = factory.CreateClient();
-        foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings))
+        foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings).Concat(McpConfiguration))
         {
             var parts = route.Split(' ');
             var path = System.Text.RegularExpressions.Regex.Replace(parts[1], "{(providerId|ruleId|templateId|accountId|bindingId)}", Guid.NewGuid().ToString());
-            path = path.Replace("{id}", "python", StringComparison.Ordinal);
+            path = path.Replace("{toolName}", "tool", StringComparison.Ordinal);
+            // Language packs are named; an MCP server is a GUID, and the wrong shape would miss the route altogether.
+            path = path.Replace("{id}", path.StartsWith("/api/mcp/", StringComparison.Ordinal) ? Guid.NewGuid().ToString() : "python", StringComparison.Ordinal);
             using var request = new HttpRequestMessage(new HttpMethod(parts[0]), path);
             using var response = await client.SendAsync(request, TestContext.Current.CancellationToken);
             Assert.True(response.StatusCode == HttpStatusCode.Forbidden, $"{route}: {response.StatusCode}");

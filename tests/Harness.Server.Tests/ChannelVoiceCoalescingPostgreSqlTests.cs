@@ -324,13 +324,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
             // A started MCP tool counts by its owner flag in the run's catalogue; resource tools read only.
             var server = Guid.NewGuid();
+            await McpTestServices.RemoveServerAsync(voice.Cs, "docs");
             await ExecuteAsync(voice.Cs, """
-                INSERT INTO mcp_servers(id, owner_user_id, name, url) VALUES (@id, @owner, 'docs', 'https://docs.example/mcp');
-                INSERT INTO mcp_server_tools(server_id, owner_user_id, tool_name, harness_name, input_schema,
+                INSERT INTO mcp_servers(id, created_by_user_id, name, url) VALUES (@id, @owner, 'docs', 'https://docs.example/mcp');
+                INSERT INTO mcp_server_tools(server_id, tool_name, harness_name, input_schema,
                     definition_sha256, pinned_definition, read_only, kind)
-                VALUES (@id, @owner, 'lookup', 'docs__lookup', '{}', repeat('a', 64), '{}', TRUE, 'tool'),
-                       (@id, @owner, 'deploy', 'docs__deploy', '{}', repeat('b', 64), '{}', FALSE, 'tool'),
-                       (@id, @owner, 'harness:read_resource', 'docs__harness_read_resource', '{}', repeat('c', 64), '{}', FALSE,
+                VALUES (@id, 'lookup', 'docs__lookup', '{}', repeat('a', 64), '{}', TRUE, 'tool'),
+                       (@id, 'deploy', 'docs__deploy', '{}', repeat('b', 64), '{}', FALSE, 'tool'),
+                       (@id, 'harness:read_resource', 'docs__harness_read_resource', '{}', repeat('c', 64), '{}', FALSE,
                         'resource_read');
                 """, server, voice.Owner);
             async Task HeardAsync(Guid run, string reply)

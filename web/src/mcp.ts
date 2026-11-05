@@ -356,7 +356,7 @@ export function mcpHeaderSummary(selection: McpConversationSelection): string {
 }
 /** An enabled server that cannot serve its tools right now. */
 export const mcpServerNeedsAttention = (server: McpConversationServer) =>
-  server.enabled && (server.status === 'failed' || server.status === 'sign_in_required')
+  server.enabled && (server.status === 'failed' || server.status === 'sign_in_required' || server.status === 'disabled')
 
 // ---- Completions (composer arguments and resource-template variables) ----
 

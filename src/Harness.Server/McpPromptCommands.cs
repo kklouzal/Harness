@@ -58,7 +58,7 @@ internal sealed class McpPromptCatalog(McpStore store, McpConnectionManager conn
         McpPromptResult result;
         try
         {
-            result = await connections.RequestAsync(server.Config,
+            result = await connections.RequestAsync(server.Config, route.OwnerUserId,
                 (session, linked) => session.GetPromptAsync(prompt.PromptName, values, linked), Timeout, token);
         }
         catch (McpException failure)

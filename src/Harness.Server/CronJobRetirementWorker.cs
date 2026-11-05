@@ -66,9 +66,9 @@ internal sealed class CronJobRetirementWorker(
                 recoveryIndex = 0;
             }
         }
-        catch (OperationCanceledException failure) when (stoppingToken.IsCancellationRequested
-            && failure.CancellationToken == stoppingToken)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
+            // Not filtered on the exception's token: a connection open cancelled by this one reports its own linked token.
             // The store retains any unconfirmed native cleanup under its lease.
         }
         catch (Exception failure)

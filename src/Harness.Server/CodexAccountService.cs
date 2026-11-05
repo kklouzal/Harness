@@ -415,14 +415,12 @@ internal sealed class CodexAccountService(
         ArgumentException.ThrowIfNullOrWhiteSpace(loginId);
         if (loginId.Length > MaxLoginIdLength) throw new CodexLoginNotFoundException();
         ArgumentOutOfRangeException.ThrowIfLessThan(wait, TimeSpan.Zero);
-        // A login whose own failure made the account service unavailable has already
-        // settled with that outcome; a poll racing the failure still reports it.
-        if (_loginSessions.TryGetValue(loginId, out var settled) && settled.Completion.Task.IsCompletedSuccessfully)
-            return await settled.Completion.Task;
-        ThrowIfDisposed();
+        // A login reports its own outcome even once its failure has made the account service unavailable:
+        // the failure is recorded before the session settles or retires, and a poll can arrive at any point.
         if (!_loginSessions.TryGetValue(loginId, out var session))
         {
             if (_retiredLoginIds.TryGetValue(loginId, out var retired)) return retired;
+            ThrowIfDisposed();
             throw new CodexLoginNotFoundException();
         }
 

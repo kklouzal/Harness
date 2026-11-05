@@ -2,10 +2,12 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Http.Features;
 
 /// <summary>
-/// Owner-scoped MCP API (docs/api.md#mcp-servers). Credentials are write-only: a request may carry
-/// headers or a token with credential action <c>replace</c>; no response returns them (only whether
-/// one is configured and the header names). Bodies are bounded strict JSON objects; unknown fields
-/// are rejected. Selection changes answer 409 while the conversation has queued or running work.
+/// The MCP API (docs/api.md#mcp-servers). Server definitions, credentials, sign-in, trust and approval are
+/// instance configuration, for Administrators only (spec 9.1, 9.3); a User consumes through the conversation
+/// routes, whose views carry no address, credential or administrative status text. Credentials are write-only:
+/// a request may carry headers or a token with credential action <c>replace</c>; no response returns them (only
+/// whether one is configured and the header names). Bodies are bounded strict JSON objects; unknown fields are
+/// rejected. Selection changes answer 409 while the conversation has queued or running work.
 /// </summary>
 internal static class McpEndpoints
 {
@@ -16,90 +18,98 @@ internal static class McpEndpoints
         app.MapGet("/api/mcp/servers", async (HttpContext context, CurrentIdentity identity, McpStore store,
             McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
-                var view = await views.ForRequestAsync(token);
-                return Results.Ok(new { servers = (await store.ListServersAsync(identity.User.Id, token)).Select(view.Server) });
-            }));
-        app.MapPost("/api/mcp/servers", async (HttpContext context, CurrentIdentity identity, McpStore store,
+                var view = await views.ForRequestAsync(identity.User.Id, token);
+                return Results.Ok(new { servers = (await store.ListServersAsync(token)).Select(view.Server) });
+            })).RequireAdministrator();
+        app.MapPost("/api/mcp/servers", async (HttpContext context, CurrentIdentity identity, McpStore store, AccountStore accounts,
             McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
                 var (_, input) = ParseServer(body.RootElement, update: false);
                 var server = await store.CreateServerAsync(identity.User.Id, input, token);
-                return Results.Created($"/api/mcp/servers/{server.Config.Id}", (await views.ForRequestAsync(token)).Server(server));
-            }));
+                await AuditAsync(accounts, identity, "mcp.server.create", server.Config.Id, token);
+                return Results.Created($"/api/mcp/servers/{server.Config.Id}", (await views.ForRequestAsync(identity.User.Id, token)).Server(server));
+            })).RequireAdministrator();
         app.MapGet("/api/mcp/servers/{id:guid}", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
-                await store.GetServerAsync(identity.User.Id, id, token) is { } server
-                    ? Results.Ok((await views.ForRequestAsync(token)).Server(server)) : ServerNotFound()));
-        app.MapPut("/api/mcp/servers/{id:guid}", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
+                await store.GetServerAsync(id, token) is { } server
+                    ? Results.Ok((await views.ForRequestAsync(identity.User.Id, token)).Server(server)) : ServerNotFound())).RequireAdministrator();
+        app.MapPut("/api/mcp/servers/{id:guid}", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store, AccountStore accounts,
             McpConnectionManager connections, McpOAuthService oauth, McpServerViews views, CancellationToken token) =>
             await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
                 var (revision, input) = ParseServer(body.RootElement, update: true);
-                var server = await store.UpdateServerAsync(identity.User.Id, id, revision!.Value, input, token);
+                var server = await store.UpdateServerAsync(id, revision!.Value, input, token);
                 if (server is null) return ServerNotFound();
-                oauth.Cancel(identity.User.Id, id);
-                await connections.InvalidateAsync(identity.User.Id, id);
-                return Results.Ok((await views.ForRequestAsync(token)).Server(server));
-            }));
+                // The fence comes first: a failed audit write must not leave old sessions open.
+                oauth.Cancel(id);
+                await connections.InvalidateAsync(id);
+                await AuditAsync(accounts, identity, "mcp.server.update", id, token, new { credentialChanged = (input.Credential?.Action ?? "keep") != "keep" });
+                return Results.Ok((await views.ForRequestAsync(identity.User.Id, token)).Server(server));
+            })).RequireAdministrator();
         app.MapDelete("/api/mcp/servers/{id:guid}", async (Guid id, long? expectedRevision, HttpContext context,
-            CurrentIdentity identity, McpStore store, McpConnectionManager connections, McpOAuthService oauth, CancellationToken token) =>
+            CurrentIdentity identity, McpStore store, AccountStore accounts, McpConnectionManager connections, McpOAuthService oauth, CancellationToken token) =>
             await HandleAsync(context, async () =>
             {
                 if (expectedRevision is <= 0) throw Invalid("expectedRevision", "expectedRevision must be positive when supplied.");
-                var deleted = await store.DeleteServerAsync(identity.User.Id, id, expectedRevision, token);
-                if (deleted is null) return ServerNotFound();
-                if (deleted == false) throw new McpException("revision_conflict", "The MCP server changed. Reload it before deleting.");
-                oauth.Cancel(identity.User.Id, id);
-                await connections.InvalidateAsync(identity.User.Id, id);
+                var retired = await store.RetireServerAsync(id, expectedRevision, token);
+                if (retired is null) return ServerNotFound();
+                if (retired == false) throw new McpException("revision_conflict", "The MCP server changed. Reload it before deleting.");
+                oauth.Cancel(id);
+                await connections.InvalidateAsync(id);
+                await AuditAsync(accounts, identity, "mcp.server.remove", id, token);
                 return Results.NoContent();
-            }));
-        // Test and refresh answer with the server's resulting status, also when the connection fails.
+            })).RequireAdministrator();
+        // Test and refresh answer with the server's resulting status, also when the connection fails. Both run
+        // on the discovery session: the only way a listing reaches the registry (spec 9.3).
         app.MapPost("/api/mcp/servers/{id:guid}/test", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpConnectionManager connections, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
-                var config = await RevisionAsync(context, store, identity.User.Id, id, token);
-                try { await connections.ReconnectAsync(config, token); }
+                var config = await RevisionAsync(context, store, id, token);
+                try { await connections.TestAsync(config, token); }
                 catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
                 return await ConnectionResultAsync(store, views, identity.User.Id, id, token);
-            }));
+            })).RequireAdministrator();
         app.MapPost("/api/mcp/servers/{id:guid}/refresh", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpConnectionManager connections, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
-                var config = await RevisionAsync(context, store, identity.User.Id, id, token);
+                var config = await RevisionAsync(context, store, id, token);
                 try { await connections.RefreshAsync(config, token); }
                 catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
                 return await ConnectionResultAsync(store, views, identity.User.Id, id, token);
-            }));
+            })).RequireAdministrator();
         MapOAuth(app);
-        app.MapGet("/api/mcp/servers/{id:guid}/tools", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
+        app.MapGet("/api/mcp/servers/{id:guid}/tools", async (Guid id, HttpContext context, McpStore store,
             CancellationToken token) => await HandleAsync(context, async () =>
-                await store.ListToolsAsync(identity.User.Id, id, token) is { } tools
-                    ? Results.Ok(new { tools = tools.Select(ToolJson) }) : ServerNotFound()));
+                await store.ListToolsAsync(id, token) is { } tools
+                    ? Results.Ok(new { tools = tools.Select(ToolJson) }) : ServerNotFound())).RequireAdministrator();
         app.MapPut("/api/mcp/servers/{id:guid}/tools/{toolName}", async (Guid id, string toolName, HttpContext context,
-            CurrentIdentity identity, McpStore store, CancellationToken token) => await HandleAsync(context, async () =>
+            CurrentIdentity identity, McpStore store, AccountStore accounts, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
                 Fields(body.RootElement, ["defaultEnabled", "readOnly"]);
-                var tool = await store.UpdateToolAsync(identity.User.Id, id, toolName,
+                var tool = await store.UpdateToolAsync(id, toolName,
                     NullableBool(body.RootElement, "defaultEnabled"), NullableBool(body.RootElement, "readOnly"), token);
-                return tool is null ? ToolNotFound() : Results.Ok(ToolJson(tool));
-            }));
+                if (tool is null) return ToolNotFound();
+                await AuditAsync(accounts, identity, "mcp.tool.update", id, token, new { tool = toolName });
+                return Results.Ok(ToolJson(tool));
+            })).RequireAdministrator();
         app.MapPost("/api/mcp/servers/{id:guid}/tools/{toolName}/approve", async (Guid id, string toolName, HttpContext context,
-            CurrentIdentity identity, McpStore store, CancellationToken token) => await HandleAsync(context, async () =>
+            CurrentIdentity identity, McpStore store, AccountStore accounts, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
                 Fields(body.RootElement, ["pendingSha256"]);
                 var expected = NullableString(body.RootElement, "pendingSha256") is { Length: 64 } sha && sha.All(char.IsAsciiHexDigit)
                     ? sha : throw McpException.InvalidField("pendingSha256", "pendingSha256 must be the reviewed pending definition's SHA-256.");
-                return await store.ApproveToolAsync(identity.User.Id, id, toolName, expected, token) is { } tool
-                    ? Results.Ok(ToolJson(tool)) : ToolNotFound();
-            }));
-        app.MapGet("/api/mcp/servers/{id:guid}/prompts", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
+                if (await store.ApproveToolAsync(id, toolName, expected, token) is not { } tool) return ToolNotFound();
+                await AuditAsync(accounts, identity, "mcp.tool.approve", id, token, new { tool = toolName, definitionSha256 = tool.DefinitionSha256 });
+                return Results.Ok(ToolJson(tool));
+            })).RequireAdministrator();
+        app.MapGet("/api/mcp/servers/{id:guid}/prompts", async (Guid id, HttpContext context, McpStore store,
             CancellationToken token) => await HandleAsync(context, async () =>
-                await store.ListPromptsAsync(identity.User.Id, id, token) is { } prompts
-                    ? Results.Ok(new { prompts = prompts.Select(PromptJson) }) : ServerNotFound()));
+                await store.ListPromptsAsync(id, token) is { } prompts
+                    ? Results.Ok(new { prompts = prompts.Select(PromptJson) }) : ServerNotFound())).RequireAdministrator();
         app.MapGet("/api/conversations/{id:guid}/mcp/resources", async (Guid id, string? serverId, string? cursor, HttpContext context,
             CurrentIdentity identity, McpResourceService resources, CancellationToken token) => await HandleAsync(context, async () =>
             {
@@ -171,44 +181,44 @@ internal static class McpEndpoints
                 return Results.Ok(new { values = completion.Values, total = completion.Total, hasMore = completion.HasMore });
             }));
         app.MapGet("/api/conversations/{id:guid}/mcp", async (Guid id, HttpContext context, CurrentIdentity identity,
-            McpSelectionStore selections, McpConnectionManager connections, McpStore store, CancellationToken token) =>
+            McpSelectionStore selections, McpConnectionManager connections, CancellationToken token) =>
             await HandleAsync(context, async () =>
-                await selections.GetAsync(identity.User.Id, id, await StatusLookupAsync(store, connections, identity.User.Id, token), token)
+                await selections.GetAsync(identity.User.Id, id, row => connections.ConsumerStatus(row, identity.User.Id), token)
                     is { } view ? Results.Ok(SelectionJson(view)) : ConversationNotFound()));
         app.MapPut("/api/conversations/{id:guid}/mcp", async (Guid id, HttpContext context, CurrentIdentity identity,
-            McpSelectionStore selections, McpConnectionManager connections, McpStore store, AssistantDeltaBroadcaster broadcaster,
+            McpSelectionStore selections, McpConnectionManager connections, AssistantDeltaBroadcaster broadcaster,
             CancellationToken token) => await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
                 var changes = ParseSelection(body.RootElement);
-                var view = await selections.UpdateAsync(identity.User.Id, id, changes,
-                    await StatusLookupAsync(store, connections, identity.User.Id, token), token);
+                var view = await selections.UpdateAsync(identity.User.Id, id, changes, row => connections.ConsumerStatus(row, identity.User.Id), token);
                 if (view is null) return ConversationNotFound();
                 broadcaster.NotifyDurableStateChanged(identity.User.Id, id);
                 return Results.Ok(SelectionJson(view));
             }));
     }
 
-    // OAuth sign-in (docs/mcp.md#oauth): start returns the authorization URL for the browser; the
-    // authorization server redirects the browser to the callback, or the owner pastes the address.
+    // OAuth sign-in (docs/mcp.md#oauth), an Administrator's change to a shared credential: start returns the
+    // authorization URL for the browser; the authorization server redirects the browser to the callback, or
+    // the Administrator pastes the address. Completing requires the session that started it.
     private static void MapOAuth(WebApplication app)
     {
         app.MapPost("/api/mcp/servers/{id:guid}/oauth/start", async (Guid id, HttpContext context, CurrentIdentity identity,
             McpStore store, McpOAuthService oauth, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
-                var config = await RevisionAsync(context, store, identity.User.Id, id, token);
-                var started = await oauth.StartAsync(config, token);
-                var server = await store.GetServerAsync(identity.User.Id, id, token) ?? throw NotFound();
+                var config = await RevisionAsync(context, store, id, token);
+                var started = await oauth.StartAsync(config, InitiatorOf(context, identity), token);
+                var server = await store.GetServerAsync(id, token) ?? throw NotFound();
                 return Results.Ok(new
                 {
                     authorizationUrl = started.AuthorizationUrl?.AbsoluteUri,
                     flowId = started.FlowId,
                     expiresAt = started.ExpiresAt,
-                    server = (await views.ForRequestAsync(token)).Server(server)
+                    server = (await views.ForRequestAsync(identity.User.Id, token)).Server(server)
                 });
-            }));
+            })).RequireAdministrator();
         app.MapPost("/api/mcp/servers/{id:guid}/oauth/complete", async (Guid id, HttpContext context, CurrentIdentity identity,
-            McpStore store, McpOAuthService oauth, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
+            McpStore store, AccountStore accounts, McpOAuthService oauth, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
                 var fields = Fields(body.RootElement, ["callbackUrl", "code", "state", "iss"]);
@@ -225,27 +235,30 @@ internal static class McpEndpoints
                     if (NullableString(body.RootElement, "state") is not { Length: > 0 } state) throw Invalid("state", "state is required.");
                     response = (code, state, NullableString(body.RootElement, "iss"), null, null);
                 }
-                if (await store.GetConfigAsync(identity.User.Id, id, token) is null) return ServerNotFound();
-                await oauth.CompleteAsync(identity.User.Id, id, response.State, response.Code, response.Issuer, response.Error,
+                if (await store.GetConfigAsync(id, token) is null) return ServerNotFound();
+                await oauth.CompleteAsync(InitiatorOf(context, identity), id, response.State, response.Code, response.Issuer, response.Error,
                     response.ErrorDescription, token);
-                var server = await store.GetServerAsync(identity.User.Id, id, token) ?? throw NotFound();
-                return Results.Ok(new { server = (await views.ForRequestAsync(token)).Server(server) });
-            }));
+                await AuditAsync(accounts, identity, "mcp.oauth.sign_in", id, token);
+                var server = await store.GetServerAsync(id, token) ?? throw NotFound();
+                return Results.Ok(new { server = (await views.ForRequestAsync(identity.User.Id, token)).Server(server) });
+            })).RequireAdministrator();
         app.MapPost("/api/mcp/servers/{id:guid}/oauth/sign-out", async (Guid id, HttpContext context, CurrentIdentity identity,
-            McpStore store, McpConnectionManager connections, McpOAuthService oauth, McpServerViews views, CancellationToken token) =>
+            McpStore store, AccountStore accounts, McpConnectionManager connections, McpOAuthService oauth, McpServerViews views, CancellationToken token) =>
             await HandleAsync(context, async () =>
             {
-                var config = await RevisionAsync(context, store, identity.User.Id, id, token);
+                var config = await RevisionAsync(context, store, id, token);
                 if (config.AuthKind != McpAuthKinds.OAuth)
                     throw new McpException("not_oauth", $"MCP server '{config.Name}' does not use OAuth sign-in.");
-                oauth.Cancel(identity.User.Id, id);
-                await store.ReplaceOAuthTokensAsync(identity.User.Id, id, null, null, token);
-                await connections.InvalidateAsync(identity.User.Id, id);
-                var server = await store.GetServerAsync(identity.User.Id, id, token) ?? throw NotFound();
-                return Results.Ok(new { server = (await views.ForRequestAsync(token)).Server(server) });
-            }));
-        // The authorization server sends the owner's browser here: a plain page, never a script.
-        app.MapGet(McpOAuthSettings.CallbackPath, async (HttpContext context, CurrentIdentity identity, McpStore store,
+                oauth.Cancel(id);
+                await store.SignOutAsync(id, token);
+                await connections.InvalidateAsync(id);
+                await AuditAsync(accounts, identity, "mcp.oauth.sign_out", id, token);
+                var server = await store.GetServerAsync(id, token) ?? throw NotFound();
+                return Results.Ok(new { server = (await views.ForRequestAsync(identity.User.Id, token)).Server(server) });
+            })).RequireAdministrator();
+        // The authorization server sends the Administrator's browser here: a plain page, never a script. A top-level
+        // navigation has no session-context header, so the session is proved by the cookie and the flow's own binding.
+        app.MapGet(McpOAuthSettings.CallbackPath, async (HttpContext context, CurrentIdentity identity, McpStore store, AccountStore accounts,
             McpOAuthService oauth, CancellationToken token) =>
         {
             var query = context.Request.Query;
@@ -255,10 +268,11 @@ internal static class McpEndpoints
             context.Response.Headers.ContentSecurityPolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
             try
             {
-                var serverId = await oauth.CompleteAsync(identity.User.Id, null, Single("state"), Single("code"),
+                var serverId = await oauth.CompleteAsync(InitiatorOf(context, identity), null, Single("state"), Single("code"),
                     Single("iss") is { Length: > 0 } iss ? iss : null, Single("error") is { Length: > 0 } error ? error : null,
                     Single("error_description"), token);
-                var name = (await store.GetConfigAsync(identity.User.Id, serverId, token))?.Name ?? "the MCP server";
+                await AuditAsync(accounts, identity, "mcp.oauth.sign_in", serverId, token);
+                var name = (await store.GetConfigAsync(serverId, token))?.Name ?? "the MCP server";
                 return CallbackPage(StatusCodes.Status200OK, "Signed in", $"Harness is signed in to {name}. You can close this tab.");
             }
             catch (McpException failure)
@@ -266,7 +280,7 @@ internal static class McpEndpoints
                 return CallbackPage(failure.HttpStatus is 404 or 409 or 400 ? failure.HttpStatus : StatusCodes.Status502BadGateway,
                     "Sign-in failed", failure.Message);
             }
-        });
+        }).RequireAdministrator().WithMetadata(new NoSessionContextAttribute());
         app.MapGet(McpOAuthSettings.ClientMetadataPath, async (HttpContext context, McpOAuthSettings settings, CancellationToken token) =>
         {
             if (settings.ClientMetadataUrl is not { } clientId) return Results.NotFound();
@@ -283,7 +297,7 @@ internal static class McpEndpoints
                 ["token_endpoint_auth_method"] = "none",
                 ["application_type"] = redirect.IsLoopback ? "native" : "web"
             });
-        });
+        }).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         app.MapPost("/api/conversations/{id:guid}/mcp/elicitations/{elicitationId:guid}", async (Guid id, Guid elicitationId,
             HttpContext context, CurrentIdentity identity, McpElicitationService elicitations, CancellationToken token) =>
             await HandleAsync(context, async () =>
@@ -311,42 +325,44 @@ internal static class McpEndpoints
         return Results.Content(html, "text/html; charset=utf-8", System.Text.Encoding.UTF8, status);
     }
 
-    private static async Task<McpServerConfig> RevisionAsync(HttpContext context, McpStore store, Guid owner, Guid id,
-        CancellationToken token)
+    private static async Task<McpServerConfig> RevisionAsync(HttpContext context, McpStore store, Guid id, CancellationToken token)
     {
         using var body = await ReadBodyAsync(context, token);
         Fields(body.RootElement, ["expectedRevision"]);
         if (!body.RootElement.TryGetProperty("expectedRevision", out var revision) || revision.ValueKind != JsonValueKind.Number
             || !revision.TryGetInt64(out var expected) || expected <= 0)
             throw McpException.InvalidField("expectedRevision", "expectedRevision is required.");
-        var config = await store.GetConfigAsync(owner, id, token) ?? throw NotFound();
+        var config = await store.GetConfigAsync(id, token) ?? throw NotFound();
         return config.Revision == expected ? config
             : throw new McpException("revision_conflict", "The MCP server changed. Reload it before testing or refreshing.");
     }
 
-    private static async Task<IResult> ConnectionResultAsync(McpStore store, McpServerViews views, Guid owner, Guid id,
+    private static async Task<IResult> ConnectionResultAsync(McpStore store, McpServerViews views, Guid viewer, Guid id,
         CancellationToken token)
     {
-        var server = await store.GetServerAsync(owner, id, token) ?? throw NotFound();
+        var server = await store.GetServerAsync(id, token) ?? throw NotFound();
         return Results.Ok(new
         {
-            server = (await views.ForRequestAsync(token)).Server(server),
-            tools = (await store.ListToolsAsync(owner, id, token) ?? []).Select(ToolJson)
+            server = (await views.ForRequestAsync(viewer, token)).Server(server),
+            tools = (await store.ListToolsAsync(id, token) ?? []).Select(ToolJson)
         });
     }
 
-    internal static async Task<Func<McpServerConfig, (string Status, string? Error)>> StatusLookupAsync(McpStore store,
-        McpConnectionManager connections, Guid owner, CancellationToken token)
-    {
-        var persisted = (await store.ListServersAsync(owner, token)).ToDictionary(server => server.Config.Id);
-        return config => persisted.TryGetValue(config.Id, out var row) ? connections.Status(row) : (McpStatus.Unknown, null);
-    }
+    // The request's own session: the gate has already matched it to the live account.
+    private static McpOAuthService.Initiator InitiatorOf(HttpContext context, CurrentIdentity identity) =>
+        new(identity.User.Id, context.Items.TryGetValue(SessionTicketStore.AuthorityItem, out var item) && item is SessionAuthority authority
+            ? authority.SessionId : throw new McpException("sign_in_stale", "This sign-in needs a browser session."));
+
+    // Identifiers only: no configuration or credential value (spec 9.4).
+    private static Task AuditAsync(AccountStore accounts, CurrentIdentity identity, string action, Guid serverId, CancellationToken token,
+        object? detail = null) =>
+        accounts.AuditAsync(identity.User.Id, action, null, "mcp_server", "applied", new { serverId, detail }, token);
 
     /// <summary>A server as the API returns it; <paramref name="redirect"/> is this request's resolved OAuth callback.</summary>
-    internal static object ServerJson(McpServerRow server, McpConnectionManager connections, McpOAuthService oauth,
+    internal static object ServerJson(McpServerRow server, Guid viewer, McpConnectionManager connections, McpOAuthService oauth,
         (Uri? Redirect, string? Unavailable) redirect)
     {
-        var (status, error) = connections.Status(server);
+        var (status, error) = connections.Status(server, viewer);
         return new
         {
             id = server.Config.Id,
@@ -364,6 +380,7 @@ internal static class McpEndpoints
             allowPrivateNetwork = server.Config.AllowPrivateNetwork,
             trustAnnotations = server.Config.TrustAnnotations,
             defaultEnabled = server.Config.DefaultEnabled,
+            enabled = server.Config.Enabled,
             connectTimeoutSeconds = server.Config.ConnectTimeoutSeconds,
             callTimeoutSeconds = server.Config.CallTimeoutSeconds,
             resultModelBytes = server.Config.ResultModelBytes,
@@ -379,7 +396,7 @@ internal static class McpEndpoints
             // Counts describe only an advertised resources capability (they are recorded just before it on a first connect).
             resources = server.ResourceCounts is { } counts && server.Capabilities?.Resources == true
                 ? new { count = counts.Resources, templateCount = counts.Templates, complete = counts.Complete } : null,
-            oauth = server.Config.AuthKind == McpAuthKinds.OAuth ? OAuthJson(server, connections, oauth, redirect) : null,
+            oauth = server.Config.AuthKind == McpAuthKinds.OAuth ? OAuthJson(server, viewer, connections, oauth, redirect) : null,
             revision = server.Config.Revision,
             createdAt = server.CreatedAt,
             updatedAt = server.UpdatedAt
@@ -389,10 +406,10 @@ internal static class McpEndpoints
     private static object? CapabilitiesJson(McpServerFeatures? features) => features is null ? null
         : new { prompts = features.Prompts, resources = features.Resources, completions = features.Completions };
 
-    private static object OAuthJson(McpServerRow server, McpConnectionManager connections, McpOAuthService oauth,
+    private static object OAuthJson(McpServerRow server, Guid viewer, McpConnectionManager connections, McpOAuthService oauth,
         (Uri? Redirect, string? Unavailable) redirect)
     {
-        var pending = oauth.Pending(server.Config.OwnerUserId, server.Config.Id);
+        var pending = oauth.Pending(server.Config.Id);
         return new
         {
             signedIn = server.Credential.HasToken,
@@ -402,7 +419,7 @@ internal static class McpEndpoints
             redirectUri = redirect.Redirect?.AbsoluteUri,
             unavailableReason = redirect.Redirect is null ? redirect.Unavailable : null,
             pendingFlow = pending is null ? null : new { flowId = pending.FlowId, expiresAt = pending.ExpiresAt },
-            stepUpScope = connections.StepUpScope(server.Config)
+            stepUpScope = connections.StepUpScope(server.Config, viewer)
         };
     }
 
@@ -417,7 +434,7 @@ internal static class McpEndpoints
     }
 
     /// <summary>
-    /// A tool's pinned definition as the server advertised it (what the owner reviews and what a
+    /// A tool's pinned definition as the server advertised it (what an Administrator reviews and what a
     /// pending change is compared with), with what Harness derived for advertising: the model-facing
     /// name, the schema diagnostic and the token estimate.
     /// </summary>
@@ -443,7 +460,8 @@ internal static class McpEndpoints
             firstSeenAt = tool.FirstSeenAt,
             lastSeenAt = tool.LastSeenAt,
             removedAt = tool.RemovedAt,
-            kind = tool.Kind
+            kind = tool.Kind,
+            awaitingApproval = !tool.Approved
         };
     }
 
@@ -518,7 +536,7 @@ internal static class McpEndpoints
         try
         {
             var fields = Fields(value, ["expectedRevision", "name", "url", "transport", "authKind", "allowPrivateNetwork",
-                "trustAnnotations", "defaultEnabled", "connectTimeoutSeconds", "callTimeoutSeconds", "resultModelBytes", "credential",
+                "trustAnnotations", "defaultEnabled", "enabled", "connectTimeoutSeconds", "callTimeoutSeconds", "resultModelBytes", "credential",
                 "offerPrompts"]);
             long? revision = null;
             if (update)
@@ -543,7 +561,7 @@ internal static class McpEndpoints
             return (revision, new(NullableString(value, "name"), NullableString(value, "url"), NullableString(value, "transport"),
                 NullableString(value, "authKind"), NullableBool(value, "allowPrivateNetwork"), NullableBool(value, "trustAnnotations"),
                 NullableBool(value, "defaultEnabled"), NullableInt(value, "connectTimeoutSeconds"), NullableInt(value, "callTimeoutSeconds"),
-                NullableInt(value, "resultModelBytes"), credential, NullableBool(value, "offerPrompts")));
+                NullableInt(value, "resultModelBytes"), credential, NullableBool(value, "offerPrompts"), NullableBool(value, "enabled")));
         }
         catch (Exception failure) when (failure is InvalidOperationException or FormatException)
         {
@@ -662,11 +680,11 @@ internal static class McpEndpoints
 /// </summary>
 internal sealed class McpServerViews(McpConnectionManager connections, McpOAuthService oauth, McpOAuthSettings settings, McpStore store)
 {
-    internal sealed class Request(McpConnectionManager connections, McpOAuthService oauth, (Uri? Redirect, string? Unavailable) redirect)
+    internal sealed class Request(Guid viewer, McpConnectionManager connections, McpOAuthService oauth, (Uri? Redirect, string? Unavailable) redirect)
     {
-        internal object Server(McpServerRow row) => McpEndpoints.ServerJson(row, connections, oauth, redirect);
+        internal object Server(McpServerRow row) => McpEndpoints.ServerJson(row, viewer, connections, oauth, redirect);
     }
 
-    internal async Task<Request> ForRequestAsync(CancellationToken token) => new(connections, oauth,
+    internal async Task<Request> ForRequestAsync(Guid viewer, CancellationToken token) => new(viewer, connections, oauth,
         store.CredentialStorageUnavailable() is { } storage ? (null, storage) : await settings.RedirectAsync(token));
 }
