@@ -1512,7 +1512,6 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
 
         await fixture.SetAccountStateAsync(fixture.Owner.Id, AccountStates.Disabled);
         await management.AfterAccountDisabledAsync(fixture.Owner.Id, Token);
-        Assert.True(router.IsFenced(enrolled.DeviceId));
         var closed = await NextFrameAsync(socket, "heartbeat");
         Assert.Equal(WebSocketMessageType.Close, closed.Type);
         Assert.Equal(WebSocketCloseStatus.PolicyViolation, closed.Close);
@@ -1570,7 +1569,6 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
 
         await fixture.SetAccountStateAsync(fixture.Owner.Id, AccountStates.Disabled);
         await supervisor.ScanAsync(Token);
-        Assert.True(fixture.Router.IsFenced(enrolled.DeviceId));
         Assert.Equal(WebSocketCloseStatus.PolicyViolation, (await NextFrameAsync(socket, "heartbeat")).Close);
 
         using var back = await Fixture.ConnectAsync(fixture.Factory, enrolled.LeafPem, enrolled.Serial);

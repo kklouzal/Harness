@@ -540,7 +540,6 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await stop.CancelAsync();
             await supervisor.StopAsync(CancellationToken.None);
-            await RunWorker.MarkFailedAsync(rig.Fixture.ConnectionString, claim.Id, "Fixture run is not executed.");
         }
     }
 

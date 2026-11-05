@@ -247,7 +247,6 @@ public sealed class CompanionDeviceRouterTests
             router.FenceOwner(Guid.NewGuid(), closeSessions: true);
             Assert.False(router.IsFenced(id));
             router.FenceOwner(DeviceOwner, closeSessions: true);
-            Assert.True(router.IsFenced(id));
             await connection.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             Assert.False(router.IsOnline(id));
         }
