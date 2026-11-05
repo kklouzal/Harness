@@ -31,6 +31,7 @@ internal sealed class AccountStore(
     internal static readonly TimeSpan InvitationLifetime = TimeSpan.FromHours(24);
     internal static readonly TimeSpan PasswordResetLifetime = TimeSpan.FromMinutes(30);
     internal static readonly TimeSpan OperatorCapabilityLifetime = TimeSpan.FromHours(1);
+    private const long FirstAccountLockKey = 0x48524E5346495253; // "HRNSFIRS"
     private const long LifecycleLockKey = 0x48524E5341434354; // "HRNSACCT"
     internal const string DefaultAgentName = "Assistant";
     internal const string DefaultAgentPrompt = "You are a helpful assistant.";
@@ -526,10 +527,11 @@ internal sealed class AccountStore(
     /// <summary>The operator's bootstrap of an established account: names it and issues one short-lived setup capability.</summary>
     internal async Task<InvitationIssued?> OperatorBootstrapAsync(Guid target, string username, string displayName, CancellationToken cancellationToken)
     {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var scope = await OwnerDb.BeginAsync(_connectionString, target, cancellationToken);
+        var (connection, transaction) = (scope.Connection, scope.Transaction);
         var row = await LockAccountAsync(connection, transaction, target, cancellationToken);
-        if (row is null || row.Value.State != AccountStates.Pending || row.Value.Origin != "bootstrap") return null;
+        if (row is null && !await CreateFirstAccountAsync(scope, target, username, displayName, cancellationToken)) return null;
+        if (row is not null && (row.Value.State != AccountStates.Pending || row.Value.Origin != "bootstrap")) return null;
         await using (var name = new NpgsqlCommand("""
             UPDATE users SET username=@username, normalized_username=@normalized, display_name=@display, role='Administrator', updated_at=@now
             WHERE id=@id
@@ -544,8 +546,37 @@ internal sealed class AccountStore(
         }
         var issued = await InsertInvitationAsync(connection, transaction, target, "bootstrap", null, OperatorCapabilityLifetime, timeProvider.GetUtcNow(), cancellationToken);
         await AuditAsync(connection, transaction, null, "account.operator.bootstrap", target, "account", "applied", null, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
+        await scope.CommitAsync(cancellationToken);
         return issued;
+    }
+
+    // A new installation has no owner row to adopt, and an operator must still be able to name the first Administrator. Only while
+    // no account exists at all, so this never adds an account beside an installation's existing ones. The lock serializes two runs.
+    private static async Task<bool> CreateFirstAccountAsync(
+        OwnerTransaction scope, Guid id, string username, string displayName, CancellationToken cancellationToken)
+    {
+        await using (var guard = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", scope.Connection, scope.Transaction))
+        {
+            guard.Parameters.AddWithValue("key", FirstAccountLockKey);
+            await guard.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using (var any = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM users)", scope.Connection, scope.Transaction))
+            if ((bool)(await any.ExecuteScalarAsync(cancellationToken))!) return false;
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO users (id, username, normalized_username, display_name, role, state, concurrency_stamp, origin)
+            VALUES (@id, @username, @normalized, @display, 'Administrator', 'pending', @stamp, 'bootstrap')
+            """, scope.Connection, scope.Transaction))
+        {
+            insert.Parameters.AddWithValue("id", id);
+            insert.Parameters.AddWithValue("username", username);
+            insert.Parameters.AddWithValue("normalized", AccountNames.NormalizeUsername(username));
+            insert.Parameters.AddWithValue("display", displayName);
+            insert.Parameters.AddWithValue("stamp", Guid.NewGuid().ToString("N"));
+            await insert.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await InsertCredentialRowAsync(scope, id, cancellationToken);
+        await ProvisionPrivateStateAsync(scope, id, cancellationToken);
+        return true;
     }
 
     /// <summary>Operator recovery after loss of every recovery method. Old credentials and sessions stop working now.</summary>
