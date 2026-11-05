@@ -60,6 +60,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         var fixture = await CreateFixture();
         try
         {
+            // Migration seeds the global defaults for the accounts that exist then, which these rely on.
+            await DatabaseInitializer.MigrateAsync(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
             var store = new DenyRuleStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
             var secrets = await store.CreateAsync(fixture.UserId, new(DenyRuleScope.Agent, null, fixture.AgentId,
                 new(DenyRuleKind.Path, DenyRuleEffect.Deny, PathAccess.Read, "secrets/**", "Vault copies only."), true, null),
@@ -147,6 +149,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         var fixture = await CreateFixture();
         try
         {
+            // Migration seeds the global defaults for the accounts that exist then, which these rely on.
+            await DatabaseInitializer.MigrateAsync(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
             using var missing = new BashParserLibrary(Path.Combine(Path.GetTempPath(), $"absent-{Guid.NewGuid():N}", BashParserLibrary.FileName));
             var workspace = Workspace(fixture);
             await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "a.txt"), "a\n",
