@@ -1,7 +1,11 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Xunit;
+using static Harness.Server.Tests.AccountSessionPostgreSqlTests;
 
 namespace Harness.Server.Tests;
 
@@ -60,5 +64,38 @@ public sealed class AccountBootstrapPostgreSqlTests(PrivatePostgresSchema schema
         var second = Guid.NewGuid();
         Assert.Null(await store.OperatorBootstrapAsync(second, "second-admin", "Second", Token));
         Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM users WHERE id=@id", second));
+    }
+
+    // Found in staging: with no provider yet, the first conversation was an unhandled 500 (AC21).
+    [PostgreSqlFact]
+    public async Task NoChatServiceYetIsSaidPlainlyWhenStartingAConversation()
+    {
+        var store = await ReadyAsync();
+        var owner = await ScalarAsync<Guid?>("SELECT id FROM users WHERE username='first-admin' AND @id IS NOT NULL", Guid.NewGuid());
+        if (owner is null)
+        {
+            owner = Guid.NewGuid();
+            Assert.NotNull(await store.OperatorBootstrapAsync(owner.Value, "first-admin", "First", Token));
+        }
+        const string password = "correct horse battery staple";
+        await using (var connection = new NpgsqlConnection(schema.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var update = new NpgsqlCommand("""
+                UPDATE users SET state='active', activated_at=clock_timestamp() WHERE id=@id;
+                UPDATE user_credentials SET password_hash=@hash WHERE user_id=@id;
+                """, connection);
+            update.Parameters.AddWithValue("id", owner.Value);
+            update.Parameters.AddWithValue("hash", new PasswordHasher<HarnessAccount>().HashPassword(new HarnessAccount { Id = owner.Value, Username = "first-admin" }, password));
+            await update.ExecuteNonQueryAsync(Token);
+        }
+        await using var factory = new RealSessionFactory(schema.RuntimeConnectionString);
+        using var browser = factory.NewBrowser();
+        using (var login = await browser.LoginAsync("first-admin", password)) Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        using var agents = await browser.SendAsync(HttpMethod.Get, "/api/agents");
+        var agent = (await agents.Content.ReadFromJsonAsync<JsonElement>(Token))[0].GetProperty("id").GetString();
+        using var created = await browser.SendAsync(HttpMethod.Post, $"/api/agents/{agent}/conversations", new { title = "first" });
+        Assert.Equal(HttpStatusCode.Conflict, created.StatusCode);
+        Assert.Equal("no_chat_provider", (await created.Content.ReadFromJsonAsync<JsonElement>(Token)).GetProperty("code").GetString());
     }
 }
