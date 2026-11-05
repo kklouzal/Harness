@@ -24,7 +24,7 @@ public sealed class CompactionLiveTests(ITestOutputHelper output)
         var factory = new Factory();
         var adapter = new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory));
         var service = new ProviderCompactionService(new(), new Registry(provider),
-            new CurrentIdentity(new CurrentUser(provider.OwnerUserId, "Replay")), new([adapter]));
+            new([adapter]));
         var messages = HarnessTranscript.Create("", source.Messages, source.Tools.Select(tool => tool.IsSummary
             ? tool with { ArgumentsJson = HarnessTranscript.SummaryDerivedArguments() } : tool).ToArray());
         var admission = await service.GetConversationSummaryAdmissionAsync(provider, timeout.Token);

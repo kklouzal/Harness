@@ -64,7 +64,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters,
-                new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters),
+                new ProviderCompactionService(policy, registry, adapters),
                 broadcaster, NullLogger<ConversationCompactionMaintenance>.Instance);
             var result = await maintenance.CompactAsync(owner.Id, conversation, followup, provider, null, CancellationToken.None);
             Assert.Equal("compacted", result.Status);

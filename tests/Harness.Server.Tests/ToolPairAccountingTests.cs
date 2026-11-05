@@ -51,7 +51,7 @@ public sealed class ToolPairAccountingTests
             var plugin = new CountingPlugin(provider.Type);
             var adapters = new ProviderAdapterCatalog([plugin, new NativePlugin()]);
             var policy = new CompactionPolicySettings(70, 10, 16);
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             var settings = new GoalLedgerSettings(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>());
             var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters, service,
                 NullLogger<ToolPairCompactionMaintenance>.Instance, settings);

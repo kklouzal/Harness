@@ -1238,7 +1238,7 @@ public sealed partial class RunWorkerContextToolsTests
             var registry = new ProviderRegistryStore(Configuration);
             SummaryMetrics = metrics.Descriptor.Type == DefaultProviderType ? metrics : new Metrics(DefaultProviderType, compactable, requireHint: requireHint);
             var adapters = new ProviderAdapterCatalog(ReferenceEquals(SummaryMetrics, metrics) ? [metrics] : [metrics, SummaryMetrics]);
-            var summary = new ProviderCompactionService(policy, registry, new CurrentIdentity(User), adapters);
+            var summary = new ProviderCompactionService(policy, registry, adapters);
             return new(Configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters, summary,
                 broadcaster, NullLogger<ConversationCompactionMaintenance>.Instance);
         }

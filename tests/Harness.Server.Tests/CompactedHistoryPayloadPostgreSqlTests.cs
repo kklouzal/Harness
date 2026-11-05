@@ -353,7 +353,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000_000, limitedContextMaximum: 10_000_000);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(30, 10, 16);
-            var compactionService = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var compactionService = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var fixture = new HistoryFixture(connectionString, owner.Id, provider,
                 new ConversationContextService(configuration, adapters, new ProviderPluginDescriptorCatalog(adapters)),

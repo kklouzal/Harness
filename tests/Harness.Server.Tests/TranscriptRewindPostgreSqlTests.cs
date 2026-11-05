@@ -150,7 +150,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             // Tool-pair maintenance measures the same projection.
             var policy = new CompactionPolicySettings(70, 10, 16);
             var registry = new ProviderRegistryStore(f.Configuration);
-            var summary = new ProviderCompactionService(policy, registry, new CurrentIdentity(new(f.Owner, "Rewind owner")), adapters);
+            var summary = new ProviderCompactionService(policy, registry, adapters);
             counted.Clear();
             await new ToolPairCompactionMaintenance(f.Configuration, policy, adapters, summary,
                 NullLogger<ToolPairCompactionMaintenance>.Instance).MaintainConversationAsync(
@@ -237,7 +237,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 10, 16);
             var registry = new ProviderRegistryStore(f.Configuration);
-            var summary = new ProviderCompactionService(policy, registry, new CurrentIdentity(new(f.Owner, "Rewind owner")), adapters);
+            var summary = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var outcome = await new ConversationCompactionMaintenance(f.Configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, summary, broadcaster,

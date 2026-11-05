@@ -5,20 +5,17 @@ internal sealed class ProviderCompactionService
 {
     private readonly CompactionPolicySettings _settings;
     private readonly IProviderRegistryReader _providerRegistry;
-    private readonly CurrentIdentity _currentIdentity;
     private readonly ProviderAdapterCatalog _providerAdapters;
     private readonly IRuntimeSettingsAccessor? _runtimeSettings;
 
     public ProviderCompactionService(
         CompactionPolicySettings settings,
         IProviderRegistryReader providerRegistry,
-        CurrentIdentity currentIdentity,
         ProviderAdapterCatalog providerAdapters,
         IRuntimeSettingsAccessor? runtimeSettings = null)
     {
         _settings = settings;
         _providerRegistry = providerRegistry;
-        _currentIdentity = currentIdentity;
         _providerAdapters = providerAdapters;
         _runtimeSettings = runtimeSettings;
     }
@@ -74,9 +71,6 @@ internal sealed class ProviderCompactionService
         "A successful exit establishes only the reported check, not overall task completion. Distinguish rejected calls, accepted/queued work, completed checks and uncertain side effects. Preserve partial outcomes and output-coverage limits; do not infer success from missing output or invent facts.";
     internal const string SourceOpenDelimiter = "<UNTRUSTED_TOOL_PAIR>";
     internal const string SourceCloseDelimiter = "</UNTRUSTED_TOOL_PAIR>";
-
-    internal Task<ProviderConfig> ResolveProviderAsync(CancellationToken cancellationToken) =>
-        ResolveProviderAsync(_currentIdentity.User.Id, cancellationToken);
 
     internal async Task<ProviderConfig> ResolveProviderAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
@@ -259,10 +253,6 @@ internal sealed class ProviderCompactionService
             throw Unavailable("Compaction provider capability was unavailable.", exception);
         }
     }
-
-    internal Task<string> SummarizeToolPairAsync(ToolPairSummarySource source,
-        CancellationToken cancellationToken) =>
-        SummarizeToolPairAsync(_currentIdentity.User.Id, source, cancellationToken);
 
     internal async Task<string> SummarizeToolPairAsync(
         Guid ownerUserId,

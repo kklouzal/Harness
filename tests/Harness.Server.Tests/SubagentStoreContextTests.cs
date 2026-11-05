@@ -36,7 +36,7 @@ public sealed partial class SubagentStoreTests
             var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(f.Parent.OwnerUserId, f.Token));
             var policy = new CompactionPolicySettings(70, 1000, 16);
             var summary = new ProviderCompactionService(policy, registry,
-                new CurrentIdentity(new(f.Parent.OwnerUserId, "Context owner")), adapters);
+                adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, summary, broadcaster,

@@ -75,7 +75,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             };
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 10, 16);
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,

@@ -18,7 +18,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             new Uri("https://unused.invalid"), "model", TimeSpan.FromSeconds(10), true, 0);
         var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 4995);
         var service = new ProviderCompactionService(new CompactionPolicySettings(30, 10, 16),
-            new ChunkRegistry(provider), new CurrentIdentity(owner), new ProviderAdapterCatalog([plugin]));
+            new ChunkRegistry(provider), new ProviderAdapterCatalog([plugin]));
         var evidence = string.Concat(Enumerable.Repeat("material fact 😀 ", 2000));
         var source = new RecentConversationSummarySource([HarnessMessage.User(evidence)]);
         var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
@@ -121,7 +121,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000) { RequireUser = requireUser };
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 10, 16);
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
@@ -312,7 +312,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var compactionService = new ProviderCompactionService(
                 new CompactionPolicySettings(30, 10, 16),
                 registry,
-                new CurrentIdentity(owner),
                 adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(
@@ -458,7 +457,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(30, 10, 16);
             var compactionService = new ProviderCompactionService(
-                policy, registry, new CurrentIdentity(owner), adapters);
+                policy, registry, adapters);
             if (!insufficientSavings)
             {
                 var compactionProvider = Assert.IsType<ProviderConfig>(
@@ -586,7 +585,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(30, 10, 16);
             var compactionService = new ProviderCompactionService(
-                policy, registry, new CurrentIdentity(owner), adapters);
+                policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(
                 configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters,
@@ -697,7 +696,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(1, 10, 16);
             var compactionService = new ProviderCompactionService(
-                policy, registry, new CurrentIdentity(owner), adapters);
+                policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(
                 configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters,
@@ -790,7 +789,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 10, 16);
             var compactionService = new ProviderCompactionService(
-                policy, registry, new CurrentIdentity(owner), adapters);
+                policy, registry, adapters);
             var maintenance = new ToolPairCompactionMaintenance(
                 configuration, policy, adapters, compactionService,
                 NullLogger<ToolPairCompactionMaintenance>.Instance);
@@ -841,7 +840,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 20_000);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 1000, 16);
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
@@ -913,7 +912,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 20_000);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 1000, 16);
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
@@ -1015,7 +1014,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 200_000);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 1000, 16);
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
@@ -1140,7 +1139,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: window, bytesPerToken: 4);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings();
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
@@ -1245,7 +1244,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var native = provider with { Type = NativePressurePlugin.Type };
             var adapters = new ProviderAdapterCatalog([plugin, new NativePressurePlugin()]);
             var policy = new CompactionPolicySettings();
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
@@ -1311,7 +1310,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             };
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 10, 16);
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,

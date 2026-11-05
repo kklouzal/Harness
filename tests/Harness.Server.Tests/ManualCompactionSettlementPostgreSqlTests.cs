@@ -22,7 +22,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, token));
             var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000);
             var adapters = new ProviderAdapterCatalog([plugin]); var policy = new CompactionPolicySettings(70, 10, 16);
-            var compactor = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var compactor = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy, new StaticRuntimeSettingsAccessor(16),
                 adapters, compactor, broadcaster, NullLogger<ConversationCompactionMaintenance>.Instance);

@@ -58,7 +58,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 10, 16);
-            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var service = new ProviderCompactionService(policy, registry, adapters);
             using var broadcaster = new AssistantDeltaBroadcaster();
             if (toolPair)
                 await new ToolPairCompactionMaintenance(configuration, policy, adapters, service,
@@ -99,7 +99,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(configuration, policy,
                 new StaticRuntimeSettingsAccessor(16), adapters,
-                new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters), broadcaster,
+                new ProviderCompactionService(policy, registry, adapters), broadcaster,
                 NullLogger<ConversationCompactionMaintenance>.Instance);
             var outcome = await maintenance.CompactAsync(owner.Id, conversation, run, provider, null, CancellationToken.None);
             Assert.Equal("failed", outcome.Status);

@@ -17,7 +17,7 @@ public sealed class ProviderCompactionServiceTests
             ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var registry = new OwnerRecordingRegistry(provider); var factory = SummaryFactory("owned summary", 4, 1);
         var service = new ProviderCompactionService(Policy(), registry,
-            new CurrentIdentity(new CurrentUser(ambient, "Ambient identity")), CreateCatalog(factory));
+            CreateCatalog(factory));
         Assert.Same(provider, await service.ResolveProviderAsync(owner, TestContext.Current.CancellationToken));
         Assert.Equal(owner, registry.LastOwner);
         Assert.Equal("owned summary", await service.SummarizeToolPairAsync(owner, Source(), TestContext.Current.CancellationToken));
@@ -32,7 +32,7 @@ public sealed class ProviderCompactionServiceTests
             settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0);
         var factory = new RecordingFactory((HttpRequestMessage _, CancellationToken _) => throw new InvalidOperationException("No provider call permitted."));
         var service = new ProviderCompactionService(Policy(), new OwnerRecordingRegistry(provider),
-            new CurrentIdentity(new CurrentUser(ambient, "Ambient identity")), CreateCatalog(factory));
+            CreateCatalog(factory));
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             service.SummarizeToolPairAsync(requested, Source(), TestContext.Current.CancellationToken));
         Assert.Empty(factory.Requests);
@@ -57,7 +57,7 @@ public sealed class ProviderCompactionServiceTests
         var factory = new RecordingFactory((HttpRequestMessage _, CancellationToken _) => throw new InvalidOperationException("No provider requests expected."));
         const string lookup = """{"status":"no_match","skills":[]}""";
         var result = await CreateService(factory).SummarizeToolPairAsync(
-            new ToolPairSummarySource(SkillLookupTool.Name, "succeeded", "{}", lookup), CancellationToken.None);
+            TestOwner, new ToolPairSummarySource(SkillLookupTool.Name, "succeeded", "{}", lookup), CancellationToken.None);
         Assert.Equal(SkillLookupTool.SummaryReceipt(lookup), result);
     }
 
@@ -146,7 +146,7 @@ public sealed class ProviderCompactionServiceTests
         });
 
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-            CreateService(factory).SummarizeToolPairAsync(Source(), CancellationToken.None));
+            CreateService(factory).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
     }
 
     [Theory]
@@ -178,12 +178,11 @@ public sealed class ProviderCompactionServiceTests
         var service = new ProviderCompactionService(
             Policy(),
             new StaticProviderRegistryReader(provider),
-            new CurrentIdentity(new CurrentUser(owner, "Owner")),
             CreateCatalog(factory), new MutableRuntimeSettingsAccessor
             { Value = new(4096, 900, 3600, 3, 4096, 8192, 0, CompactionEnableThinking: thinking) });
 
         var result = await service.SummarizeToolPairAsync(
-            Source(), CancellationToken.None);
+            owner, Source(), CancellationToken.None);
 
         Assert.Equal("vLLM summary", result);
         Assert.Equal(
@@ -205,7 +204,7 @@ public sealed class ProviderCompactionServiceTests
         var factory = SummaryFactory(summary: "Faithful summary.", promptTokens: 4, completionTokens: 2);
 
         var result = await CreateService(factory).SummarizeToolPairAsync(
-            Source(result: hostile), CancellationToken.None);
+            TestOwner, Source(result: hostile), CancellationToken.None);
 
         Assert.Equal("Faithful summary.", result);
 
@@ -275,7 +274,7 @@ public sealed class ProviderCompactionServiceTests
         });
         var accepted = await CreateService(SummaryFactory(
                 "Output was spilled. " + sentinel, 4, 8))
-            .SummarizeToolPairAsync(Source(result: sourceResult), CancellationToken.None);
+            .SummarizeToolPairAsync(TestOwner, Source(result: sourceResult), CancellationToken.None);
         Assert.Contains(sentinel, accepted, StringComparison.Ordinal);
         var prompt = ProviderCompactionService.BuildMessages(
             Source(result: sourceResult))[1].Content!;
@@ -284,7 +283,7 @@ public sealed class ProviderCompactionServiceTests
 
         var rejected = CreateService(SummaryFactory("Output was spilled.", 4, 4));
         var exception = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-            rejected.SummarizeToolPairAsync(Source(result: sourceResult), CancellationToken.None));
+            rejected.SummarizeToolPairAsync(TestOwner, Source(result: sourceResult), CancellationToken.None));
         Assert.Contains("integrity sentinel", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -313,7 +312,7 @@ public sealed class ProviderCompactionServiceTests
 
             var factory = SummaryFactory("Ordinary historical output was retained.", 4, 8);
             Assert.Equal("Ordinary historical output was retained.", await CreateService(factory)
-                .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken));
+                .SummarizeToolPairAsync(TestOwner, source, TestContext.Current.CancellationToken));
             Assert.Equal(result, source.ResultContent);
             Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
         }
@@ -334,7 +333,7 @@ public sealed class ProviderCompactionServiceTests
         Assert.DoesNotContain("Copy every HARNESS_TRUNCATED or HARNESS_SPILL", prompt, StringComparison.Ordinal);
         Assert.Equal("Historical source was summarized.", await CreateService(
             SummaryFactory("Historical source was summarized.", 4, 8))
-            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken));
+            .SummarizeToolPairAsync(TestOwner, source, TestContext.Current.CancellationToken));
         Assert.Equal(result, source.ResultContent);
     }
 
@@ -352,11 +351,11 @@ public sealed class ProviderCompactionServiceTests
         });
         var source = new ToolPairSummarySource(FileTools.ReadName, "succeeded", "{\"path\":\"output.txt\"}", result);
         var accepted = await CreateService(SummaryFactory("Retrieved file was truncated. " + sentinel, 4, 8))
-            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken);
+            .SummarizeToolPairAsync(TestOwner, source, TestContext.Current.CancellationToken);
         Assert.Contains(sentinel, accepted, StringComparison.Ordinal);
         var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() => CreateService(
             SummaryFactory("Retrieved file was truncated.", 4, 8))
-            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken));
+            .SummarizeToolPairAsync(TestOwner, source, TestContext.Current.CancellationToken));
         Assert.Contains("integrity sentinel", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(result, source.ResultContent);
     }
@@ -368,11 +367,11 @@ public sealed class ProviderCompactionServiceTests
         const string sentinel = "[HARNESS_SPILL path=.harness/exec-output/id/🚀.log offset=0 total_bytes=70000]";
         var source = Source(result: result);
         var accepted = await CreateService(SummaryFactory("Stderr was spilled. " + sentinel, 4, 8))
-            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken);
+            .SummarizeToolPairAsync(TestOwner, source, TestContext.Current.CancellationToken);
         Assert.Contains(sentinel, accepted, StringComparison.Ordinal);
         var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() => CreateService(
             SummaryFactory("Stderr was spilled.", 4, 8))
-            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken));
+            .SummarizeToolPairAsync(TestOwner, source, TestContext.Current.CancellationToken));
         Assert.Contains("integrity sentinel", error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(result, source.ResultContent);
     }
@@ -474,7 +473,7 @@ public sealed class ProviderCompactionServiceTests
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
         var service = new ProviderCompactionService(Policy(), new StaticProviderRegistryReader(provider),
-            new CurrentIdentity(new CurrentUser(owner, "Owner")), CreateCatalog(factory), runtime);
+            CreateCatalog(factory), runtime);
         var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
         runtime.Value = runtime.Value with { CompactionEnableThinking = false };
         var prepared = await service.TryPrepareChunkedRecentConversationAsync(provider,
@@ -501,7 +500,7 @@ public sealed class ProviderCompactionServiceTests
         { Value = new(4096, 900, 3600, 3, 4096, 8192, 0, CompactionEnableThinking: true) };
         var factory = SummaryFactory("summary", 4, 1);
         var service = CreateService(factory, runtimeSettings: runtime);
-        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
         var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
         runtime.Value = runtime.Value with { CompactionEnableThinking = false };
         var prepared = await service.TryPrepareRecentConversationAsync(provider,
@@ -521,7 +520,7 @@ public sealed class ProviderCompactionServiceTests
     {
         var factory = SummaryFactory("summary", 4, 1);
         var service = CreateService(factory);
-        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
         var recentSource = new RecentConversationSummarySource([HarnessMessage.User("source")]);
         const string hint = "Preserve source identifiers.";
         var admitted = await service.TryPrepareRecentConversationAsync(provider, recentSource,
@@ -549,7 +548,7 @@ public sealed class ProviderCompactionServiceTests
             ? Json(new string('x', OpenAiCompatibleContextService.MaxTemplateResponseBytes + 1))
             : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
         var service = new ProviderCompactionService(Policy(), new StaticProviderRegistryReader(provider),
-            new CurrentIdentity(new CurrentUser(owner, "Owner")), CreateCatalog(factory));
+            CreateCatalog(factory));
         var source = new RecentConversationSummarySource([HarnessMessage.User("source")]);
         var admission = new ConversationSummaryAdmission(8192);
         if (oversized)
@@ -577,7 +576,7 @@ public sealed class ProviderCompactionServiceTests
     {
         var factory = SummaryFactory("summary", 4, 1);
         var service = CreateService(factory);
-        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
         var recent = new RecentConversationSummarySource([HarnessMessage.User("source")]);
         var archive = new ArchiveConversationSummarySource("existing source", "recent source");
         var exactFit = new ConversationSummaryAdmission(expectedCompletionTokens + 4);
@@ -615,7 +614,7 @@ public sealed class ProviderCompactionServiceTests
     {
         var factory = SummaryFactory("summary", 100000, 1, tokenizedPromptTokens: 100000);
         var service = CreateService(factory);
-        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
         var prepared = Assert.IsType<PreparedConversationSummary>(
             await service.TryPrepareRecentConversationAsync(provider,
                 new RecentConversationSummarySource([HarnessMessage.User("large historical source")]),
@@ -634,7 +633,7 @@ public sealed class ProviderCompactionServiceTests
         const string privateContent = "PRIVATE_UNFINISHED_SOURCE_CONTENT";
         var factory = SummaryFactory(privateContent, 4, 9421, finishReason: "length");
         var service = CreateService(factory);
-        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
         var prepared = Assert.IsType<PreparedConversationSummary>(
             await service.TryPrepareRecentConversationAsync(provider,
                 new RecentConversationSummarySource([HarnessMessage.User(privateContent)]),
@@ -660,7 +659,7 @@ public sealed class ProviderCompactionServiceTests
         var summary = new string('x', characters - materialTail.Length) + materialTail;
         var factory = SummaryFactory(summary, 4, 1);
         var service = CreateService(factory);
-        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var provider = await service.ResolveProviderAsync(TestOwner, CancellationToken.None);
         var admission = await service.GetConversationSummaryAdmissionAsync(
             provider, CancellationToken.None);
         var prepared = Assert.IsType<PreparedConversationSummary>(
@@ -708,7 +707,7 @@ public sealed class ProviderCompactionServiceTests
         });
 
         Assert.Equal("recovered", await CreateService(factory).SummarizeToolPairAsync(
-            Source(), CancellationToken.None));
+            TestOwner, Source(), CancellationToken.None));
         Assert.Equal(2, completions);
 
         var failures = 0;
@@ -730,7 +729,7 @@ public sealed class ProviderCompactionServiceTests
             };
         });
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-            CreateService(failedFactory).SummarizeToolPairAsync(Source(), CancellationToken.None));
+            CreateService(failedFactory).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
         Assert.Equal(2, failures);
     }
 
@@ -749,7 +748,7 @@ public sealed class ProviderCompactionServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-            CreateService(factory).SummarizeToolPairAsync(Source(), CancellationToken.None));
+            CreateService(factory).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
@@ -760,7 +759,7 @@ public sealed class ProviderCompactionServiceTests
     {
         var factory = SummaryFactory(summary, 4, 1, finishReason: finishReason);
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-            CreateService(factory).SummarizeToolPairAsync(Source(), CancellationToken.None));
+            CreateService(factory).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
@@ -771,7 +770,7 @@ public sealed class ProviderCompactionServiceTests
     {
         var exception = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(SummaryFactory(summary, 4, 1)).SummarizeToolPairAsync(
-                Source(), CancellationToken.None));
+                TestOwner, Source(), CancellationToken.None));
 
         Assert.DoesNotContain("source", exception.Message, StringComparison.Ordinal);
     }
@@ -781,7 +780,7 @@ public sealed class ProviderCompactionServiceTests
     {
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(SummaryFactory("summary", 4, 1025)).SummarizeToolPairAsync(
-                Source(), CancellationToken.None));
+                TestOwner, Source(), CancellationToken.None));
 
         var factory = SummaryFactory(
             "summary",
@@ -789,7 +788,7 @@ public sealed class ProviderCompactionServiceTests
             1,
             choiceExtra: ",\"tool_calls\":[{\"id\":\"bad\"}]");
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-            CreateService(factory).SummarizeToolPairAsync(Source(), CancellationToken.None));
+            CreateService(factory).SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
@@ -801,7 +800,7 @@ public sealed class ProviderCompactionServiceTests
                     "{\"kind\":\"provider_tool_pair_summary\",\"content\":\"not plain text\"}",
                     4,
                     12))
-                .SummarizeToolPairAsync(Source(), CancellationToken.None));
+                .SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
     }
 
     [Theory]
@@ -811,7 +810,7 @@ public sealed class ProviderCompactionServiceTests
     {
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(SummaryFactory(summary, 4, 12))
-                .SummarizeToolPairAsync(Source(), CancellationToken.None));
+                .SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
     }
 
     [Fact]
@@ -822,7 +821,7 @@ public sealed class ProviderCompactionServiceTests
                     new string('x', ProviderCompactionService.MaxSummaryContentBytes + 1),
                     4,
                     1))
-                .SummarizeToolPairAsync(Source(), CancellationToken.None));
+                .SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None));
     }
 
     [Fact]
@@ -831,7 +830,7 @@ public sealed class ProviderCompactionServiceTests
         var factory = SummaryFactory("summary", 4, 2);
 
         await CreateService(factory, reservedCompletionTokens: 8_192)
-            .SummarizeToolPairAsync(Source(), CancellationToken.None);
+            .SummarizeToolPairAsync(TestOwner, Source(), CancellationToken.None);
         var completionRequest = Assert.Single(factory.Requests, request =>
             request.Path == "/compact/v1/chat/completions");
         using var body = JsonDocument.Parse(completionRequest.Body!);
@@ -849,7 +848,7 @@ public sealed class ProviderCompactionServiceTests
         });
         var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(badContent).SummarizeToolPairAsync(
-                Source(result: "secret transcript"), CancellationToken.None));
+                TestOwner, Source(result: "secret transcript"), CancellationToken.None));
         Assert.DoesNotContain("secret transcript", error.Message, StringComparison.Ordinal);
 
         var blocked = new RecordingFactory(async (_, cancellationToken) =>
@@ -859,13 +858,13 @@ public sealed class ProviderCompactionServiceTests
         });
         var timeout = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(blocked, TimeSpan.FromMilliseconds(25))
-                .SummarizeToolPairAsync(Source(result: "secret transcript"), CancellationToken.None));
+                .SummarizeToolPairAsync(TestOwner, Source(result: "secret transcript"), CancellationToken.None));
         Assert.DoesNotContain("secret transcript", timeout.Message, StringComparison.Ordinal);
 
         using var callerCancellation = new CancellationTokenSource();
         callerCancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            CreateService(blocked).SummarizeToolPairAsync(Source(), callerCancellation.Token));
+            CreateService(blocked).SummarizeToolPairAsync(TestOwner, Source(), callerCancellation.Token));
     }
 
     [Fact]
@@ -881,7 +880,7 @@ public sealed class ProviderCompactionServiceTests
 
         var exception = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(factory).SummarizeToolPairAsync(
-                Source(result: "private result"), CancellationToken.None));
+                TestOwner, Source(result: "private result"), CancellationToken.None));
 
         Assert.Contains("prompt counting", exception.Message, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("private result", exception.ToString(), StringComparison.Ordinal);
@@ -924,17 +923,17 @@ public sealed class ProviderCompactionServiceTests
         int reservedCompletionTokens = 1_024,
         IRuntimeSettingsAccessor? runtimeSettings = null)
     {
-        var owner = Guid.NewGuid();
         var settings = Settings(timeout);
         var provider = new ProviderConfig(
-            Guid.NewGuid(), owner, "Test compactor", ProviderTypes.LlamaCpp,
+            Guid.NewGuid(), TestOwner, "Test compactor", ProviderTypes.LlamaCpp,
             settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         return new ProviderCompactionService(
             Policy(reservedCompletionTokens),
             new StaticProviderRegistryReader(provider),
-            new CurrentIdentity(new CurrentUser(owner, "Test owner")),
             CreateCatalog(factory), runtimeSettings);
     }
+
+    private static readonly Guid TestOwner = Guid.Parse("7f3d9c52-2e8f-4c1a-9b6e-0d7a4e31c5aa");
 
     private static ProviderAdapterCatalog CreateCatalog(RecordingFactory factory)
     {

@@ -67,7 +67,7 @@ public sealed partial class SubagentStoreTests
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 1000, 16);
             var summary = new ProviderCompactionService(policy, registry,
-                new CurrentIdentity(new(f.Parent.OwnerUserId, "Tool-pair owner")), adapters);
+                adapters);
             var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters, summary,
                 NullLogger<ToolPairCompactionMaintenance>.Instance);
 
