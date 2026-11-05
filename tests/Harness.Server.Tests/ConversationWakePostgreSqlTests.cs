@@ -103,6 +103,50 @@ public sealed class ConversationWakePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // A due wake's owner came from a snapshot of active accounts. Queuing its run reads the account again under FOR KEY SHARE, as
+    // a run claim does (ledger ML2): it waits for a disablement in progress and then queues nothing.
+    [PostgreSqlFact]
+    public async Task AWakeWaitsForADisablementInProgressAndQueuesNoRunAfterIt()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"wake-disabled-{Guid.NewGuid():N}", "Wake disabled owner");
+        var owner = await TestDatabase.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        using var signal = new ConversationWakeSignal();
+        var store = new ConversationWakeStore(config, signal);
+        var (run, tool, conversation) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        try
+        {
+            await InsertRunningToolAsync(cs, owner.Id, Guid.NewGuid(), conversation, run, tool);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var settle = new NpgsqlCommand("""
+                    UPDATE tool_executions SET status='succeeded', exit_code=0, completed_at=clock_timestamp() WHERE id=@tool;
+                    UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run;
+                    INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+                        VALUES (gen_random_uuid(),@owner,@conversation,'runtime',@run,'Runtime notice',clock_timestamp());
+                    """, connection);
+                settle.Parameters.AddWithValue("tool", tool);
+                settle.Parameters.AddWithValue("run", run);
+                settle.Parameters.AddWithValue("owner", owner.Id);
+                settle.Parameters.AddWithValue("conversation", conversation);
+                await settle.ExecuteNonQueryAsync(token);
+            }
+            var runs = await AccountRowBarrier.RunsAsync(cs, owner.Id, token);
+
+            await using var disabling = await AccountRowBarrier.DisableAsync(cs, owner.Id, token);
+            var queue = store.TryQueueDueRunAsync(owner.Id, conversation, "llama.cpp", null, DateTime.UtcNow, token);
+            await AccountRowBarrier.UntilWaitingAsync(cs, token);
+            Assert.False(queue.IsCompleted);
+            await disabling.CommitAsync(token);
+
+            Assert.Null(await queue.WaitAsync(TimeSpan.FromSeconds(10), token));
+            Assert.Equal(runs, await AccountRowBarrier.RunsAsync(cs, owner.Id, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task ExplicitStopSuppressesLateSubagentReportAndRetainsEvidence()
     {

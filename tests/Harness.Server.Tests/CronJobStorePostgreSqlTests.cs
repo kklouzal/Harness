@@ -86,6 +86,44 @@ public sealed partial class CronJobStorePostgreSqlTests
         }
     }
 
+    // The sweep's owners are a snapshot taken before its actions, so each action reads the account again under FOR KEY SHARE,
+    // as a run claim does (ledger ML2): a disablement holding the account row makes it wait, and nothing is queued after it.
+    [PostgreSqlFact]
+    public async Task AnActionWaitsForADisablementInProgressAndQueuesNothingAfterIt()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"cron-disabled-{Guid.NewGuid():N}", "Cron Disabled User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var provider = await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token);
+            var agentId = Guid.NewGuid();
+            await InsertAgent(connectionString, owner.Id, agentId);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var now = DateTime.UtcNow;
+            var created = await store.CreateAsync(owner.Id, agentId, new CronJobInput("Due now.", 60, 60, false, false, provider!, provider!.Model, null), now, token);
+            await using (var due = new NpgsqlConnection(connectionString))
+            {
+                await due.OpenAsync(token);
+                await using var command = new NpgsqlCommand("UPDATE cron_jobs SET next_run_at=@due WHERE id=@id", due);
+                command.Parameters.AddWithValue("id", created.Job!.Id);
+                command.Parameters.AddWithValue("due", now.AddMinutes(-1));
+                await command.ExecuteNonQueryAsync(token);
+            }
+
+            await using var disabling = await AccountRowBarrier.DisableAsync(connectionString, owner.Id, token);
+            var action = store.ProcessOneAsync(owner.Id, now, token);
+            await AccountRowBarrier.UntilWaitingAsync(connectionString, token);
+            Assert.False(action.IsCompleted);
+            await disabling.CommitAsync(token);
+
+            Assert.Null((await action.WaitAsync(TimeSpan.FromSeconds(10), token)).QueuedRunId);
+            Assert.Equal(0L, await AccountRowBarrier.RunsAsync(connectionString, owner.Id, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task IsolatedQueueOwnsFreshContinuationAndSnapshotsImmutableContextMode()
     {
@@ -686,5 +724,61 @@ public sealed partial class CronJobStorePostgreSqlTests
         command.Parameters.AddWithValue("id", runId);
         return (string)(await command.ExecuteScalarAsync(
             TestContext.Current.CancellationToken))!;
+    }
+}
+
+/// <summary>
+/// A disablement in progress, as AccountStore makes one: the account row FOR UPDATE, then its state, uncommitted until the test
+/// says so. Work reading the account FOR KEY SHARE waits behind it.
+/// </summary>
+internal sealed class AccountRowBarrier : IAsyncDisposable
+{
+    private readonly NpgsqlConnection _connection;
+    private readonly NpgsqlTransaction _transaction;
+
+    private AccountRowBarrier(NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+        _connection = connection;
+        _transaction = transaction;
+    }
+
+    internal static async Task<AccountRowBarrier> DisableAsync(string connectionString, Guid owner, CancellationToken token)
+    {
+        var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        var transaction = await connection.BeginTransactionAsync(token);
+        await using var command = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@id FOR UPDATE; UPDATE users SET state='disabled' WHERE id=@id;", connection, transaction);
+        command.Parameters.AddWithValue("id", owner);
+        await command.ExecuteNonQueryAsync(token);
+        return new(connection, transaction);
+    }
+
+    internal Task CommitAsync(CancellationToken token) => _transaction.CommitAsync(token);
+
+    /// <summary>Until some session waits for a lock on the account row, which only the FOR KEY SHARE read takes here.</summary>
+    internal static Task UntilWaitingAsync(string connectionString, CancellationToken token) => TestWait.UntilAsync(async () =>
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'
+                AND query LIKE '%FROM users WHERE id = $1 AND state = ''active'' FOR KEY SHARE%')
+            """, connection);
+        return await command.ExecuteScalarAsync(token) is true;
+    });
+
+    internal static async Task<long> RunsAsync(string connectionString, Guid owner, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("SELECT count(*) FROM runs WHERE owner_user_id=@owner", connection);
+        command.Parameters.AddWithValue("owner", owner);
+        return (long)(await command.ExecuteScalarAsync(token))!;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _transaction.DisposeAsync();
+        await _connection.DisposeAsync();
     }
 }

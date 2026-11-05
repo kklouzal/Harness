@@ -637,6 +637,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockScheduleAsync(connection, transaction, cancellationToken);
+        // The sweep's owners are a snapshot; this action is not.
+        if (!await AccountDirectory.HoldActiveAsync(connection, transaction, scheduleOwner, cancellationToken)) return new(false);
         await using var candidate = new NpgsqlCommand($$"""
             SELECT j.id, j.owner_user_id, j.agent_id, j.conversation_id,
                    j.prompt, j.interval_seconds, j.max_run_duration_seconds,
