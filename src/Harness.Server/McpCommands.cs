@@ -75,7 +75,8 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
     {
         var server = Find(await ViewAsync(route, token), serverName);
         if (server.Tools.Count == 0)
-            return CommandResult.Completed("mcp_tools", $"MCP server '{server.Name}' has no known tools yet. Use /mcp reconnect {server.Name} to list them.");
+            // A consuming session lists nothing (ledger MM3), so a reconnect from here never would: only an Administrator's Test or Refresh does.
+            return CommandResult.Completed("mcp_tools", $"MCP server '{server.Name}' has no approved tools yet. An Administrator lists them with Test or Refresh in Settings → MCP servers.");
         var text = new StringBuilder($"Tools of {server.Name} ({(server.Enabled ? "server on" : "server off")}):\n");
         foreach (var tool in server.Tools.Take(MaximumListedTools))
             text.Append(tool.Enabled ? "● " : "○ ").Append(tool.Name).Append(tool.ReadOnly ? " (read-only)" : "")
