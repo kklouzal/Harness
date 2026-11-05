@@ -11,6 +11,7 @@ internal interface IOwnerPodApi
     Task<IReadOnlyList<OwnerPodObservation>> ListPodsAsync(CancellationToken cancellationToken);
     Task DeletePodAsync(string name, string uid, CancellationToken cancellationToken);
     Task ApplyNetworkAllowlistAsync(Guid owner, IReadOnlyList<string> ranges, CancellationToken cancellationToken);
+    Task RemoveNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken);
 }
 
 internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, KubernetesApiClient kubernetes) : IOwnerPodApi
@@ -66,6 +67,9 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
                 egress = ranges.Count == 0 ? Array.Empty<object>() : [new { toCIDR = ranges }]
             }
         }, cancellationToken);
+
+    public Task RemoveNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken) =>
+        kubernetes.DeleteAsync($"{Policies}/harness-owner-{owner:N}", cancellationToken);
 
     private static OwnerPodObservation? Observe(JsonElement pod)
     {

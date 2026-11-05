@@ -17,6 +17,8 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         internal int Creates;
         internal readonly List<string> Deletes = [];
         internal readonly List<(Guid Owner, IReadOnlyList<string> Ranges)> Policies = [];
+        internal readonly List<Guid> PolicyRemovals = [];
+        internal bool FailPolicy;
         internal bool AllRunningOnCreate = true;
         internal TaskCompletionSource? CreateGate;
 
@@ -48,7 +50,13 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         }
         public Task ApplyNetworkAllowlistAsync(Guid owner, IReadOnlyList<string> ranges, CancellationToken cancellationToken)
         {
+            if (FailPolicy) throw new InvalidOperationException("The policy could not be applied.");
             lock (Policies) Policies.Add((owner, ranges));
+            return Task.CompletedTask;
+        }
+        public Task RemoveNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken)
+        {
+            lock (PolicyRemovals) PolicyRemovals.Add(owner);
             return Task.CompletedTask;
         }
     }
@@ -398,6 +406,86 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         Assert.Equal(["192.168.1.50/32"], policy.Ranges);
         Assert.True(Directory.Exists(fixture.Settings.ServerOwnerRoot(owner)));
         Assert.True(Directory.Exists(fixture.Settings.ServerNativeHome(owner)));
+    }
+
+    private static async Task SetAllowlistAsync(Guid owner, string ranges)
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync();
+        await using var set = new NpgsqlCommand("UPDATE users SET network_allowlist=@ranges::cidr[] WHERE id=@id", connection);
+        set.Parameters.AddWithValue("ranges", ranges);
+        set.Parameters.AddWithValue("id", owner);
+        await set.ExecuteNonQueryAsync();
+    }
+
+    // Found on a real Pod in staging: the list only ever reached the cluster when a Pod started (spec 14.5, AC102).
+    [PostgreSqlFact]
+    public async Task AChangedAllowlistReachesARunningPodWithoutARestart()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        Assert.Empty(Assert.Single(fixture.Pods.Policies).Ranges);
+
+        await SetAllowlistAsync(owner, "{192.168.0.0/16}");
+        await fixture.Coordinator.ApplyNetworkAllowlistAsync(owner, CancellationToken.None);
+        Assert.Equal(["192.168.0.0/16"], fixture.Pods.Policies[^1].Ranges);
+
+        // The periodic pass catches a change the immediate call missed, and repeats nothing when the list is the same.
+        await SetAllowlistAsync(owner, "{}");
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Empty(fixture.Pods.Policies[^1].Ranges);
+        var applied = fixture.Pods.Policies.Count;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(applied, fixture.Pods.Policies.Count);
+        Assert.Equal(1, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task AListThatCannotBeAppliedHoldsNewWorkBackUntilItCan()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+
+        await SetAllowlistAsync(owner, "{192.168.1.0/24}");
+        fixture.Pods.FailPolicy = true;
+        await Assert.ThrowsAnyAsync<Exception>(() => fixture.Coordinator.ApplyNetworkAllowlistAsync(owner, CancellationToken.None));
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.NetworkPolicy, refused.Code);
+        // The pass survives the failure.
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+
+        fixture.Pods.FailPolicy = false;
+        await using var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        Assert.Equal(["192.168.1.0/24"], fixture.Pods.Policies[^1].Ranges);
+    }
+
+    [PostgreSqlFact]
+    public async Task APolicyThatCannotBeAppliedRefusesTheStartAndCreatesNoPod()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        fixture.Pods.FailPolicy = true;
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(0, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task AStoppedOwnerKeepsNoPolicyAndTheNextStartAppliesItAgain()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        Assert.Empty(fixture.Pods.PolicyRemovals);
+        await fixture.Coordinator.StopForAccountAsync(owner, CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        Assert.Equal([owner], fixture.Pods.PolicyRemovals);
+
+        await using var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        Assert.Equal(2, fixture.Pods.Policies.Count);
     }
 
     [PostgreSqlFact]
