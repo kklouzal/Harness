@@ -110,6 +110,30 @@ internal static class OwnerDb
         try
         {
             await connection.OpenAsync(cancellationToken);
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+        return await BeginOnAsync(connection, ownerUserId, commitOnDispose, isolationLevel, cancellationToken);
+    }
+
+    /// <summary>
+    /// An owner transaction on a connection already opened through <see cref="SystemDb"/>, for a hot path whose
+    /// non-content lookup decides the owner: one pooled connection instead of two. The transaction takes the
+    /// connection and disposes it. Rolls back unless committed.
+    /// </summary>
+    internal static Task<OwnerTransaction> BeginOnAsync(NpgsqlConnection connection, Guid ownerUserId, CancellationToken cancellationToken) =>
+        ownerUserId == Guid.Empty
+            ? throw new InvalidOperationException("A private database operation requires an owner.")
+            : BeginOnAsync(connection, ownerUserId, commitOnDispose: false, IsolationLevel.ReadCommitted, cancellationToken);
+
+    private static async Task<OwnerTransaction> BeginOnAsync(
+        NpgsqlConnection connection, Guid ownerUserId, bool commitOnDispose, IsolationLevel isolationLevel, CancellationToken cancellationToken)
+    {
+        try
+        {
             var transaction = await connection.BeginTransactionAsync(isolationLevel, cancellationToken);
             var scope = new OwnerTransaction(connection, transaction, ownerUserId, commitOnDispose);
             await scope.UseOwnerContextAsync(cancellationToken);

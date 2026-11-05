@@ -72,7 +72,6 @@ public sealed partial class AccountSessionPostgreSqlTests
         var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "unused"));
-        await schema.GrantRuntimeAsync();
         var fixture = new Fixture { ConnectionString = schema.ConnectionString, Factory = new RealSessionFactory(schema.ConnectionString, configureServices) };
         var (admin, _) = await fixture.AccountAsync(AccountRoles.Administrator);
         await fixture.Factory.Services.GetRequiredService<AccountMailService>()

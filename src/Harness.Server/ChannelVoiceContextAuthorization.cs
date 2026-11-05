@@ -67,9 +67,8 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
             if (!await reader.ReadAsync(cancellationToken) || !reader.GetBoolean(4)) return new(false, false);
             route = new(reader.GetGuid(0), reader.GetGuid(1), reader.GetInt64(2), reader.GetDateTime(3), Enabled: true);
         }
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await OwnerDb.SetOwnerAsync(connection, transaction, route.OwnerUserId, cancellationToken);
-        await using (var command = new NpgsqlCommand(BindingSql, connection, transaction))
+        await using var scope = await OwnerDb.BeginOnAsync(connection, route.OwnerUserId, cancellationToken);
+        await using (var command = new NpgsqlCommand(BindingSql, scope.Connection, scope.Transaction))
         {
             command.Parameters.AddWithValue("account_id", account.Id);
             command.Parameters.AddWithValue("owner_user_id", route.OwnerUserId);
@@ -79,7 +78,7 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
             command.Parameters.AddWithValue("conversation_id", target.ConversationId);
             command.Parameters.Add("user_id", NpgsqlDbType.Text).Value = (object?)nativeUserId ?? DBNull.Value;
             var canTrigger = await command.ExecuteScalarAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
+            await scope.CommitAsync(cancellationToken);
             return canTrigger is bool trigger ? new(true, trigger, route) : new(false, false);
         }
     }
