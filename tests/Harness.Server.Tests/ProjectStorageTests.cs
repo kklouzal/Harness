@@ -14,6 +14,7 @@ public sealed class ProjectStorageTests : IDisposable
     private readonly Guid _project = Guid.NewGuid();
     private readonly ManualClock _clock = new(new DateTimeOffset(2026, 10, 26, 12, 0, 0, TimeSpan.Zero));
     private readonly FakeHelper _helper = new();
+    private readonly Approvals _approvals = new();
     private readonly ProjectStorageCredentialStore _credentials;
     private readonly ProjectStorage _storage;
     private static readonly RemoteStorageSettings Nfs = new("nfs", "nas.lan", Export: "/exports/code");
@@ -22,10 +23,12 @@ public sealed class ProjectStorageTests : IDisposable
     public ProjectStorageTests()
     {
         _credentials = new ProjectStorageCredentialStore(Path.Combine(_root, "credentials"));
-        _storage = new ProjectStorage(_helper, _credentials,
-            new(StorageHelperProtocol.DefaultSocketPath, StorageHelperProtocol.DefaultTokenPath, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)),
-            _clock, NullLogger<ProjectStorage>.Instance);
+        _storage = Storage();
     }
+
+    private ProjectStorage Storage(IRemoteProjectSource? source = null) => new(_helper, _credentials,
+        new(StorageHelperProtocol.DefaultSocketPath, StorageHelperProtocol.DefaultTokenPath, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)),
+        _approvals, _clock, NullLogger<ProjectStorage>.Instance, source);
 
     public void Dispose()
     {
@@ -41,14 +44,14 @@ public sealed class ProjectStorageTests : IDisposable
         Assert.True(status.IsOnline);
         Assert.Equal("nas.lan:/exports/code", status.Source);
         Assert.Equal(status, _storage.GetStatus(_project));
-        Assert.True(await _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken));
-        await _storage.RequireAvailableAsync(_project, TestContext.Current.CancellationToken);
+        Assert.True(await _storage.IsAvailableAsync(_owner, _project, TestContext.Current.CancellationToken));
+        await _storage.RequireAvailableAsync(_owner, _project, TestContext.Current.CancellationToken);
         await _storage.EnsureMountedAsync(_owner, _project, Nfs, TestContext.Current.CancellationToken);
         Assert.Equal(1, _helper.Mounts);
         Assert.Equal(0, _helper.Probes); // Fresh cached state answers without contacting the helper.
 
         _clock.Advance(TimeSpan.FromSeconds(21));
-        Assert.True(await _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken));
+        Assert.True(await _storage.IsAvailableAsync(_owner, _project, TestContext.Current.CancellationToken));
         Assert.Equal(1, _helper.Probes);
     }
 
@@ -61,15 +64,15 @@ public sealed class ProjectStorageTests : IDisposable
         Assert.Contains("did not finish within 30 s", offline.Reason, StringComparison.Ordinal);
         Assert.Contains("never falls back to local storage", offline.Message, StringComparison.Ordinal);
         Assert.Equal(ProjectStorageStatus.Offline, _storage.GetStatus(_project).State);
-        Assert.False(await _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken));
+        Assert.False(await _storage.IsAvailableAsync(_owner, _project, TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
-            _storage.RequireAvailableAsync(_project, TestContext.Current.CancellationToken));
+            _storage.RequireAvailableAsync(_owner, _project, TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
             _storage.CheckGitCompatibilityAsync(_owner, _project, TestContext.Current.CancellationToken));
 
         _helper.StatusFailure = new StorageHelperException(StorageHelperException.Unavailable, "The storage-mount helper is unavailable: connection refused");
         _clock.Advance(TimeSpan.FromMinutes(1));
-        Assert.False(await _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken));
+        Assert.False(await _storage.IsAvailableAsync(_owner, _project, TestContext.Current.CancellationToken));
         Assert.Contains("helper is unavailable", _storage.GetStatus(_project).Reason, StringComparison.Ordinal);
     }
 
@@ -190,9 +193,7 @@ public sealed class ProjectStorageTests : IDisposable
     public async Task AProjectWhoseMountPointIsBeingRemovedIsNotRemountedByAStalePass()
     {
         var source = new ListedSource([new(_owner, _project, Nfs)]);
-        var storage = new ProjectStorage(_helper, _credentials,
-            new(StorageHelperProtocol.DefaultSocketPath, StorageHelperProtocol.DefaultTokenPath, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)),
-            _clock, NullLogger<ProjectStorage>.Instance, source);
+        var storage = Storage(source);
         var listed = new[] { new RemoteProject(_owner, _project, Nfs) };
         await storage.MonitorAsync(listed, TestContext.Current.CancellationToken);
         Assert.Equal(1, _helper.Mounts);
@@ -216,8 +217,8 @@ public sealed class ProjectStorageTests : IDisposable
         await _storage.EnsureMountedAsync(_owner, _project, Nfs, TestContext.Current.CancellationToken);
         _clock.Advance(TimeSpan.FromSeconds(21));
         _helper.ProbeRelease = new TaskCompletionSource();
-        var first = _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken);
-        var second = _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken);
+        var first = _storage.IsAvailableAsync(_owner, _project, TestContext.Current.CancellationToken);
+        var second = _storage.IsAvailableAsync(_owner, _project, TestContext.Current.CancellationToken);
         _helper.ProbeRelease.SetResult();
         Assert.True(await first);
         Assert.True(await second);
@@ -227,7 +228,7 @@ public sealed class ProjectStorageTests : IDisposable
         _helper.ProbeRelease = null;
         _helper.EarlierProbeRunning = true;
         _clock.Advance(TimeSpan.FromSeconds(21));
-        await _storage.RequireAvailableAsync(_project, TestContext.Current.CancellationToken);
+        await _storage.RequireAvailableAsync(_owner, _project, TestContext.Current.CancellationToken);
         Assert.True(_storage.GetStatus(_project).IsOnline);
     }
 
@@ -308,26 +309,29 @@ public sealed class ProjectStorageTests : IDisposable
     {
         var remote = Guid.NewGuid();
         var source = new ListedSource([new(_owner, remote, Nfs)]);
-        var storage = new ProjectStorage(_helper, _credentials,
-            new(StorageHelperProtocol.DefaultSocketPath, StorageHelperProtocol.DefaultTokenPath, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)),
-            _clock, NullLogger<ProjectStorage>.Instance, source);
+        var storage = Storage(source);
         IProjectTreeGate gate = storage;
 
-        await gate.RequireTreeAvailableAsync(_project, TestContext.Current.CancellationToken);
-        await gate.RequireTreeAvailableAsync(_project, TestContext.Current.CancellationToken);
+        await gate.RequireTreeAvailableAsync(_owner, _project, TestContext.Current.CancellationToken);
+        await gate.RequireTreeAvailableAsync(_owner, _project, TestContext.Current.CancellationToken);
         Assert.Equal(0, _helper.Probes);
         Assert.Equal(1, source.Lookups); // A project's kind is cached: it never changes after creation.
 
         var offline = await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
-            gate.RequireTreeAvailableAsync(remote, TestContext.Current.CancellationToken));
+            gate.RequireTreeAvailableAsync(_owner, remote, TestContext.Current.CancellationToken));
         Assert.Equal(remote, offline.ProjectId);
         Assert.Contains("not mounted", offline.Reason, StringComparison.Ordinal);
+        // Another owner naming this project finds no remote project of theirs and reads nothing of its status.
+        var probes = _helper.Probes;
+        Assert.False(await storage.IsAvailableAsync(Guid.NewGuid(), remote, TestContext.Current.CancellationToken));
+        Assert.Equal(probes, _helper.Probes);
+        Assert.Equal([(_owner, remote)], source.Found.Where(found => found.Project == remote).Take(1));
 
         await storage.EnsureMountedAsync(_owner, remote, Nfs, TestContext.Current.CancellationToken);
-        await gate.RequireTreeAvailableAsync(remote, TestContext.Current.CancellationToken);
+        await gate.RequireTreeAvailableAsync(_owner, remote, TestContext.Current.CancellationToken);
 
         var policy = new ProjectStorageToolPolicy(gate);
-        var subject = new ToolPolicySubject(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "/w", remote);
+        var subject = new ToolPolicySubject(_owner, Guid.NewGuid(), Guid.NewGuid(), "/w", remote);
         Assert.Null((await policy.EvaluateAsync(subject, new(FileTools.ReadName, null, []), TestContext.Current.CancellationToken)).Refusal);
         _helper.Responsive = false;
         _clock.Advance(TimeSpan.FromMinutes(1));
@@ -338,7 +342,7 @@ public sealed class ProjectStorageTests : IDisposable
         Assert.Null((await policy.EvaluateAsync(subject with { ProjectId = null }, new(ExecTool.Name, "ls", []),
             TestContext.Current.CancellationToken)).Refusal);
 
-        storage.Forget(remote);
+        storage.Forget(_owner, remote);
         Assert.Equal(ProjectStorageStatus.Unknown, storage.GetStatus(remote).State);
     }
 
@@ -350,24 +354,72 @@ public sealed class ProjectStorageTests : IDisposable
         var engine = new GitEngine(new GitRunnerClient(new TestOwnerRuntimes(new NoopExecRuntime())), _clock, gate);
         await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
             engine.RunAsync(ExecRootDescriptor.Project(TestWorkspaces.Owner, Guid.NewGuid(), project), ["status"], token: TestContext.Current.CancellationToken));
-        Assert.Equal([project], gate.Checked);
+        // The gate is asked with the owner the caller holds: the root's.
+        Assert.Equal([(TestWorkspaces.Owner, project)], gate.Checked);
 
         var conversation = Guid.NewGuid();
+        var owner = Guid.NewGuid();
         var resolver = new ExecutionRootResolver(TestWorkspaces.Create(_root), new BoundSource(project, conversation), gate);
         await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
-            resolver.ResolveAsync(Guid.NewGuid(), Guid.NewGuid(), conversation, TestContext.Current.CancellationToken));
+            resolver.ResolveAsync(owner, Guid.NewGuid(), conversation, TestContext.Current.CancellationToken));
         Assert.Equal(ExecutionRootKind.Agent, (await resolver.ResolveAsync(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             TestContext.Current.CancellationToken)).Kind);
-        Assert.Equal([project, project], gate.Checked);
+        Assert.Equal([(TestWorkspaces.Owner, project), (owner, project)], gate.Checked);
+    }
+
+    [Fact]
+    public async Task NothingOutsideTheOwnersApprovedRootsIsMountedAndAWithdrawnRootUnmountsAtTheNextPass()
+    {
+        // Another account's export on the same server: refused before the helper is asked anything.
+        var foreign = Nfs with { Export = "/exports/alice" };
+        var refused = await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            _storage.EnsureMountedAsync(_owner, _project, foreign, TestContext.Current.CancellationToken));
+        Assert.Equal(RemoteRoots.NotApprovedReason, refused.Reason);
+        await _storage.MonitorAsync([new(_owner, _project, foreign)], TestContext.Current.CancellationToken);
+        Assert.Equal((0, 0), (_helper.MountAttempts, _helper.Probes));
+        await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            _storage.RequireApprovedAsync(_owner, foreign, TestContext.Current.CancellationToken));
+        await _storage.RequireApprovedAsync(_owner, Nfs with { Subdirectory = "team" }, TestContext.Current.CancellationToken);
+
+        var listed = new[] { new RemoteProject(_owner, _project, Nfs) };
+        await _storage.MonitorAsync(listed, TestContext.Current.CancellationToken);
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+
+        // The Administrator withdraws the root: the next pass unmounts without probing, and nothing remounts it.
+        _approvals.Roots = [];
+        var probes = _helper.Probes;
+        await _storage.MonitorAsync(listed, TestContext.Current.CancellationToken);
+        Assert.False(_helper.Mounted);
+        Assert.Equal(probes, _helper.Probes);
+        Assert.Equal((ProjectStorageStatus.Offline, RemoteRoots.NotApprovedReason), (_storage.GetStatus(_project).State, _storage.GetStatus(_project).Reason));
+        await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            _storage.RequireAvailableAsync(_owner, _project, TestContext.Current.CancellationToken));
+        _clock.Advance(TimeSpan.FromMinutes(10));
+        await _storage.MonitorAsync(listed, TestContext.Current.CancellationToken);
+        Assert.Equal(1, _helper.MountAttempts);
+
+        // Approved again: mounted again.
+        _approvals.Roots = [Approvals.NfsRoot];
+        await _storage.MonitorAsync(listed, TestContext.Current.CancellationToken);
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+        Assert.Equal(2, _helper.MountAttempts);
+    }
+
+    private sealed class Approvals : IRemoteRootApprovals
+    {
+        internal static readonly RemoteStorageLocation NfsRoot = new(RemoteStorageKind.Nfs, "nas.lan", "/exports/code", "");
+        internal IReadOnlyList<RemoteStorageLocation> Roots = [NfsRoot, new(RemoteStorageKind.Smb, "files.lan", "code", "")];
+
+        public Task<IReadOnlyList<RemoteStorageLocation>> RootsAsync(Guid owner, CancellationToken cancellationToken) => Task.FromResult(Roots);
     }
 
     private sealed class OfflineGate : IProjectTreeGate
     {
-        internal List<Guid> Checked { get; } = [];
+        internal List<(Guid Owner, Guid Project)> Checked { get; } = [];
 
-        public Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken)
+        public Task RequireTreeAvailableAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
         {
-            Checked.Add(projectId);
+            Checked.Add((ownerUserId, projectId));
             throw new ProjectStorageOfflineException(projectId, "The share is not mounted.");
         }
     }
@@ -384,13 +436,15 @@ public sealed class ProjectStorageTests : IDisposable
     private sealed class ListedSource(IReadOnlyList<RemoteProject> projects) : IRemoteProjectSource
     {
         internal int Lookups;
+        internal List<(Guid Owner, Guid Project)> Found { get; } = [];
 
         public Task<IReadOnlyList<RemoteProject>> ListAsync(CancellationToken cancellationToken) => Task.FromResult(projects);
 
-        public Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken)
+        public Task<RemoteProject?> FindAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
         {
             Lookups++;
-            return Task.FromResult(projects.FirstOrDefault(project => project.ProjectId == projectId));
+            Found.Add((ownerUserId, projectId));
+            return Task.FromResult(projects.FirstOrDefault(project => project.OwnerUserId == ownerUserId && project.ProjectId == projectId));
         }
     }
 

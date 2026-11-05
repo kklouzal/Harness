@@ -68,7 +68,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         try
         {
             // A remote project whose share is offline is not touched; the task waits for it.
-            await Engine.RequireProjectTreeAsync(projectId, cancellationToken);
+            await Engine.RequireProjectTreeAsync(ownerUserId, projectId, cancellationToken);
         }
         catch (ProjectStorageOfflineException)
         {

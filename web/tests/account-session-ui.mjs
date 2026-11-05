@@ -46,6 +46,7 @@ function createServer() {
     nativeSignIn: false,
     signInStarts: [],
     managed: [],
+    remoteRoots: [],
     allowlists: new Map(),
     signIn(account) {
       this.generation += 1
@@ -195,6 +196,15 @@ async function handle(server, route, labels) {
     // Stored canonically, as the server's network type prints it: host bits cleared.
     server.managed = server.managed.map((row) => ({ ...row, networkAllowlist: ranges.map((range) => range.replace(/\.\d+\/24$/, '.0/24')) }))
     return empty()
+  }
+  if (/\/remote-roots$/.test(pathname)) {
+    if (method === 'GET') return reply({ roots: server.remoteRoots })
+    const { roots } = request.postDataJSON()
+    if (roots.some((root) => root.server === 'shared.lan'))
+      return reply({ error: 'shared.lan:/exports overlaps shared.lan:/exports/bob, approved for bob. NFS and SMB share one machine identity for every account, so two accounts\' roots must not contain one another.', code: 'remote_root_overlap' }, 409)
+    // Canonical, as the server stores them: a lowercase hostname, the whole export as one path.
+    server.remoteRoots = roots.map((root) => ({ kind: root.kind, server: root.server.toLowerCase(), export: root.export ?? null, share: root.share ?? null, subdirectory: root.subdirectory ?? '' }))
+    return reply({ roots: server.remoteRoots })
   }
   if (pathname.endsWith('/invitation') && method === 'POST') return reply({ accountId: 'dddddddd-0000-4000-8000-000000000001', activationUrl: 'https://harness.example/#/activate/second-capability', expiresAt: '2099-01-01T00:00:00Z' })
   if (pathname.endsWith('/invitation') && method === 'DELETE') return empty()
@@ -489,6 +499,28 @@ try {
     await first.getByText('Email recovery (SMTP)').waitFor()
     await first.locator('.accounts-audit summary').click()
     await first.getByText('No audit events are recorded yet.').waitFor()
+  })
+
+  await check('remote roots load when the row opens, refuse a malformed line and an overlap, and save canonically', async () => {
+    const row = first.locator('.accounts-row', { hasText: 'carol' })
+    const roots = row.getByLabel('Remote roots')
+    await first.waitForFunction(() => [...document.querySelectorAll('.accounts-row textarea')].some((area) => area.placeholder === 'nas.lan:/exports/alice' && !area.disabled))
+    assert.equal(server.log.filter((entry) => entry.pathname.endsWith('/remote-roots') && entry.method === 'GET').length, 1, 'Only the opened row reads its roots')
+    const puts = () => server.log.filter((entry) => entry.pathname.endsWith('/remote-roots') && entry.method === 'PUT')
+    await roots.fill('nas.lan')
+    await row.getByRole('button', { name: 'Save remote roots' }).click()
+    await row.getByRole('alert').filter({ hasText: 'Line 1: write server:/export/path' }).waitFor()
+    assert.equal(puts().length, 0, 'A malformed line is refused before any request')
+    await roots.fill('shared.lan:/exports')
+    await row.getByRole('button', { name: 'Save remote roots' }).click()
+    await row.getByRole('alert').filter({ hasText: 'approved for bob' }).waitFor()
+    await roots.fill('NAS.lan:/exports/carol\n//files.lan/projects/carol')
+    await row.getByRole('button', { name: 'Save remote roots' }).click()
+    await row.getByText('Remote roots saved.').waitFor()
+    assert.deepEqual(JSON.parse(puts().at(-1).body), { roots: [
+      { kind: 'nfs', server: 'NAS.lan', export: '/exports/carol' }, { kind: 'smb', server: 'files.lan', share: 'projects', subdirectory: 'carol' }] })
+    assert.equal(await roots.inputValue(), 'nas.lan:/exports/carol\n//files.lan/projects/carol')
+    assert.equal(await row.getByRole('button', { name: 'Save remote roots' }).isDisabled(), true)
   })
 
   await check('invitations, roles, account state and SMTP each act through their route', async () => {

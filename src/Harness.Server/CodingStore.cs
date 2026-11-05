@@ -544,6 +544,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
+        // Before anything is mounted, and again here where the row is stored: the location must be within an approved root.
+        if (storage is not null) await RemoteRoots.RequireCoveredAsync(connection, transaction, ownerUserId, storage, cancellationToken);
         CodingProject project;
         await using (var command = new NpgsqlCommand($"""
             INSERT INTO projects AS p(id, owner_user_id, name, default_branch, default_agent_id, default_provider_id,
@@ -653,40 +655,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         }
     }
 
-    // Callers that hold only an execution root know a project by id, not its owner (the tree gate and a
-    // tool's language settings). A project's owner never changes, so a process asks once per project.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Guid> _projectOwners = new();
-
-    private async Task<Guid?> OwnerOfProjectAsync(Guid projectId, CancellationToken cancellationToken)
+    public async Task<RemoteProject?> FindAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        if (_projectOwners.TryGetValue(projectId, out var known)) return known;
-        await using var connection = await SystemDb.OpenAsync(ConnectionString, cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT harness_project_owner(@id)", connection);
-        command.Parameters.AddWithValue("id", projectId);
-        if (await command.ExecuteScalarAsync(cancellationToken) is not Guid owner) return null;
-        _projectOwners[projectId] = owner;
-        return owner;
-    }
-
-    public async Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken)
-    {
-        if (await OwnerOfProjectAsync(projectId, cancellationToken) is not { } owner) return null;
-        await using var ownerDb = await ScopeAsync(owner, cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(
             "SELECT storage_settings::text FROM projects WHERE id = @id AND owner_user_id = @owner AND storage_kind <> 'local';",
             ownerDb.Connection);
         command.Parameters.AddWithValue("id", projectId);
-        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) is string settings
-            ? ReadRemoteProject(owner, projectId, settings)
+            ? ReadRemoteProject(ownerUserId, projectId, settings)
             : null;
     }
-
-    /// <summary>The language settings of a project known only by id; null when it does not exist.</summary>
-    internal async Task<ProjectLanguageSettings?> GetLanguageSettingsAsync(Guid projectId, CancellationToken cancellationToken) =>
-        await OwnerOfProjectAsync(projectId, cancellationToken) is { } owner
-            ? await GetLanguageSettingsAsync(owner, projectId, cancellationToken)
-            : null;
 
     internal async Task<IReadOnlyList<CodingProject>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {

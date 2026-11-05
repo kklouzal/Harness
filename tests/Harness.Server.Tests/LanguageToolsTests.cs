@@ -320,10 +320,10 @@ public sealed class LanguageToolsTests
         var root = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, harness.Fixture.AgentId, project, conversation, CodingMode.Build);
         var token = TestContext.Current.CancellationToken;
         ProjectLanguageSettings? settings = null;
-        Guid? asked = null;
-        var tools = new LanguageToolService(harness.Source, new TestOwnerRuntimes(new TestSidecarRuntime(harness.Client)), (id, _) =>
+        (Guid Owner, Guid Project)? asked = null;
+        var tools = new LanguageToolService(harness.Source, new TestOwnerRuntimes(new TestSidecarRuntime(harness.Client)), (owner, id, _) =>
         {
-            asked = id;
+            asked = (owner, id);
             return Task.FromResult(settings);
         });
         async Task<JsonObject> CreateAsync(string path, string content)
@@ -337,7 +337,7 @@ public sealed class LanguageToolsTests
 
         // Unset settings: every installed pack applies and the format file decides.
         Assert.Equal("formatted", (await CreateAsync("a.fake", "a  \n"))["format"]!["status"]!.GetValue<string>());
-        Assert.Equal(project, asked);
+        Assert.Equal((TestWorkspaces.Owner, project), asked); // The root's owner, which it carries.
         // A set switch wins over the file, in both directions.
         settings = new ProjectLanguageSettings(null, false);
         var off = await CreateAsync("b.fake", "b  \n");

@@ -31,7 +31,7 @@ public sealed class RemoteStorageEndToEndTests
             TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30));
         var credentials = new ProjectStorageCredentialStore(Path.Combine(Path.GetTempPath(), "e2e-credentials-" + Guid.NewGuid().ToString("N")));
         using var client = new StorageHelperClient(settings);
-        var storage = new ProjectStorage(client, credentials, settings, TimeProvider.System, NullLogger<ProjectStorage>.Instance);
+        var storage = new ProjectStorage(client, credentials, settings, new EveryLocation(), TimeProvider.System, NullLogger<ProjectStorage>.Instance);
         var engine = new GitEngine(new GitRunnerClient(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(workspaces!)))), TimeProvider.System, storage);
         var owner = TestWorkspaces.Owner;
         Directory.CreateDirectory(Path.Combine(workspaces!, WorkspaceSettings.UsersDirectory, owner.ToString("D")));
@@ -82,5 +82,14 @@ public sealed class RemoteStorageEndToEndTests
         {
             await storage.UnmountAsync(owner, project, removeMountPoint: true, CancellationToken.None);
         }
+    }
+
+    // The helper and shares are the subject here; approval is covered by ProjectStorageTests and RemoteRootPostgreSqlTests.
+    private sealed class EveryLocation : IRemoteRootApprovals
+    {
+        public Task<IReadOnlyList<RemoteStorageLocation>> RootsAsync(Guid owner, CancellationToken cancellationToken) =>
+            Task.FromResult<IReadOnlyList<RemoteStorageLocation>>([
+                new(RemoteStorageKind.Nfs, RemoteStorageValidation.NormalizeServer(Variable("HARNESS_TEST_STORAGE_E2E_NFS_SERVER") ?? "nfs.invalid", out _), "/", ""),
+                new(RemoteStorageKind.Smb, RemoteStorageValidation.NormalizeServer(Variable("HARNESS_TEST_STORAGE_E2E_SMB_SERVER") ?? "smb.invalid", out _), "code", "")]);
     }
 }

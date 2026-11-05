@@ -15,6 +15,7 @@ import {
   type ManagedAccount,
 } from './accountApi.ts'
 import { api, failureText, jsonRequest } from './appApi.ts'
+import { decodeRemoteRoots, parseRemoteRootLines, remoteRootLine, remoteRootPaths } from './remoteRoots.ts'
 import { ConfirmButton, CountBadge, FormStatus, formatLocalDateTime, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 
@@ -145,7 +146,9 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
   }
   const post = (action: string) => request<void>(accountPaths.account(account.id, action), { method: 'POST' })
   const name = account.displayName === account.username ? account.username : `${account.displayName} (${account.username})`
-  return <details className="accounts-row">
+  // Read when the row is first opened, not for every account on the page.
+  const [opened, setOpened] = useState(false)
+  return <details className="accounts-row" onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }}>
     <summary>
       <strong>{name}</strong>
       <span className={`status-chip ${stateTones[account.state]}`}>{stateLabels[account.state]}</span>
@@ -184,6 +187,7 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
           onConfirm={() => void act(() => request<void>(accountPaths.accountRoot(account.id), { method: 'DELETE' }), 'The account could not be deleted.')}>Delete account</ConfirmButton>}
       </div>
       <AllowlistForm account={account} onSaved={onChanged} request={request} />
+      {opened && <RemoteRootsForm account={account} request={request} />}
     </div>
   </details>
 }
@@ -227,6 +231,56 @@ function AllowlistForm({ account, onSaved, request }: { account: ManagedAccount;
     <small className="muted" id={`allowlist-help-${account.id}`}>One CIDR range a line, such as 192.168.20.0/24. Empty means Internet only. Other accounts, Harness itself and cluster services stay blocked whatever is listed.</small>
     <FormStatus status={status} />
     <div className="form-actions"><button disabled={busy || ranges === saved} type="submit">{busy ? 'Saving…' : 'Save allowlist'}</button></div>
+  </form>
+}
+
+/** Where this account may create projects on NFS or SMB (spec 12.3). The server validates each root and refuses overlap with another account. */
+function RemoteRootsForm({ account, request }: { account: ManagedAccount; request: typeof api }) {
+  const [saved, setSaved] = useState<string | null>(null)
+  const [lines, setLines] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState<FormStatusValue | null>(null)
+  useEffect(() => {
+    const abort = new AbortController()
+    request<unknown>(remoteRootPaths.account(account.id), { signal: abort.signal }).then((value) => {
+      if (abort.signal.aborted) return
+      const text = decodeRemoteRoots(value).map(remoteRootLine).join('\n')
+      setSaved(text)
+      setLines(text)
+    }).catch((failure: unknown) => { if (!abort.signal.aborted) setStatus({ text: failureText(failure, 'The remote roots could not be read.'), failed: true }) })
+    return () => abort.abort()
+  }, [account.id, request])
+  async function submit(event: FormEvent) {
+    event.preventDefault()
+    const parsed = parseRemoteRootLines(lines)
+    if ('error' in parsed) {
+      setStatus({ text: parsed.error, failed: true })
+      return
+    }
+    setBusy(true)
+    setStatus(null)
+    try {
+      const text = decodeRemoteRoots(await request<unknown>(remoteRootPaths.account(account.id), jsonRequest({ roots: parsed.roots }, 'PUT')))
+        .map(remoteRootLine).join('\n')
+      setSaved(text)
+      setLines(text)
+      setStatus({ text: 'Remote roots saved.', failed: false })
+    } catch (failure) {
+      setStatus({ text: failureText(failure, 'The remote roots could not be saved.'), failed: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <form onSubmit={(event) => void submit(event)}>
+    <label>Remote roots
+      <textarea aria-describedby={`remote-roots-help-${account.id}`} disabled={busy || saved === null} onChange={(event) => setLines(event.target.value)}
+        placeholder="nas.lan:/exports/alice" rows={Math.max(2, lines.split('\n').length)} spellCheck={false} value={lines} />
+    </label>
+    <small className="muted" id={`remote-roots-help-${account.id}`}>Where this account may create projects on a share, one a line: <code>nas.lan:/exports/alice</code> for
+      NFS or <code>//files.lan/projects/alice</code> for SMB. Two accounts’ roots cannot overlap, since the share sees the same machine for both. Removing a
+      root unmounts the projects it covered.</small>
+    <FormStatus status={status} />
+    <div className="form-actions"><button disabled={busy || saved === null || lines === saved} type="submit">{busy ? 'Saving…' : 'Save remote roots'}</button></div>
   </form>
 }
 

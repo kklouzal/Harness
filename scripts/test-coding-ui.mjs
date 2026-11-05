@@ -98,6 +98,9 @@ function fixture() {
     settlingRefusals: {}, settlingBodies: [],
     // Remote shares (GET .../storage `location`): state, reason and the stored SMB credential view, per project.
     shares: {},
+    // The account's approved remote roots (GET /api/account/remote-roots), which the project form explains.
+    remoteRoots: [{ kind: 'nfs', server: 'nas.lan', export: '/srv', share: null, subdirectory: '' },
+      { kind: 'smb', server: 'files.lan', export: null, share: 'projects', subdirectory: '' }],
     /** Conversation -> its snapshot's subagent list (addSubagents); every child, and each tool row's linked children. */
     subagents: {}, allSubagents: {}, subagentLinks: {},
     /** Conversation -> its cached project problems (GET .../project-diagnostics): applies, activity, analysis, checks and flat items. */
@@ -339,6 +342,7 @@ async function route(state, request) {
     canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
   if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
   if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
+  if (p === '/api/account/remote-roots') return json({ roots: state.remoteRoots })
   if (p === '/api/rules') return json({ parser: { available: true, error: null }, knownTools: ['exec', 'file_edit'], rules: [
     { id: uuid(91), scope: 'global', projectId: null, agentId: null, kind: 'shell', effect: 'deny', access: null, pattern: 'git push --force *',
       note: 'No force pushes.', enabled: true, position: 1, defaultKey: 'force-push', source: 'settings', revision: 1, createdAt: stamp(0), updatedAt: stamp(0), validationError: null },
@@ -1664,6 +1668,19 @@ try {
     await rail.getByRole('button', { name: 'Coding', exact: true }).click()
     await rail.getByRole('heading', { name: 'Projects' }).waitFor()
     const creations = () => state.bodies.filter(item => item.method === 'POST' && item.path === '/api/projects')
+    await check('a share choice without an approved root says an Administrator must assign one', async () => {
+      const approved = state.remoteRoots
+      state.remoteRoots = approved.filter(root => root.kind === 'smb')
+      await rail.getByRole('button', { name: /New project/ }).click()
+      const dialog = page.getByRole('dialog', { name: 'New project' })
+      await dialog.getByRole('group', { name: 'Storage' }).getByRole('button', { name: 'NFS share' }).click()
+      await dialog.getByText('No NFS location is approved for your account. An Administrator must assign you one', { exact: false }).waitFor()
+      await dialog.getByRole('group', { name: 'Storage' }).getByRole('button', { name: 'SMB share' }).click()
+      await dialog.getByText('//files.lan/projects', { exact: true }).waitFor()
+      await dialog.getByRole('button', { name: 'Cancel' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      state.remoteRoots = approved
+    })
     await check('NFS creation: inline grammar errors, typed options, forced options, a server field error and a non-empty export', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
       const dialog = page.getByRole('dialog', { name: 'New project' })
@@ -1673,6 +1690,8 @@ try {
       await kind.getByRole('button', { name: 'NFS share' }).click()
       await dialog.getByText('must be empty', { exact: false }).waitFor()
       await dialog.getByText('Harness mounts the share on the workspace node', { exact: false }).waitFor()
+      await dialog.getByText('Approved for your account (the project must be within one):', { exact: false }).waitFor()
+      await dialog.getByText('nas.lan:/srv', { exact: true }).waitFor()
       await dialog.getByRole('textbox', { name: 'Server' }).fill('nas.lan')
       const exportField = dialog.getByRole('textbox', { name: 'Export' })
       await exportField.fill('srv/code')

@@ -59,7 +59,7 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     internal async Task<UpstreamRepository> OpenRepositoryAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
         if (projectTrees is not null)
-            try { await projectTrees.RequireTreeAvailableAsync(projectId, cancellationToken); }
+            try { await projectTrees.RequireTreeAvailableAsync(ownerUserId, projectId, cancellationToken); }
             catch (ProjectStorageOfflineException offline)
             {
                 throw new UpstreamException("storage_offline", offline.Message, cause: offline);

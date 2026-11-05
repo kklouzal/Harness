@@ -112,7 +112,7 @@ public sealed class ExecJobEvidenceTests
 
     private sealed class OfflineTrees : IProjectTreeGate
     {
-        public Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken) =>
+        public Task RequireTreeAvailableAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
             throw new ProjectStorageOfflineException(projectId, "The share did not answer.");
     }
 

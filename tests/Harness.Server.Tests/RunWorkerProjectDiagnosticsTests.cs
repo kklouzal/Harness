@@ -351,7 +351,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             async Task<JsonObject> ToolAsync(string json)
             {
                 Assert.True(LanguageTools.TryParseDiagnosticsArguments(json, out var arguments, out var error), error);
-                var (content, success) = await diagnostics.Service.ToolAsync(fixture.UserId, root, rig.Worktree, arguments!, token);
+                var (content, success) = await diagnostics.Service.ToolAsync(root, rig.Worktree, arguments!, token);
                 var result = JsonNode.Parse(content)!.AsObject();
                 Assert.Equal(success, result["status"]!.GetValue<string>() == "ok");
                 return result;
@@ -420,7 +420,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             // Agent roots have no project scope.
             Assert.True(LanguageTools.TryParseDiagnosticsArguments("{\"scope\":\"project\"}", out var arguments, out _));
-            var (agentContent, agentSuccess) = await diagnostics.Service.ToolAsync(fixture.UserId, ExecRootDescriptor.Agent(fixture.UserId, fixture.AgentId), rig.Worktree, arguments!, token);
+            var (agentContent, agentSuccess) = await diagnostics.Service.ToolAsync(ExecRootDescriptor.Agent(fixture.UserId, fixture.AgentId), rig.Worktree, arguments!, token);
             Assert.False(agentSuccess);
             Assert.Contains("coding conversations only", agentContent);
         }

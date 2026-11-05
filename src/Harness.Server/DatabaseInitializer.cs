@@ -6160,6 +6160,7 @@ internal sealed class DatabaseInitializer(
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);
         }
+        await RemoteRoots.MigrateAsync(connection, transaction, cancellationToken);
         await CommandTemplateStore.MigrateAsync(connection, transaction, cancellationToken);
         await ProviderScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
         await McpScopeMigration.ApplyAsync(connection, transaction, cancellationToken);

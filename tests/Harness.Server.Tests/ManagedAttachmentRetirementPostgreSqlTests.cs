@@ -90,7 +90,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
 
     private sealed class OfflineProjectTrees : IProjectTreeGate
     {
-        public Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken) =>
+        public Task RequireTreeAvailableAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
             throw new ProjectStorageOfflineException(projectId, "The test share is unreachable.");
     }
 
