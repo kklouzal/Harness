@@ -355,7 +355,7 @@ withdraws it. A call cannot run without an environment: Codex answers the model 
 0.164.0 can also issue several dynamic-tool calls from one model response at once. Harness answers
 them one at a time in arrival order, the same order the Harness transcript records.
 
-Provider settings offers sign-in even when Codex is already authenticated. The native
+Account → Providers offers sign-in even when Codex is already authenticated, and is the only place that offers it (spec 9.1). The native
 device-code flow can replace expired access or choose another account without deleting
 credentials. Removing a configured provider does not sign out the owner's account or
 remove its private persistent state. Managed sign-in and accepted native execution are

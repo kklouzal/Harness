@@ -8,7 +8,6 @@ import {
   decodeProviderAuthenticationRetired,
   decodeProviderAuthenticationPoll,
   formatProviderAuthenticationExpiry,
-  providerAccountDetails,
   providerAuthenticationIsExpired,
   providerAuthenticationRequestIsCurrent,
   maxProviderAuthorizationCodeLength,
@@ -28,11 +27,9 @@ test('provider account decoding retains only non-secret presentation fields', ()
     accessToken: 'must-not-be-decoded',
   })
 
-  assert.deepEqual(providerAccountDetails(account), [
-    { label: 'Account type', value: 'subscription' },
-    { label: 'Account', value: 'user@example.test' },
-    { label: 'Plan', value: 'plus' },
-  ])
+  assert.equal(account.accountType, 'subscription')
+  assert.equal(account.displayIdentifier, 'user@example.test')
+  assert.equal(account.planType, 'plus')
 })
 
 test('a last-known account keeps its freshness, and unknown is not signed out', () => {
@@ -63,7 +60,6 @@ test('provider account decoding accepts nullable capability detail', () => {
     planType: null,
   })
 
-  assert.deepEqual(providerAccountDetails(account), [])
   assert.equal('usesManagedCredentials' in account, false)
   assert.equal('requiresProviderAuthentication' in account, false)
 })

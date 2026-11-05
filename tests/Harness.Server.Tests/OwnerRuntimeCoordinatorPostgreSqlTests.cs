@@ -11,7 +11,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
-    private sealed class FakePods : IOwnerPodApi
+    internal sealed class FakePods : IOwnerPodApi
     {
         internal readonly Dictionary<string, OwnerPodObservation> Pods = new();
         internal int Creates;
@@ -71,7 +71,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(Work);
     }
 
-    private sealed class FakeNative : UnusedNativeWorker
+    internal sealed class FakeNative : UnusedNativeWorker
     {
         internal NativeWorkerState State { get; set; } = new(0, 0, 0, false);
         internal bool HostsRetired { get; set; }
@@ -96,6 +96,60 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
                 ? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "no")
                 : Task.FromResult(new OwnerRuntimeConnection(Runtime, Native));
         public Task<bool> BothComponentsGoneAsync(Guid owner, Guid generation, CancellationToken cancellationToken) => Task.FromResult(ComponentsGone);
+    }
+
+    /// <summary>
+    /// The real coordinator over real files and PostgreSQL, for a test of work arriving from a real worker. Only the Pod is a
+    /// stand-in, running what it is given in this process; both sockets refuse once it is gone. Idle after a moment, so a pass decides at once.
+    /// </summary>
+    internal sealed class WorkRig : IAsyncDisposable
+    {
+        private sealed class Connector(IExecRuntime execution, FakeNative native) : IOwnerRuntimeConnector
+        {
+            public Task<OwnerRuntimeConnection> ConnectAsync(Guid owner, Guid generation, string podUid, CancellationToken cancellationToken) =>
+                Task.FromResult(new OwnerRuntimeConnection(execution, native));
+            public Task<bool> BothComponentsGoneAsync(Guid owner, Guid generation, CancellationToken cancellationToken) => Task.FromResult(true);
+        }
+
+        private readonly string _root = Directory.CreateTempSubdirectory("harness-owner-work").FullName;
+        internal FakePods Pods { get; } = new();
+        internal OwnerRuntimeCoordinator Coordinator { get; }
+        internal OwnerRuntimeStore Store { get; }
+
+        internal WorkRig(string connectionString, IExecRuntime execution)
+        {
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build();
+            foreach (var directory in new[] { "workspaces/users", "native", "control" }) Directory.CreateDirectory(Path.Combine(_root, directory));
+            File.WriteAllText(Path.Combine(_root, "workspaces", OwnerRuntimeSettings.BackingMarkerName), "");
+            File.WriteAllText(Path.Combine(_root, "native", OwnerRuntimeSettings.BackingMarkerName), "");
+            var settings = new OwnerRuntimeSettings("harness-execution", "node", "exec:1", "native:1", "/h/w", "/h/n", "/run/hc", "/h/t",
+                Path.Combine(_root, "workspaces"), Path.Combine(_root, "native"), Path.Combine(_root, "control"), 8,
+                TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(60));
+            Store = new OwnerRuntimeStore(configuration);
+            Coordinator = new OwnerRuntimeCoordinator(settings, Store, new OwnerRuntimeFiles(settings), Pods, new Connector(execution, new FakeNative()), [],
+                configuration, TimeProvider.System, NullLogger<OwnerRuntimeCoordinator>.Instance);
+        }
+
+        internal async Task StartAsync()
+        {
+            await Coordinator.StartAsync(CancellationToken.None);
+            await Task.Delay(50);
+        }
+
+        /// <summary>One idle review, past the idle timeout.</summary>
+        internal async Task ReviewAsync()
+        {
+            await Task.Delay(10);
+            await Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        }
+
+        internal async Task<string?> StateAsync(Guid owner) => (await Store.GetAsync(owner, CancellationToken.None))?.State;
+
+        public async ValueTask DisposeAsync()
+        {
+            await Coordinator.StopAsync(CancellationToken.None);
+            Directory.Delete(_root, recursive: true);
+        }
     }
 
     private sealed class Clock : TimeProvider

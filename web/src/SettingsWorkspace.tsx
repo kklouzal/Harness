@@ -25,7 +25,6 @@ import {
 import type { ProviderModelCatalog } from './providerSelection.ts'
 import type { ProviderDeletionPreview } from './providerDeletion.ts'
 import { createProviderRegistryActions, createRuntimeSettingsActions } from './settingsActions.ts'
-import { useProviderSignIn } from './useProviderSignIn.ts'
 import type { SettingsRegistryId, SettingsSectionId } from './workspaceNavigation.ts'
 import { api, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
@@ -211,7 +210,6 @@ function useSettingsController({
   const [storageError, setStorageError] = useState<string | null>(null)
   const storageRequestGenerationRef = useRef(0)
   const storageAbortRef = useRef<AbortController | null>(null)
-  const [authenticationPluginType, setAuthenticationPluginType] = useState<string | null>(null)
   const activeRef = useRef(active)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
   const [providerRemovalReview, setProviderRemovalReview] = useState<ProviderDeletionPreview | null>(null)
@@ -243,19 +241,7 @@ function useSettingsController({
   const selectedRegistryPlugin = providerPlugins.find(
     (plugin) => plugin.type === selectedRegistryProvider?.type,
   )
-  const authenticationPlugins = providerPlugins.filter((plugin) =>
-    providerSupports(plugin, 'interactiveAuthentication'))
   const providerFormPlugin = providerPlugins.find((plugin) => plugin.type === providerForm.type)
-  const authenticationScopedToProvider = providerFormMode !== 'closed' || selectedRegistryProvider !== null
-  const scopedAuthenticationPlugin = providerFormMode !== 'closed' ? providerFormPlugin : selectedRegistryPlugin
-  const authenticationPlugin = authenticationScopedToProvider
-    ? authenticationPlugins.find((plugin) => plugin.type === scopedAuthenticationPlugin?.type)
-    : authenticationPlugins.find((plugin) => plugin.type === authenticationPluginType) ?? authenticationPlugins[0]
-  const {
-    providerAccount, providerAccountError, providerAccountLoading, providerLogin, providerLoginCancelling, providerLoginError, providerLoginStarting,
-    cancelProviderLogin, providerAuthorizationCode, providerAuthorizationCodeError, providerAuthorizationCodeInputRef, providerCodeSubmission,
-    pasteProviderAuthorizationCode, setProviderAuthorizationCode, verifyProviderAccount, startProviderLogin, submitProviderAuthorizationCode,
-  } = useProviderSignIn({ active, authenticationPlugin, readAccountOnActivate: true, loadProviders, setProviderError })
   const selectedProviderFormModel = providerModelCatalog?.models.find((model) => model.id === providerForm.model) ?? null
   const visibleProviderFormErrors = Object.keys(providerFormErrors).length > 0
     ? validateProviderDraft(providerForm, providerPlugins)
@@ -546,7 +532,7 @@ function useSettingsController({
     selectedSettingsProviderIdRef, selectedAgentIdRef, setProvidersLoading, setProviderError, setProviderNotice,
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
-    setSelectedSettingsProviderId, setSettingsRegistry, setAuthenticationPluginType, setRegistryProviderStatus,
+    setSelectedSettingsProviderId, setSettingsRegistry, setRegistryProviderStatus,
     setRegistryStatusLoading, setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus,
     setProviderRemovalReview, setConversations,
     setContextEstimate, acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
@@ -609,9 +595,6 @@ function useSettingsController({
     skillMode,
     acknowledgeContextControlChange,
     agents,
-    authenticationPlugin,
-    authenticationPlugins,
-    authenticationScopedToProvider,
     closeProviderForm,
     configureHttps,
     removeReviewedProvider,
@@ -636,22 +619,11 @@ function useSettingsController({
     openProviderForm,
     openSettingsRegistry,
     openSettingsSection,
-    providerAccount,
-    providerAuthorizationCode,
-    providerAuthorizationCodeError,
-    providerAuthorizationCodeInputRef,
-    providerCodeSubmission,
-    providerAccountError,
-    providerAccountLoading,
     providerDiscoveryConnectionStatus,
     providerError,
     providerForm,
     providerFormMode,
     providerFormPlugin,
-    providerLogin,
-    providerLoginCancelling,
-    providerLoginError,
-    providerLoginStarting,
     providerModelCatalog,
     providerModelCatalogLoading,
     providerMutation,
@@ -664,21 +636,15 @@ function useSettingsController({
     registryProviderStatus,
     registryStatusLoading,
     reorderProvider,
-    cancelProviderLogin,
     runtimeSettings,
     saveProvider,
     saveRuntimeSettings,
     selectedProviderFormModel,
     selectedRegistryProvider,
     selectedSettingsProviderId,
-    setAuthenticationPluginType,
     setHttpsCompanionHostname,
     setHttpsHostname,
     setHttpsNotice,
-    verifyProviderAccount,
-    setProviderAuthorizationCode,
-    pasteProviderAuthorizationCode,
-    submitProviderAuthorizationCode,
     setProviderDiscoveryConnectionStatus,
     setProviderForm,
     setProviderModelCatalog,
@@ -729,7 +695,6 @@ function useSettingsController({
     settingsTokenError,
     settingsTokens,
     markRuntimeSettingsDraftChanged: () => { settingsDraftGenerationRef.current += 1 },
-    startProviderLogin,
     storageError,
     storageLoading,
     storageStatus,

@@ -1344,6 +1344,75 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         return new Fixture(connectionString, user.Id, agentId, conversationId, runId);
     }
 
+    // AC39's other half, spec 13.3: a daemon is live work even with no output, however long a timer has to run. A real process
+    // under the real job worker holds the Pod through idle passes; only when it ends does the same pass stop it, the timer still waiting.
+    [PostgreSqlFact]
+    public async Task AC39_ARunningDaemonKeepsThePodWhileAFutureTimerDoesNot()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var fixture = await CreateFixture();
+        var workspace = Workspace(fixture);
+        var runtime = new TestExecRuntime(workspace);
+        await using var rig = new OwnerRuntimeCoordinatorPostgreSqlTests.WorkRig(fixture.ConnectionString, runtime);
+        await rig.StartAsync();
+        var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
+        using var wake = new ExecJobWakeSignal();
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        using var cancellations = new ExecJobCancellationCoordinator();
+        using var worker = Worker(fixture, workspace, wake, cancellations, broadcaster, owners: rig.Coordinator);
+        var store = new ExecJobStore(configuration, workspace.AgentRoots(), wake, broadcaster, cancellations);
+        try
+        {
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var timer = new NpgsqlCommand("""
+                    INSERT INTO conversation_wakes (id, owner_user_id, conversation_id, kind, source_id, content, wake_at)
+                    VALUES (gen_random_uuid(), @owner, @conversation, 'timer', gen_random_uuid(), 'Check back', clock_timestamp() + interval '1 day')
+                    """, connection);
+                timer.Parameters.AddWithValue("owner", fixture.UserId);
+                timer.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                await timer.ExecuteNonQueryAsync(token);
+            }
+            var marker = Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "daemon.pid");
+            var job = await InsertJob(fixture, "echo $$ > daemon.pid; while :; do sleep 1; done", "unlimited", -1);
+            var claim = await worker.ClaimAsync(token);
+            Assert.Equal(job, claim?.Id);
+            var running = worker.RunAsync(claim!, CancellationToken.None);
+            using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                deadline.CancelAfter(TimeSpan.FromSeconds(30));
+                while (!File.Exists(marker) || new FileInfo(marker).Length == 0) await Task.Delay(50, deadline.Token);
+            }
+            var pid = int.Parse((await File.ReadAllTextAsync(marker, token)).Trim());
+            Assert.Equal(1, rig.Pods.Creates);
+
+            for (var pass = 0; pass < 3; pass++)
+            {
+                await rig.ReviewAsync();
+                Assert.Equal(OwnerRuntimeStates.Ready, await rig.StateAsync(fixture.UserId));
+            }
+            Assert.Empty(rig.Pods.Deletes);
+            Assert.Equal("running", (await ReadJob(fixture.ConnectionString, job)).Status);
+            Assert.False(System.Diagnostics.Process.GetProcessById(pid).HasExited);
+
+            await store.CancelAsync(fixture.UserId, fixture.ConversationId, job, token);
+            await running.WaitAsync(TimeSpan.FromSeconds(30), token);
+            Assert.Equal("cancelled", (await ReadJob(fixture.ConnectionString, job)).Status);
+
+            await rig.ReviewAsync();
+            Assert.Equal(OwnerRuntimeStates.Draining, await rig.StateAsync(fixture.UserId));
+            await rig.ReviewAsync();
+            Assert.Equal(OwnerRuntimeStates.Stopped, await rig.StateAsync(fixture.UserId));
+            Assert.Equal(1L, await Scalar<long>(fixture.ConnectionString,
+                "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id AND kind='timer' AND delivered_at IS NULL", fixture.ConversationId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     private static async Task<Guid> InsertJob(
         Fixture fixture, string commandText, string timeoutPolicy = "default", int timeoutSeconds = 3600)
     {

@@ -179,15 +179,6 @@ export function decodeProviderAuthenticationPoll(value: unknown): ProviderAuthen
   }
 }
 
-export function providerAccountDetails(account: ProviderAccount): Array<{ label: string; value: string }> {
-  if (!account.authenticated) return []
-  return [
-    { label: 'Account type', value: account.accountType },
-    { label: 'Account', value: account.displayIdentifier },
-    { label: 'Plan', value: account.planType },
-  ].filter((item): item is { label: string; value: string } => item.value !== null)
-}
-
 export function formatProviderAuthenticationExpiry(expiresAt: string): string {
   const date = new Date(Date.parse(timestampForMilliseconds(expiresAt)))
   if (!Number.isFinite(date.getTime())) return 'Unknown expiry'

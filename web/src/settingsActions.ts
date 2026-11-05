@@ -9,7 +9,6 @@ import {
   decodeProviderStatus,
   providerDraft,
   providerRequest,
-  providerSupports,
   reorderedProviderIds,
   validateProviderDraft,
   type ProviderDraft,
@@ -119,7 +118,6 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   setProviderDiscoveryConnectionStatus: Setter<string | null>
   setSelectedSettingsProviderId: Setter<string | null>
   setSettingsRegistry: Setter<SettingsRegistryId>
-  setAuthenticationPluginType: Setter<string | null>
   setRegistryProviderStatus: Setter<RegistryProviderStatus | null>
   setRegistryStatusLoading: Setter<boolean>
   setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
@@ -142,7 +140,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     selectedSettingsProviderIdRef, selectedAgentIdRef, setProvidersLoading, setProviderError, setProviderNotice,
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
-    setSelectedSettingsProviderId, setSettingsRegistry, setAuthenticationPluginType, setRegistryProviderStatus,
+    setSelectedSettingsProviderId, setSettingsRegistry, setRegistryProviderStatus,
     setRegistryStatusLoading, setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus, setProviderRemovalReview, setConversations, setContextEstimate,
     acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
@@ -156,10 +154,6 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     const focusOwner = document.activeElement
     if (provider) {
       refreshRegistryProviderStatus(provider.id)
-      if (providerSupports(
-        providerPlugins.find((plugin) => plugin.type === provider.type),
-        'interactiveAuthentication',
-      )) setAuthenticationPluginType(provider.type)
     } else {
       selectedSettingsProviderIdRef.current = null
       setSelectedSettingsProviderId(null)
