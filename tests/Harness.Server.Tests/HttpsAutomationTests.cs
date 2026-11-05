@@ -293,6 +293,20 @@ public sealed class HttpsAutomationTests
         Assert.Equal(expected == HttpStatusCode.OK ? 1 : 0, automation.DisableCalls);
     }
 
+    // AC95's OAuth half: with no configured callback, the address comes from the hostname as it is now, so a rename needs no second edit.
+    [Fact]
+    public async Task TheOAuthCallbackFollowsTheConfiguredHostname()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var automation = new FakeHttpsAutomation();
+        var configuration = new ConfigurationBuilder().Build();
+        Assert.Null((await new McpOAuthSettings(configuration, automation).RedirectAsync(token)).Redirect);
+        await automation.ConfigureAsync("first.example.test", CompanionHostnameUpdate.Unchanged, token);
+        Assert.Equal("first.example.test", (await new McpOAuthSettings(configuration, automation).RedirectAsync(token)).Redirect!.Host);
+        await automation.ConfigureAsync("second.example.test", CompanionHostnameUpdate.Unchanged, token);
+        Assert.Equal("second.example.test", (await new McpOAuthSettings(configuration, automation).RedirectAsync(token)).Redirect!.Host);
+    }
+
     [Fact]
     public async Task AHostnameOtherThanThePublicOriginsIsRefusedUntilTheOriginMoves()
     {
