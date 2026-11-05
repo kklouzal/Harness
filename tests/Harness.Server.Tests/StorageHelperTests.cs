@@ -699,6 +699,30 @@ public sealed class StorageHelperTests : IDisposable
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    // A User's own NFS or SMB server can answer any name with a link, which the kernel resolves in the probe's namespace, where every owner's
+    // tree is visible. A link standing at the probe directory's name stands in for that: before, the probe wrote its files through it.
+    [Fact]
+    public void CompatibilityProbeFollowsNoLinkTheShareAnswers()
+    {
+        var share = Directory.CreateDirectory(Path.Combine(_root, "share")).FullName;
+        var victim = Directory.CreateDirectory(Path.Combine(_root, "another-owner")).FullName;
+        File.WriteAllText(Path.Combine(victim, "index"), "theirs");
+        const string name = GitCompatibilityProbe.DirectoryPrefix + "planted";
+        File.CreateSymbolicLink(Path.Combine(share, name), victim);
+
+        var observed = GitCompatibilityProbe.Observe(share, name);
+
+        Assert.NotNull(observed.SetupFailure);
+        Assert.Equal(["index"], Directory.EnumerateFileSystemEntries(victim).Select(Path.GetFileName));
+        Assert.Equal("theirs", File.ReadAllText(Path.Combine(victim, "index")));
+
+        // The share root itself is reached through no link either.
+        var linkedRoot = Path.Combine(_root, "linked-share");
+        File.CreateSymbolicLink(linkedRoot, victim);
+        Assert.NotNull(GitCompatibilityProbe.Observe(linkedRoot).SetupFailure);
+        Assert.Equal(["index"], Directory.EnumerateFileSystemEntries(victim).Select(Path.GetFileName));
+    }
+
     [Fact]
     public void CompatibilityProbeRefusesAnUnwritableShare()
     {
