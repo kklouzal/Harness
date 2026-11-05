@@ -54,6 +54,8 @@ A sign-in is bound to its owner, kind, browser session and generation before dis
 
 Sign-in always starts from the owner's own empty or existing home. Nothing reads `/srv/harness/codex`, `/srv/harness/claude` or any other account's credentials; owners sign in again at cutover.
 
+**Memory limit.** One command past the execution container's 3 GiB ends that whole container, not only the command: the kernel kills the container's cgroup as a group (Kubernetes' default on cgroup v2, measured). The owner's generation then ends and the next work starts a new one; that owner's other work in the Pod is lost, the run reports its foreground settlement as uncertain, and its conversation continues once the old generation is proved stopped. Other owners are unaffected.
+
 **Storage limits.** The workspace PV's declared capacity is not a quota, and Harness claims no per-user hard disk limit: an owner's shell writes are bounded only by the shared filesystem. A nested remote share or the native-state root has no bound from it either. Project quotas would need configuring and testing on the backing filesystem first. Encryption at rest and a per-Pod process limit are likewise not provided.
 
 ## Nodes
