@@ -1,0 +1,386 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// One owner, one Pod: admission, capacity, idle stop, drain races and proof of termination (spec 13, AC34-AC42).
+// Kubernetes and the two components are test doubles; the lifecycle rows are real.
+public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
+{
+    private sealed class FakePods : IOwnerPodApi
+    {
+        internal readonly Dictionary<string, OwnerPodObservation> Pods = new();
+        internal int Creates;
+        internal readonly List<string> Deletes = [];
+        internal readonly List<(Guid Owner, IReadOnlyList<string> Ranges)> Policies = [];
+        internal bool AllRunningOnCreate = true;
+        internal TaskCompletionSource? CreateGate;
+
+        public async Task<string> CreatePodAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref Creates);
+            if (CreateGate is { } gate) await gate.Task.WaitAsync(cancellationToken);
+            var name = OwnerRuntimeSettings.PodName(owner, generation);
+            var uid = Guid.NewGuid().ToString();
+            lock (Pods) Pods[name] = new(name, uid, owner, generation, "Running", false, AllRunningOnCreate, null);
+            return uid;
+        }
+        public Task<OwnerPodObservation?> GetPodAsync(string name, CancellationToken cancellationToken)
+        {
+            lock (Pods) return Task.FromResult(Pods.GetValueOrDefault(name));
+        }
+        public Task<IReadOnlyList<OwnerPodObservation>> ListPodsAsync(CancellationToken cancellationToken)
+        {
+            lock (Pods) return Task.FromResult<IReadOnlyList<OwnerPodObservation>>(Pods.Values.ToArray());
+        }
+        public Task DeletePodAsync(string name, string uid, CancellationToken cancellationToken)
+        {
+            lock (Pods)
+            {
+                Deletes.Add(name);
+                if (Pods.TryGetValue(name, out var pod) && pod.Uid == uid) Pods.Remove(name);
+            }
+            return Task.CompletedTask;
+        }
+        public Task ApplyNetworkAllowlistAsync(Guid owner, IReadOnlyList<string> ranges, CancellationToken cancellationToken)
+        {
+            lock (Policies) Policies.Add((owner, ranges));
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class FakeRuntime : NoopExecRuntimeBase
+    {
+        internal ExecLiveWork Work { get; set; } = new(0, 0, 0, false);
+        public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(Work);
+    }
+
+    private sealed class FakeNative : INativeWorkerClient
+    {
+        internal NativeWorkerState State { get; set; } = new(0, 0, 0, false);
+        public Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken) => Task.FromResult(State);
+    }
+
+    private sealed class FakeConnector : IOwnerRuntimeConnector
+    {
+        internal FakeRuntime Runtime { get; } = new();
+        internal FakeNative Native { get; } = new();
+        internal bool ComponentsGone { get; set; }
+        internal bool FailConnect { get; set; }
+        public Task<OwnerRuntimeConnection> ConnectAsync(Guid owner, Guid generation, string podUid, CancellationToken cancellationToken) =>
+            FailConnect
+                ? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "no")
+                : Task.FromResult(new OwnerRuntimeConnection(Runtime, Native));
+        public Task<bool> BothComponentsGoneAsync(Guid owner, Guid generation, CancellationToken cancellationToken) => Task.FromResult(ComponentsGone);
+    }
+
+    private sealed class Clock : TimeProvider
+    {
+        private TimeSpan _offset;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow + _offset;
+        internal void Advance(TimeSpan by) => _offset += by;
+    }
+
+    private sealed class Fixture : IAsyncDisposable
+    {
+        internal required string Root { get; init; }
+        internal required OwnerRuntimeCoordinator Coordinator { get; init; }
+        internal required OwnerRuntimeStore Store { get; init; }
+        internal required FakePods Pods { get; init; }
+        internal required FakeConnector Connector { get; init; }
+        internal required Clock Time { get; init; }
+        internal required OwnerRuntimeSettings Settings { get; init; }
+        internal List<Guid> Owners { get; } = [];
+
+        internal async Task<Guid> OwnerAsync()
+        {
+            var user = await TestDatabase.ProvisionAsync(PostgreSqlFactAttribute.ConnectionString!, "rt-" + Guid.NewGuid(), "Owner");
+            Owners.Add(user.Id);
+            return user.Id;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+            await connection.OpenAsync();
+            await using var clean = new NpgsqlCommand("DELETE FROM user_execution_runtimes WHERE owner_user_id=ANY(@ids)", connection);
+            clean.Parameters.AddWithValue("ids", Owners.ToArray());
+            await clean.ExecuteNonQueryAsync();
+            await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, Owners.ToArray());
+            Directory.Delete(Root, recursive: true);
+        }
+    }
+
+    private static async Task<Fixture> StartAsync(int maximumActivePods = 2)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = cs,
+            ["LlamaCpp:BaseUrl"] = "http://provider.invalid/",
+            ["LlamaCpp:Model"] = "test-model",
+            ["Embeddings:BaseUrl"] = "http://provider.invalid/",
+            ["Embeddings:Model"] = "test-embedding-model",
+            ["Embeddings:Dimensions"] = "3"
+        }).Build();
+        await DatabaseInitializer.MigrateAsync(configuration);
+        // The shared test database may hold other tests' rows; capacity counts only this instance's real state.
+        await using (var connection = new NpgsqlConnection(cs))
+        {
+            await connection.OpenAsync();
+            await using var clear = new NpgsqlCommand("DELETE FROM user_execution_runtimes", connection);
+            await clear.ExecuteNonQueryAsync();
+        }
+        var root = Directory.CreateTempSubdirectory("harness-owner-runtime").FullName;
+        foreach (var directory in new[] { "workspaces/users", "native", "control" }) Directory.CreateDirectory(Path.Combine(root, directory));
+        File.WriteAllText(Path.Combine(root, "workspaces", OwnerRuntimeSettings.BackingMarkerName), "");
+        File.WriteAllText(Path.Combine(root, "native", OwnerRuntimeSettings.BackingMarkerName), "");
+        var settings = new OwnerRuntimeSettings("harness-execution", "node", "exec:1", "native:1", "/h/w", "/h/n", "/run/hc", "/h/t",
+            Path.Combine(root, "workspaces"), Path.Combine(root, "native"), Path.Combine(root, "control"), maximumActivePods,
+            TimeSpan.FromMinutes(10), TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(60));
+        var store = new OwnerRuntimeStore(configuration);
+        var pods = new FakePods();
+        var connector = new FakeConnector();
+        var time = new Clock();
+        var coordinator = new OwnerRuntimeCoordinator(settings, store, new OwnerRuntimeFiles(settings), pods, connector, [], configuration, time,
+            NullLogger<OwnerRuntimeCoordinator>.Instance);
+        await coordinator.StartAsync(CancellationToken.None);
+        await Task.Delay(50);
+        return new Fixture { Root = root, Coordinator = coordinator, Store = store, Pods = pods, Connector = connector, Time = time, Settings = settings };
+    }
+
+    [PostgreSqlFact]
+    public async Task ConcurrentRequestsJoinOneStart()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var leases = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)));
+        Assert.Equal(1, fixture.Pods.Creates);
+        Assert.Single(leases.Select(lease => lease.Generation).Distinct());
+        foreach (var lease in leases) await lease.DisposeAsync();
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+    }
+
+    [PostgreSqlFact]
+    public async Task ThePodComesUpForItsOwnerWithTheirAllowlist()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync();
+        await using (var set = new NpgsqlCommand("UPDATE users SET network_allowlist='{192.168.1.50/32}' WHERE id=@id", connection))
+        {
+            set.Parameters.AddWithValue("id", owner);
+            await set.ExecuteNonQueryAsync();
+        }
+        await using var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        var policy = Assert.Single(fixture.Pods.Policies);
+        Assert.Equal(owner, policy.Owner);
+        Assert.Equal(["192.168.1.50/32"], policy.Ranges);
+        Assert.True(Directory.Exists(fixture.Settings.ServerOwnerRoot(owner)));
+        Assert.True(Directory.Exists(fixture.Settings.ServerNativeHome(owner)));
+    }
+
+    [PostgreSqlFact]
+    public async Task CapacityRefusesInsteadOfOversubscribing()
+    {
+        await using var fixture = await StartAsync(maximumActivePods: 1);
+        var first = await fixture.OwnerAsync();
+        var second = await fixture.OwnerAsync();
+        await using var held = await fixture.Coordinator.AcquireAsync(first, OwnerRuntimePurpose.Run, CancellationToken.None);
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(second, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.Capacity, refused.Code);
+        Assert.Equal(1, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task AnInactiveAccountCannotStartWork()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var disable = new NpgsqlCommand("UPDATE users SET state='disabled' WHERE id=@id", connection);
+            disable.Parameters.AddWithValue("id", owner);
+            await disable.ExecuteNonQueryAsync();
+        }
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.AccountInactive, refused.Code);
+        Assert.Equal(0, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task IdleDrainsAndStopsButLeasesAndLiveWorkKeepItRunning()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        await lease.DisposeAsync();
+
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        fixture.Connector.Runtime.Work = new(1, 0, 0, false);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+
+        fixture.Connector.Runtime.Work = new(0, 0, 0, false);
+        fixture.Connector.Native.State = new(0, 1, 0, false);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+
+        fixture.Connector.Native.State = new(0, 0, 0, false);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        Assert.Single(fixture.Pods.Deletes);
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
+
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+    }
+
+    [PostgreSqlFact]
+    public async Task RecentActivityPostponesIdleAndPassiveLookupsDoNotStartAnything()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.GetStatusAsync(owner, CancellationToken.None)).State);
+        Assert.Equal(0, fixture.Pods.Creates);
+        var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        await lease.DisposeAsync();
+        fixture.Time.Advance(TimeSpan.FromMinutes(9));
+        fixture.Coordinator.MarkActivity(owner);
+        fixture.Time.Advance(TimeSpan.FromMinutes(9));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+    }
+
+    [PostgreSqlFact]
+    public async Task WorkDuringDrainWaitsForTheNextGenerationAndNeverOverlaps()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var first = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        var firstGeneration = first.Generation;
+        await first.DisposeAsync();
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        var next = fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        await Task.Delay(200);
+        Assert.False(next.IsCompleted);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await using var lease = await next;
+        Assert.NotEqual(firstGeneration, lease.Generation);
+        Assert.Equal(2, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task APodMissingFromTheApiIsNotProofItsProcessesStopped()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        lock (fixture.Pods.Pods) fixture.Pods.Pods.Clear(); // Force-deleted by someone else.
+
+        fixture.Connector.ComponentsGone = false;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Unavailable, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Unavailable, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.Quarantined, refused.Code);
+        Assert.Equal(1, fixture.Pods.Creates);
+
+        // Both components refusing connections is direct evidence: each is its container's PID 1.
+        fixture.Connector.ComponentsGone = true;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await using var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        Assert.Equal(2, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task AFailedStartKeepsItsReservationUntilThePodIsGone()
+    {
+        await using var fixture = await StartAsync(maximumActivePods: 1);
+        var owner = await fixture.OwnerAsync();
+        var other = await fixture.OwnerAsync();
+        fixture.Connector.FailConnect = true;
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeStates.Unavailable, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(other, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.Capacity, refused.Code);
+    }
+
+    [PostgreSqlFact]
+    public async Task AMissingBackingStoreNeverCreatesEmptyOwnerRoots()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        File.Delete(Path.Combine(fixture.Settings.ServerWorkspaceRoot, OwnerRuntimeSettings.BackingMarkerName));
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.StartFailed, refused.Code);
+        Assert.False(Directory.Exists(fixture.Settings.ServerOwnerRoot(owner)));
+        Assert.Equal(0, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
+    public async Task ARestartedServerReconnectsLivePodsAndRemovesUnknownOnes()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        await lease.DisposeAsync();
+        var unknownOwner = Guid.NewGuid();
+        var unknownGeneration = Guid.NewGuid();
+        await fixture.Pods.CreatePodAsync(unknownOwner, unknownGeneration, CancellationToken.None);
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString
+        }).Build();
+        var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
+            configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+        await restarted.ReconcileAtStartupAsync(CancellationToken.None);
+        Assert.NotNull(restarted.TryRunning(owner));
+        Assert.Contains(OwnerRuntimeSettings.PodName(unknownOwner, unknownGeneration), fixture.Pods.Deletes);
+        Assert.Equal(2, fixture.Pods.Creates);
+    }
+
+    [Fact]
+    public void ATooLongControlRootIsRejectedBeforeAnyPodExists()
+    {
+        var settings = new OwnerRuntimeSettings("n", "node", "e", "n", "/h", "/h", "/h", "/h", "/w", "/n",
+            "/run/this/control/root/is/long/enough/to/overflow", 1, TimeSpan.FromMinutes(10), TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(60));
+        Assert.Throws<InvalidOperationException>(settings.Validate);
+        var fits = settings with { ServerControlRoot = "/run/hc" };
+        fits.Validate();
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(fits.ControlSocketPath(Guid.NewGuid(), Guid.NewGuid(), OwnerRuntimeSettings.ComponentNative)) <= OwnerRuntimeSettings.MaximumSocketPathBytes);
+    }
+}
+
+internal abstract class NoopExecRuntimeBase : IExecRuntime
+{
+    public abstract Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken);
+    public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<PlaywrightScopeCloseResult> ClosePlaywrightSessionsAsync(Guid agentId, Guid conversationId, ExecFileFence fence, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) => throw new NotSupportedException();
+}
