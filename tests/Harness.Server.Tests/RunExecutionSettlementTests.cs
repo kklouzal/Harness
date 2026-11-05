@@ -1343,6 +1343,34 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // The proof that lets a conversation go on does not depend on a diagnostic: one that fails is reported, and the guard still releases.
+    [PostgreSqlFact]
+    public async Task AGenerationsEndReleasesTheGuardEvenWhenAnotherRunsDiagnosticFails()
+    {
+        var fixture = await CreateFixture();
+        var settlement = new RunExecutionSettlement();
+        try
+        {
+            var releases = 0;
+            var generation = Guid.NewGuid();
+            var execution = Assert.IsType<RunExecutionSettlement.Execution>(await settlement.ClaimAsync(fixture.ConnectionString, () => releases++));
+            await settlement.RetireAsync(execution, _ => Task.FromException(new ObjectDisposedException("client")), TimeSpan.Zero, CancellationToken.None,
+                () => throw new InvalidOperationException("Not pending."), () => throw new InvalidOperationException("Not proof."), _ =>
+                {
+                    settlement.QuarantineUntilGenerationEnds(execution, fixture.UserId, generation, () => throw new InvalidOperationException("A diagnostic failed."));
+                    return Task.CompletedTask;
+                });
+            execution.Dispose();
+            Assert.Equal(0, releases);
+            await Assert.ThrowsAsync<AggregateException>(() => settlement.ReleaseAfterGenerationEndedAsync(fixture.UserId, generation));
+            Assert.Equal(1, releases);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task SettlementFailedCleanupQuarantinesConversationAndPreservesTerminalStatus()
     {

@@ -105,6 +105,8 @@ public sealed class NativeWorkerProcessTests : IDisposable
             using var client = new NativeWorkerClient(socket, Path.Combine(_root, "control", "token"));
             var identity = await client.HandshakeAsync(Guid.NewGuid(), _owner, _generation, PodUid, Token);
             Assert.Equal(_owner, identity.Owner);
+            // The evidence of its end that a closed listener alone is not: held for as long as this process lives.
+            Assert.True(ComponentLifetime.IsHeld(Path.Combine(_root, "control")));
             Assert.Equal(CodexSettings.DefaultRequiredVersion, identity.CodexVersion);
             Assert.False((await client.GetStateAsync(Token)).HasLiveWork);
 

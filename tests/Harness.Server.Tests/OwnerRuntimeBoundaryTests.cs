@@ -375,6 +375,29 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         Assert.Contains($"{OwnerPodTemplate.ManagedByLabel}: {OwnerPodTemplate.ManagedByValue}", policy, StringComparison.Ordinal);
     }
 
+    // AC42, spec 13.5: a host stopping on SIGTERM closes its listener first, so a refused socket with its process alive is not an end.
+    [Fact]
+    public async Task ARefusedSocketIsNotAnEndWhileTheComponentStillHoldsItsLifetimeLock()
+    {
+        var (owner, generation) = (Guid.NewGuid(), Guid.NewGuid());
+        var control = Directory.CreateDirectory("/tmp/" + Guid.NewGuid().ToString("N")[..8]).FullName;
+        try
+        {
+            var settings = new OwnerRuntimeSettings("ns", "node", "e", "n", "/h/w", "/h/n", "/h/c", "/h/t", _root, _root, control,
+                1, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+            var leaf = Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentNative)).FullName;
+            using (var closed = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.Unix, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Unspecified))
+                closed.Bind(new System.Net.Sockets.UnixDomainSocketEndPoint(settings.ControlSocketPath(owner, generation, OwnerRuntimeSettings.ComponentNative)));
+            var connector = new OwnerRuntimeConnector(settings, TimeProvider.System, _ => Task.FromResult(Guid.NewGuid()));
+            Assert.True(await connector.BothComponentsGoneAsync(owner, generation, Token), "No lock was ever taken: a component that never started.");
+
+            using (new FileStream(Path.Combine(leaf, ComponentLifetime.FileName), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+                Assert.False(await connector.BothComponentsGoneAsync(owner, generation, Token));
+            Assert.True(await connector.BothComponentsGoneAsync(owner, generation, Token));
+        }
+        finally { Directory.Delete(control, recursive: true); }
+    }
+
     // AC80: the longest component path is exactly the platform's bound, and real connections work at it.
     [Fact]
     public async Task BothComponentsAnswerAtTheLongestSupportedSocketPathAndLongerIsRefused()

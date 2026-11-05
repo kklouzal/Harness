@@ -789,6 +789,7 @@ internal static class ExecRuntimeHost
         var expectedAuthorization = Encoding.UTF8.GetBytes($"Bearer {controlToken}");
 
         Directory.CreateDirectory(Path.GetDirectoryName(socketPath)!);
+        ComponentLifetime.HoldUntilExit(Path.GetDirectoryName(socketPath)!);
         if (File.Exists(socketPath)) File.Delete(socketPath);
         // This container's one owner tree, mounted from that owner's subtree; it never learns whose it is.
         var workspaces = new OwnerWorkspace(Path.TrimEndingDirectorySeparator(
