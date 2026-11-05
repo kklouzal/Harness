@@ -677,7 +677,7 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
                 VALUES (@native, @owner, 'My Codex', 'codex', 'm', 60, TRUE, 0);
             INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id) VALUES (@owner, @native);
             UPDATE conversations SET provider_id=@native WHERE id=@conversation;
-            INSERT INTO native_provider_status (owner_user_id, kind) VALUES (@owner, 'codex');
+            INSERT INTO native_provider_metadata (owner_user_id, native_kind) VALUES (@owner, 'codex');
             INSERT INTO web_push_subscriptions (id, owner_user_id, endpoint, p256dh, auth) VALUES (gen_random_uuid(), @owner, 'https://push.example/' || @owner, repeat('k', 87), repeat('a', 22));
             INSERT INTO projects (id, owner_user_id, name, default_branch, state, main_commit) VALUES (@project, @owner, 'Private project', 'main', 'ready', repeat('a', 40));
             UPDATE channel_bindings SET project_id=@project WHERE owner_user_id=@owner;
