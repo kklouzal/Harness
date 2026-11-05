@@ -96,7 +96,7 @@ public sealed class CodexAuthEndpointTests
         Assert.Equal(HttpStatusCode.OK, refresh.StatusCode);
         Assert.Equal("no-store", refresh.Headers.CacheControl?.ToString());
         using (var panel = JsonDocument.Parse(view))
-            Assert.Equal("signed_out", CodexKind(panel).GetProperty("status").GetProperty("state").GetString());
+            Assert.Equal("sign_in_required", CodexKind(panel).GetProperty("status").GetProperty("state").GetString());
 
         using var response = await client.GetAsync(AuthenticationPath);
         var text = await response.Content.ReadAsStringAsync();
@@ -212,7 +212,7 @@ public sealed class CodexAuthEndpointTests
             Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
             Assert.Equal(1, erased);
             var kind = CodexKind(body);
-            Assert.Equal("signed_out", kind.GetProperty("status").GetProperty("state").GetString());
+            Assert.Equal("sign_in_required", kind.GetProperty("status").GetProperty("state").GetString());
             Assert.Equal(JsonValueKind.Null, kind.GetProperty("status").GetProperty("displayIdentifier").ValueKind);
             Assert.Empty(kind.GetProperty("models").EnumerateArray());
             Assert.DoesNotContain("owner@example.test", text, StringComparison.Ordinal);

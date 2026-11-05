@@ -8,6 +8,13 @@ internal sealed record NativeAccountMetadata(
     bool RefreshFailed = false)
 {
     internal bool NeedsSignIn => Unresolved || Authenticated == false;
+
+    /// <summary>
+    /// The one word every passive route reports for a native kind (ledger MD26): unknown before any check, signed_in, or
+    /// sign_in_required, which includes a sign-in that could not settle. Reading it wakes nothing (spec 9.2.4).
+    /// </summary>
+    internal static string StatusOf(NativeAccountMetadata? known) =>
+        known?.NeedsSignIn == true ? "sign_in_required" : known?.Authenticated == true ? "signed_in" : "unknown";
 }
 
 internal interface INativeProviderMetadata

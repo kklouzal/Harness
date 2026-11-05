@@ -80,7 +80,6 @@ internal static class FeatureEndpoints
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapPost("/api/providers/model-catalog", DiscoverProviderModelsAsync);
-        app.MapGet("/api/providers/{providerId:guid}/authentication", GetProviderAuthenticationAsync);
         app.MapGet("/api/providers/{providerId:guid}/capabilities", GetProviderCapabilitiesAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider-selection", SelectConversationProviderAsync);
@@ -562,22 +561,6 @@ internal static class FeatureEndpoints
         if (updated != 1) throw new InvalidOperationException("The instance provider defaults row is missing.");
     }
 
-    // A status read is passive, so a native provider answers from last-known metadata and wakes nothing (spec 9.2.4).
-    internal static string LastKnownNativeStatus(NativeAccountMetadata? known) =>
-        known?.NeedsSignIn == true ? "sign_in_required" : known?.Authenticated == true ? "signed_in" : "unknown";
-
-    internal static async Task<object> LastKnownNativeStatusAsync(Guid providerId, string kind, Guid owner, INativeProviderMetadata statuses, CancellationToken cancellationToken)
-    {
-        var known = await statuses.ReadAsync(owner, kind, cancellationToken);
-        return new
-        {
-            providerId,
-            status = LastKnownNativeStatus(known),
-            verifiedAt = known?.AccountVerifiedAt,
-            metadata = (ProviderMetadata?)null
-        };
-    }
-
     private static async Task<IResult> GetProviderStatusAsync(
         Guid providerId,
         IProviderRegistryReader store,
@@ -588,8 +571,12 @@ internal static class FeatureEndpoints
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
         if (provider is null) return Results.NotFound();
+        // A status read is passive, so a native provider answers from last-known metadata and wakes nothing (spec 9.2.4).
         if (ProviderScope.IsNative(provider.Type))
-            return Results.Ok(await LastKnownNativeStatusAsync(providerId, provider.Type, currentIdentity.User.Id, nativeStatuses, cancellationToken));
+        {
+            var known = await nativeStatuses.ReadAsync(currentIdentity.User.Id, provider.Type, cancellationToken);
+            return Results.Ok(new { providerId, status = NativeAccountMetadata.StatusOf(known), verifiedAt = known?.AccountVerifiedAt, metadata = (ProviderMetadata?)null });
+        }
 
         try
         {
@@ -732,38 +719,6 @@ internal static class FeatureEndpoints
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
             return Results.Ok(new ProviderModelsResponse(Guid.Empty, provider.Type, "unavailable", "Provider model catalog is unavailable.", []));
-        }
-    }
-
-    private static async Task<IResult> GetProviderAuthenticationAsync(
-        Guid providerId,
-        IProviderRegistryReader store,
-        ProviderAdapterCatalog providerAdapters,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken)
-    {
-        var provider = await store.GetAsync(
-            currentIdentity.User.Id, providerId, cancellationToken);
-        if (provider is null) return Results.NotFound();
-        // A shared service's authentication is shared-provider management; a native one is its owner's own.
-        if (provider.OwnerUserId is null && !IsAdministrator(currentIdentity)) return AdministratorRequired();
-        if (!providerAdapters.TryResolveCapability<IProviderAuthenticationCapability>(
-                provider.Type, out var authentication))
-            return Results.Json(
-                new { error = "Provider authentication capability is unsupported." },
-                statusCode: StatusCodes.Status503ServiceUnavailable);
-        try
-        {
-            return Results.Ok(ProviderResultContract.Validate(
-                await authentication!.GetAuthenticationStatusAsync(
-                    provider, cancellationToken)));
-        }
-        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
-                   exception, cancellationToken))
-        {
-            return Results.Json(
-                new { error = "Provider authentication status is unavailable." },
-                statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }
 

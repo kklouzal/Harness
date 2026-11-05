@@ -504,7 +504,7 @@ app.MapGet("/api/provider/status", async (
         {
             provider = provider.Type,
             model = provider.Model,
-            status = FeatureEndpoints.LastKnownNativeStatus(known),
+            status = NativeAccountMetadata.StatusOf(known),
             verifiedAt = known?.AccountVerifiedAt,
             contextMaximum = (int?)null,
             contextCapabilityStatus = "unavailable",

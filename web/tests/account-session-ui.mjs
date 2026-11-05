@@ -122,7 +122,7 @@ async function handle(server, route, labels) {
   if (pathname === '/api/account/providers') return reply({
     kinds: [
       { kind: 'codex', displayName: 'Codex', status: { state: 'unknown', accountType: null, displayIdentifier: null, planType: null, refreshFailed: false, verifiedAt: null }, models: [], configurations: [] },
-      { kind: 'claude-code', displayName: 'Claude Code', status: { state: 'signed_out', accountType: null, displayIdentifier: null, planType: null, refreshFailed: false, verifiedAt: stamp }, models: [], configurations: [] },
+      { kind: 'claude-code', displayName: 'Claude Code', status: { state: 'sign_in_required', accountType: null, displayIdentifier: null, planType: null, refreshFailed: false, verifiedAt: stamp }, models: [], configurations: [] },
     ],
     defaultChat: { personalProviderId: null, instanceDefault: null, options: [] },
   })

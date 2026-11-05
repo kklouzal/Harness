@@ -100,7 +100,7 @@ export const accountPaths = {
 export const allowlistRanges = (text: string): string[] => text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0)
 
 // Account → Providers (AccountProviderEndpoints.cs): Codex and Claude Code only, from last-known metadata.
-export type NativeProviderState = 'unknown' | 'signed_in' | 'signed_out'
+export type NativeProviderState = 'unknown' | 'signed_in' | 'sign_in_required'
 export type NativeProviderModel = { id: string; displayName: string | null }
 export type NativeProviderConfiguration = { id: string; name: string; model: string; requestTimeoutSeconds: number; enabled: boolean; displayOrder: number; isPersonalDefaultChat: boolean }
 export type NativeProviderKind = {
@@ -131,7 +131,7 @@ export function decodeAccountProviders(value: unknown): AccountProviders {
     if (!isRecord(item) || (item.kind !== 'codex' && item.kind !== 'claude-code') || !text(item.displayName) || !isRecord(item.status)
         || !Array.isArray(item.models) || !Array.isArray(item.configurations)) throw new Error(invalidProviders)
     const status = item.status
-    if ((status.state !== 'unknown' && status.state !== 'signed_in' && status.state !== 'signed_out') || !nullableText(status.accountType)
+    if ((status.state !== 'unknown' && status.state !== 'signed_in' && status.state !== 'sign_in_required') || !nullableText(status.accountType)
         || !nullableText(status.displayIdentifier) || !nullableText(status.planType) || typeof status.refreshFailed !== 'boolean'
         || !nullableDate(status.verifiedAt)) throw new Error(invalidProviders)
     return {
