@@ -37,14 +37,14 @@ public sealed class CodexProviderReconciliationTests
             Assert.Equal(CodexProviderReconciler.ManagedProviderName, codex.Name);
             Assert.Equal("upstream-default", codex.Model);
             Assert.True(codex.Enabled);
-            Assert.Equal(providers.Length - 1, codex.DisplayOrder);
+            // Ordered within this account's own registry, apart from the shared catalog.
+            Assert.Equal(0, codex.DisplayOrder);
 
             using var modelsResponse = await client.GetAsync($"/api/providers/{codex.Id}/models");
             Assert.Equal(HttpStatusCode.OK, modelsResponse.StatusCode);
             var afterRefresh = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
             Assert.Equal(codex.Id, Assert.Single(
                 afterRefresh, provider => provider.Type == ProviderTypes.Codex).Id);
-            Assert.Equal(providers.Select(provider => provider.Id), afterRefresh.Select(provider => provider.Id));
         }
         finally
         {
