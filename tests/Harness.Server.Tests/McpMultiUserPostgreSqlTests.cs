@@ -395,6 +395,50 @@ public sealed class McpMultiUserPostgreSqlTests
         Assert.Equal("mcp_server_disabled", off.GetProperty("disposition").GetString());
     }
 
+    // Spec 16.3 through the lifecycle's own settlement, so a missing call fails here. A session closed is one a later call has to open again.
+    [PostgreSqlFact]
+    public async Task AnAccountThatLosesAuthorityLosesOnlyItsOwnSessions()
+    {
+        var (admin, alice, bob, carol) = (await AccountAsync("mcp-admin", AccountRoles.Administrator), await AccountAsync("mcp-alice", AccountRoles.User),
+            await AccountAsync("mcp-bob", AccountRoles.User), await AccountAsync("mcp-carol", AccountRoles.Administrator));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+        reference.Tools = [McpReferenceServer.Tool("echo")];
+        await using var factory = Host([admin, alice, bob, carol], services =>
+            services.AddSingleton(new WorkspaceSettings(Path.Combine(Path.GetTempPath(), "harness-mcp-tests-unused"))));
+        using var adminClient = ClientOf(factory, admin);
+        var id = await ServerAsync(adminClient, reference.Url);
+        await TestAsync(adminClient, id);
+        var config = (await factory.Services.GetRequiredService<McpStore>().GetConfigAsync(id, Token))!;
+        var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+        var lifecycle = factory.Services.GetRequiredService<AccountLifecycle>();
+        async Task CallAsync(CurrentUser owner) => Assert.False((await connections.CallAsync(config, owner.Id, "echo", Echo, null, null, Token)).IsError);
+        int Initializations() => reference.Methods.Count(method => method == "initialize");
+        foreach (var owner in new[] { alice, bob, carol }) await CallAsync(owner);
+        var opened = Initializations();
+
+        // A demoted Administrator still consumes shared servers as a User, so nothing of its closes.
+        await ExecuteAsync("UPDATE users SET role='User' WHERE id=@id", ("id", carol.Id));
+        await lifecycle.AfterRoleChangedAsync(carol.Id, AccountRoles.User);
+        await CallAsync(carol);
+        Assert.Equal(opened, Initializations());
+
+        await ExecuteAsync("UPDATE users SET state='disabled' WHERE id=@id", ("id", alice.Id));
+        await lifecycle.AfterDisabledAsync(alice.Id);
+        await CallAsync(bob);
+        await CallAsync(carol);
+        Assert.Equal(opened, Initializations());
+        await CallAsync(alice);
+        Assert.Equal(opened + 1, Initializations());
+
+        // A deleting account's settlement, as the worker runs it before the purge.
+        await ExecuteAsync("UPDATE users SET state='deleting' WHERE id=@id", ("id", bob.Id));
+        await lifecycle.SettleOnceAsync(bob.Id, deleting: true, Token);
+        await CallAsync(carol);
+        Assert.Equal(opened + 1, Initializations());
+        await CallAsync(bob);
+        Assert.Equal(opened + 2, Initializations());
+    }
+
     [PostgreSqlFact]
     public async Task ACredentialChangeInvalidatesEveryOwnersSessionByGeneration()
     {
