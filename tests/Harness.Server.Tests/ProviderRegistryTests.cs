@@ -281,7 +281,7 @@ public sealed class ProviderRegistryTests
 
             await TestDatabase.InitializeAsync(configuration);
             var afterMigration = await ReadProviderCheckStructureAsync(connection);
-            await TestDatabase.InitializeAsync(configuration);
+            var ownerId = (await TestDatabase.InitializeAsync(configuration)).Id;
             var afterRestart = await ReadProviderCheckStructureAsync(connection);
 
             Assert.Equal(afterMigration, afterRestart);
@@ -289,10 +289,6 @@ public sealed class ProviderRegistryTests
             Assert.Single(afterRestart, check => check.Name == "operator_providers_base_url_policy");
             Assert.DoesNotContain(afterRestart, check => check.Name.StartsWith("providers_base_url_check", StringComparison.Ordinal));
 
-            var ownerId = await ScalarGuidAsync(connection, """
-                SELECT id FROM users
-                WHERE trusted_lan_identity_key = 'provider-transport-migration'
-                """);
 
             async Task InsertProvider(string type, string? baseUrl)
             {
@@ -396,14 +392,10 @@ public sealed class ProviderRegistryTests
             Assert.DoesNotContain(providerChecksAfterMigration,
                 check => check.Name.StartsWith("__harness_expected", StringComparison.Ordinal));
 
-            await TestDatabase.InitializeAsync(configuration);
+            var ownerId = (await TestDatabase.InitializeAsync(configuration)).Id;
             Assert.Equal(afterMigration, await ReadBoundedChecksAsync());
             Assert.Equal(providerChecksAfterMigration, await ReadProviderCheckStructureAsync(connection));
 
-            var ownerId = await ScalarGuidAsync(connection, """
-                SELECT id FROM users
-                WHERE trusted_lan_identity_key = 'provider-timeout-migration'
-                """);
             async Task InsertProvider(int timeoutSeconds)
             {
                 await using var command = new NpgsqlCommand("""
@@ -659,7 +651,9 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Bootstrap_ImportsSectionsIndependentlyAndPreservesAnExistingChatDefault()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var identityKey = $"provider-independent-{Guid.NewGuid():N}";
         var owner = await TestDatabase.InitializeAsync(
             Configuration(connectionString, identityKey, "Independent imports"));
@@ -841,7 +835,9 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Bootstrap_DoesNotOverwriteExistingEmbeddingDefaultOrIncompatibleDimensions()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var users = new List<Guid>();
         try
         {

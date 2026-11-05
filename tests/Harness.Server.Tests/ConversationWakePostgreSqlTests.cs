@@ -9,7 +9,9 @@ public sealed class ConversationWakePostgreSqlTests
     [PostgreSqlFact]
     public async Task SubagentReportPreservesLongSummaryAndIsDeliveredOnceAtBoundary()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
         var config = PostgresTestSupport.Configuration(cs, $"child-boundary-{Guid.NewGuid():N}", "Child boundary owner");
         var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;

@@ -109,10 +109,19 @@ internal static class TestDatabase
         return user;
     }
 
-    // The import covers every account in the schema, and other classes' teardown deletes theirs meanwhile: a row
-    // it read can be gone by the foreign-key check, or locked in the opposite order. Neither concerns this account.
-    private static async Task BootstrapProvidersAsync(
-        string connectionString, IConfiguration configuration, CancellationToken cancellationToken)
+    private static Task BootstrapProvidersAsync(
+        string connectionString, IConfiguration configuration, CancellationToken cancellationToken) =>
+        ImportForAccountsAsync(connectionString, (connection, transaction, token) =>
+            ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, token), cancellationToken);
+
+    /// <summary>What migration gives the accounts that exist then, for a test that needs the global deny defaults.</summary>
+    internal static Task SeedGlobalDenyDefaultsAsync(string connectionString, CancellationToken cancellationToken = default) =>
+        ImportForAccountsAsync(connectionString, DenyRuleStore.MigrateAsync, cancellationToken);
+
+    // These imports cover every account in the schema, and other classes' teardown deletes theirs meanwhile: a row
+    // read here can be gone by the foreign-key check, or locked in the opposite order. Neither concerns this account.
+    private static async Task ImportForAccountsAsync(
+        string connectionString, Func<NpgsqlConnection, NpgsqlTransaction, CancellationToken, Task> import, CancellationToken cancellationToken)
     {
         await MigrationGate.WaitAsync(cancellationToken);
         try
@@ -124,7 +133,7 @@ internal static class TestDatabase
                     await using var connection = new NpgsqlConnection(connectionString);
                     await connection.OpenAsync(cancellationToken);
                     await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-                    await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
+                    await import(connection, transaction, cancellationToken);
                     await transaction.CommitAsync(cancellationToken);
                     return;
                 }
