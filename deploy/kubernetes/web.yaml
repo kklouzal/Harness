@@ -60,7 +60,7 @@ spec:
           # unavailable server never restarts this container.
           livenessProbe:
             httpGet:
-              path: /index.html
+              path: /nginx-health
               port: http
             initialDelaySeconds: 15
             periodSeconds: 20

@@ -394,12 +394,12 @@ try {
   const webPlain = port(80);
   let up = false;
   for (let attempt = 0; attempt < 100 && !up; attempt++) {
-    up = (await fetch(`http://127.0.0.1:${webPlain}/index.html`).catch(() => null))?.status === 200;
+    up = (await fetch(`http://127.0.0.1:${webPlain}/nginx-health`).catch(() => null))?.status === 200;
     if (!up) await delay(100);
   }
   assert.ok(up, `the web proxy did not start: ${logs()}`);
   await assert.rejects(connect(webTls, { ca: trust, minVersion: 'TLSv1.2' }));
-  check('the browser listener rejects handshakes until a certificate exists, while plain HTTP serves');
+  check('the browser listener rejects handshakes until a certificate exists, while plain HTTP answers health');
   await installBrowser();
   async function installBrowser() {
     await cp(path.join(pki, 'browser.pem'), path.join(browserSource, 'tls.crt'));
@@ -418,9 +418,11 @@ try {
   assert.match(handshake.stdout, /No client certificate CA names sent/);
   assert.equal((handshake.stdout.match(/BEGIN CERTIFICATE/g) ?? []).length, 2, 'the leaf and the cross-certificate');
   check('the browser listener requests no client certificate and adds the cross-certificate to its chain');
-  const viaTls = await request(webTls, trust, 'GET', '/api/settings', ['X-Forwarded-Proto: forged', 'X-Harness-Client-Verify: SUCCESS', 'X-Harness-Client-Cert: forged']);
+  const viaTls = await request(webTls, trust, 'GET', '/api/settings', ['X-Forwarded-Proto: forged', 'X-Real-IP: 203.0.113.9', 'X-Harness-Client-Verify: SUCCESS', 'X-Harness-Client-Cert: forged']);
   assert.equal(viaTls, 200);
   last = seen.at(-1);
+  assert.match(last.headers['x-real-ip'], /^\d+\.\d+\.\d+\.\d+$/);
+  assert.notEqual(last.headers['x-real-ip'], '203.0.113.9');
   assert.equal(last.headers['x-forwarded-proto'], 'https');
   assert.equal(last.headers['x-harness-proxy-key'], 'o'.repeat(40));
   assert.equal(last.headers['x-harness-client-verify'], undefined);
@@ -428,6 +430,13 @@ try {
   assert.equal(viaPlain.status, 200);
   assert.equal(seen.at(-1).headers['x-forwarded-proto'], 'http');
   check('$scheme is truthful: https on the TLS listener, http on port 80, whatever the client claims');
+  check('the client address the server limits by is the connection peer, whatever the client claims');
+  for (const target of ['/', '/index.html', '/assets/app.js', '/settings?tab=accounts']) {
+    const plain = await fetch(`http://127.0.0.1:${webPlain}${target}`, { redirect: 'manual' });
+    assert.equal(plain.status, 308, target);
+    assert.equal(plain.headers.get('location'), `https://127.0.0.1${target}`, target);
+  }
+  check('every page on port 80 redirects to HTTPS, keeping its path and query');
   for (const target of ['/api/Companion/connect', '/api/companion/connect', '/api/%43ompanion/connect'])
     assert.equal(await request(webTls, trust, 'GET', target, ['X-Harness-Client-Verify: SUCCESS']), 404, target);
   check('the companion family is 404 on the browser listener too');

@@ -242,8 +242,8 @@ Disabling managed HTTPS removes the leaf Certificate but retains the
 CA so a later hostname remains trusted. The fixed-name `harness-tls` Secret stays,
 because cert-manager does not delete issued Secrets by default, so `harness-web` keeps
 serving that certificate on port 443, unrenewed, until it expires or a hostname is saved
-again. Port 80 at `172.16.8.18` remains available for
-recovery and CA download.
+again. Port 80 at `172.16.8.18` redirects pages to HTTPS and keeps
+health and the CA download.
 
 After the CA is trusted and the HTTPS page is
 open, grant notification permission explicitly in **Settings → Desktop
@@ -313,7 +313,7 @@ A leaked root key is not protected by this: whoever holds it can sign cross-cert
 
 ## Moving browser HTTPS off the Ingress
 
-`harness-web` serves the `harness-tls` certificate itself on `harness-web-lan`'s port 443, reloading on renewal, with port 80 kept for LAN recovery. During a root transition it adds the cross-certificate to the chain. `proxy-body-size` is NGINX's own setting. ingress-nginx itself stays for Matrix.
+`harness-web` serves the `harness-tls` certificate itself on `harness-web-lan`'s port 443, reloading on renewal, with port 80 kept for the CA download and health, redirecting pages to HTTPS. During a root transition it adds the cross-certificate to the chain. `proxy-body-size` is NGINX's own setting. ingress-nginx itself stays for Matrix.
 
 This site made the move on 2026-11-04 (receipt in `review/companion-20261102/release/97c7ad051779/`), and the checked-in manifests are in the moved state. A deployment still on the Ingress moves in this order, because the browser path must never be without a route:
 
@@ -394,16 +394,15 @@ kubectl -n harness rollout status deployment/harness-web --timeout=5m
 kubectl -n harness get pods,pvc,svc
 curl --fail http://172.16.8.18/api/health/live
 curl --fail http://172.16.8.18/api/health/ready
-curl --fail http://172.16.8.18/api/provider/status
 ```
 
-After that first release, confirm both boundaries with read-only requests: from a LAN workstation `curl --fail http://172.16.8.18/api/me` succeeds (the proxy adds the key); from the sidecar, `kubectl -n harness exec deploy/harness-server -c exec-runtime -- curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/api/me` prints `403`, and `kubectl -n harness exec deploy/harness-server -c exec-runtime -- curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://harness-web/api/health/live` times out (`000`) instead of printing `200`; repeat the second with `http://172.16.8.18/api/health/live` and `https://172.16.8.17/` (`-k`).
+After that first release, confirm the boundaries with read-only requests: from a LAN workstation `curl -s -o /dev/null -w '%{http_code}\n' http://172.16.8.18/api/me` prints the `https_required` refusal's status, and the same request to `https://172.16.8.18/api/me` prints `401`, because the proxy's key admits the route and no session exists. A direct request to the server without the key is refused by the proxy-key gate. Owner Pods have no route to any of these addresses; see docs/execution.md#owner-pods.
 
 For initial installation with absent namespace/storage, after the prerequisites
 are satisfied, `kubectl apply -k deploy/kubernetes` creates the full resource set.
 Do not use that full-set command to update existing storage.
 
-Open <http://172.16.8.18/> from a LAN workstation. The server uses `Recreate`, so an update never runs two database run workers concurrently and causes a brief outage.
+Open <https://172.16.8.18/> from a LAN workstation that trusts the CA. The server uses `Recreate`, so an update never runs two database run workers concurrently and causes a brief outage.
 
 ## Brave Web Search state
 
