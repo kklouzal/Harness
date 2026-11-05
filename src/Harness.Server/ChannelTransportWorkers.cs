@@ -36,7 +36,8 @@ internal sealed record ChannelInboundReceipt(
     string? NativeUserName = null,
     Guid? BindingId = null,
     long? RouteGeneration = null,
-    long? ConnectionGeneration = null);
+    long? ConnectionGeneration = null,
+    bool LineageCurrent = false);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -184,7 +185,8 @@ internal sealed class ChannelInboxStore(
             e.native_mentions::text, e.native_attachments::text,
             e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
             e.command_name, e.native_reply_user_display_name, e.native_user_name,
-            e.native_reply_user_name, e.binding_id, e.route_generation, e.connection_generation
+            e.native_reply_user_name, e.binding_id, e.route_generation, e.connection_generation,
+            harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation)
             """;
 
     private const string ClaimSql = $"""
@@ -248,17 +250,6 @@ internal sealed class ChannelInboxStore(
         return null;
     }
 
-    /// <summary>Whether the route generation this event was admitted under is still the live one.</summary>
-    internal async Task<bool> IsLineageCurrentAsync(ChannelInboundReceipt receipt, CancellationToken cancellationToken)
-    {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT harness_channel_lineage_current(@binding, @route, @connection)", connection);
-        command.Parameters.Add("binding", NpgsqlDbType.Uuid).Value = (object?)receipt.BindingId ?? DBNull.Value;
-        command.Parameters.Add("route", NpgsqlDbType.Bigint).Value = (object?)receipt.RouteGeneration ?? DBNull.Value;
-        command.Parameters.Add("connection", NpgsqlDbType.Bigint).Value = (object?)receipt.ConnectionGeneration ?? DBNull.Value;
-        return await command.ExecuteScalarAsync(cancellationToken) is true;
-    }
-
     private async Task<ChannelInboundReceipt?> ClaimAsync(Guid owner, CancellationToken cancellationToken, string sql = ClaimSql)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
@@ -288,7 +279,8 @@ internal sealed class ChannelInboxStore(
             reader.IsDBNull(29) ? null : reader.GetString(29),
             reader.IsDBNull(31) ? null : reader.GetGuid(31),
             reader.IsDBNull(32) ? null : reader.GetInt64(32),
-            reader.IsDBNull(33) ? null : reader.GetInt64(33));
+            reader.IsDBNull(33) ? null : reader.GetInt64(33),
+            reader.GetBoolean(34));
     }
 
     internal async Task<bool> FinishAsync(
@@ -687,8 +679,9 @@ internal sealed class ChannelInboxWorker(
             throw new ChannelInboxAttachmentCleanupException(new IOException(
                 "The current source still has a pending managed-copy retirement; only its independent bounded cleanup or explicit reconciliation can settle it."));
         // Delayed input of a closed or replaced route, or of an owner or connection fenced since: it stays what it
-        // was, ignored. Nothing downloads, and it can never run under whoever holds the address now.
-        if (!await store.IsLineageCurrentAsync(receipt, cancellationToken))
+        // was, ignored. Nothing downloads, and it can never run under whoever holds the address now. The claim
+        // read the lineage; turn creation holds the binding and reads it again before anything runs.
+        if (!receipt.LineageCurrent)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
             await IgnoreAsync(receipt, "route_fenced", null, cancellationToken);

@@ -16,9 +16,12 @@ internal interface ICloakMediaTransport
     Task<CloakMediaUserResult> LookupMediaUserAsync(Guid accountId, ChannelVoiceTarget target, string query, CancellationToken cancellationToken);
     Task<IReadOnlyList<CloakMediaStream>> ReadMediaStreamsAsync(Guid accountId, ChannelVoiceTarget target, CancellationToken cancellationToken);
     Task<CloakCaptureResult> CaptureMediaAsync(Guid accountId, ChannelVoiceTarget target, CloakToolArguments arguments, CancellationToken cancellationToken);
-    // Runs one cloak_music action in the bridge for server scopeId; resolves the bridge's result
+    // Runs one cloak_music action in the bridge for server scopeId, only while the bot is in one of
+    // conversationIds (the calling conversation's bound rooms there); requesterTag names the calling
+    // owner opaquely, so status shows no other owner's requesters. Resolves the bridge's result
     // object ({ message, now_playing, volume, ... }).
-    Task<JsonElement> MusicAsync(Guid accountId, string scopeId, CloakToolArguments arguments, string? requester, CancellationToken cancellationToken);
+    Task<JsonElement> MusicAsync(Guid accountId, string scopeId, IReadOnlyList<string> conversationIds, string requesterTag,
+        CloakToolArguments arguments, string? requester, CancellationToken cancellationToken);
 }
 
 // Account, canonical route and user authorization belong to Harness. The native
@@ -100,14 +103,18 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
             throw new InvalidOperationException("This conversation is no longer bound to an enabled, authenticated and available Cloak channel.");
         if (toolName == CloakTools.MusicName)
         {
-            // The bot plays in one voice channel per server; the binding names that server.
+            // The bot plays in one voice channel per server; the binding names that server, and its room. The
+            // connection is shared: another owner's binding may hold another room of the same server, so the
+            // bridge acts only while the bot is in one of this conversation's rooms (spec 10.1, 11.2).
             var voice = bindings.Where(item => item.Mode == "voice" && item.ScopeId is not null).ToArray();
             if (voice.Length == 0)
                 throw new InvalidOperationException("Music needs this conversation's bound Cloak voice channel; nothing was changed.");
             if (voice.Select(item => (item.AccountId, item.ScopeId)).Distinct().Count() > 1)
                 throw new InvalidOperationException("This conversation is bound to voice channels in several Cloak servers; music control cannot tell which one is meant.");
             var requester = await ReadRequesterAsync(claim, cancellationToken);
-            var result = await transport.MusicAsync(voice[0].AccountId, voice[0].ScopeId!, arguments, requester, cancellationToken);
+            var result = await transport.MusicAsync(voice[0].AccountId, voice[0].ScopeId!,
+                voice.Select(item => item.ConversationId).Distinct(StringComparer.Ordinal).ToArray(),
+                claim.OwnerUserId.ToString("N"), arguments, requester, cancellationToken);
             return new(result.GetRawText(), true);
         }
         if (toolName == "cloak_user")

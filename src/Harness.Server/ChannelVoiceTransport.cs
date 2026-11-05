@@ -275,10 +275,11 @@ internal sealed class ChannelVoiceIngressWorker(
     ChannelVoiceActivityLog? activity = null,
     ChannelKnownNames? knownNames = null) : BackgroundService
 {
-    // One utterance row of the voice activity log; the transcript itself stays in the inbound event.
-    private Task RecordUtteranceAsync(ChannelVoiceIngressItem item, string outcome, long? sttMs = null,
+    // One utterance row of the voice activity log; the transcript itself stays in the inbound event. The owner
+    // is the room's, as authorized for this utterance; without one the log finds the route's eligible owner.
+    private Task RecordUtteranceAsync(ChannelVoiceIngressItem item, string outcome, Guid? owner, long? sttMs = null,
         int? characters = null) =>
-        activity?.RecordAsync(new(null, item.Account.Id, "utterance",
+        activity?.RecordAsync(new(owner, item.Account.Id, "utterance",
             item.Utterance.StartedAt ?? item.Utterance.OccurredAt ?? DateTime.UtcNow,
             item.Utterance.ScopeId, item.Utterance.ConversationId, item.Utterance.NativeUserId,
             item.Utterance.EndedAt ?? item.Utterance.OccurredAt, item.Utterance.NativeMessageId,
@@ -366,7 +367,7 @@ internal sealed class ChannelVoiceIngressWorker(
                 if (logger.IsEnabled(LogLevel.Information))
                     logger.LogInformation("Ignored unauthorized Cloak voice speaker {NativeUserId} for account {AccountId}",
                         item.Utterance.NativeUserId, item.Account.Id);
-                await RecordUtteranceAsync(item, "dropped_not_collected");
+                await RecordUtteranceAsync(item, "dropped_not_collected", null);
                 return;
             }
             await using var audio = new FileStream(path, FileMode.Open, FileAccess.Read,
@@ -386,7 +387,7 @@ internal sealed class ChannelVoiceIngressWorker(
                         item.Utterance.NativeUserId, item.Account.Id,
                         authority.CanCollect ? "voice session ended" : "binding no longer collects this room");
                 await RecordUtteranceAsync(item, authority.CanCollect ? "dropped_session_ended" : "dropped_not_collected",
-                    sttMs, transcription.Text.Length);
+                    authority.OwnerUserId, sttMs, transcription.Text.Length);
                 return;
             }
             // No-speech is a successful provider result, with no transcript or
@@ -399,7 +400,7 @@ internal sealed class ChannelVoiceIngressWorker(
             if (transcription.Text.Length > 0)
             {
                 var utterance = (await WithKnownNamesAsync(item, roomOwner, requestToken)).Utterance;
-                contexts.Append(item.Account, item.Context!, utterance, transcription.Text);
+                contexts.Append(item.Account, item.Context!, utterance, transcription.Text, authority.ContextRoute!);
                 if (authority.CanTrigger)
                     await inbox.ReceiveAsync(item.Account, new(
                         utterance.EventKey, "message", "group",
@@ -409,7 +410,7 @@ internal sealed class ChannelVoiceIngressWorker(
                         utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName), requestToken);
             }
             await RecordUtteranceAsync(item, transcription.Text.Length == 0 ? "no_speech"
-                : authority.CanTrigger ? "sent_to_agent" : "room_context", sttMs, transcription.Text.Length);
+                : authority.CanTrigger ? "sent_to_agent" : "room_context", authority.OwnerUserId, sttMs, transcription.Text.Length);
             await cloak.ReportVoiceIngressAsync(item.Account, succeeded: true);
         }
         catch (OperationCanceledException) when (item.Spool.Token.IsCancellationRequested
@@ -420,7 +421,7 @@ internal sealed class ChannelVoiceIngressWorker(
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
-            await RecordUtteranceAsync(item, "failed");
+            await RecordUtteranceAsync(item, "failed", null);
             try { await cloak.ReportVoiceIngressAsync(item.Account, succeeded: false); }
             catch (Exception persistence)
             { throw new AggregateException("Cloak voice admission failed and its owned warning could not be recorded.", exception, persistence); }
@@ -449,29 +450,39 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken)
     {
         const string sql = """
+            -- Each run is projected once: the runs not yet projected are chosen first, by one index probe each
+            -- (channel_voice_outbox_source_run_idx), so a projected run costs neither a reply read, the lineage
+            -- trigger nor a conflict check on every idle pass. ON CONFLICT still settles a concurrent pass.
+            WITH pending AS MATERIALIZED (
+                SELECT r.id AS run_id, r.owner_user_id, r.status, r.created_at, e.id AS event_id, e.account_id,
+                       e.binding_id, e.native_scope_id, e.native_conversation_id
+                FROM runs r
+                INNER JOIN channel_inbound_events e
+                  ON e.id=r.channel_origin_event_id
+                 AND e.owner_user_id=r.owner_user_id
+                WHERE r.owner_user_id=@owner
+                  AND e.status='admitted' AND e.kind='message' AND e.channel_mode='voice'
+                  AND r.status IN ('succeeded','failed')
+                  AND NOT EXISTS (SELECT 1 FROM channel_voice_outbox projected
+                      WHERE projected.source_run_id=r.id AND projected.owner_user_id=r.owner_user_id)
+            )
             INSERT INTO channel_voice_outbox (
                 id, owner_user_id, account_id, binding_id, source_event_id,
                 source_run_id,
                 native_scope_id, native_conversation_id, content, created_at)
-            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.binding_id, e.id,
-                   r.id,
-                   e.native_scope_id, e.native_conversation_id,
-                   CASE WHEN r.status='succeeded' THEN terminal.content
+            SELECT gen_random_uuid(), pending.owner_user_id, pending.account_id, pending.binding_id, pending.event_id,
+                   pending.run_id,
+                   pending.native_scope_id, pending.native_conversation_id,
+                   CASE WHEN pending.status='succeeded' THEN terminal.content
                         ELSE 'Harness could not complete that request.' END,
-                   r.created_at
-            FROM runs r
-            INNER JOIN channel_inbound_events e
-              ON e.id=r.channel_origin_event_id
-             AND e.owner_user_id=r.owner_user_id
+                   pending.created_at
+            FROM pending
             LEFT JOIN LATERAL (
                 SELECT content FROM messages
-                WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
+                WHERE run_id=pending.run_id AND owner_user_id=pending.owner_user_id AND role='assistant'
                 ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1
             ) terminal ON TRUE
-            WHERE r.owner_user_id=@owner
-              AND e.status='admitted' AND e.kind='message' AND e.channel_mode='voice'
-              AND r.status IN ('succeeded','failed')
-              AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
+            WHERE pending.status <> 'succeeded' OR terminal.content IS NOT NULL
             ON CONFLICT DO NOTHING;
             """;
         foreach (var owner in await ChannelOwners.ActiveAsync(_connectionString, cancellationToken))
@@ -558,21 +569,36 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     /// first audio to the bridge (where it may still wait for the room to fall quiet). Restart recovery
     /// reads it: a delivery interrupted before it was set was never heard and is skipped, one after it is
     /// indeterminate. False when the delivery no longer holds the row unmarked (recovery or an
-    /// administrative change settled it meanwhile): nothing may be played then.
+    /// administrative change settled it meanwhile), or when its lineage was fenced since the claim (a
+    /// demotion or a closed binding during synthesis, spec 10.3): then the row is skipped here, in the
+    /// same statement, and nothing may be played.
     /// </summary>
     internal async Task<bool> MarkFirstAudioAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
     {
         const string sql = """
-            UPDATE channel_voice_outbox
-            SET first_audio_at=clock_timestamp(), updated_at=clock_timestamp()
-            WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt AND first_audio_at IS NULL;
+            WITH marked AS (
+                UPDATE channel_voice_outbox
+                SET first_audio_at=clock_timestamp(), updated_at=clock_timestamp()
+                WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt AND first_audio_at IS NULL
+                  AND harness_channel_lineage_current(binding_id, route_generation, connection_generation)
+                RETURNING 1
+            ), fenced AS (
+                UPDATE channel_voice_outbox
+                SET status='skipped', lease_until=NULL, completed_at=clock_timestamp(),
+                    last_error='The channel route closed before voice playback began; the response was not played.',
+                    updated_at=clock_timestamp()
+                WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt AND first_audio_at IS NULL
+                  AND NOT harness_channel_lineage_current(binding_id, route_generation, connection_generation)
+                RETURNING 1
+            )
+            SELECT EXISTS (SELECT 1 FROM marked);
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", item.Id);
         command.Parameters.AddWithValue("owner", item.OwnerUserId);
         command.Parameters.AddWithValue("attempt", item.AttemptNumber);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     internal async Task CompleteAsync(

@@ -521,8 +521,10 @@ internal sealed class StorageGovernanceStore
     /// Global channel receipts past retention. Both ages exceed the adapter replay horizon, past which admission
     /// refuses an event outright, so a receipt is never gone while its event could still be taken as new. An
     /// admitted receipt lasts as long as other channel history; a rejected one needs only the shorter age.
-    /// Closed-route tombstones are diagnostics of the same age. No row lock: receipts are immutable and the serving role has no
-    /// UPDATE on them, which FOR UPDATE would need; a row another pass deleted first is simply not counted.
+    /// Closed-route tombstones are diagnostics of the admitted age (MinimumAgeDays), removed through a definer
+    /// that fixes that age, since the serving role cannot delete them. No row lock: receipts are immutable and
+    /// the serving role has no UPDATE on them, which FOR UPDATE would need; a row another pass deleted first is
+    /// simply not counted.
     /// </summary>
     internal async Task<int> RemoveExpiredChannelReceiptsAsync(CancellationToken cancellationToken = default)
     {
@@ -537,7 +539,7 @@ internal sealed class StorageGovernanceStore
                     LIMIT @limit)
                 RETURNING 1
             )
-            SELECT count(*) FROM removed;
+            SELECT (SELECT count(*) FROM removed) + harness_prune_channel_route_tombstones(@limit);
             """;
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);

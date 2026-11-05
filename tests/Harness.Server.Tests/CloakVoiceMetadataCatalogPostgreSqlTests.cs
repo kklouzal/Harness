@@ -196,7 +196,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             finally { _gate.Release(); }
         }
 
-        internal ChannelVoiceContextSnapshot? Read() => _contexts.Read(Account, Target);
+        // These tests read the session and roster, which every route sees; no speech is captured here.
+        internal ChannelVoiceContextSnapshot? Read() => _contexts.Read(Account, Target, new(Guid.Empty, 0));
 
         internal Task SnapshotAsync(long revision = 1, ChannelAccountContext? account = null, Guid? sessionId = null) =>
             HandleAsync(account ?? Account, revision, JsonSerializer.SerializeToElement(new

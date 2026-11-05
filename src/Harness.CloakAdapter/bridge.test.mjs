@@ -109,6 +109,8 @@ import {
   validateTypingCommand,
   validateVoiceCommand,
   validateMusicToolCommand,
+  musicRoomRefusal,
+  musicState,
   musicCandidates,
   validateVoicePlaybackTarget,
   voiceSessionEnvelope,
@@ -5087,7 +5089,7 @@ test('a reply waits for dead air before it starts, and a room that never quiets 
 })
 
 test('the agent music command is validated again at the bridge boundary', () => {
-  const base = { type: 'music', operationId: 'op', scopeId: 'server' }
+  const base = { type: 'music', operationId: 'op', scopeId: 'server', conversationIds: ['room'], requesterTag: 'owner-a' }
   for (const command of [
     { ...base, action: 'play', query: 'bohemian rhapsody', when: 'next', requester: 'Kyle' },
     { ...base, action: 'playlist', url: 'https://www.youtube.com/playlist?list=PL1' },
@@ -5103,7 +5105,43 @@ test('the agent music command is validated again at the bridge boundary', () => 
     { ...base, action: 'remove', number: 1 }, { ...base, action: 'play', query: 'x'.repeat(201) },
     { ...base, action: 'play', query: 'a', requester: 'x'.repeat(65) },
     { ...base, action: 'search', query: 'a', kind: 'album' },
+    { ...base, action: 'status', conversationIds: undefined }, { ...base, action: 'status', conversationIds: [] },
+    { ...base, action: 'status', conversationIds: 'room' }, { ...base, action: 'status', conversationIds: [''] },
+    { ...base, action: 'status', conversationIds: Array.from({ length: 101 }, (_, index) => `room-${index}`) },
+    { ...base, action: 'status', requesterTag: undefined }, { ...base, action: 'status', requesterTag: 'x'.repeat(101) },
   ]) assert.throws(() => validateMusicToolCommand(command), /Invalid Cloak music command/)
+})
+
+test('the agent controls music only in a room its conversation is bound to, with the bot there', () => {
+  const command = action => ({ action, scopeId: 'Server-1', conversationIds: ['room-a', 'Room-C'] })
+  const refused = /not in this conversation's voice channel/
+  // Every action that reads or changes the room's music, status included, needs the bot in a bound room.
+  for (const action of ['play', 'playlist', 'pause', 'resume', 'skip', 'clear', 'shuffle', 'volume', 'remove', 'status']) {
+    assert.equal(musicRoomRefusal({ serverId: 'server1', channelId: 'room-a' }, command(action)), null)
+    assert.equal(musicRoomRefusal({ serverId: 'server1', channelId: 'roomc' }, command(action)), null)
+    // Another owner's room in the same server, another server, or no voice session at all.
+    assert.match(musicRoomRefusal({ serverId: 'server1', channelId: 'room-b' }, command(action)), refused)
+    assert.match(musicRoomRefusal({ serverId: 'server2', channelId: 'room-a' }, command(action)), refused)
+    assert.match(musicRoomRefusal(null, command(action)), refused)
+  }
+  // A search touches no room.
+  assert.equal(musicRoomRefusal(null, command('search')), null)
+})
+
+test('music status names only the requesters of the calling owner and of native commands', () => {
+  const track = (title, requester, requesterTag) => ({ title, url: `https://youtu.be/${title}`, duration: 60, requester,
+    ...(requesterTag ? { requesterTag } : {}) })
+  const music = {
+    nowPlaying: () => ({ ...track('current', 'Bob', 'owner-b'), elapsed: 5, state: 'playing' }),
+    upcoming: () => [track('mine', 'Ann', 'owner-a'), track('native', 'Cat', null), track('theirs', 'Bob', 'owner-b')],
+    recentFailures: () => [],
+  }
+  const state = musicState(music, { get: () => 6 }, 'server', true, 'owner-a')
+  assert.equal(state.now_playing.title, 'current')
+  assert.equal(state.now_playing.requested_by, undefined)
+  assert.deepEqual(state.upcoming.map(item => [item.title, item.requested_by ?? null]),
+    [['mine', 'Ann'], ['native', 'Cat'], ['theirs', null]])
+  assert.doesNotMatch(JSON.stringify(state), /Bob|owner-/)
 })
 
 test('search candidates list YouTube Music songs with their artist, then playable YouTube videos', () => {

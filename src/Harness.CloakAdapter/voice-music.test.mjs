@@ -1063,7 +1063,7 @@ test('a /play track is named before its turn, and /nowplaying reads the playing 
   })
   assert.equal(h.music.nowPlaying('s1'), null)
   h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'aaaaaaaaaaa' }], requester: 'Kyle', reply: () => {} })
-  h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'bbbbbbbbbbb' }], requester: 'Ann', reply: () => {} })
+  h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'bbbbbbbbbbb' }], requester: 'Ann', requesterTag: 'owner-a', reply: () => {} })
   h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'ccccccccccc', title: 'Listed C', duration: 90 }], reply: () => {} })
   await until(() => h.player.active, 'play')
   // A track with a title from its playlist needs no lookup.
@@ -1072,8 +1072,9 @@ test('a /play track is named before its turn, and /nowplaying reads the playing 
   assert.deepEqual(now, { title: 'File aaaaaaaaaaa', url: 'https://www.youtube.com/watch?v=aaaaaaaaaaa',
     duration: 200, requester: 'Kyle', elapsed: 30, state: 'playing' })
   assert.equal(h.music.nowPlaying('other'), null)
-  assert.deepEqual(h.music.upcoming('s1').map(track => [track.title, track.duration, track.requester]),
-    [['Named B', null, 'Ann'], ['Listed C', 90, null]])
+  // An agent's track keeps the opaque owner tag it was queued with (the tool's status names only that owner's).
+  assert.deepEqual(h.music.upcoming('s1').map(track => [track.title, track.duration, track.requester, track.requesterTag ?? null]),
+    [['Named B', null, 'Ann', 'owner-a'], ['Listed C', 90, null, null]])
   assert.equal(h.music.pause('s1'), 'paused')
   await until(() => h.player.active === null, 'paused')
   assert.equal(h.music.nowPlaying('s1').state, 'paused')

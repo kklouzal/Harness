@@ -115,6 +115,7 @@ internal static partial class ChannelManagementEndpoints
 
     // Every route on a connection by opaque ID and status, including another administrator's and a closed one
     // whose owner is gone (spec 10.3). No agent, owner, address, project or transcript: those stay private.
+    // Live routes come first, then the most recently closed, so closed ones never crowd a live one out.
     private static async Task<IResult> ReadRouteDiagnosticsAsync(
         Guid accountId,
         HttpContext httpContext,
@@ -127,15 +128,17 @@ internal static partial class ChannelManagementEndpoints
             SELECT route.binding_id, route.generation,
                    CASE WHEN NOT route.enabled THEN 'disabled'
                         WHEN owner_account.state='active' AND owner_account.role='Administrator' THEN 'enabled'
-                        ELSE 'owner_ineligible' END
+                        ELSE 'owner_ineligible' END,
+                   NULL::timestamp with time zone AS closed_at
             FROM channel_routes route
             JOIN users owner_account ON owner_account.id=route.owner_user_id
             WHERE route.account_id=@account
             UNION ALL
-            SELECT tombstone.binding_id, tombstone.last_generation, 'closed'
-            FROM channel_route_tombstones tombstone
-            WHERE tombstone.account_id=@account
-            ORDER BY 1 LIMIT 1000;
+            (SELECT tombstone.binding_id, tombstone.last_generation, 'closed', tombstone.closed_at
+             FROM channel_route_tombstones tombstone
+             WHERE tombstone.account_id=@account
+             ORDER BY tombstone.closed_at DESC LIMIT 1000)
+            ORDER BY closed_at DESC NULLS FIRST, binding_id LIMIT 1000;
             """, connection);
         command.Parameters.AddWithValue("account", accountId);
         var routes = new List<object>();
@@ -1208,7 +1211,7 @@ internal static partial class ChannelManagementEndpoints
         return Results.Ok(new
         {
             context = contexts.Read(binding.Account,
-                new(binding.ScopeId!, binding.ConversationId))
+                new(binding.ScopeId!, binding.ConversationId), binding.Route)
         });
     }
 
@@ -1280,7 +1283,7 @@ internal static partial class ChannelManagementEndpoints
             SELECT a.id, a.state_namespace, a.type, a.configuration::text,
                    a.enabled, a.authentication_state, b.enabled, b.native_available,
                    b.channel_mode,
-                   b.native_scope_id, b.native_conversation_id
+                   b.native_scope_id, b.native_conversation_id, b.route_generation
             FROM channel_bindings b
             INNER JOIN channel_accounts a
               ON a.id=b.account_id
@@ -1296,7 +1299,8 @@ internal static partial class ChannelManagementEndpoints
         return new(account, reader.GetBoolean(4),
             ChannelAuthenticationStates.Parse(reader.GetString(5)), reader.GetBoolean(6),
             reader.GetBoolean(7), reader.GetString(8),
-            reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10));
+            reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10),
+            new(bindingId, reader.GetInt64(11)));
     }
 
     private static async Task<IResult> DeleteBindingAsync(
@@ -2551,7 +2555,8 @@ internal static partial class ChannelManagementEndpoints
         bool NativeAvailable,
         string ChannelMode,
         string? ScopeId,
-        string ConversationId);
+        string ConversationId,
+        ChannelVoiceContextRoute Route);
 
     private sealed record BindingProject(Guid Id, string State, Guid? DefaultProviderId);
 

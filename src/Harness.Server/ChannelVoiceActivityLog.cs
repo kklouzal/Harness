@@ -66,9 +66,9 @@ internal sealed class ChannelVoiceActivityLog(IConfiguration configuration, Time
         {
             var attributed = entry.OwnerUserId;
             if (attributed is null && entry.ConversationId is { } conversation)
-                attributed = (await ChannelRouteAdmission.ResolveAsync(_connectionString, entry.AccountId,
-                    new(entry.ScopeId, conversation, null), cancellationToken))?.OwnerUserId;
-            // No binding at this address, so no owner it can be private to: nothing is kept.
+                attributed = await ReadRoomOwnerAsync(entry.AccountId, entry.ScopeId, conversation, cancellationToken);
+            // No enabled binding at this address with an owner who may hold channel state, so no owner it can be
+            // private to: nothing is kept.
             if (attributed is not { } owner) return;
             await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
             var connection = ownerDb.Connection;
@@ -130,6 +130,24 @@ internal sealed class ChannelVoiceActivityLog(IConfiguration configuration, Time
             deleted += await command.ExecuteNonQueryAsync(cancellationToken);
         }
         return deleted;
+    }
+
+    // The owner of the room's enabled route, while they are an active Administrator (spec 10.3: a suspended or
+    // ineligible owner's routes start nothing, diagnostics included).
+    private async Task<Guid?> ReadRoomOwnerAsync(Guid account, string? scope, string conversation, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT route.owner_user_id FROM channel_routes route
+            JOIN users owner_account ON owner_account.id=route.owner_user_id
+            WHERE route.account_id=@account AND route.native_scope_id IS NOT DISTINCT FROM @scope
+              AND route.native_conversation_id=@conversation AND route.native_thread_id IS NULL
+              AND route.enabled AND owner_account.state='active' AND owner_account.role='Administrator';
+            """, connection);
+        command.Parameters.AddWithValue("account", account);
+        command.Parameters.Add("scope", NpgsqlDbType.Text).Value = (object?)scope ?? DBNull.Value;
+        command.Parameters.AddWithValue("conversation", conversation);
+        return await command.ExecuteScalarAsync(cancellationToken) as Guid?;
     }
 
     private static object Bound(string? value) => value is null ? DBNull.Value : value.Length <= 500 ? value : value[..500];

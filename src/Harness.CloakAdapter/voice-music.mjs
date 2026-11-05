@@ -694,7 +694,8 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       .finally(() => { describing-- }))
   }
   const describeItem = item => ({ title: item.title, url: musicWatchUrl(item.videoId),
-    duration: item.duration, requester: item.requester })
+    duration: item.duration, requester: item.requester,
+    ...(item.requesterTag != null ? { requesterTag: item.requesterTag } : {}) })
 
   async function play(item, file, session) {
     const decoder = decode(file.path, item.offset, () => musicGain(volume(item.serverId)))
@@ -830,11 +831,12 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
   return {
     // Adds tracks in order, as many as fit. Returns { place, added }: place is 0 when the first one
     // is playing (or about to), else its place in line.
-    // tracks: [{ videoId, title?, duration? }]; requester names who asked (or null). A batch (a
+    // tracks: [{ videoId, title?, duration? }]; requester names who asked (or null), requesterTag the
+    // agent's owner that queued them (opaque; null for a native command). A batch (a
     // playlist) shares its failure notices. when: 'last' (the end of the queue, the default),
     // 'next' (ahead of the upcoming tracks) or 'now' (ahead of them, and the current track is
     // skipped so the first of these plays at once).
-    enqueue({ serverId, tracks, requester = null, reply, when = 'last' }) {
+    enqueue({ serverId, tracks, requester = null, requesterTag = null, reply, when = 'last' }) {
       if (closed) throw new Error('Music is shutting down.')
       if (!['last', 'next', 'now'].includes(when)) throw new Error('Invalid queue position.')
       claim(serverId)
@@ -843,7 +845,7 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       const added = tracks.slice(0, room)
       const batch = added.length > 1 ? { failures: 0 } : null
       const items = added.map(({ videoId, title = null, duration = null }) => ({ serverId, videoId, title, duration,
-        requester, batch, reply, controller: new AbortController(), download: null, fetched: false, offset: 0, announced: false }))
+        requester, requesterTag, batch, reply, controller: new AbortController(), download: null, fetched: false, offset: 0, announced: false }))
       let place
       if (when === 'last') {
         place = (current ? 1 : 0) + queue.length
@@ -869,13 +871,13 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     // Looks a playlist up and adds its first `limit` songs (all that fit when limit is omitted).
     // Resolves { place, added, title, total }, or null when the queue was cleared or replaced (a
     // /clear, or a request from another server) while the lookup ran.
-    enqueuePlaylist({ serverId, playlistId, limit, requester = null, reply, when = 'last' }) {
-      return this.enqueueLookup({ serverId, requester, reply, when,
+    enqueuePlaylist({ serverId, playlistId, limit, requester = null, requesterTag = null, reply, when = 'last' }) {
+      return this.enqueueLookup({ serverId, requester, requesterTag, reply, when,
         lookup: (room, signal) => listPlaylist(playlistId, Math.min(limit ?? room, room), signal) })
     },
     // Runs lookup(room, signal) (a playlist read or a search: { title, tracks, total }) and queues
     // its tracks like enqueue(); the same result and null contract as enqueuePlaylist.
-    async enqueueLookup({ serverId, lookup, requester = null, reply, when = 'last' }) {
+    async enqueueLookup({ serverId, lookup, requester = null, requesterTag = null, reply, when = 'last' }) {
       if (closed) throw new Error('Music is shutting down.')
       // Refused before claim(): a refused request must not replace another server's queue.
       if (lookups >= MUSIC_LOOKUPS_MAX) throw new Error('Another playlist or search is still running; try again in a moment.')
@@ -896,7 +898,7 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
         catch (reason) { if (listing.signal.aborted) return null; throw reason }
         if (listing.signal.aborted || closed) return null
         if (result.tracks.length === 0) return { place: null, added: 0, title: result.title, total: result.total }
-        const { place, added } = this.enqueue({ serverId, tracks: result.tracks, requester, reply, when })
+        const { place, added } = this.enqueue({ serverId, tracks: result.tracks, requester, requesterTag, reply, when })
         return { place, added, title: result.title, total: result.total }
       } finally { listings.delete(listing) }
     },
