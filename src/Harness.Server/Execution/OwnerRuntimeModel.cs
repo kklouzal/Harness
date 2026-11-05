@@ -44,8 +44,6 @@ internal static class OwnerRuntimeSchema
             generation uuid,
             pod_name text,
             pod_uid text,
-            execution_container_id text,
-            native_container_id text,
             last_activity_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             transition_deadline timestamp with time zone,
             reason_code text,
@@ -115,7 +113,7 @@ internal sealed class OwnerRuntimeStore(IConfiguration configuration)
             VALUES (@owner, 'starting', @generation, @pod, @deadline, clock_timestamp(), 1)
             ON CONFLICT (owner_user_id) DO UPDATE
                 SET state='starting', generation=EXCLUDED.generation, pod_name=EXCLUDED.pod_name, pod_uid=NULL,
-                    execution_container_id=NULL, native_container_id=NULL, transition_deadline=EXCLUDED.transition_deadline,
+                    transition_deadline=EXCLUDED.transition_deadline,
                     last_activity_at=EXCLUDED.last_activity_at, reason_code=NULL,
                     revision=user_execution_runtimes.revision+1, updated_at=clock_timestamp()
                 WHERE user_execution_runtimes.state='stopped'
@@ -160,7 +158,7 @@ internal sealed class OwnerRuntimeStore(IConfiguration configuration)
         await using var connection = await SystemDb.OpenAsync(ConnectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             UPDATE user_execution_runtimes
-            SET state='stopped', generation=NULL, pod_name=NULL, pod_uid=NULL, execution_container_id=NULL, native_container_id=NULL,
+            SET state='stopped', generation=NULL, pod_name=NULL, pod_uid=NULL,
                 transition_deadline=NULL, reason_code=NULL, revision=revision+1, updated_at=clock_timestamp()
             WHERE owner_user_id=@owner AND generation=@generation AND state<>'stopped'
             """, connection);

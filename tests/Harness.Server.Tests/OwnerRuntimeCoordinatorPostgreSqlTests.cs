@@ -19,6 +19,11 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         internal readonly List<(Guid Owner, IReadOnlyList<string> Ranges)> Policies = [];
         internal bool AllRunningOnCreate = true;
         internal TaskCompletionSource? CreateGate;
+        internal readonly List<Guid> PoliciesDeleted = [];
+        // The API is down for this Pod, or its delete fails, or the delete is accepted and the Pod takes its time.
+        internal string? UnreachablePod;
+        internal int FailDeletes;
+        internal bool DeletesLinger;
 
         public async Task<string> CreatePodAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
         {
@@ -31,6 +36,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         }
         public Task<OwnerPodObservation?> GetPodAsync(string name, CancellationToken cancellationToken)
         {
+            if (name == UnreachablePod) throw new HttpRequestException("API unavailable");
             lock (Pods) return Task.FromResult(Pods.GetValueOrDefault(name));
         }
         public Task<IReadOnlyList<OwnerPodObservation>> ListPodsAsync(CancellationToken cancellationToken)
@@ -39,16 +45,22 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         }
         public Task DeletePodAsync(string name, string uid, CancellationToken cancellationToken)
         {
+            if (FailDeletes > 0 && Interlocked.Decrement(ref FailDeletes) >= 0) throw new HttpRequestException("API unavailable");
             lock (Pods)
             {
                 Deletes.Add(name);
-                if (Pods.TryGetValue(name, out var pod) && pod.Uid == uid) Pods.Remove(name);
+                if (!DeletesLinger && Pods.TryGetValue(name, out var pod) && pod.Uid == uid) Pods.Remove(name);
             }
             return Task.CompletedTask;
         }
         public Task ApplyNetworkAllowlistAsync(Guid owner, IReadOnlyList<string> ranges, CancellationToken cancellationToken)
         {
             lock (Policies) Policies.Add((owner, ranges));
+            return Task.CompletedTask;
+        }
+        public Task DeleteNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken)
+        {
+            lock (PoliciesDeleted) PoliciesDeleted.Add(owner);
             return Task.CompletedTask;
         }
     }
@@ -76,7 +88,8 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     {
         internal FakeRuntime Runtime { get; } = new();
         internal FakeNative Native { get; } = new();
-        internal bool ComponentsGone { get; set; }
+        // What a real Pod gives once it is gone: both sockets refuse. A test keeps them answering to model a process outliving its API object.
+        internal bool ComponentsGone { get; set; } = true;
         internal bool FailConnect { get; set; }
         public Task<OwnerRuntimeConnection> ConnectAsync(Guid owner, Guid generation, string podUid, CancellationToken cancellationToken) =>
             FailConnect
@@ -254,6 +267,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token)) { }
         var row = (await fixture.Store.GetAsync(owner, Token))!;
         // A partition: the API object is gone, but neither socket refuses.
+        fixture.Connector.ComponentsGone = false;
         lock (fixture.Pods.Pods) fixture.Pods.Pods.Remove(row.PodName!);
         await fixture.Store.TransitionAsync(owner, row.Generation!.Value, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Quarantined, null, "termination_unproved", null, Token);
 
@@ -357,6 +371,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
 
         await fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None);
         Assert.False(Directory.Exists(fixture.Settings.ServerNativeHome(owner)));
+        Assert.Contains(owner, fixture.Pods.PoliciesDeleted);
         await fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None);
 
         // Never one that was replaced by a link: that would delete, or claim to have deleted, somewhere else.
@@ -557,6 +572,157 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         Assert.Equal(OwnerRuntimeUnavailableException.StartFailed, refused.Code);
         Assert.False(Directory.Exists(fixture.Settings.ServerOwnerRoot(owner)));
         Assert.Equal(0, fixture.Pods.Creates);
+    }
+
+    // AC40: a Pod whose last waiter gave up holds its reservation until it is gone, and nobody has to come back for that to happen.
+    [PostgreSqlFact]
+    public async Task AStartAbandonedByItsLastWaiterIsSettledWithoutThatOwnerReturning()
+    {
+        await using var fixture = await StartAsync(maximumActivePods: 1);
+        var owner = await fixture.OwnerAsync();
+        var other = await fixture.OwnerAsync();
+        fixture.Pods.AllRunningOnCreate = false;
+        using (var waiter = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, waiter.Token));
+        var row = (await fixture.Store.GetAsync(owner, CancellationToken.None))!;
+        Assert.Equal(OwnerRuntimeStates.Unavailable, row.State);
+        Assert.Equal("start_cancelled", row.ReasonCode);
+        Assert.Single(fixture.Pods.Pods);
+        Assert.Equal(OwnerRuntimeUnavailableException.Capacity, (await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(other, OwnerRuntimePurpose.Run, CancellationToken.None))).Code);
+
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Empty(fixture.Pods.Pods);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        fixture.Pods.AllRunningOnCreate = true;
+        await using var lease = await fixture.Coordinator.AcquireAsync(other, OwnerRuntimePurpose.Run, CancellationToken.None);
+    }
+
+    // Spec 13.5: one owner's failure is that owner's. Without this, a Pod the API cannot answer for stops every other owner's idle stop.
+    [PostgreSqlFact]
+    public async Task OneOwnersFailureDoesNotStopTheOthersReconciliation()
+    {
+        await using var fixture = await StartAsync();
+        var (first, second) = (await fixture.OwnerAsync(), await fixture.OwnerAsync());
+        await (await fixture.Coordinator.AcquireAsync(first, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        await (await fixture.Coordinator.AcquireAsync(second, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        // Whichever the pass reaches first: only one of them is failing, and the other still gets its idle stop.
+        fixture.Pods.UnreachablePod = (await fixture.Store.GetAsync(first, CancellationToken.None))!.PodName;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(first, CancellationToken.None))!.State);
+        Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(second, CancellationToken.None))!.State);
+    }
+
+    // AC42 during a drain: someone else's force-delete empties the API while the processes run.
+    [PostgreSqlFact]
+    public async Task AForceDeleteDuringADrainIsNotProofEither()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        Assert.Empty(fixture.Pods.Pods);
+
+        fixture.Connector.ComponentsGone = false;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        fixture.Time.Advance(TimeSpan.FromMinutes(3));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Quarantined, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+
+        fixture.Connector.ComponentsGone = true;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+    }
+
+    // A delete the API failed when the drain began must not leave a live Pod and a stuck owner for an operator to find.
+    [PostgreSqlFact]
+    public async Task ADeleteThatFailedAsTheDrainBeganIsRepeatedEvenAfterQuarantine()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        fixture.Pods.FailDeletes = 1;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        Assert.Single(fixture.Pods.Pods);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Empty(fixture.Pods.Pods);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+
+        // The same from quarantine: the kubelet was unreachable past the deadline, then came back.
+        await (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)).DisposeAsync();
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        fixture.Pods.DeletesLinger = true;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        fixture.Time.Advance(TimeSpan.FromMinutes(3));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Quarantined, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        fixture.Pods.DeletesLinger = false;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Empty(fixture.Pods.Pods);
+    }
+
+    // AC102: spec 14.5's change while the Pod runs, widening and narrowing, with no restart and no API call when nothing changed.
+    [PostgreSqlFact]
+    public async Task AChangedAllowlistReachesARunningPodWithoutARestart()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        async Task SetAsync(string ranges)
+        {
+            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+            await connection.OpenAsync();
+            await using var update = new NpgsqlCommand("UPDATE users SET network_allowlist=@ranges::cidr[] WHERE id=@owner", connection);
+            update.Parameters.AddWithValue("ranges", ranges);
+            update.Parameters.AddWithValue("owner", owner);
+            await update.ExecuteNonQueryAsync();
+        }
+        IReadOnlyList<string> Latest() { lock (fixture.Pods.Policies) return fixture.Pods.Policies.Last(item => item.Owner == owner).Ranges; }
+        int Applied() { lock (fixture.Pods.Policies) return fixture.Pods.Policies.Count(item => item.Owner == owner); }
+
+        Assert.Empty(Latest());
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(1, Applied());
+        await SetAsync("{192.168.7.0/24}");
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(["192.168.7.0/24"], Latest());
+        await SetAsync("{}");
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Empty(Latest());
+        Assert.Equal(3, Applied());
+        Assert.Equal(1, fixture.Pods.Creates);
+        await lease.DisposeAsync();
+    }
+
+    // AC96: a Pod no row claims could be the owner's about to start, and one owner never has two.
+    [PostgreSqlFact]
+    public async Task NothingIsAdmittedWhileAnUnclaimedPodStillTerminates()
+    {
+        await using var fixture = await StartAsync();
+        var unknown = await fixture.OwnerAsync();
+        var generation = Guid.NewGuid();
+        await fixture.Pods.CreatePodAsync(unknown, generation, CancellationToken.None);
+        fixture.Pods.DeletesLinger = true;
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString
+        }).Build();
+        var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
+            configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+        var reconciling = restarted.ReconcileAtStartupAsync(CancellationToken.None);
+        await Task.Delay(200);
+        Assert.False(reconciling.IsCompleted);
+        Assert.Contains(OwnerRuntimeSettings.PodName(unknown, generation), fixture.Pods.Deletes);
+        lock (fixture.Pods.Pods) fixture.Pods.Pods.Clear();
+        await reconciling.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [PostgreSqlFact]

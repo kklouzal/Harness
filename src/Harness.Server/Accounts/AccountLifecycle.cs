@@ -403,14 +403,16 @@ internal sealed class AccountLifecycle(
         OwnerRuntimeUnavailableException { Code: OwnerRuntimeUnavailableException.StorageUnavailable } => "storage_unavailable",
         OwnerRuntimeUnavailableException => "runtime_unavailable",
         IOException or UnauthorizedAccessException => "storage_unavailable",
-        HttpRequestException => "kubernetes_unavailable",
+        HttpRequestException or InvalidDataException or System.Text.Json.JsonException => "kubernetes_unavailable",
         _ => "settlement_failed"
     };
 
     // Everything but a stopping host: a failure must keep the account denied and the record open, never stop the worker.
     private static bool IsRetryable(Exception failure) => failure is NpgsqlException or TimeoutException or OperationCanceledException
         or OwnerRuntimeUnavailableException or IOException or UnauthorizedAccessException or HttpRequestException
-        or InvalidOperationException or CodingConflictException or ProjectStorageOfflineException or StorageHelperException;
+        or InvalidOperationException or CodingConflictException or ProjectStorageOfflineException or StorageHelperException
+        // What KubernetesApiClient throws for an answer it cannot read.
+        or InvalidDataException or System.Text.Json.JsonException;
 }
 
 /// <summary>Resumes settlement and purge, and sweeps expired authentication records.</summary>
