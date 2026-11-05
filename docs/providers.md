@@ -2,7 +2,9 @@
 
 ## Registry and capabilities
 
-Settings manages owner-scoped provider records. A plugin defines its configuration fields and capability interfaces; Core owns admission, durable transcripts, tools, execution, continuations and failure handling. A declared feature, a successful metadata probe and a usable model are different things. Health checks do not generate content merely to claim a capability.
+The provider kind fixes the scope. `codex` and `claude-code` are private to one owner, who configures and signs in to them in Account → Providers, whatever their role. Every other kind is a shared instance service that Administrators manage in Settings, with no owner; the account that created one is recorded as attribution only, so removing that account removes nothing. A client cannot choose a scope, and the schema enforces the rule (`providers_scope_by_kind`). Anyone may consume the fixed union of enabled shared services and their own native providers; a conversation, project or preference that names anything else fails exactly as an absent provider does. `GET /api/providers` is that union with no shared endpoint, configuration or credential; `GET /api/admin/providers` is the shared catalog in full.
+
+A plugin defines its configuration fields and capability interfaces; Core owns admission, durable transcripts, tools, execution, continuations and failure handling. A declared feature, a successful metadata probe and a usable model are different things. Health checks do not generate content merely to claim a capability.
 
 The shipped chat paths include llama.cpp, vLLM, TensorFold, native Codex and native Claude Code. Installed descriptors also expose embeddings, speech and image-generation providers. Use the descriptor-driven Settings form rather than assuming every provider accepts the same endpoint, authentication or model fields.
 
@@ -12,16 +14,20 @@ A conversation selects a provider/model/thinking configuration. Admission snapsh
 
 | Function | Actual resolution |
 |---|---|
-| New conversations | Explicit chat default. |
+| New conversations | The account's private Chat preference, otherwise the instance's Chat default. |
 | Goal observation | Explicit goal-ledger default only. |
 | Skill learning | Explicit skill-learning default only; independent of goals. |
-| Compaction | Explicit compaction default, otherwise chat default. |
-| Memory curation | Explicit memory-curator default, otherwise compaction, otherwise chat. |
+| Compaction | Explicit compaction default, otherwise the instance's Chat default. |
+| Memory curation | Explicit memory-curator default, otherwise compaction, otherwise the instance's Chat default. |
 | Embeddings | Explicit embedding default with matching declared dimensions; a verified change in the served model or width is adopted automatically and rebuilds every vector ([details](memory.md#served-embedding-space-changes)). |
 | Speech-to-text / text-to-speech | Independent explicit speech defaults. |
 | Image generation | Explicit image-generation default; no chat fallback. |
 
-On upgrade, the skill-learning selection can be seeded from the prior goal selection once; subsequent changes and explicit clears remain independent. Legacy environment sections are one-time imports, not ongoing settings overrides. See [Configuration](configuration.md).
+There is one instance row of these defaults, and it names shared services only, with the capability its role needs. The only per-account row is the Chat preference, which may name any enabled service in the account's union. Native sign-in implies no embedding, speech, image, compaction or goal capability: those remain the instance's. Converting a single-owner database moves its shared defaults to the instance row and keeps a native Chat default as that owner's preference. A role whose old default was a native provider becomes explicitly unavailable, reported as `unavailableDefaultRoles`, with no fallback until an Administrator chooses one.
+
+A change to a shared provider or an instance default records one durable request, and `ProviderMaintenanceWorker` retries each active account's held goal work in that account's own transaction.
+
+On upgrade, the skill-learning selection can be seeded from the prior goal selection once; subsequent changes and explicit clears remain independent. Environment sections are imported once for the instance by the migration job, into shared rows with stable identifiers; the flags in `provider_registry_imports` survive reruns, so operator edits stay, and no later account imports anything. See [Configuration](configuration.md).
 
 ## OpenAI-compatible transports
 
@@ -510,9 +516,11 @@ Current operational diagnostics exclude arbitrary model/provider bodies. For par
 
 ## Removing a provider
 
-Use the deletion preview. An owned, idle provider can be removed only after explicit default roles and active work that require it are resolved. Idle conversation selections move to the enabled chat default as documented by the confirmation flow, and a coding project that names the provider as its default loses that provider and model pin; historical runs, observations and audit snapshots retain their recorded identity.
+Use the deletion preview. A personal provider touches only its owner. An owned, idle provider can be removed only after explicit default roles and active work that require it are resolved. Idle conversation selections move to the enabled chat default as documented by the confirmation flow, and a coding project that names the provider as its default loses that provider and model pin; historical runs, observations and audit snapshots retain their recorded identity.
 
 The delete request can carry the confirmed preview values so changes between preview and deletion fail rather than migrating an unexpected set of conversations. Source, scope and provider locks protect concurrent admission. A no-longer-current preview must be refreshed; it is not a request to force deletion. Disabling and deleting are different operations.
+
+Removing a shared provider reaches every account, including disabled and deleting ones, and an Administrator cannot finish another person's work. So an instance default role or a missing shared replacement refuses the request, and otherwise the request fences first: the provider is disabled and marked retiring, in the transaction that records `provider_retirements`, after which no reference anywhere can gain it. Each account is then visited in its own bounded transaction, serialized with account purge on the owner row: idle selections move to the approved shared replacement (the instance Chat default at the time, never a private provider), project pins and a personal preference naming it are cleared, and cron and binding revisions advance. An account with work still running is skipped until it settles, and nothing is reactivated or replayed. The answer is `204` when that finishes at once and `202 { status: "retiring", ownersPending }` otherwise, and `ProviderMaintenanceWorker` finishes it; the foreign key proves nothing still refers to the row before it goes. The preview shows Administrators counts only, never a private name or identifier.
 
 See the [API catalogue](api.md) for authentication, capability, model discovery, defaults, preview and removal routes.
 

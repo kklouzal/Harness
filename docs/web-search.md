@@ -4,7 +4,7 @@
 
 `web_search` is a Core-executed, read-only public-web search tool advertised to all parent and child agents. It retrieves ranked URLs and excerpts from Brave Web Search; it does not open every page, run a second model, or create a research worker. Private goal-analysis and skill-learning functions do not gain this tool.
 
-## Configure once for the owner
+## Configure once for the instance
 
 Open **Settings → Web Search**. Enter a Brave API key, select the country, search language and SafeSearch defaults, and save. The key input is write-only: a blank replacement field keeps the existing key. Removing a key is an explicit operation that also disables search. Defaults start disabled, Moderate, US and English.
 
