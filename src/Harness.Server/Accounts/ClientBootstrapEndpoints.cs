@@ -8,6 +8,8 @@ using Npgsql;
 /// </summary>
 internal static class ClientBootstrapEndpoints
 {
+    private static readonly TimeSpan HttpsStatusBound = TimeSpan.FromSeconds(3);
+
     internal sealed record ContextSettingsView(long Revision, string GoalLedgerMode);
     internal sealed record LanguagePackView(string Id, string Language);
     internal sealed record RootView(int Generation, string Sha256);
@@ -29,19 +31,26 @@ internal static class ClientBootstrapEndpoints
     {
         var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
         var current = await settings.GetAsync(cancellationToken);
-        await languagePacks.WaitRecoveredAsync(cancellationToken);
         var roots = (trust.Document?.Generations ?? [])
             .OrderBy(item => item.Generation)
             .Select(item => new RootView(item.Generation, TrustBundleDocument.RootFingerprint(item.RootPem)))
             .ToArray();
+        // Every sign-in waits for this response, so it never waits out a slow dependency: language packs report what
+        // is installed so far, and HTTPS facts are simply absent when the cluster does not answer in time.
         HttpsView? httpsView = null;
+        using var httpsBound = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        httpsBound.CancelAfter(HttpsStatusBound);
         try
         {
-            httpsView = ProjectHttps(await https.GetStatusAsync(cancellationToken), roots, identity.User.Role == AccountRoles.Administrator);
+            httpsView = ProjectHttps(await https.GetStatusAsync(httpsBound.Token), roots, identity.User.Role == AccountRoles.Administrator);
         }
         catch (HttpsAutomationUnavailableException)
         {
             // Nothing to announce without the status; Settings reports this read's failure to an Administrator.
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // The same, for a status read that outlasted its bound.
         }
         return Results.Ok(new
         {
