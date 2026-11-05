@@ -532,6 +532,8 @@ test('a registry provider status must name the requested provider and carry vali
   const metadata = { capability: { status: 'inconsistent', contextMaximum: null }, compatibility: { status: 'incompatible', detail: 'old server' } }
   assert.deepEqual(decodeRegistryProviderStatus({ providerId: 'p1', status: 'unavailable', metadata: null }, 'p1').metadata, null)
   assert.deepEqual(decodeRegistryProviderStatus({ providerId: 'p1', status: 'reachable', metadata }, 'p1').metadata, metadata)
+  assert.equal(decodeRegistryProviderStatus({ providerId: 'p1', status: 'unverified', metadata: null }, 'p1').status, 'unverified')
+  assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p1', status: 'made-up', metadata: null }, 'p1'))
   assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p2', status: 'reachable', metadata: null }, 'p1'), /invalid response/)
   assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p1', status: 'reachable',
     metadata: { ...metadata, capability: { status: 'available', contextMaximum: null } } }, 'p1'), /invalid context metadata/)

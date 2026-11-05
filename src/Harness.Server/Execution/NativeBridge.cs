@@ -141,8 +141,6 @@ internal sealed record NativeBridgeError(string Code, string Message)
     internal const string Protocol = "protocol";
     internal const string Conflict = "conflict";
     internal const string Invalid = "invalid";
-    internal const string GenerationChanged = "generation_changed";
-    internal const string AuthRequired = "auth_required";
 }
 
 // ---- Turn wire forms. HarnessMessage and HarnessToolResult cannot cross as they are: internal and ignored fields.

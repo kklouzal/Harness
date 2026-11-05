@@ -136,8 +136,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
         NativeBridgeError.Protocol => new ProviderProtocolException(error.Message),
         NativeBridgeError.Invalid => new ArgumentException(error.Message),
         NativeBridgeError.Conflict => new NativeBridgeConflictException(error.Message),
-        NativeBridgeError.Binding or NativeBridgeError.GenerationChanged or NativeBridgeError.Unavailable or NativeBridgeError.AuthRequired =>
-            new ProviderUnavailableException(error.Message),
+        NativeBridgeError.Binding or NativeBridgeError.Unavailable => new ProviderUnavailableException(error.Message),
         _ => new ProviderUnavailableException($"The native provider worker refused the request ({(int)status}).")
     };
 
@@ -377,6 +376,9 @@ internal sealed class NativeTurnPump
                         catch (NativeBridgeViolationException) { throw Violation("A native worker sent frames after its terminal frame."); }
                     }
                     if (trailing is not null) throw Violation("A native worker sent frames after its terminal frame.");
+                    // Nothing here asked for this stop: the worker is going away, so what the turn did is as unknown as if it had vanished.
+                    if (read.Frame.Failure?.Kind == NativeFailure.Cancelled && Volatile.Read(ref _cancelRequested) == 0)
+                        throw await LostAsync(new OperationCanceledException(read.Frame.Failure.Message));
                     return Finish(read.Frame);
                 }
                 await HandleAsync(read.Frame);

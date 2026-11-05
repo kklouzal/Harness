@@ -175,6 +175,12 @@ internal static class NativeWorkerHost
     {
         var expected = Encoding.UTF8.GetBytes($"Bearer {options.Token}");
         var sessions = new System.Collections.Concurrent.ConcurrentDictionary<Guid, NativeTurnSession>();
+        // A terminating worker stops its turns itself, so their processes settle inside the Pod's grace period
+        // rather than waiting out the host's shutdown timeout. The server sees an outcome it did not ask for: unknown.
+        app.Lifetime.ApplicationStopping.Register(() =>
+        {
+            foreach (var session in sessions.Values) session.Cancel();
+        });
 
         // Tokenless and content-free, for the kubelet's probes: a token on probe argv would be readable through /proc.
         app.Use(async (context, next) =>
@@ -334,7 +340,8 @@ internal static class NativeWorkerHost
         {
             var session = Session(context, sessions, operation);
             var request = await ReadAsync<NativeSteerRequest>(context, HarnessProviderLimits.MaxProviderRequestBytes);
-            await session.SteerAsync(request, context.RequestAborted);
+            if (!await session.SteerAsync(request, context.RequestAborted))
+                throw new BridgeRefusal(StatusCodes.Status409Conflict, NativeBridgeError.Conflict, "This turn is ending.");
             context.Response.StatusCode = StatusCodes.Status204NoContent;
         });
         // Requests a stop. It does not prove one: /v1/settle and /v1/state do.

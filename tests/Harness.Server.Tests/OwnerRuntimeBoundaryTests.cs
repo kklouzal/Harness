@@ -302,6 +302,14 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             using var client = factory.CreateClient();
             Assert.IsType<OwnerRuntimeCoordinator>(factory.Services.GetRequiredService<IOwnerRuntimes>());
             Assert.IsType<OwnerGenerationRecovery>(Assert.Single(factory.Services.GetServices<IOwnerRuntimeRecovery>()));
+
+            // AC79: the server resolves native kinds to its bridge adapters and has nothing that could launch a native CLI itself.
+            var catalog = factory.Services.GetRequiredService<ProviderAdapterCatalog>();
+            Assert.IsType<CodexWorkerProviderAdapter>(catalog.ResolvePlugin(ProviderTypes.Codex));
+            Assert.IsType<ClaudeCodeWorkerProviderAdapter>(catalog.ResolvePlugin(ProviderTypes.ClaudeCode));
+            foreach (var launcher in new[] { typeof(ICodexAppServerProcessFactory), typeof(ICodexAppServerRuntime), typeof(CodexAppServerConnectionHost), typeof(ICodexAccountService),
+                typeof(ICodexVersionProbe), typeof(CodexProviderAdapter), typeof(IClaudeCodeRuntime), typeof(IClaudeCodeAccountService), typeof(ClaudeCodeProviderAdapter), typeof(NativeWorkerOperations) })
+                Assert.Null(factory.Services.GetService(launcher));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

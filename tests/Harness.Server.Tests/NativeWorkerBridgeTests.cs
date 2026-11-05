@@ -1048,8 +1048,30 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.Equal(1, (await first.Client.ReadAuthScopeAsync(call, Token)).Generation);
         await first.StopAsync();
 
-        var second = await WorkerAsync(owner, root);
+        var second = await WorkerFixture.StartAsync(owner, root);
         Assert.Equal(1, (await second.Client.ReadAuthScopeAsync(call, Token)).Generation);
+        await second.StopAsync();
+
+        // A login that never reached its outcome leaves the durable marker behind, as an interrupted publication would.
+        var settings = new CodexSettings(second.Options.CodexExecutable, second.Options.CodexHome, CodexSettings.DefaultRequiredVersion);
+        await new CodexAuthenticationScopeStore(settings).BeginLoginAsync(Token);
+
+        var third = await WorkerAsync(owner, root);
+        third.SetCodexSignedIn();
+        var scope = await third.Client.ReadAuthScopeAsync(call, Token);
+        Assert.True(scope.Unresolved);
+        Assert.False((await third.Client.GetStateAsync(Token)).HasLiveWork);
+        var adapter = NativeAdapters.Codex(new TwoOwners((owner, third.Client)));
+        var provider = Provider(ProviderTypes.Codex, owner, "fixture-model");
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ExecuteTurnAsync(provider, new([HarnessMessage.User("Hello")], provider.Model), Token));
+        Assert.DoesNotContain(third.CodexRequests(), request => request.GetProperty("method").GetString() == "turn/start");
+
+        // Owner sign-in recovers it, and the generation moves on.
+        File.Delete(Path.Combine(third.Options.CodexHome, "finish-login"));
+        var recovery = await third.Client.StartLoginAsync(call, Token);
+        third.FinishCodexLogin();
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await third.Client.PollLoginAsync(call, recovery.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+        Assert.Equal(2, (await third.Client.ReadAuthScopeAsync(call, Token)).Generation);
     }
 
     // ---- Drain, settlement.
@@ -1069,6 +1091,19 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         var settlement = await worker.Client.SettleAsync(Guid.NewGuid(), TimeSpan.Zero, Token);
         Assert.True(settlement.SettlementConfirmed);
         Assert.False(settlement.PendingLiveOwner);
+    }
+
+    // The explicit diagnostic, with its whole result, over the socket and in the caller's own worker.
+    [Fact]
+    public async Task TheCodexDiagnosticRunsInTheOwnersWorker()
+    {
+        var worker = await WorkerAsync();
+        var adapter = NativeAdapters.Codex(new TwoOwners((worker.Owner, worker.Client)));
+        var result = await adapter.DiagnoseAsync(worker.Owner, Token);
+        Assert.Equal("settled", result.State);
+        Assert.False(result.Before!.AccountPresent);
+        Assert.False(result.After!.AccountPresent);
+        Assert.True(result.HoldCompleted);
     }
 
     [Fact]

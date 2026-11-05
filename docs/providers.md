@@ -351,7 +351,7 @@ them one at a time in arrival order, the same order the Harness transcript recor
 
 Provider settings offers sign-in even when Codex is already authenticated. The native
 device-code flow can replace expired access or choose another account without deleting
-credentials. Removing a configured provider does not sign out the shared runtime or
+credentials. Removing a configured provider does not sign out the owner's account or
 remove its private persistent state. Managed sign-in and accepted native execution are
 mutually exclusive; ordinary conversations can still run concurrently.
 
@@ -549,8 +549,8 @@ process reuse and admission continue to use the server's authentication evidence
 
 ## Native Claude Code
 
-The server image pins the unmodified official Linux x64 Claude Code CLI to
-`2.1.311`. Harness invokes `-p` with bidirectional `stream-json`; `-d` is a debugging
+The native-worker image pins the unmodified official Linux x64 Claude Code CLI to
+`2.1.311`, and each owner's worker runs it ([Native worker](execution.md#owner-pods)). Harness invokes `-p` with bidirectional `stream-json`; `-d` is a debugging
 flag. The native CLI owns subscription authentication, token refresh and its private
 persistent account/session state. This provider does not extract subscription OAuth
 credentials for a generic Anthropic HTTP adapter.

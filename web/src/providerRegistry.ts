@@ -492,7 +492,8 @@ export function reorderedProviderIds(providers: ProviderRecord[], providerId: st
 
 const contextStatuses = new Set(['available', 'unavailable', 'inconsistent'])
 const compatibilityStatuses = new Set(['compatible', 'incompatible', 'unavailable'])
-const healthStatuses = new Set(['reachable', 'unavailable'])
+// 'unverified': a passive read of a native provider checked nothing, so it says neither.
+const healthStatuses = new Set(['reachable', 'unavailable', 'unverified'])
 const positiveInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 
 const runtimeStatuses = new Set(['available', 'unsupported', 'unavailable', 'invalid'])

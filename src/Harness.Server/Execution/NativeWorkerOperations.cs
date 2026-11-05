@@ -27,7 +27,7 @@ internal sealed class NativeWorkerOperations(
     internal Guid Owner { get; } = owner;
     internal NativeOperationRegistry Operations { get; } = new();
     // Logins this process started, so a restarted server can end the ones it can no longer follow up.
-    private readonly List<string> _loginKinds = [];
+    private readonly List<(string Kind, string LoginId)> _logins = [];
 
     private (IProviderTurnExecutor Executor, IProviderNativeContinuationCapability Continuation, IProviderModelCatalogCapability Catalog,
         INativeAccountOperations Account, string ManagedDirectory) For(string? kind) => kind switch
@@ -71,11 +71,11 @@ internal sealed class NativeWorkerOperations(
     internal async Task<NativeLoginStart> StartLoginAsync(string kind, CancellationToken cancellationToken)
     {
         var challenge = await For(kind).Account.StartAuthenticationAsync(cancellationToken);
-        lock (_loginKinds)
+        lock (_logins)
         {
-            // Each kind allows one login at a time, so this stays bounded by its retained ids.
-            _loginKinds.Add(kind + "\n" + challenge.LoginId);
-            if (_loginKinds.Count > 128) _loginKinds.RemoveAt(0);
+            // Each kind allows one active login, so the oldest here have long settled.
+            _logins.Add((kind, challenge.LoginId));
+            if (_logins.Count > 128) _logins.RemoveAt(0);
         }
         return new(challenge.LoginId, challenge.VerificationUrl, challenge.UserCode, challenge.ExpiresAt, challenge.FlowKind);
     }
@@ -101,12 +101,11 @@ internal sealed class NativeWorkerOperations(
     /// <summary>A restarted server lost every login's binding, so none can ever be followed up: end them rather than pin the Pod until expiry.</summary>
     internal async Task AbandonLoginsAsync(CancellationToken cancellationToken)
     {
-        string[] known;
-        lock (_loginKinds) { known = _loginKinds.ToArray(); _loginKinds.Clear(); }
-        foreach (var entry in known)
+        (string Kind, string LoginId)[] known;
+        lock (_logins) { known = _logins.ToArray(); _logins.Clear(); }
+        foreach (var (kind, loginId) in known)
         {
-            var separator = entry.IndexOf('\n');
-            try { await For(entry[..separator]).Account.CancelAuthenticationAsync(entry[(separator + 1)..], cancellationToken); }
+            try { await For(kind).Account.CancelAuthenticationAsync(loginId, cancellationToken); }
             catch (Exception exception) when (exception is ProviderAuthenticationSessionNotFoundException or ProviderUnavailableException or ProviderProtocolException)
             {
                 // It already settled and was retired, or its own 15-minute expiry still ends it: it cannot block the reconnect.
@@ -252,6 +251,7 @@ internal sealed class NativeTurnSession : IAsyncDisposable
     private readonly CancellationTokenSource _heartbeatStop = new();
     private readonly Task _heartbeat;
     private readonly TimeSpan _heartbeatInterval;
+    private readonly List<Task> _steeringOutcomes = [];
     private HarnessTurnUsage? _pendingUsage;
     private long _sequence;
     private int _dead;
@@ -368,14 +368,24 @@ internal sealed class NativeTurnSession : IAsyncDisposable
         return true;
     }
 
+    /// <summary>False when the turn is already ending, so the instruction was never offered to it.</summary>
     internal async Task<bool> SteerAsync(NativeSteerRequest request, CancellationToken cancellationToken)
     {
         var instruction = new RunSteeringInstruction(request.Content);
-        await _steering.Writer.WriteAsync(instruction, cancellationToken);
-        _ = instruction.Delivery.ContinueWith(async delivered =>
-                await EventAsync(next => new(next, NativeFrameTypes.Steering, Flag: delivered.Result, Id: request.Id)),
-            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-        return true;
+        var outcome = ReportAsync();
+        lock (_steeringOutcomes) _steeringOutcomes.Add(outcome);
+        try { await _steering.Writer.WriteAsync(instruction, cancellationToken); return true; }
+        catch (System.Threading.Channels.ChannelClosedException)
+        {
+            instruction.Close();
+            return false;
+        }
+
+        async Task ReportAsync()
+        {
+            var delivered = await instruction.Delivery;
+            await EventAsync(next => new(next, NativeFrameTypes.Steering, Flag: delivered, Id: request.Id));
+        }
     }
 
     private sealed class BridgedSteering(Channel<RunSteeringInstruction> channel) : IRunSteeringSource
@@ -439,7 +449,15 @@ internal sealed class NativeTurnSession : IAsyncDisposable
 
     internal async Task CompleteAsync(HarnessTurnResult? result, Exception? failure)
     {
+        // An instruction the provider accepted must be reported as accepted before the terminal frame ends the stream:
+        // the server closes whatever is still unsettled at the end, and that would be a false "not delivered".
         _steering.Writer.TryComplete();
+        while (_steering.Reader.TryRead(out var unread)) unread.Close();
+        Task[] outcomes;
+        lock (_steeringOutcomes) outcomes = _steeringOutcomes.ToArray();
+        // The runtime settles what it took before it returns. If it somehow did not, the terminal frame still goes out.
+        try { await Task.WhenAll(outcomes).WaitAsync(NativeBridgeLimits.TrailingGrace); }
+        catch (TimeoutException) { }
         await _heartbeatStop.CancelAsync();
         await _heartbeat;
         var terminal = (long next) => failure is null

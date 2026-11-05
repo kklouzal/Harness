@@ -21,27 +21,34 @@ public sealed partial class RunWorkerPostgreSqlTests
     public async Task ANativeRunDispatchesItsToolsOnTheServerAndRecordsTheirReceipts()
     {
         var (fixture, worker, adapter) = await NativeRunRigAsync();
-        await using var _ = worker;
+        await using var ownedWorker = worker;
         try
         {
             worker.ScriptCodexToolCalls((ExecTool.Name, new { command = "printf bridged" }));
             var runtime = new RecordingExecRuntime(Workspace(fixture));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
-                providerTurnExecutor: adapter, execRuntime: runtime,
+                providerTurnExecutor: adapter, providerNativeContinuation: adapter, execRuntime: runtime,
                 providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
 
             Assert.Equal(1, runtime.CallCount);
             var tool = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
             Assert.Equal("printf bridged", tool.Command);
             Assert.Contains("bridged", tool.ProviderResultContent, StringComparison.Ordinal);
-            Assert.Null(await ReadRunError(fixture.ConnectionString, fixture.RunId));
+            await using (var connection = new Npgsql.NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var status = new Npgsql.NpgsqlCommand("SELECT status FROM runs WHERE id=@id", connection);
+                status.Parameters.AddWithValue("id", fixture.RunId);
+                Assert.Equal("succeeded", await status.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+            }
 
-            // The CLI received the receipt, ran in its managed directory, and was told nothing of the workspace.
-            var log = File.ReadAllText(worker.CodexRequestLog);
-            Assert.Contains("bridged", log, StringComparison.Ordinal);
-            Assert.DoesNotContain(Workspace(fixture).ManagedRootPath, log, StringComparison.Ordinal);
-            Assert.Contains(worker.Options.CodexManagedDirectory, log, StringComparison.Ordinal);
+            // The CLI received the receipt, and every working directory it was given is its managed one, never the workspace.
+            Assert.Contains("bridged", File.ReadAllText(worker.CodexRequestLog), StringComparison.Ordinal);
+            var rooted = worker.CodexRequests().Where(request => request.TryGetProperty("params", out var parameters) && parameters.ValueKind == JsonValueKind.Object
+                && parameters.TryGetProperty("cwd", out _)).ToArray();
+            Assert.NotEmpty(rooted);
+            Assert.All(rooted, request => Assert.Equal(worker.Options.CodexManagedDirectory, request.GetProperty("params").GetProperty("cwd").GetString()));
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }
@@ -51,7 +58,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     public async Task ADenyRuleRefusesANativeCallOnTheServerAndTheCliHearsTheRefusal()
     {
         var (fixture, worker, adapter) = await NativeRunRigAsync();
-        await using var _ = worker;
+        await using var ownedWorker = worker;
         try
         {
             var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
@@ -69,7 +76,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, claim,
-                providerTurnExecutor: adapter, execRuntime: new RecordingExecRuntime(workspace),
+                providerTurnExecutor: adapter, providerNativeContinuation: adapter, execRuntime: new RecordingExecRuntime(workspace),
                 toolPolicy: DenyRulePolicy(fixture),
                 providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
 
@@ -87,7 +94,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     public async Task ABridgeLostDuringAToolFailsTheRunAsUnknownAndNeverRunsTheToolAgain()
     {
         var (fixture, worker, adapter) = await NativeRunRigAsync();
-        await using var _ = worker;
+        await using var ownedWorker = worker;
         try
         {
             worker.ScriptCodexToolCalls((ExecTool.Name, new { command = "true" }));
@@ -100,13 +107,42 @@ public sealed partial class RunWorkerPostgreSqlTests
                 }
             };
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            await Assert.ThrowsAnyAsync<Exception>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
-                providerTurnExecutor: adapter, execRuntime: runtime,
+            var failure = await Assert.ThrowsAsync<NativeBridgeLostException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                providerTurnExecutor: adapter, providerNativeContinuation: adapter, execRuntime: runtime,
                 providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution));
 
+            Assert.Contains("unknown", failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(failure.Message, RunWorker.FailureText(failure));
             Assert.Equal(1, runtime.CallCount);
-            Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            var receipt = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("true", receipt.Command);
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    // AC85: native inference needs the owner's Pod, the tool still goes only to the chosen companion, and the execution container is not touched.
+    [PostgreSqlFact]
+    public async Task ANativeRunWithACompanionToolRunsTheToolOnTheCompanionOnly()
+    {
+        await using var rig = await NodeRigAsync();
+        await using var worker = await WorkerFixture.StartAsync(rig.Fixture.UserId, null);
+        worker.SetCodexSignedIn();
+        var runtimes = new TestOwnerRuntimes(native: worker.Client);
+        var adapter = NativeAdapters.Codex(runtimes);
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation");
+        rig.Router.OnCall = (call, _) => FakeDeviceRouter.Ok(call, new { status = "completed", stdout = "from the device", stderr = "", exitCode = 0 });
+        worker.ScriptCodexToolCalls((ExecTool.Name, new { command = "uname" }));
+        var harnessRuntime = new RecordingExecRuntime(rig.Workspaces);
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+
+        await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim,
+            providerTurnExecutor: adapter, providerNativeContinuation: adapter, nodeTools: rig.Service, execRuntime: harnessRuntime,
+            providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+            runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+
+        Assert.Equal(0, harnessRuntime.CallCount);
+        Assert.Single(rig.Router.Calls);
+        Assert.All(runtimes.Acquired, item => Assert.Equal(OwnerRuntimePurpose.Native, item.Purpose));
+        Assert.NotEmpty(runtimes.Acquired);
     }
 }

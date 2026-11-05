@@ -2,6 +2,7 @@ using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -25,6 +26,42 @@ public sealed class CodexAuthEndpointTests
     {
         using var started = await client.PostAsync(LoginPath, null);
         Assert.Equal(HttpStatusCode.Created, started.StatusCode);
+    }
+
+    // AC84: a page polling this never starts the owner's Pod and never claims signed out for an account nothing has checked.
+    [Fact]
+    public async Task Account_PassiveReadStartsNothingAndSaysUnknownNotSignedOut()
+    {
+        await using var factory = new CodexAuthFactory(new StubAccountService
+        {
+            ReadAccount = _ => throw new InvalidOperationException("A passive read reached the worker.")
+        });
+        using var client = factory.CreateClient();
+        for (var index = 0; index < 3; index++)
+        {
+            using var response = await client.GetAsync(AuthenticationPath);
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.False(body.RootElement.GetProperty("known").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("verifiedAt").ValueKind);
+            Assert.Equal(OwnerRuntimeStates.Stopped, body.RootElement.GetProperty("runtimeState").GetString());
+        }
+        Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
+    }
+
+    // Spec 9.2.3: starting or replacing a sign-in needs a recently confirmed password. Following one up does not.
+    [Fact]
+    public async Task OnlyStartingASignInRequiresFreshAuthentication()
+    {
+        await using var factory = new CodexAuthFactory(new StubAccountService());
+        using var client = factory.CreateClient();
+        var endpoints = factory.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>()
+            .Where(endpoint => endpoint.RoutePattern.RawText?.StartsWith("/api/provider-plugins/{providerType}/authentication", StringComparison.Ordinal) == true).ToArray();
+        Assert.NotEmpty(endpoints);
+        var fresh = endpoints.Where(endpoint => endpoint.Metadata.GetMetadata<RequireFreshAuthenticationAttribute>() is not null).ToArray();
+        var start = Assert.Single(fresh);
+        Assert.Equal("/api/provider-plugins/{providerType}/authentication/login", start.RoutePattern.RawText);
+        Assert.Contains("POST", start.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods);
     }
 
     [Fact]

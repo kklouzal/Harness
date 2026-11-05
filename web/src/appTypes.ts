@@ -9,7 +9,7 @@ export type Health = 'checking' | 'ready' | 'unavailable'
 export type ProviderStatus = {
   provider: string
   model: string
-  status: 'reachable' | 'unavailable'
+  status: 'reachable' | 'unavailable' | 'unverified'
   contextMaximum: number | null
   contextCapabilityStatus: string
   compatibilityStatus: string
@@ -318,7 +318,7 @@ export type Run = {
 
 export type RegistryProviderStatus = {
   providerId: string
-  status: 'reachable' | 'unavailable'
+  status: 'reachable' | 'unavailable' | 'unverified'
   metadata: {
     capability: { status: string; contextMaximum: number | null }
     compatibility: { status: string; detail: string | null }
