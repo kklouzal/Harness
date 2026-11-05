@@ -6,6 +6,8 @@ export type ProviderRecord = {
   id: string
   name: string
   type: string
+  /** Fixed by kind: `personal` is Codex or Claude Code, private to this account; everything else is a shared instance service. */
+  scope: 'instance' | 'personal'
   baseUrl: string | null
   model: string
   requestTimeoutSeconds: number
@@ -192,7 +194,8 @@ export type DefaultProviderRole = 'chat' | 'compaction' | 'embedding' | 'goal-le
   | 'memory-curator' | 'skill-learning' | 'speech-to-text' | 'text-to-speech'
 
 export function defaultProviderPath(role: DefaultProviderRole, providerId?: string): string {
-  const path = `/api/providers/default-${role}`
+  // The instance's Chat default; a person's own preference is a separate route (Account).
+  const path = role === 'chat' ? '/api/admin/providers/default-chat' : `/api/providers/default-${role}`
   return providerId ? `${path}/${encodeURIComponent(providerId)}` : path
 }
 
@@ -257,6 +260,66 @@ function decodeProviderConfiguration(
 }
 
 
+export const isNativeProviderKind = (type: string): boolean => type === 'codex' || type === 'claude-code'
+
+/**
+ * GET /api/providers: what this account may consume. A shared service comes without endpoint or configuration, so the
+ * record carries empty ones; only the caller's own native rows have configuration, limited to their plugin's fields.
+ */
+export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDescriptor[]): ProviderRecord[] {
+  if (!Array.isArray(value)) throw new Error('Provider registry returned an invalid response.')
+  const providers = value.map((item): ProviderRecord => {
+    if (!item || typeof item !== 'object') throw new Error('Provider registry returned an invalid record.')
+    const record = item as Record<string, unknown>
+    const type = requireString(record.type, 'type')
+    const plugin = plugins.find((candidate) => candidate.type === type)
+    if (!plugin) throw new Error('Provider registry returned an unsupported type.')
+    if (record.scope !== 'instance' && record.scope !== 'personal') throw new Error('Provider scope is invalid.')
+    const flags = ['enabled', 'isDefaultChat', 'isDefaultCompaction', 'isDefaultMemoryCurator', 'isDefaultEmbedding', 'isDefaultSpeechToText',
+      'isDefaultTextToSpeech', 'isDefaultImageGeneration', 'isDefaultGoalLedger', 'isDefaultSkillLearning'] as const
+    if (flags.some((flag) => typeof record[flag] !== 'boolean')) throw new Error('Provider state is invalid.')
+    if (!Number.isInteger(record.requestTimeoutSeconds) || (record.requestTimeoutSeconds as number) < 1
+        || (record.requestTimeoutSeconds as number) > MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) throw new Error('Provider timeout is invalid.')
+    if (!Number.isInteger(record.displayOrder) || (record.displayOrder as number) < 0) throw new Error('Provider order is invalid.')
+    return {
+      id: requireString(record.id, 'id'),
+      name: requireBoundedString(record.name, 'name', 100),
+      type,
+      scope: record.scope,
+      baseUrl: null,
+      model: requireBoundedString(record.model, 'model', 500),
+      requestTimeoutSeconds: record.requestTimeoutSeconds as number,
+      enabled: record.enabled as boolean,
+      displayOrder: record.displayOrder as number,
+      embeddingDimensions: (record.embeddingDimensions ?? null) as number | null,
+      configuration: record.scope === 'personal' && record.configuration ? decodeProviderConfiguration(record.configuration, plugin) : {},
+      isDefaultChat: record.isDefaultChat as boolean,
+      isDefaultCompaction: record.isDefaultCompaction as boolean,
+      isDefaultMemoryCurator: record.isDefaultMemoryCurator as boolean,
+      isDefaultEmbedding: record.isDefaultEmbedding as boolean,
+      isDefaultSpeechToText: record.isDefaultSpeechToText as boolean,
+      isDefaultTextToSpeech: record.isDefaultTextToSpeech as boolean,
+      isDefaultImageGeneration: record.isDefaultImageGeneration as boolean,
+      isDefaultGoalLedger: record.isDefaultGoalLedger as boolean,
+      isDefaultSkillLearning: record.isDefaultSkillLearning as boolean,
+    }
+  })
+  if (new Set(providers.map((provider) => provider.id)).size !== providers.length) throw new Error('Provider registry returned duplicate IDs.')
+  return providers
+}
+
+/** GET /api/admin/providers: the shared catalog with full detail, for Settings. */
+export function decodeSharedProviderCatalog(
+  value: unknown,
+  plugins: ProviderPluginDescriptor[],
+): { providers: ProviderRecord[]; unavailableDefaultRoles: string[] } {
+  if (!value || typeof value !== 'object') throw new Error('Provider registry returned an invalid response.')
+  const record = value as Record<string, unknown>
+  const roles = record.unavailableDefaultRoles
+  if (!Array.isArray(roles) || !roles.every((role) => typeof role === 'string')) throw new Error('Provider registry returned an invalid response.')
+  return { providers: decodeProviders(record.providers, plugins), unavailableDefaultRoles: roles as string[] }
+}
+
 export function decodeProviders(
   value: unknown,
   plugins: ProviderPluginDescriptor[],
@@ -318,6 +381,7 @@ export function decodeProviders(
       id: requireString(record.id, 'id'),
       name: requireBoundedString(record.name, 'name', 100),
       type,
+      scope: 'instance',
       baseUrl: record.baseUrl === null ? null : requireHttpBaseUrl(record.baseUrl),
       model: requireBoundedString(record.model, 'model', 500),
       requestTimeoutSeconds: requestTimeoutSeconds as number,
@@ -492,8 +556,8 @@ export function reorderedProviderIds(providers: ProviderRecord[], providerId: st
 
 const contextStatuses = new Set(['available', 'unavailable', 'inconsistent'])
 const compatibilityStatuses = new Set(['compatible', 'incompatible', 'unavailable'])
-// 'unverified': a passive read of a native provider checked nothing, so it says neither.
-const healthStatuses = new Set(['reachable', 'unavailable', 'unverified'])
+// A native provider's status read is passive: what the last check learned, never a live probe.
+const healthStatuses = new Set(['reachable', 'unavailable', 'unknown', 'signed_in', 'sign_in_required'])
 const positiveInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 
 const runtimeStatuses = new Set(['available', 'unsupported', 'unavailable', 'invalid'])

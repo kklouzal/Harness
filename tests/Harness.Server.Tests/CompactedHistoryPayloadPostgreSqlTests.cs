@@ -342,7 +342,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
 
     private async Task WithHistoryAsync(Func<HistoryFixture, Task> body)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(connectionString, $"compacted-payload-{Guid.NewGuid():N}", "Payload owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
         try

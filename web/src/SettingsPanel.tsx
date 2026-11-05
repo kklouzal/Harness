@@ -10,6 +10,7 @@ import { SkillModeSettings } from './SkillModeSettings.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength, providerAccountDetails } from './providerAuth.ts'
 import {
   defaultProviderPath,
+  isNativeProviderKind,
   MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS,
   providerModelValue,
   providerSupports,
@@ -241,7 +242,7 @@ function ProviderAuthCard({ settings }: { settings: SettingsController }) {
           {!authenticationScopedToProvider && authenticationPlugins.length > 1 && <label>Authentication provider<select value={authenticationPlugin.type} onChange={(event) => setAuthenticationPluginType(event.target.value)}>{authenticationPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>}
           <button className="secondary-button" disabled={providerAccountLoading || providerLoginStarting} onClick={verifyProviderAccount} type="button">Refresh</button>
         </div>}
-        description={`This account is yours, and shared by all your ${authenticationPlugin.displayName} providers.`}
+        description={`Your own ${authenticationPlugin.displayName} sign-in, shared by your ${authenticationPlugin.displayName} configurations. No other account can use it.`}
         title={`${authenticationPlugin.displayName} account`}
         titleId="provider-auth-title"
       />
@@ -249,7 +250,7 @@ function ProviderAuthCard({ settings }: { settings: SettingsController }) {
         {providerAccountLoading && <p className="muted" role="status">Checking {authenticationPlugin.displayName} account…</p>}
         {!providerAccountLoading && providerAccountError && <div className="provider-auth-error" role="alert"><p>{providerAccountError}</p><button onClick={verifyProviderAccount} type="button">Retry</button></div>}
         {!providerAccountLoading && !providerAccountError && providerAccount?.authenticated && <>
-          <p className="provider-auth-connected"><strong>Connected</strong><span>{providerAccount.verifiedAt ? `Last checked ${formatProviderAuthenticationExpiry(providerAccount.verifiedAt)}.` : `${authenticationPlugin.displayName} authentication is active.`}</span></p>
+          <p className="provider-auth-connected"><strong>Connected</strong><span>{authenticationPlugin.displayName} authentication is active for your account.</span></p>
           {providerAccountDetails(providerAccount).length > 0 && <dl className="provider-detail-grid provider-auth-details">
             {providerAccountDetails(providerAccount).map((detail) => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.value}</dd></div>)}
           </dl>}
@@ -320,7 +321,7 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
           })
           setProviderModelCatalog(null)
           setProviderDiscoveryConnectionStatus(null)
-        }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small id="provider-type-help">Create a new provider to use a different plugin type.</small>}</label>
+        }}>{providerPlugins.filter((plugin) => !isNativeProviderKind(plugin.type) || plugin.type === providerForm.type).map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small id="provider-type-help">Create a new provider to use a different plugin type.</small>}</label>
         {providerFormPlugin?.configurationFields.map((field) => field.kind === 'boolean'
           ? <label className="provider-checkbox" key={field.key}><input disabled={providerMutation !== null} aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
           : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}

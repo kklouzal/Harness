@@ -168,7 +168,8 @@ try {
     if (pathname === `/api/providers/${providerId}/models`) return route.fulfill({ json: modelCatalog('fixture-model') })
     if (pathname === `/api/providers/${codexProviderId}/models`) return route.fulfill({ json: modelCatalog('fixture-model', codexProviderId, 'codex') })
     if (pathname === '/api/provider-plugins/codex/authentication') return route.fulfill({ json: { authenticated: false, accountType: null, displayIdentifier: null, planType: null } })
-    if (pathname === '/api/providers') return route.fulfill({ json: [provider, codexProvider] })
+    if (pathname === '/api/providers') return route.fulfill({ json: [{ ...provider, scope: 'instance' }, { ...codexProvider, scope: 'personal' }] })
+    if (pathname === '/api/admin/providers') return route.fulfill({ json: { providers: [provider], unavailableDefaultRoles: [] } })
     if (pathname === '/api/provider-plugins') return route.fulfill({ json: [plugin, codexPlugin] })
     if (pathname === '/api/https') {
       if (request.method() === 'GET') {

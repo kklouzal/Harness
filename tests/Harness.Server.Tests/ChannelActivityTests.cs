@@ -198,7 +198,7 @@ public sealed class ChannelActivityTests
     {
         var eventId = Guid.NewGuid();
         var owner = Guid.NewGuid();
-        return new(eventId, Guid.NewGuid(),
+        return new(eventId, Guid.NewGuid(), owner,
             new(Guid.NewGuid(), owner, "test",
                 System.Text.Json.JsonSerializer.SerializeToElement(new { })),
             new("group", new("scope", "channel", null),

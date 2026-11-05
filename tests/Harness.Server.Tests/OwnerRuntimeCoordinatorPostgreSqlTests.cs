@@ -219,6 +219,38 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         Assert.False(Directory.Exists(Path.Combine(fixture.Settings.ServerControlRoot, owner.ToString("D"), generation.ToString("D"))));
     }
 
+    // Account purge's seam: nothing goes while the Pod may still be writing, everything goes once it is proved stopped, and repeating is safe.
+    [PostgreSqlFact]
+    public async Task NativeStateIsRetiredOnlyAfterThePodIsProvedStopped()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None))
+        {
+            var home = fixture.Settings.ServerNativeHome(owner);
+            Directory.CreateDirectory(Path.Combine(home, "codex", ".harness"));
+            await File.WriteAllTextAsync(Path.Combine(home, "codex", ".harness", "authentication-scope.json"), "{}");
+            await File.WriteAllTextAsync(Path.Combine(home, "credential"), "secret");
+            await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None));
+            Assert.True(File.Exists(Path.Combine(home, "credential")));
+        }
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.GetStatusAsync(owner, CancellationToken.None)).State);
+
+        await fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None);
+        Assert.False(Directory.Exists(fixture.Settings.ServerNativeHome(owner)));
+        await fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None);
+
+        // Never one that was replaced by a link: that would delete, or claim to have deleted, somewhere else.
+        var elsewhere = Directory.CreateDirectory(Path.Combine(fixture.Root, "elsewhere")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(elsewhere, "kept"), "kept");
+        Directory.CreateSymbolicLink(fixture.Settings.ServerNativeHome(owner), elsewhere);
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None));
+        Assert.True(File.Exists(Path.Combine(elsewhere, "kept")));
+    }
+
     [PostgreSqlFact]
     public async Task ConcurrentRequestsJoinOneStart()
     {

@@ -33,7 +33,7 @@ import {
   type HarnessNotification,
 } from './notifications.ts'
 import type { AttentionView } from './ConversationRail.tsx'
-import { decodeProviderPlugins, decodeProviderStatus, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 import { viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
@@ -174,9 +174,12 @@ export function App({ session }: { session: AccountSession }) {
   const [pendingAttachmentWork, setPendingAttachmentWork] = useState<PendingAttachmentWork | null>(null)
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
   const [providers, setProviders] = useState<ProviderRecord[]>([])
+  // Settings manages the shared catalog in full; every section consumes the visible union above.
+  const [sharedProviders, setSharedProviders] = useState<ProviderRecord[]>([])
   const [providerPlugins, setProviderPlugins] = useState<ProviderPluginDescriptor[]>([])
   const [providersLoading, setProvidersLoading] = useState(false)
   const providerLoadGenerationRef = useRef(0)
+  const sharedProviderLoadGenerationRef = useRef(0)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
     initialWorkspaceNavigationRef.current?.settingsSection ?? 'connections')
@@ -364,10 +367,22 @@ export function App({ session }: { session: AccountSession }) {
     setAgentMutations(next)
   }, [])
 
-  const loadProviders = createProviderListLoader({
-    providerPlugins, providerLoadGenerationRef, setProviders, setProvidersLoading, setProviderError,
-    setSelectedSettingsProviderId, api,
+  const loadVisibleProviders = createProviderListLoader({
+    providerPlugins, providerLoadGenerationRef, providerListPath: '/api/providers', decodeProviderList: decodeVisibleProviders,
+    setProviders, setProvidersLoading, setProviderError, setSelectedSettingsProviderId: () => undefined, api,
   })
+  const loadSharedProviders = createProviderListLoader({
+    providerPlugins, providerLoadGenerationRef: sharedProviderLoadGenerationRef, providerListPath: '/api/admin/providers',
+    decodeProviderList: (value, plugins) => decodeSharedProviderCatalog(value, plugins).providers,
+    setProviders: setSharedProviders, setProvidersLoading, setProviderError, setSelectedSettingsProviderId, api,
+  })
+  const loadProviders = async (signal?: AbortSignal, plugins?: ProviderPluginDescriptor[]): Promise<boolean> => {
+    const [visible, shared] = await Promise.all([
+      loadVisibleProviders(signal, plugins),
+      administrator ? loadSharedProviders(signal, plugins) : Promise.resolve(true),
+    ])
+    return visible && shared
+  }
 
   async function loadProviderPlugins(signal?: AbortSignal) {
     const loaded = decodeProviderPlugins(await api<unknown>(
@@ -921,7 +936,7 @@ export function App({ session }: { session: AccountSession }) {
           providerLoadGenerationRef={providerLoadGenerationRef}
           providerPlugins={providerPlugins}
           providerStatus={providerStatus}
-          providers={providers}
+          providers={sharedProviders}
           providersLoading={providersLoading}
           ref={settingsRef}
           runtimeSettings={runtimeSettings}

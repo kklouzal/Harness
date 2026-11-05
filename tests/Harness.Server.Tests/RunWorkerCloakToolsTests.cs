@@ -19,7 +19,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
             await using (var command = new NpgsqlCommand("""
-                INSERT INTO channel_accounts(id,owner_user_id,name,type,authentication_state,enabled)
+                INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state,enabled)
                 VALUES(@account,@owner,'Cloak guard','cloak','authenticated',TRUE);
                 INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,
                     display_name,conversation_kind,native_conversation_id)
@@ -33,7 +33,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await command.ExecuteNonQueryAsync();
             }
             var observationFloor = await ChannelNativeAvailability.ReadObservedAtFloorAsync(fixture.ConnectionString,
-                fixture.UserId, accountId, TestContext.Current.CancellationToken);
+                accountId, TestContext.Current.CancellationToken);
             await using (var transaction = await connection.BeginTransactionAsync())
             {
                 await ChannelNativeAvailability.ApplyCompleteBindingObservationAsync(connection, transaction,

@@ -351,10 +351,12 @@ internal static class AccountEndpoints
     private static async Task<IResult> RevokeInvitationAsync(Guid accountId, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken) =>
         ChangeResult(await store.RevokeInvitationAsync(identity.User.Id, accountId, cancellationToken));
 
-    private static async Task<IResult> ChangeRoleAsync(Guid accountId, RoleRequest request, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken)
+    private static async Task<IResult> ChangeRoleAsync(Guid accountId, RoleRequest request, CurrentIdentity identity, AccountStore store, AccountLifecycle lifecycle, CancellationToken cancellationToken)
     {
         if (!AccountRoles.IsValid(request.Role)) return Results.BadRequest(new { error = "The role must be User or Administrator." });
-        return ChangeResult(await store.ChangeRoleAsync(identity.User.Id, accountId, request.Role!, cancellationToken));
+        var change = await store.ChangeRoleAsync(identity.User.Id, accountId, request.Role!, cancellationToken);
+        if (change == AccountChange.Applied) await lifecycle.AfterRoleChangedAsync(accountId, request.Role!, cancellationToken);
+        return ChangeResult(change);
     }
 
     private static async Task<IResult> DisableAsync(Guid accountId, CurrentIdentity identity, AccountStore store, AccountLifecycle lifecycle, CancellationToken cancellationToken)

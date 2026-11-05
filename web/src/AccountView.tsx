@@ -1,8 +1,8 @@
-// Spec 17.1: one's own account. Panels for the personal Providers list and execution-environment status join
-// `accountPanels` when their routes exist; nothing is shown for them until then.
+// Spec 17.1: one's own account. The execution-environment status panel joins `accountPanels` when its route exists.
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { accountPaths, decodeOwnProfile, decodeOwnSessions, type OwnProfile, type OwnSession } from './accountApi.ts'
+import { ProvidersPanel } from './AccountProviders.tsx'
 import { AcknowledgedResponseError, api, failureText, jsonRequest } from './appApi.ts'
 import type { StorageGovernanceStatus } from './appTypes.ts'
 import { ConfirmButton, CountBadge, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -14,6 +14,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 const accountPanels = [
   { id: 'profile', label: 'Profile and security', detail: 'Name, password and recovery' },
   { id: 'sessions', label: 'Sessions', detail: 'Where you are signed in' },
+  { id: 'providers', label: 'Providers', detail: 'Your Codex and Claude Code' },
   { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications' },
   { id: 'usage', label: 'Usage', detail: 'What your work stores' },
 ] as const
@@ -40,6 +41,7 @@ export function AccountView() {
       <WorkspaceBody className="settings-body">
         {panel === 'profile' && <ProfilePanel />}
         {panel === 'sessions' && <SessionsPanel />}
+        {panel === 'providers' && <ProvidersPanel />}
         {panel === 'notifications' && <DesktopNotificationsCard />}
         {panel === 'usage' && <UsagePanel />}
       </WorkspaceBody>

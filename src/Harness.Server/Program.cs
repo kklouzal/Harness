@@ -54,6 +54,8 @@ builder.Services.AddSingleton<AccountLifecycle>();
 builder.Services.AddSingleton<DatabaseInitializationReadiness>();
 builder.Services.AddSingleton<ServerRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
+builder.Services.AddSingleton<ProviderRetirementProcessor>();
+builder.Services.AddHostedService<ProviderMaintenanceWorker>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 // The coding store is the execution-root source: a conversation with a coding row runs in its
@@ -146,6 +148,8 @@ builder.Services.AddSingleton(sp => new ClaudeCodeWorkerProviderAdapter(sp.GetRe
 builder.Services.AddSingleton<IProviderPlugin, LlamaCppProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, VllmProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, TensorFoldProviderAdapter>();
+builder.Services.AddSingleton<NativeWorkerProviderAdapter>(sp => sp.GetRequiredService<CodexWorkerProviderAdapter>());
+builder.Services.AddSingleton<NativeWorkerProviderAdapter>(sp => sp.GetRequiredService<ClaudeCodeWorkerProviderAdapter>());
 builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<CodexWorkerProviderAdapter>());
 builder.Services.AddSingleton<IProviderPlugin>(sp => sp.GetRequiredService<ClaudeCodeWorkerProviderAdapter>());
 builder.Services.AddSingleton<IProviderPlugin, OpenAiSpeechToTextProviderAdapter>();
@@ -179,6 +183,8 @@ builder.Services.AddSingleton<ChannelMcpElicitationCardWakeSignal>();
 builder.Services.AddSingleton<ChannelTopologyWakeSignal>();
 builder.Services.AddSingleton<RunActivityTracker>();
 builder.Services.AddSingleton<ChannelInboxStore>();
+builder.Services.AddSingleton<ChannelLifecycleWakeSignal>();
+builder.Services.AddSingleton<ChannelRouteLifecycle>();
 builder.Services.AddSingleton<ChannelMessageMutationService>();
 builder.Services.AddSingleton<ChannelAttachmentIngressService>();
 builder.Services.AddSingleton<ChannelOutboxStore>();
@@ -222,6 +228,7 @@ builder.Services.AddHostedService<ChannelActivityWorker>();
 builder.Services.AddHostedService<ChannelMcpElicitationCardWorker>();
 builder.Services.AddHostedService<ChannelOutboxWorker>();
 builder.Services.AddHostedService<ChannelTopologyWorker>();
+builder.Services.AddHostedService<ChannelLifecycleWorker>();
 builder.Services.AddHostedService<ChannelVoiceOutboxWorker>();
 builder.Services.AddHostedService<ChannelVoiceActivityWorker>();
 builder.Services.AddHostedService<ChannelVoiceIngressWorker>();
@@ -437,7 +444,7 @@ app.MapGet("/api/runtime", async (IOwnerRuntimes owners, CurrentIdentity identit
             background_exec_owner_limit = execScheduling.MaxOutstandingPerOwner
         }
     });
-});
+}).RequireAdministrator();
 
 app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Program> logger, CancellationToken cancellationToken) =>
 {
@@ -471,6 +478,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
 app.MapGet("/api/provider/status", async (
     ProviderAdapterCatalog providerAdapters,
     IProviderRegistryReader providerRegistry,
+    INativeProviderMetadata nativeStatuses,
     CurrentIdentity currentIdentity,
     IRuntimeSettingsAccessor runtimeSettingsStore,
     TensorFoldServerStatsReader tensorFoldStats,
@@ -485,6 +493,23 @@ app.MapGet("/api/provider/status", async (
             new { error = "The default chat provider is unavailable." },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
+    if (ProviderScope.IsNative(provider.Type))
+    {
+        var known = await nativeStatuses.ReadAsync(currentIdentity.User.Id, provider.Type, cancellationToken);
+        return Results.Ok(new
+        {
+            provider = provider.Type,
+            model = provider.Model,
+            status = FeatureEndpoints.LastKnownNativeStatus(known),
+            verifiedAt = known?.AccountVerifiedAt,
+            contextMaximum = (int?)null,
+            contextCapabilityStatus = "unavailable",
+            compatibilityStatus = "unavailable",
+            reservedCompletionTokens = (await runtimeSettingsStore.GetAsync(cancellationToken)).ReservedCompletionTokens,
+            exactPromptCountingStatus = "not_probed",
+            providerRuntime = (ProviderRuntimeStatusResponse?)null
+        });
+    }
 
     try
     {
@@ -498,7 +523,7 @@ app.MapGet("/api/provider/status", async (
                 await promptMetrics!.GetMetadataAsync(provider, cancellationToken));
         var runtimeSettings = await runtimeSettingsStore.GetAsync(cancellationToken);
         // Volatile server load for operators; never part of the agent's status block.
-        var providerRuntime = provider.Type == ProviderTypes.TensorFold
+        var providerRuntime = provider.Type == ProviderTypes.TensorFold && currentIdentity.User.Role == AccountRoles.Administrator
             ? ProviderRuntimeStatusResponse.From(await tensorFoldStats.ReadAsync(provider, cancellationToken))
             : null;
         return Results.Ok(new
@@ -532,7 +557,7 @@ app.MapGet("/api/provider-plugins", (ProviderPluginDescriptorCatalog descriptors
     Results.Ok(descriptors.All));
 
 app.MapGet("/api/channel-plugins", (ChannelPluginDescriptorCatalog descriptors) =>
-    Results.Ok(descriptors.All));
+    Results.Ok(descriptors.All)).RequireAdministrator();
 
 app.MapGet("/api/settings", async (
     IRuntimeSettingsStore store,
@@ -541,7 +566,7 @@ app.MapGet("/api/settings", async (
 {
     var current = await store.GetAsync(cancellationToken);
     return Results.Ok(current with { GoalLedgerMode = goalLedgerSettings.Resolve(current).WireMode });
-});
+}).RequireAdministrator();
 
 app.MapPut("/api/settings", async (
     UpdateRuntimeSettingsRequest request,
@@ -549,7 +574,6 @@ app.MapPut("/api/settings", async (
     GoalLedgerSettings goalLedgerSettings,
     IProviderRegistryReader providerRegistry,
     ProviderAdapterCatalog providerAdapters,
-    CurrentIdentity currentIdentity,
     CancellationToken cancellationToken) =>
 {
     if (!RuntimeSettingsDefaults.IsValidReservedCompletionTokens(request.ReservedCompletionTokens))
@@ -596,18 +620,14 @@ app.MapPut("/api/settings", async (
         return Results.BadRequest(new { error = "Expected revision must be non-negative." });
     }
 
-    var provider = await providerRegistry.GetDefaultChatAsync(currentIdentity.User.Id, cancellationToken);
-    if (provider is null)
-    {
-        return Results.Json(
-            new { error = "The default chat provider is unavailable." },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
-    }
+    // The instance's own default, never whatever this Administrator personally chats with. A new instance has none yet,
+    // and then there is no context maximum to check against.
+    var provider = await providerRegistry.GetInstanceDefaultChatAsync(cancellationToken);
 
     ProviderContextCapability? capability = null;
     try
     {
-        if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+        if (provider is not null && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 provider.Type, out var promptMetrics))
             capability = ProviderResultContract.Validate(
                 await promptMetrics!.GetMetadataAsync(provider, cancellationToken)).Capability;
@@ -646,10 +666,11 @@ app.MapPut("/api/settings", async (
     return updated is null
         ? Results.Conflict(new { error = "Settings changed since they were loaded. Refresh and try again." })
         : Results.Ok(updated with { GoalLedgerMode = goalLedgerSettings.Resolve(updated).WireMode });
-});
+}).RequireAdministrator();
 
 app.MapAccounts();
 app.MapClientBootstrap();
+app.MapAccountProviders();
 app.MapHarnessFeatures();
 app.MapCommandEndpoints();
 app.MapConversationTurnEdits();

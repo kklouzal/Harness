@@ -48,6 +48,20 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
         }
     }
 
+    /// <summary>
+    /// Removes an owner's whole native home: both kinds' accounts, sessions and journals. Refuses a missing backing store, so an
+    /// unmounted disk cannot read as done, and a home replaced by a link. The caller proves nothing is running.
+    /// </summary>
+    internal void EraseNativeHome(Guid owner)
+    {
+        RequireBacking();
+        var home = new DirectoryInfo(settings.ServerNativeHome(owner));
+        if (!home.Exists && home.LinkTarget is null) return;
+        if (home.LinkTarget is not null)
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StorageUnavailable, "This account's native home is not a plain directory.");
+        home.Delete(recursive: true);
+    }
+
     /// <summary>Removes a settled generation's control files. Unresolved evidence lives in journals, not here.</summary>
     internal void RetireGeneration(Guid owner, Guid generation)
     {

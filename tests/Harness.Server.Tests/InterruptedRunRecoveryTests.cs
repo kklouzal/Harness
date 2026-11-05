@@ -209,7 +209,7 @@ public sealed class InterruptedRunRecoveryTests
                 VALUES(@agent,@owner,'Recovery agent','Work carefully.');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
                 SELECT @conversation,@owner,@agent,'Recovery test',id,model
-                FROM providers WHERE owner_user_id=@owner AND type='llama.cpp' ORDER BY display_order,id LIMIT 1;
+                FROM providers WHERE id=harness_effective_chat_provider(@owner);
                 UPDATE execution_scopes SET provider_continuation_id='old-continuation',
                     provider_continuation_fingerprint=repeat('a',64)
                 WHERE conversation_id=@conversation AND kind='ordinary';
@@ -219,7 +219,7 @@ public sealed class InterruptedRunRecoveryTests
                 VALUES(@run,@owner,@conversation,'running',clock_timestamp(),CASE WHEN @isolated THEN @run ELSE NULL END);
                 INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
                 VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Continue the implementation.');
-                INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
                 VALUES(@account,@owner,'Recovery origin','cloak','{}'::jsonb,'authenticated',TRUE);
                 INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,
                     conversation_kind,native_scope_id,native_conversation_id,native_user_id,

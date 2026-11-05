@@ -56,9 +56,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
                         FROM events e
                         RETURNING 1
                     )
-                    INSERT INTO channel_topology_events (id, owner_user_id, account_id, event_key, kind,
+                    INSERT INTO channel_topology_events (id, account_id, event_key, kind,
                         native_scope_id, status, occurred_at)
-                    SELECT gen_random_uuid(), @owner, acct, 'topology:' || n, 'scope_available', 'server', status,
+                    SELECT gen_random_uuid(), acct, 'topology:' || n, 'scope_available', 'server', status,
                            clock_timestamp()
                     FROM unnest(ARRAY[@account, @other]) acct,
                          unnest(ARRAY['received','processing','failed','applied']) WITH ORDINALITY s(status, n);
@@ -93,7 +93,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.Equal(
                     "channel_inbound_events_account_attention_idx: USING btree (owner_user_id, account_id, status) WHERE (status = ANY (ARRAY['received'::text, 'processing'::text, 'failed'::text]))\n"
                     + "channel_outbox_account_attention_idx: USING btree (owner_user_id, account_id, status) WHERE (status = ANY (ARRAY['indeterminate'::text, 'rejected'::text, 'failed'::text]))\n"
-                    + "channel_topology_events_account_failed_idx: USING btree (owner_user_id, account_id) WHERE (status = 'failed'::text)",
+                    + "channel_topology_events_account_failed_idx: USING btree (account_id) WHERE (status = 'failed'::text)",
                     await indexes.ExecuteScalarAsync() as string);
             }
         }

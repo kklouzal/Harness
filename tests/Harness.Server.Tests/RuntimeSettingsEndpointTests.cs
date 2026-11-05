@@ -106,7 +106,7 @@ public sealed class RuntimeSettingsEndpointTests
     }
 
     [Fact]
-    public async Task GetPutRoundTripUsesRevisionAndOwnerDefaultProviderValidation()
+    public async Task GetPutRoundTripUsesRevisionAndInstanceDefaultProviderValidation()
     {
         var store = new MemoryRuntimeSettingsStore();
         var handler = new MetadataHandler();
@@ -384,6 +384,7 @@ public sealed class RuntimeSettingsEndpointTests
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
                 new Dictionary<string, string?>
                 {
+                    ["ConnectionStrings:Postgres"] = NoDatabase,
                     ["GoalLedger:Mode"] = goalMode,
                     ["GoalLedger:CanaryOwnerIds"] = TestApplicationFactory.User.Id.ToString(),
                     ["LlamaCpp:BaseUrl"] = "http://provider.invalid/prefix/",
@@ -397,7 +398,8 @@ public sealed class RuntimeSettingsEndpointTests
                 services.RemoveAll<IProviderRegistryReader>();
                 services.RemoveAll<IRuntimeSettingsStore>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
-                services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
+                // Runtime settings are instance policy.
+                services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User with { Role = AccountRoles.Administrator }));
                 services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(provider));
                 services.AddSingleton<IRuntimeSettingsStore>(store);
                 services.AddSingleton<IRuntimeSettingsAccessor>(store);
@@ -411,7 +413,7 @@ public sealed class RuntimeSettingsEndpointTests
     {
         private static readonly ProviderConfig DefaultProvider = new(
             Guid.Parse("97b57c30-22d6-4cf2-896f-e19133d01b10"),
-            TestApplicationFactory.User.Id,
+            null,
             "Durable default",
             ProviderTypes.LlamaCpp,
             new Uri("http://durable-provider.invalid/current/"),
@@ -429,6 +431,9 @@ public sealed class RuntimeSettingsEndpointTests
         public Task<ProviderConfig?> GetDefaultChatAsync(
             Guid ownerUserId,
             CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(_provider);
+
+        public Task<ProviderConfig?> GetInstanceDefaultChatAsync(CancellationToken cancellationToken) =>
+            Task.FromResult<ProviderConfig?>(_provider);
 
         public Task<ProviderConfig?> GetDefaultCompactionAsync(
             Guid ownerUserId,

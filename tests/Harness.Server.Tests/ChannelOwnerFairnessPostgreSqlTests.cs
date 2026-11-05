@@ -58,7 +58,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             {
                 var id = Guid.NewGuid();
                 await ExecuteAsync(connectionString, """
-                    INSERT INTO channel_accounts (id, owner_user_id, name, type, configuration, authentication_state, enabled)
+                    INSERT INTO channel_accounts (id, state_namespace, name, type, configuration, authentication_state, enabled)
                     VALUES (@id, @owner, 'Fairness', 'no-auth-test', '{}'::jsonb, 'not_required', TRUE);
                     """, id, owner);
                 return new(id, owner, "no-auth-test", JsonSerializer.SerializeToElement(new { }));
@@ -67,9 +67,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
             {
                 // Each message has its own address, so FIFO within an address holds none of them back.
                 for (var index = 0; index < count; index++)
+                {
+                    await AddTestRouteAsync(connectionString, account.StateNamespace, account.Id, null, $"room-{index}", allowedUser: "user");
                     await inbox.ReceiveAsync(account, new(
                         $"message:{index}", "message", "group", new(null, $"room-{index}", null),
                         "user", null, $"message-{index}", null, "hello", DateTime.UtcNow), default);
+                }
             }
             await ReceiveAsync(await AccountAsync(busy.Id), 3);
             await ReceiveAsync(await AccountAsync(quiet.Id), 1);

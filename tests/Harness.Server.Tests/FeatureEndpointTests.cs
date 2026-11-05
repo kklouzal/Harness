@@ -44,10 +44,12 @@ public sealed class FeatureEndpointTests
             Assert.Equal("sandbox; default-src 'none'", Assert.Single(
                 preview.Headers.GetValues("Content-Security-Policy")));
             Assert.Equal($"\"{image.Sha256}\"", preview.Headers.ETag?.Tag);
-            Assert.True(preview.Headers.CacheControl?.Private);
-            Assert.Contains(preview.Headers.CacheControl!.Extensions,
+            // Private bytes stay out of every cache, including the one a later account on this browser would read.
+            Assert.True(preview.Headers.CacheControl?.NoStore);
+            Assert.False(preview.Headers.CacheControl!.Private);
+            Assert.DoesNotContain(preview.Headers.CacheControl.Extensions,
                 directive => directive.Name == "immutable");
-            Assert.Equal(TimeSpan.FromDays(365), preview.Headers.CacheControl?.MaxAge);
+            Assert.Null(preview.Headers.CacheControl.MaxAge);
 
             await using var otherFactory = new DatabaseApplicationFactory(
                 connectionString, other, workspace);

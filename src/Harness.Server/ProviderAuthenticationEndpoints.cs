@@ -11,7 +11,6 @@ internal static class ProviderAuthenticationEndpoints
         this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet("/api/provider-plugins/{providerType}/authentication", ReadAsync);
-        endpoints.MapPost("/api/provider-plugins/{providerType}/authentication/refresh", RefreshAsync);
         // Starting or replacing a sign-in needs a recently confirmed password, for every role alike (spec 9.2.3).
         endpoints.MapPost("/api/provider-plugins/{providerType}/authentication/login", StartAsync)
             .WithMetadata(new RequireFreshAuthenticationAttribute());
@@ -56,30 +55,6 @@ internal static class ProviderAuthenticationEndpoints
         catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
     }
 
-    // The owner asked for current facts: this may start the owner's runtime.
-    private static async Task<IResult> RefreshAsync(
-        string providerType,
-        HttpContext context,
-        ProviderAdapterCatalog adapters,
-        ProviderAuthenticationReconcilerCatalog reconcilers,
-        CurrentIdentity identity,
-        CancellationToken cancellationToken)
-    {
-        PreventCaching(context);
-        if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
-                providerType, out var authentication))
-            return Unsupported();
-        try
-        {
-            var status = ProviderResultContract.Validate(
-                await authentication!.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
-            if (status.Authenticated)
-                await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
-            return Status(status);
-        }
-        catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
-    }
-
     private static async Task<IResult> StartAsync(
         string providerType,
         HttpContext context,
@@ -89,6 +64,7 @@ internal static class ProviderAuthenticationEndpoints
         CancellationToken cancellationToken)
     {
         PreventCaching(context);
+        if (!ProviderScope.IsNative(providerType)) return Unsupported();
         if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
                 providerType, out var authentication))
             return Unsupported();

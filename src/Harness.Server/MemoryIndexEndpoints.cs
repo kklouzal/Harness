@@ -146,9 +146,9 @@ internal sealed partial class MemoryStore
                 FROM agent_memories memory JOIN messages message ON message.id=memory.source_message_id
                 JOIN conversations conversation ON conversation.id=message.conversation_id
                     AND conversation.owner_user_id=message.owner_user_id
-                JOIN provider_defaults defaults ON defaults.owner_user_id=message.owner_user_id
+                JOIN provider_defaults defaults ON defaults.owner_user_id IS NULL
                 JOIN providers provider ON provider.id=defaults.default_embedding_provider_id
-                    AND provider.owner_user_id=message.owner_user_id AND provider.enabled
+                    AND provider.owner_user_id IS NULL AND provider.enabled
                 WHERE memory.source_message_id=ANY(@ready) AND message.owner_user_id=@owner AND conversation.agent_id=@agent
                     AND memory.owner_user_id=@owner AND memory.agent_id=@agent AND memory.conversation_id=message.conversation_id
                     AND memory.role=message.role AND memory.index_version=@version
@@ -183,8 +183,8 @@ internal sealed partial class MemoryStore
                     -- A job is keyed by its attempt identity (EmbeddingIndexProfile).
                     SELECT harness_embedding_attempt_fingerprint(provider) FROM provider_defaults defaults
                     JOIN providers provider ON provider.id=defaults.default_embedding_provider_id
-                        AND provider.owner_user_id=defaults.owner_user_id
-                    WHERE defaults.owner_user_id=@owner AND harness_embedding_profile_fingerprint(provider)=@fingerprint)
+                        AND provider.owner_user_id IS NULL
+                    WHERE defaults.owner_user_id IS NULL AND harness_embedding_profile_fingerprint(provider)=@fingerprint)
                 FROM unnest(@ready::uuid[],@memories::uuid[]) AS entry(source,memory)
                 ON CONFLICT(source_message_id) DO NOTHING;
                 """, connection, transaction))

@@ -17,7 +17,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             System.Text.Encoding.UTF8.GetBytes("Full attachment source remains unchanged."), 0);
         await fixture.PrioritizeJobsAsync(source);
         Assert.True(await store.ProcessNextIndexJobAsync(token));
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(token);
         Guid memoryId;
         await using (var identity = new NpgsqlCommand("SELECT memory_id FROM agent_memories WHERE source_message_id=@source", connection))
@@ -96,7 +96,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "Canonical repair source.");
         await fixture.PrioritizeJobsAsync(source);
         Assert.True(await store.ProcessNextIndexJobAsync(token));
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(token);
         await using var alter = new NpgsqlCommand("UPDATE agent_memories SET embedding='[0,0,0]'::public.vector WHERE source_message_id=@source;" + (guard switch
         {

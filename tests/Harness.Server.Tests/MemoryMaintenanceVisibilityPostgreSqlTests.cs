@@ -11,7 +11,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DreamStatusBacklogsExcludeRewoundMessages()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-status-rewind-{Guid.NewGuid():N}", "Maintenance Status Rewind"));
         var agent = Guid.NewGuid(); var kept = Guid.NewGuid(); var rewound = Guid.NewGuid();

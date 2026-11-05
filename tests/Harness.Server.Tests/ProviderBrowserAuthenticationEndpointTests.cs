@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 
 public sealed class ProviderBrowserAuthenticationEndpointTests
 {
-    private const string LoginPath = "/api/provider-plugins/browser-test/authentication/login/opaque-session";
+    private const string LoginPath = "/api/provider-plugins/claude-code/authentication/login/opaque-session";
     private const string SubmitPath = LoginPath + "/code";
     private static readonly DateTimeOffset Now = new(2026, 10, 11, 0, 0, 0, TimeSpan.Zero);
     private static readonly DateTimeOffset ExpiresAt = Now.AddMinutes(15);
@@ -24,7 +24,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
         await using var factory = new AuthenticationFactory(new BrowserPlugin());
         using var client = factory.CreateClient();
         using var response = await client.PostAsync(
-            "/api/provider-plugins/browser-test/authentication/login", null);
+            "/api/provider-plugins/claude-code/authentication/login", null);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
@@ -130,6 +130,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
         var length = ProviderAuthenticationEndpoints.MaxAuthorizationCodeBodyBytes + (oversized ? 1 : 0);
         var plugin = new BrowserPlugin();
         await using var factory = new AuthenticationFactory(plugin);
+        using var fixtureClient = factory.CreateClient();
         using var requestBody = new FragmentedReadStream(Encoding.UTF8.GetBytes(json.PadRight(length)), fragmentSize);
         // HttpClient's TestServer handler buffers HttpContent and assigns a
         // length. Set the server request stream directly so this oracle reaches
@@ -143,6 +144,8 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
             context.Request.Headers.TransferEncoding = "chunked";
             context.Request.ContentLength = null;
             context.Request.Headers[ApiProxyKeyGate.HeaderName] = HarnessWebApplicationFactory.ProxyKey;
+            context.Request.Headers[OwnerOriginGate.ForwardedProtoHeader] = "https";
+            context.Request.Headers[AccountAuthentication.SessionContextHeaderName] = TestAuthenticationHandler.SessionContext.ToString("D");
         });
         using var reader = new StreamReader(response.Response.Body);
         var text = await reader.ReadToEndAsync();
@@ -287,7 +290,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
         var reconciler = new Reconciler { Observe = () => operations.Add("reconcile") };
         await using var factory = new AuthenticationFactory(plugin, reconciler);
         using var client = factory.CreateClient();
-        using var prior = await client.GetAsync("/api/provider-plugins/browser-test/authentication");
+        using var prior = await client.GetAsync("/api/provider-plugins/claude-code/authentication");
         using var priorBody = JsonDocument.Parse(await prior.Content.ReadAsStringAsync());
         Assert.False(priorBody.RootElement.GetProperty("authenticated").GetBoolean());
         Assert.Equal(0, reconciler.CallCount);
@@ -441,7 +444,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
 
     [Theory]
     [InlineData("/api/provider-plugins/not-installed/authentication/login/opaque-session/code")]
-    [InlineData("/api/provider-plugins/browser-test/authentication/login/%C2%A0/code")]
+    [InlineData("/api/provider-plugins/claude-code/authentication/login/%C2%A0/code")]
     public async Task Submit_UnknownPluginsAndWhitespaceSessionIdsNeverReachTheOwner(string path)
     {
         var plugin = new BrowserPlugin();
@@ -546,7 +549,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
     {
         "rejected" => new ProviderAuthenticationCodeRejectedException(),
         "not-found" => new ProviderAuthenticationSessionNotFoundException(new Exception("synthetic-code secret-path")),
-        "unsupported" => new UnsupportedProviderCapabilityException("browser-test", "synthetic-code secret-path"),
+        "unsupported" => new UnsupportedProviderCapabilityException("claude-code", "synthetic-code secret-path"),
         "protocol" => new ProviderProtocolException("synthetic-code secret-path"),
         "unavailable" => new ProviderUnavailableException("synthetic-code secret-path"),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
@@ -557,6 +560,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
     {
         internal static CurrentUser User { get; } =
             new(Guid.Parse("4b320246-2184-4c38-87d5-44866a798963"), "Browser auth owner");
+
         internal Reconciler Reconciler { get; } = reconciler ?? new Reconciler();
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -586,7 +590,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
 
     private sealed class Reconciler : IProviderAuthenticationReconciler
     {
-        public string ProviderType => "browser-test";
+        public string ProviderType => "claude-code";
         internal int CallCount { get; private set; }
         internal Guid? OwnerUserId { get; private set; }
         internal Action? Observe { get; init; }
@@ -604,12 +608,12 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
         IProviderPlugin, IProviderAuthenticationCapability, IProviderInteractiveAuthenticationCapability
     {
         public ProviderPluginDescriptor Descriptor { get; } = new(
-            "browser-test", "Browser fixture",
+            "claude-code", "Browser fixture",
             ProviderCapabilities.Authentication | ProviderCapabilities.InteractiveAuthentication, []);
 
         public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
             ProviderConfig provider, CancellationToken cancellationToken) =>
-            GetAuthenticationStatusAsync(new ProviderAuthenticationActor(provider.OwnerUserId, null), cancellationToken);
+            GetAuthenticationStatusAsync(new ProviderAuthenticationActor(provider.OwnerUserId!.Value, null), cancellationToken);
 
         public virtual Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken) =>
             Task.FromResult(new ProviderAuthenticationStatus(true, "subscription"));

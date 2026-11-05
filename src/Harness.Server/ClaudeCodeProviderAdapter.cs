@@ -50,6 +50,8 @@ internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, ICla
     public Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(string loginId, string authorizationCode, CancellationToken cancellationToken) =>
         accounts.SubmitAuthenticationCodeAsync(loginId, authorizationCode, cancellationToken);
 
+    public Task EraseAccountAsync(CancellationToken cancellationToken) => accounts.EraseAccountAsync(cancellationToken);
+
     public async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         new((await runtime.ReadAuthenticationAsync(provider, cancellationToken)).Authenticated
             ? ProviderHealthState.Reachable : ProviderHealthState.Unavailable);

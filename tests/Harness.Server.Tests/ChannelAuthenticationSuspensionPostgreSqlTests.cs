@@ -45,10 +45,17 @@ public sealed class ChannelAuthenticationSuspensionPostgreSqlTests
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 await using var connection = new NpgsqlConnection(cs);
                 await connection.OpenAsync(deadline.Token);
-                await using var query = new NpgsqlCommand("SELECT authentication_state,configuration::text FROM channel_accounts WHERE id=@id", connection);
+                await using var query = new NpgsqlCommand("SELECT authentication_state,configuration::text,retired_at IS NOT NULL FROM channel_accounts WHERE id=@id", connection);
                 query.Parameters.AddWithValue("id", context.Id);
                 await using var reader = await query.ExecuteReaderAsync(deadline.Token);
-                if (operation == "delete") Assert.False(await reader.ReadAsync(deadline.Token));
+                if (operation == "delete")
+                {
+                    // Canonically retired before native state is released: a tombstone with no configuration.
+                    Assert.True(await reader.ReadAsync(deadline.Token));
+                    Assert.True(reader.GetBoolean(2));
+                    Assert.Equal("unconfigured", reader.GetString(0));
+                    Assert.Equal("{}", reader.GetString(1));
+                }
                 else
                 {
                     Assert.True(await reader.ReadAsync(deadline.Token));

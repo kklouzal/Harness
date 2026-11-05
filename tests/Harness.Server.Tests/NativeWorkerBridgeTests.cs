@@ -772,7 +772,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         var failure = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ExecuteTurnAsync(provider, new([HarnessMessage.User("Hello")], provider.Model), Token));
         Assert.IsType<OwnerRuntimeUnavailableException>(failure.InnerException);
         await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.RefreshAsync(provider, Token));
-        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.StartAuthenticationAsync(new(provider.OwnerUserId, null), Token));
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.StartAuthenticationAsync(new(provider.OwnerUserId!.Value, null), Token));
         // A native provider with no owner is a broken row, not something to run under anyone's account.
         await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.GetContinuationScopeAsync(provider with { OwnerUserId = Guid.Empty }, Token));
     }
@@ -1133,6 +1133,164 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => turn.WaitAsync(TimeSpan.FromSeconds(30), Token));
         await Eventually(async () => (await worker.Client.GetStateAsync(Token)).ActiveOperations == 0);
         Assert.True((await worker.Client.SettleAsync(call.OperationId.Value, TimeSpan.Zero, Token)).SettlementConfirmed);
+    }
+
+    private static async Task SignInThroughTheWorkerAsync(WorkerFixture worker, NativeCall call)
+    {
+        var challenge = await worker.Client.StartLoginAsync(call, Token);
+        if (call.Kind == ProviderTypes.Codex) worker.FinishCodexLogin();
+        else await worker.Client.SubmitLoginCodeAsync(call, challenge.LoginId, "good-code#owned-state", Token);
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await worker.Client.PollLoginAsync(call, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+    }
+
+    private static string HomeOf(WorkerFixture worker, string kind) => kind == ProviderTypes.Codex ? worker.Options.CodexHome : worker.Options.ClaudeHome;
+
+    // AC83: erasing moves the generation, removes what the CLI stored, and leaves only Harness's own record of having done so.
+    [Theory]
+    [InlineData(ProviderTypes.Codex)]
+    [InlineData(ProviderTypes.ClaudeCode)]
+    public async Task ErasingAnAccountRemovesItsFilesMovesItsGenerationAndInvalidatesItsCatalog(string kind)
+    {
+        var worker = await WorkerAsync();
+        var call = new NativeCall(kind, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
+        await SignInThroughTheWorkerAsync(worker, call);
+        await Eventually(async () => !(await worker.Client.GetStateAsync(Token)).HasLiveWork);
+        var home = HomeOf(worker, kind);
+        var outside = Directory.CreateTempSubdirectory("hnw-outside-").FullName;
+        File.WriteAllText(Path.Combine(outside, "kept"), "not the account's");
+        File.WriteAllText(Path.Combine(home, kind == ProviderTypes.Codex ? "auth.json" : ".credentials.json"), "secret");
+        Directory.CreateDirectory(Path.Combine(home, "sessions", "nested"));
+        File.WriteAllText(Path.Combine(home, "sessions", "nested", "transcript"), "private");
+        Directory.CreateSymbolicLink(Path.Combine(home, "linked"), outside);
+
+        var runtimes = new TwoOwners((worker.Owner, worker.Client));
+        var metadata = new InMemoryNativeMetadata();
+        NativeWorkerProviderAdapter adapter = kind == ProviderTypes.Codex ? NativeAdapters.Codex(runtimes, metadata) : NativeAdapters.Claude(runtimes, metadata);
+        var provider = Provider(kind, worker.Owner, "fixture-model");
+        await adapter.RefreshOwnerAsync(worker.Owner, Token);
+        var before = await metadata.ReadAsync(worker.Owner, kind, Token);
+        Assert.True(before!.Authenticated);
+        Assert.NotNull(before.DisplayIdentifier);
+
+        try
+        {
+            await adapter.EraseAccountAsync(new(worker.Owner, null), Token);
+
+            Assert.Equal(OwnerRuntimePurpose.NativeLogin, runtimes.Purposes.Last());
+            // Before anything reads the account: that starts the CLI again, which writes its own files.
+            Assert.Equal(
+                [".harness", "work"],
+                new DirectoryInfo(home).EnumerateFileSystemInfos().Select(entry => entry.Name).Order());
+            Assert.True(File.Exists(Path.Combine(outside, "kept")));
+            var scope = await worker.Client.ReadAuthScopeAsync(call, Token);
+            Assert.Equal(before.AuthGeneration + 1, scope.Generation);
+            Assert.False(scope.Unresolved);
+            Assert.False((await worker.Client.ReadAuthenticationAsync(call, Token)).Authenticated);
+
+            var after = await metadata.ReadAsync(worker.Owner, kind, Token);
+            Assert.False(after!.Authenticated);
+            Assert.Null(after.AccountType);
+            Assert.Null(after.DisplayIdentifier);
+            Assert.Null(after.PlanType);
+            Assert.Equal(scope.Generation, after.AuthGeneration);
+            Assert.Null(after.Models);
+            await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ListModelsAsync(provider, Token));
+
+            // A sign-in after the erase starts from the moved generation, so nothing earlier can attach to it.
+            await SignInThroughTheWorkerAsync(worker, call);
+            Assert.Equal(scope.Generation + 1, (await worker.Client.ReadAuthScopeAsync(call, Token)).Generation);
+        }
+        finally { Directory.Delete(outside, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(ProviderTypes.Codex)]
+    [InlineData(ProviderTypes.ClaudeCode)]
+    public async Task APendingSignInFencesAnEraseWhichChangesNothing(string kind)
+    {
+        var worker = await WorkerAsync();
+        var call = new NativeCall(kind, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
+        var challenge = await worker.Client.StartLoginAsync(call, Token);
+        var marker = Path.Combine(HomeOf(worker, kind), "stored-by-the-cli");
+        File.WriteAllText(marker, "kept");
+
+        await Assert.ThrowsAsync<ProviderAuthenticationCapacityException>(() => worker.Client.EraseAccountAsync(call, Token));
+
+        Assert.True(File.Exists(marker));
+        await worker.Client.CancelLoginAsync(call, challenge.LoginId, Token);
+    }
+
+    [Fact]
+    public async Task ARunningClaudeTurnFencesAnErase()
+    {
+        var worker = await WorkerAsync();
+        worker.SetClaudeSignedIn();
+        var provider = Provider(ProviderTypes.ClaudeCode, worker.Owner);
+        var call = TurnCall(provider);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var turn = worker.Client.ExecuteTurnAsync(call, provider, new(
+            [HarnessMessage.User("Hold on a tool.")], provider.Model, Tools: [Tool("exec")],
+            OrderedToolCallback: async (_, token) =>
+            {
+                entered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return new HarnessToolResult("unreachable", true);
+            }), caller.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+
+        await Assert.ThrowsAsync<ProviderAuthenticationCapacityException>(() =>
+            worker.Client.EraseAccountAsync(new(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid()), Token));
+        Assert.True(File.Exists(Path.Combine(worker.Options.ClaudeHome, "signed-in")));
+
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => turn.WaitAsync(TimeSpan.FromSeconds(30), Token));
+    }
+
+    // An erase that could not finish must not read as either outcome: only a new sign-in resolves it.
+    [Theory]
+    [InlineData(ProviderTypes.Codex)]
+    [InlineData(ProviderTypes.ClaudeCode)]
+    public async Task AnEraseThatCannotFinishLeavesTheAccountUnresolved(string kind)
+    {
+        var worker = await WorkerAsync();
+        var call = new NativeCall(kind, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
+        await SignInThroughTheWorkerAsync(worker, call);
+        await Eventually(async () => !(await worker.Client.GetStateAsync(Token)).HasLiveWork);
+        var stuck = Directory.CreateDirectory(Path.Combine(HomeOf(worker, kind), "stuck")).FullName;
+        File.WriteAllText(Path.Combine(stuck, "file"), "undeletable");
+        File.SetUnixFileMode(stuck, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var metadata = new InMemoryNativeMetadata();
+            var runtimes = new TwoOwners((worker.Owner, worker.Client));
+            NativeWorkerProviderAdapter adapter = kind == ProviderTypes.Codex ? NativeAdapters.Codex(runtimes, metadata) : NativeAdapters.Claude(runtimes, metadata);
+            await adapter.RefreshOwnerAsync(worker.Owner, Token);
+            await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.EraseAccountAsync(new(worker.Owner, null), Token));
+            Assert.True((await worker.Client.ReadAuthScopeAsync(call, Token)).Unresolved);
+            var known = await metadata.ReadAsync(worker.Owner, kind, Token);
+            Assert.True(known!.NeedsSignIn);
+            Assert.Null(known.DisplayIdentifier);
+        }
+        finally { File.SetUnixFileMode(stuck, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+    }
+
+    [Fact]
+    public async Task ErasingOneOwnersAccountLeavesAnothersAlone()
+    {
+        var alice = await WorkerAsync();
+        var bob = await WorkerAsync();
+        var call = new NativeCall(ProviderTypes.Codex, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
+        await SignInThroughTheWorkerAsync(alice, call);
+        await SignInThroughTheWorkerAsync(bob, call);
+        var adapter = NativeAdapters.Codex(new TwoOwners((alice.Owner, alice.Client), (bob.Owner, bob.Client)));
+
+        await adapter.EraseAccountAsync(new(alice.Owner, null), Token);
+
+        Assert.False((await alice.Client.ReadAuthenticationAsync(call, Token)).Authenticated);
+        var other = await bob.Client.ReadAuthenticationAsync(call, Token);
+        Assert.True(other.Authenticated);
+        Assert.Equal(1, other.AuthGeneration);
     }
 
     [Fact]

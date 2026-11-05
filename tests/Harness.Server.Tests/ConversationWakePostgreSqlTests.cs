@@ -877,7 +877,7 @@ public sealed class ConversationWakePostgreSqlTests
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
                 await using var command = new NpgsqlCommand("""
                     INSERT INTO channel_accounts (
-                        id, owner_user_id, name, type, configuration,
+                        id, state_namespace, name, type, configuration,
                         authentication_state, enabled)
                     VALUES (@account, @owner, 'Wake origin', 'cloak', '{}'::jsonb,
                             'authenticated', TRUE);
@@ -1123,9 +1123,7 @@ public sealed class ConversationWakePostgreSqlTests
             SELECT @conversation_id, @owner_user_id, @agent_id, 'Wake conversation',
                    id, model
             FROM providers
-            WHERE owner_user_id=@owner_user_id AND type='llama.cpp'
-            ORDER BY display_order, id
-            LIMIT 1;
+            WHERE id=harness_effective_chat_provider(@owner_user_id);
 
             INSERT INTO runs (
                 id, owner_user_id, conversation_id, request_id, status,

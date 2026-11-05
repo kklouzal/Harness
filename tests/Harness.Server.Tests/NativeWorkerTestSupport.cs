@@ -20,6 +20,7 @@ internal class UnusedNativeWorker : INativeWorkerClient
     public virtual Task<NativeLoginCompletion> CancelLoginAsync(NativeCall call, string loginId, CancellationToken cancellationToken) => throw Unused();
     public virtual Task<NativeLoginCompletion> SubmitLoginCodeAsync(NativeCall call, string loginId, string authorizationCode, CancellationToken cancellationToken) => throw Unused();
     public virtual Task AbandonLoginsAsync(CancellationToken cancellationToken) => throw Unused();
+    public virtual Task<NativeAuthScope> EraseAccountAsync(NativeCall call, CancellationToken cancellationToken) => throw Unused();
     public virtual Task<CodexAuthenticationDiagnosticResult> DiagnoseAsync(NativeCall call, CancellationToken cancellationToken) => throw Unused();
     public virtual Task<string> ReadContinuationScopeAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken) => throw Unused();
     public virtual Task<NativeCatalogReply> ListModelsAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken) => throw Unused();
@@ -84,6 +85,7 @@ internal sealed class InProcessNativeWorker : INativeWorkerClient
     public Task<NativeLoginCompletion> CancelLoginAsync(NativeCall call, string loginId, CancellationToken cancellationToken) => _operations.CancelLoginAsync(Record(call).Kind, loginId, cancellationToken);
     public Task<NativeLoginCompletion> SubmitLoginCodeAsync(NativeCall call, string loginId, string authorizationCode, CancellationToken cancellationToken) => _operations.SubmitLoginCodeAsync(Record(call).Kind, loginId, authorizationCode, cancellationToken);
     public Task AbandonLoginsAsync(CancellationToken cancellationToken) => _operations.AbandonLoginsAsync(cancellationToken);
+    public Task<NativeAuthScope> EraseAccountAsync(NativeCall call, CancellationToken cancellationToken) => _operations.EraseAccountAsync(Record(call).Kind, cancellationToken);
     public async Task<CodexAuthenticationDiagnosticResult> DiagnoseAsync(NativeCall call, CancellationToken cancellationToken)
     {
         try { return await _operations.DiagnoseAsync(cancellationToken); }
@@ -129,7 +131,7 @@ internal sealed class InMemoryNativeMetadata : INativeProviderMetadata
         NativeAccountMetadata Apply(NativeAccountMetadata row) => row with
         {
             Authenticated = status.Authenticated, AccountType = status.AccountType, DisplayIdentifier = status.DisplayIdentifier, PlanType = status.PlanType,
-            AuthGeneration = status.AuthGeneration, Unresolved = status.Unresolved, AccountVerifiedAt = verifiedAt
+            AuthGeneration = status.AuthGeneration, Unresolved = status.Unresolved, AccountVerifiedAt = verifiedAt, RefreshFailed = false
         };
     }
     public Task SaveCatalogAsync(Guid owner, string kind, IReadOnlyList<ProviderModel> models, long? authGeneration, string? image, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
@@ -137,6 +139,16 @@ internal sealed class InMemoryNativeMetadata : INativeProviderMetadata
         _rows.AddOrUpdate((owner, kind), _ => Apply(Empty), (_, row) => Apply(row));
         return Task.CompletedTask;
         NativeAccountMetadata Apply(NativeAccountMetadata row) => row with { Models = models, CatalogAuthGeneration = authGeneration, CatalogImage = image, CatalogVerifiedAt = verifiedAt };
+    }
+    public Task MarkRefreshFailedAsync(Guid owner, string kind, CancellationToken cancellationToken)
+    {
+        _rows.AddOrUpdate((owner, kind), _ => Empty with { RefreshFailed = true }, (_, row) => row with { RefreshFailed = true });
+        return Task.CompletedTask;
+    }
+    public Task SaveErasedAsync(Guid owner, string kind, long? authGeneration, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
+    {
+        _rows[(owner, kind)] = Empty with { Authenticated = false, AuthGeneration = authGeneration, AccountVerifiedAt = verifiedAt };
+        return Task.CompletedTask;
     }
 }
 

@@ -33,7 +33,7 @@ public sealed class CloakCredentialTextBoundaryTests
     {
         var root = Directory.CreateTempSubdirectory("harness-cloak-token-read-").FullName;
         var account = Account();
-        var directory = Path.Combine(root, account.OwnerUserId.ToString("N"), account.Id.ToString("N"));
+        var directory = Path.Combine(root, account.StateNamespace.ToString("N"), account.Id.ToString("N"));
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, "token");
         try
@@ -56,7 +56,7 @@ public sealed class CloakCredentialTextBoundaryTests
     {
         var root = Directory.CreateTempSubdirectory("harness-cloak-bounded-read-").FullName;
         var account = Account();
-        var directory = Path.Combine(root, account.OwnerUserId.ToString("N"), account.Id.ToString("N"));
+        var directory = Path.Combine(root, account.StateNamespace.ToString("N"), account.Id.ToString("N"));
         Directory.CreateDirectory(directory);
         var path = Path.Combine(directory, identity ? "identity.json" : "token");
         try
@@ -205,7 +205,7 @@ public sealed class CloakCredentialTextBoundaryTests
         var root = Directory.CreateTempSubdirectory("harness-cloak-cold-ancestors-").FullName;
         var state = Path.Combine(root, "new", "nested", "state");
         var account = Account();
-        var accountDirectory = Path.Combine(state, account.OwnerUserId.ToString("N"), account.Id.ToString("N"));
+        var accountDirectory = Path.Combine(state, account.StateNamespace.ToString("N"), account.Id.ToString("N"));
         var owner = Path.GetDirectoryName(accountDirectory)!;
         var syncs = new List<(string Path, bool NoFollow)>();
         var publications = 0;
@@ -262,7 +262,7 @@ public sealed class CloakCredentialTextBoundaryTests
             var rejected = Account();
             var foreign = Directory.CreateDirectory(Path.Combine(root, "foreign-private-target")).FullName;
             File.SetUnixFileMode(foreign, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead);
-            Directory.CreateSymbolicLink(Path.Combine(target, rejected.OwnerUserId.ToString("N")), foreign);
+            Directory.CreateSymbolicLink(Path.Combine(target, rejected.StateNamespace.ToString("N")), foreign);
             await Assert.ThrowsAsync<ChannelAuthenticationUnavailableException>(() =>
                 Store(link).WriteAsync(rejected, "bot.part.fixture", new("bot", "Bot"), default));
             Assert.Empty(Directory.EnumerateFileSystemEntries(foreign));

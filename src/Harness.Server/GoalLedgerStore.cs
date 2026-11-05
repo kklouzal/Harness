@@ -253,10 +253,10 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         if (provider is not null)
         {
             await using var dispatch = new NpgsqlCommand("""
-                SELECT id FROM providers WHERE id=@provider AND owner_user_id=@owner AND enabled FOR KEY SHARE;
+                SELECT id FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) AND enabled FOR KEY SHARE;
                 """, connection, transaction);
             dispatch.Parameters.AddWithValue("provider", provider.Id); dispatch.Parameters.AddWithValue("owner", ownerUserId);
-            if (provider.OwnerUserId != ownerUserId || !provider.Enabled
+            if (!provider.VisibleTo(ownerUserId) || !provider.Enabled
                 || await dispatch.ExecuteScalarAsync(cancellationToken) is not Guid)
                 throw new ProviderUnavailableException("Goal provider changed before dispatch; no generation was requested.");
         }
@@ -321,7 +321,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             UNION ALL
             SELECT p.id,p.name,p.type,p.base_url,COALESCE(c.selected_model,p.model),
                 p.request_timeout_seconds,p.configuration::text,p.enabled,c.reasoning_effort
-            FROM conversations c JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            FROM conversations c JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE @run='00000000-0000-0000-0000-000000000000'::uuid
                 AND c.id=@conversation AND c.owner_user_id=@owner;
             """, connection);
@@ -546,7 +546,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     throw new InvalidOperationException("Goal observation owner is unavailable.");
             }
             await using var provider = new NpgsqlCommand(
-                "SELECT id FROM providers WHERE id=@provider AND owner_user_id=@owner AND enabled FOR KEY SHARE", connection, transaction);
+                "SELECT id FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) AND enabled FOR KEY SHARE", connection, transaction);
             provider.Parameters.AddWithValue("provider", providerId);
             provider.Parameters.AddWithValue("owner", owner);
             if (await provider.ExecuteScalarAsync(token) is not Guid)
@@ -786,17 +786,16 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
               AND ledger.dirty_generation=@generation AND ledger.observed_generation<@generation
               AND ledger.progress_revision=@progress
               AND CASE WHEN @provider_id IS NULL
-                -- An owner with no defaults row has no goal provider either. Requiring
-                -- the row made such failures unholdable, so idle catch-up re-dispatched
-                -- the same unchanged evidence on every rotation.
+                -- With no instance goal provider, a failure stays held instead of
+                -- re-dispatching the same unchanged evidence on every rotation.
                 THEN NOT EXISTS (
                     SELECT 1 FROM provider_defaults defaults
-                    WHERE defaults.owner_user_id=@owner AND defaults.default_goal_ledger_provider_id IS NOT NULL)
+                    WHERE defaults.owner_user_id IS NULL AND defaults.default_goal_ledger_provider_id IS NOT NULL)
                 ELSE EXISTS (
                     SELECT 1 FROM provider_defaults defaults
                     JOIN providers provider ON provider.id=defaults.default_goal_ledger_provider_id
-                    WHERE defaults.owner_user_id=@owner AND defaults.default_goal_ledger_provider_id=@provider_id
-                      AND provider.owner_user_id=@owner
+                    WHERE defaults.owner_user_id IS NULL AND defaults.default_goal_ledger_provider_id=@provider_id
+                      AND provider.owner_user_id IS NULL
                       AND (provider.type,provider.base_url,provider.model,provider.request_timeout_seconds,
                            provider.enabled,provider.configuration)
                           IS NOT DISTINCT FROM (@provider_type,@provider_url,@provider_model,@provider_timeout,

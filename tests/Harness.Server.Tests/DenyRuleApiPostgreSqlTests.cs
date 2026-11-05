@@ -6,9 +6,8 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Global defaults reach the accounts that exist when migration runs, so these tests migrate after creating one,
-// in a schema of their own.
-public sealed class DenyRuleApiPostgreSqlTests(PrivatePostgresSchema schema) : IClassFixture<PrivatePostgresSchema>
+[Collection(InstanceScope.Name)]
+public sealed class DenyRuleApiPostgreSqlTests
 {
     private static async Task<JsonElement> Json(HttpResponseMessage response)
     {
@@ -18,10 +17,8 @@ public sealed class DenyRuleApiPostgreSqlTests(PrivatePostgresSchema schema) : I
 
     private async Task<(CurrentUser Owner, DatabaseApplicationFactory Factory, HttpClient Client, string Workspace)> StartAsync(string prefix)
     {
-        var cs = schema.ConnectionString;
-        var configuration = PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Rules fixture");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        await DatabaseInitializer.MigrateAsync(configuration);
+        var cs = InstanceScope.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Rules fixture"));
         var workspace = Path.Combine(Path.GetTempPath(), "harness-tests", $"rules-{Guid.NewGuid():N}");
         Directory.CreateDirectory(workspace);
         var factory = new DatabaseApplicationFactory(cs, owner, workspace);
@@ -31,7 +28,7 @@ public sealed class DenyRuleApiPostgreSqlTests(PrivatePostgresSchema schema) : I
     [PostgreSqlFact]
     public async Task DefaultsAreSeededOnceAndStayDeletedOnLaterStartups()
     {
-        var cs = schema.ConnectionString;
+        var cs = InstanceScope.ConnectionString!;
         var (owner, factory, client, _) = await StartAsync("rules-defaults");
         try
         {
@@ -92,7 +89,7 @@ public sealed class DenyRuleApiPostgreSqlTests(PrivatePostgresSchema schema) : I
     [PostgreSqlFact]
     public async Task RulesAreValidatedRevisionedAndOwnerScoped()
     {
-        var cs = schema.ConnectionString;
+        var cs = InstanceScope.ConnectionString!;
         var (owner, factory, client, _) = await StartAsync("rules-crud");
         var (other, otherFactory, otherClient, _) = await StartAsync("rules-crud-other");
         try
@@ -187,6 +184,9 @@ public sealed class DenyRuleApiPostgreSqlTests(PrivatePostgresSchema schema) : I
             }, TestContext.Current.CancellationToken);
             Assert.Equal(HttpStatusCode.OK, moved.StatusCode);
             Assert.Equal(DenyRuleDefaults.Global.Count + 1, (await Json(moved)).GetProperty("position").GetInt32());
+            // A global rule belongs to the instance, so the other Administrator now sees and governs it too.
+            Assert.Equal(DenyRuleDefaults.Global.Count + 1, (await Json(await otherClient.GetAsync("/api/rules", TestContext.Current.CancellationToken)))
+                .GetProperty("rules").GetArrayLength());
 
             using (var deleted = await client.DeleteAsync($"/api/rules/{id}", TestContext.Current.CancellationToken))
                 Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
@@ -220,14 +220,14 @@ public sealed class DenyRuleApiPostgreSqlTests(PrivatePostgresSchema schema) : I
     [PostgreSqlFact]
     public async Task EvaluationExplainsDecisionsWithoutRunningAnything()
     {
-        var cs = schema.ConnectionString;
+        var cs = InstanceScope.ConnectionString!;
         var (owner, factory, client, workspace) = await StartAsync("rules-evaluate");
         try
         {
             using var agentResponse = await client.PostAsJsonAsync("/api/agents", new { name = "Coder", systemPrompt = "Code." },
                 TestContext.Current.CancellationToken);
             var agentId = (await Json(agentResponse)).GetProperty("id").GetGuid();
-            var agentRoot = Path.Combine(workspace, agentId.ToString("D"));
+            var agentRoot = Path.Combine(workspace, "users", owner.Id.ToString("D"), agentId.ToString("D"));
             Directory.CreateDirectory(agentRoot);
             await File.WriteAllTextAsync(Path.Combine(agentRoot, "release.sh"), "#!/bin/sh\nmake\ngit push -f\n", TestContext.Current.CancellationToken);
             using (var allow = await client.PostAsJsonAsync("/api/rules", new

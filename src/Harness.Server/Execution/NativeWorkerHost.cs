@@ -273,6 +273,11 @@ internal static class NativeWorkerHost
             await operations.AbandonLoginsAsync(context.RequestAborted);
             context.Response.StatusCode = StatusCodes.Status204NoContent;
         });
+        app.MapPost("/v1/auth/erase", (HttpContext context) => Tracked(operations, context, async () =>
+        {
+            RequireLoginAuthority(context);
+            await WriteAsync(context, await operations.EraseAccountAsync(Kind(context), context.RequestAborted));
+        }));
         app.MapPost("/v1/auth/diagnose", (HttpContext context) => Tracked(operations, context, async () =>
             await WriteAsync(context, await operations.DiagnoseAsync(context.RequestAborted))));
         app.MapPost("/v1/auth/continuation-scope", (HttpContext context) => Tracked(operations, context, async () =>

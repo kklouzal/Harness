@@ -16,6 +16,7 @@ internal interface INativeWorkerClient
     Task<NativeLoginCompletion> CancelLoginAsync(NativeCall call, string loginId, CancellationToken cancellationToken);
     Task<NativeLoginCompletion> SubmitLoginCodeAsync(NativeCall call, string loginId, string authorizationCode, CancellationToken cancellationToken);
     Task AbandonLoginsAsync(CancellationToken cancellationToken);
+    Task<NativeAuthScope> EraseAccountAsync(NativeCall call, CancellationToken cancellationToken);
     Task<CodexAuthenticationDiagnosticResult> DiagnoseAsync(NativeCall call, CancellationToken cancellationToken);
     Task<string> ReadContinuationScopeAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken);
     Task<NativeCatalogReply> ListModelsAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken);

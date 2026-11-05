@@ -7,6 +7,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class ProviderDeletionTests
 {
     [PostgreSqlFact]
@@ -17,15 +18,13 @@ public sealed class ProviderDeletionTests
         var callId = Guid.NewGuid();
         var state = JsonSerializer.Serialize(new SkillLearningState([], [], 0, null, [], []));
         await fixture.Execute("""
-            UPDATE providers SET type='tensorfold', base_url='https://retired.invalid/',
-                configuration='{"baseUrl":"https://retired.invalid/"}'::jsonb WHERE id=@old;
             -- This is the durable dispatch receipt, not proof of model output.
             INSERT INTO skill_learning_jobs(id,scope_id,evidence_epoch,mode,stage,state)
             SELECT @job,scope.id,scope.evidence_epoch,'shadow','discovery',@state::jsonb
             FROM execution_scopes scope WHERE scope.owner_user_id=@owner AND scope.conversation_id=@conversation;
             INSERT INTO skill_learning_calls(id,job_id,stage,provider_id,status)
             VALUES(@call,@job,'discovery',@old,'started');
-            UPDATE provider_defaults SET default_skill_learning_provider_id=@default WHERE owner_user_id=@owner;
+            UPDATE provider_defaults SET default_skill_learning_provider_id=@default WHERE owner_user_id IS NULL;
             """, ("conversation", conversation.Id), ("job", jobId), ("call", callId), ("state", state));
         var preview = await fixture.Preview();
         Assert.Empty(preview.DefaultRoles);
@@ -65,13 +64,14 @@ public sealed class ProviderDeletionTests
     [PostgreSqlFact]
     public Task DefaultSelectionWithoutADefaultsRowIsSavedOrRefusedNeverSilentlyDropped() => WithFixture(async fixture =>
     {
-        // A registry without the bootstrap provider or a Codex sign-in has no defaults row.
-        await fixture.Execute("DELETE FROM provider_defaults WHERE owner_user_id=@owner");
-        using (var refused = await fixture.Client.PutAsync($"/api/providers/default-compaction/{fixture.DefaultProvider}", null))
-        {
-            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-            Assert.Contains("default chat provider", await refused.Content.ReadAsStringAsync());
-        }
+        // An instance with no shared Chat service still has its row, so a role selection is saved rather than dropped.
+        await fixture.Execute("UPDATE provider_defaults SET default_chat_provider_id=NULL, default_compaction_provider_id=NULL WHERE owner_user_id IS NULL");
+        await AssertStatus(HttpStatusCode.NoContent,
+            fixture.Client.PutAsync($"/api/providers/default-compaction/{fixture.DefaultProvider}", null));
+        Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
+            "SELECT default_compaction_provider_id FROM provider_defaults WHERE owner_user_id IS NULL"));
+
+        // An account has no private row until it states a preference, which is then saved and can name a shared service too.
         Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM provider_defaults WHERE owner_user_id=@owner"));
         await AssertStatus(HttpStatusCode.NoContent,
             fixture.Client.PutAsync($"/api/providers/default-chat/{fixture.OldProvider}", null));
@@ -81,10 +81,18 @@ public sealed class ProviderDeletionTests
             fixture.Client.PutAsync($"/api/providers/default-chat/{fixture.DefaultProvider}", null));
         Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
             "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id=@owner"));
+        Assert.Equal(1L, await fixture.Scalar<long>(
+            "SELECT count(*) FROM provider_defaults WHERE owner_user_id IS NULL AND default_chat_provider_id IS NULL"));
+        await AssertStatus(HttpStatusCode.NoContent, fixture.Client.DeleteAsync("/api/providers/default-chat"));
+        Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM provider_defaults WHERE owner_user_id=@owner"));
+
+        // The instance's Chat default takes a shared service and refuses a native one instead of ignoring it.
+        await AssertStatus(HttpStatusCode.NotFound,
+            fixture.Client.PutAsync($"/api/admin/providers/default-chat/{fixture.OldProvider}", null));
         await AssertStatus(HttpStatusCode.NoContent,
-            fixture.Client.PutAsync($"/api/providers/default-compaction/{fixture.DefaultProvider}", null));
+            fixture.Client.PutAsync($"/api/admin/providers/default-chat/{fixture.DefaultProvider}", null));
         Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
-            "SELECT default_compaction_provider_id FROM provider_defaults WHERE owner_user_id=@owner"));
+            "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id IS NULL"));
     });
 
     [PostgreSqlFact]
@@ -98,7 +106,7 @@ public sealed class ProviderDeletionTests
                 interval_seconds, max_run_duration_seconds, schedule_offset_seconds, next_run_at, revision)
             VALUES (gen_random_uuid(), @owner, @scheduled_agent, @scheduled, 'Scheduled work',
                 3600, 600, 0, clock_timestamp() + interval '1 day', 7);
-            INSERT INTO channel_accounts (id, owner_user_id, name, type, authentication_state)
+            INSERT INTO channel_accounts (id, state_namespace, name, type, authentication_state)
             VALUES (@account, @owner, 'Account', 'test', 'not_required');
             INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_conversation_id, revision)
@@ -133,7 +141,7 @@ public sealed class ProviderDeletionTests
     });
 
     [PostgreSqlFact]
-    public Task Delete_PreservesHistoricalSnapshotsAcrossRestart() => WithOwnSchemaFixture(async fixture =>
+    public Task Delete_PreservesHistoricalSnapshotsAcrossRestart() => WithFixture(async fixture =>
     {
         var conversation = await fixture.CreateConversation();
         var run = Guid.NewGuid();
@@ -168,8 +176,8 @@ public sealed class ProviderDeletionTests
 
         await AssertStatus(HttpStatusCode.NoContent, fixture.Delete());
         Assert.Equal(before, await fixture.Scalar<string>(HistoricalSnapshots));
-        await TestDatabase.InitializeAsync(fixture.Configuration);
-        await TestDatabase.InitializeAsync(fixture.Configuration);
+        await DatabaseInitializer.MigrateAsync(fixture.Configuration);
+        await DatabaseInitializer.MigrateAsync(fixture.Configuration);
         Assert.Equal(before, await fixture.Scalar<string>(HistoricalSnapshots));
         Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM providers WHERE id=@old"));
         Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
@@ -177,14 +185,19 @@ public sealed class ProviderDeletionTests
     });
 
     [PostgreSqlFact]
-    public Task Delete_LegacyHttpSnapshotsUseTheirOwnTransportAfterRestart() => WithOwnSchemaFixture(async fixture =>
+    public Task Delete_LegacyHttpSnapshotsUseTheirOwnTransportAfterRestart() => WithFixture(async fixture =>
     {
+        // Only a shared kind has an HTTP transport, and a shared provider's removal runs to the end when no work holds it.
+        var retired = Guid.NewGuid();
         await fixture.Execute("""
-            UPDATE providers SET type='llama.cpp', base_url='https://retired.invalid/',
-                configuration='{"baseUrl":"https://retired.invalid/"}'::jsonb WHERE id=@old
-            """);
+            INSERT INTO providers (id, owner_user_id, name, type, base_url, model,
+                request_timeout_seconds, enabled, display_order, configuration)
+            VALUES (@retired, NULL, 'Retired HTTP', 'llama.cpp', 'https://retired.invalid/', 'retired-model', 30, true, 10,
+                '{"baseUrl":"https://retired.invalid/"}'::jsonb)
+            """, ("retired", retired));
         var conversation = await fixture.CreateConversation();
         await fixture.Execute("""
+            UPDATE conversations SET provider_id=@retired WHERE id=@conversation;
             INSERT INTO runs (id, owner_user_id, conversation_id, status)
             VALUES (gen_random_uuid(), @owner, @conversation, 'succeeded');
             UPDATE runs SET provider_configuration='{}'::jsonb WHERE owner_user_id=@owner;
@@ -197,17 +210,19 @@ public sealed class ProviderDeletionTests
                 clock_timestamp(), 1, 2, repeat('a', 64), 'historic-compaction-model',
                 clock_timestamp(), 'Historic failure', id, name, type, base_url,
                 'historic-compaction-model', request_timeout_seconds, '{}'::jsonb
-            FROM providers WHERE id=@old
-            """, ("conversation", conversation.Id));
+            FROM providers WHERE id=@retired
+            """, ("conversation", conversation.Id), ("retired", retired));
         const string snapshots = """
             SELECT jsonb_build_object(
                 'run', (SELECT to_jsonb(r)-'provider_configuration' FROM runs r WHERE owner_user_id=@owner),
                 'compaction', (SELECT to_jsonb(c)-'provider_configuration' FROM conversation_compactions c WHERE owner_user_id=@owner))::text
             """;
         var before = await fixture.Scalar<string>(snapshots);
-        await AssertStatus(HttpStatusCode.NoContent, fixture.Delete());
-        await TestDatabase.InitializeAsync(fixture.Configuration);
-        await TestDatabase.InitializeAsync(fixture.Configuration);
+        await AssertStatus(HttpStatusCode.NoContent, fixture.Client.DeleteAsync($"/api/providers/{retired}"));
+        Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
+            "SELECT provider_id FROM conversations WHERE owner_user_id=@owner"));
+        await DatabaseInitializer.MigrateAsync(fixture.Configuration);
+        await DatabaseInitializer.MigrateAsync(fixture.Configuration);
         Assert.Equal(before, await fixture.Scalar<string>(snapshots));
         Assert.Equal("https://retired.invalid/", await fixture.Scalar<string>(
             "SELECT provider_configuration->>'baseUrl' FROM runs WHERE owner_user_id=@owner"));
@@ -408,17 +423,9 @@ public sealed class ProviderDeletionTests
             'ledgers', (SELECT jsonb_agg(to_jsonb(l) ORDER BY id) FROM conversation_goal_ledger_updates l WHERE owner_user_id=@owner))::text
         """;
 
-    // A restart runs the schema path again, which only a schema of the test's own may do.
-    private static async Task WithOwnSchemaFixture(Func<Fixture, Task> scenario)
+    private static async Task WithFixture(Func<Fixture, Task> scenario)
     {
-        await using var schema = new PrivatePostgresSchema();
-        await schema.InitializeAsync();
-        await WithFixture(scenario, schema.ConnectionString);
-    }
-
-    private static async Task WithFixture(Func<Fixture, Task> scenario, string? ownConnectionString = null)
-    {
-        var connectionString = ownConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"provider-deletion-{Guid.NewGuid():N}", "Deletion tests");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -429,7 +436,7 @@ public sealed class ProviderDeletionTests
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
             await using var getDefault = new NpgsqlCommand(
-                "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id=@owner", connection);
+                "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id IS NULL", connection);
             getDefault.Parameters.AddWithValue("owner", owner.Id);
             var fixture = new Fixture(client, connection, configuration, owner.Id,
                 (Guid)(await getDefault.ExecuteScalarAsync())!, Guid.NewGuid());

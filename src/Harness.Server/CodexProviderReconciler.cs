@@ -106,11 +106,11 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
             await update.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        // A registry created without an HTTP bootstrap provider still becomes usable for
-        // chat. Existing defaults and conversation selections are intentionally untouched.
+        // An owner with no usable default becomes usable for chat. A personal preference, an
+        // instance default and every conversation selection are intentionally untouched.
         const string defaultSql = """
             INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id)
-            VALUES (@owner, @provider)
+            SELECT @owner, @provider WHERE harness_effective_chat_provider(@owner) IS NULL
             ON CONFLICT (owner_user_id) DO NOTHING;
             """;
         await using (var defaults = new NpgsqlCommand(defaultSql, connection, transaction))

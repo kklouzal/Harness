@@ -49,10 +49,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("agent_speech", await ScalarAsync<string>(connectionString,
                 "SELECT string_agg(kind, ',') FROM channel_voice_activity WHERE account_id=@id", account));
 
-            // A deleted account takes its rows with it.
-            await ExecuteAsync(connectionString, "DELETE FROM channel_accounts WHERE id=@id", account);
-            Assert.Equal(0L, await ScalarAsync<long>(connectionString,
-                "SELECT count(*) FROM channel_voice_activity WHERE account_id=@id", account));
+            // Private to their owner, under row-level security; a deleted owner takes them along (below).
+            await using (var other = await OwnerDb.ScopeAsync(connectionString, Guid.NewGuid(), CancellationToken.None))
+            await using (var read = new NpgsqlCommand("SELECT count(*) FROM channel_voice_activity WHERE account_id=@id", other.Connection))
+            {
+                read.Parameters.AddWithValue("id", account);
+                Assert.Equal(0L, await read.ExecuteScalarAsync());
+            }
         }
         catch (Exception failure) { primary = failure; throw; }
         finally

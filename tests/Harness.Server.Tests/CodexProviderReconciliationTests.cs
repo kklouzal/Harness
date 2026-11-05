@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.Extensions.Configuration;
@@ -26,7 +27,7 @@ public sealed class CodexProviderReconciliationTests
 
             var responses = await Task.WhenAll(Enumerable.Range(0, 8)
                 .Select(_ => client.PostAsync(
-                    "/api/provider-plugins/codex/authentication/refresh", null)));
+                    "/api/account/providers/codex/refresh", null)));
             foreach (var response in responses)
             {
                 using (response) Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -37,14 +38,14 @@ public sealed class CodexProviderReconciliationTests
             Assert.Equal(CodexProviderReconciler.ManagedProviderName, codex.Name);
             Assert.Equal("upstream-default", codex.Model);
             Assert.True(codex.Enabled);
-            Assert.Equal(providers.Length - 1, codex.DisplayOrder);
+            // Ordered within this account's own registry, apart from the shared catalog.
+            Assert.Equal(0, codex.DisplayOrder);
 
             using var modelsResponse = await client.GetAsync($"/api/providers/{codex.Id}/models");
             Assert.Equal(HttpStatusCode.OK, modelsResponse.StatusCode);
             var afterRefresh = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
             Assert.Equal(codex.Id, Assert.Single(
                 afterRefresh, provider => provider.Type == ProviderTypes.Codex).Id);
-            Assert.Equal(providers.Select(provider => provider.Id), afterRefresh.Select(provider => provider.Id));
         }
         finally
         {
@@ -89,7 +90,7 @@ public sealed class CodexProviderReconciliationTests
             }
 
             using var response = await client.PostAsync(
-                "/api/provider-plugins/codex/authentication/refresh", null);
+                "/api/account/providers/codex/refresh", null);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
             var codexProviders = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!
@@ -133,7 +134,7 @@ public sealed class CodexProviderReconciliationTests
             using (var client = factory.CreateClient())
             {
                 using var response = await client.PostAsync(
-                    "/api/provider-plugins/codex/authentication/refresh", null);
+                    "/api/account/providers/codex/refresh", null);
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
                 Assert.DoesNotContain(
                     (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
@@ -165,8 +166,12 @@ public sealed class CodexProviderReconciliationTests
         await using var factory = Factory(connectionString, owner, accountService);
         using var client = factory.CreateClient();
         using var response = await client.PostAsync(
-            "/api/provider-plugins/codex/authentication/refresh", null);
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            "/api/account/providers/codex/refresh", null);
+        // A failed check is the panel's to show: the last good state stays, marked as possibly out of date.
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using (var view = JsonDocument.Parse(await response.Content.ReadAsStringAsync()))
+            Assert.True(view.RootElement.GetProperty("kinds").EnumerateArray().Single(kind => kind.GetProperty("kind").GetString() == ProviderTypes.Codex)
+                .GetProperty("status").GetProperty("refreshFailed").GetBoolean());
         Assert.DoesNotContain(
             (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
             provider => provider.Type == ProviderTypes.Codex);

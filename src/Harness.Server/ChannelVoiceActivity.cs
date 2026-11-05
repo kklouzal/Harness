@@ -141,7 +141,7 @@ internal sealed class ChannelVoiceActivityWorker(
             SELECT DISTINCT b.account_id, b.native_scope_id
             FROM busy b
             INNER JOIN channel_accounts a
-              ON a.id=b.account_id AND a.owner_user_id=b.owner_user_id
+              ON a.id=b.account_id
             WHERE a.type='cloak' AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated');
             """;

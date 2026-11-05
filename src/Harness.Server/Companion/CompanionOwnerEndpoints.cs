@@ -93,8 +93,8 @@ internal static class CompanionOwnerEndpoints
         var document = trust.Document;
         (string? Code, string? Reason) unavailable =
             !settings.Enabled ? ("kubernetes_required", "Devices require the Kubernetes deployment: device certificates are issued by cert-manager.")
-            : instance.ManagedHostname is null ? ("hostname_missing", "Save a hostname in Settings > HTTPS first.")
-            : instance.CompanionHostname is null ? ("companion_hostname_missing", "Save a companion hostname in Settings > HTTPS first.")
+            : instance.ManagedHostname is null ? ("hostname_missing", "Devices are not available yet: an Administrator needs to finish this server's HTTPS setup.")
+            : instance.CompanionHostname is null ? ("companion_hostname_missing", "Devices are not available yet: an Administrator needs to finish this server's HTTPS setup.")
             : document is null ? ("device_ca_pending", "The device certificate authority is still being created. This takes a few minutes after saving a hostname.")
             : (null, null);
         var manifest = payloads.Manifest;

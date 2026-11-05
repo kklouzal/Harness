@@ -39,6 +39,15 @@ internal interface IOwnerRuntimes
     void MarkActivity(Guid owner);
 }
 
+/// <summary>
+/// Account purge's one need from native storage (spec 9.2.3). Removes the owner's native home, including its durable sign-in
+/// journals. It refuses until that owner's runtime is proved stopped, so it cannot race a live writer, and is safe to repeat.
+/// </summary>
+internal interface IOwnerNativeStateRetirement
+{
+    Task RetireNativeStateAsync(Guid owner, CancellationToken cancellationToken);
+}
+
 /// <summary>Connects to a generation's two components and proves each is the exact Pod the server expects.</summary>
 internal interface IOwnerRuntimeConnector
 {
@@ -82,7 +91,7 @@ internal sealed class OwnerRuntimeCoordinator(
     IConfiguration configuration,
     TimeProvider timeProvider,
     ILogger<OwnerRuntimeCoordinator> logger,
-    DatabaseInitializationReadiness? readiness = null) : BackgroundService, IOwnerRuntimes
+    DatabaseInitializationReadiness? readiness = null) : BackgroundService, IOwnerRuntimes, IOwnerNativeStateRetirement
 {
     internal static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
@@ -167,6 +176,22 @@ internal sealed class OwnerRuntimeCoordinator(
             finally { entry.Gate.Release(); }
         }
         finally { Interlocked.Decrement(ref entry.Waiters); }
+    }
+
+    // Under the gate every start takes, so a start cannot begin while the home goes. Purge has already made the account inactive.
+    public async Task RetireNativeStateAsync(Guid owner, CancellationToken cancellationToken)
+    {
+        var entry = EntryFor(owner);
+        await entry.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            var row = await store.GetAsync(owner, cancellationToken);
+            if (entry.Connection is not null || row is not null && row.State != OwnerRuntimeStates.Stopped)
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
+                    "This account's execution environment has not been proved stopped.");
+            files.EraseNativeHome(owner);
+        }
+        finally { entry.Gate.Release(); }
     }
 
     private string ConnectionString => ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");

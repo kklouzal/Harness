@@ -16,9 +16,9 @@ internal static class CompactionPublicationGuard
         const string sql = """
             SELECT id FROM users WHERE id=@owner FOR NO KEY UPDATE;
             SELECT account.id FROM channel_accounts account
-            WHERE account.owner_user_id=@owner AND account.type='cloak' AND EXISTS (
+            WHERE account.type='cloak' AND EXISTS (
                 SELECT 1 FROM channel_bindings binding
-                WHERE binding.owner_user_id=account.owner_user_id AND binding.account_id=account.id
+                WHERE binding.owner_user_id=@owner AND binding.account_id=account.id
                   AND (binding.conversation_id=@conversation OR EXISTS (
                     SELECT 1 FROM channel_binding_subconversations child
                     WHERE child.owner_user_id=binding.owner_user_id AND child.binding_id=binding.id
@@ -27,7 +27,7 @@ internal static class CompactionPublicationGuard
             SELECT binding.id FROM channel_bindings binding
             WHERE binding.owner_user_id=@owner
               AND EXISTS (SELECT 1 FROM channel_accounts account WHERE account.id=binding.account_id
-                AND account.owner_user_id=binding.owner_user_id AND account.type='cloak')
+                AND account.type='cloak')
               AND (binding.conversation_id=@conversation OR EXISTS (
                 SELECT 1 FROM channel_binding_subconversations child
                 WHERE child.owner_user_id=binding.owner_user_id AND child.binding_id=binding.id
@@ -36,7 +36,7 @@ internal static class CompactionPublicationGuard
             SELECT id FROM channel_binding_subconversations
             WHERE owner_user_id=@owner AND conversation_id=@conversation
               AND EXISTS (SELECT 1 FROM channel_bindings binding JOIN channel_accounts account
-                ON account.id=binding.account_id AND account.owner_user_id=binding.owner_user_id
+                ON account.id=binding.account_id
                 WHERE binding.id=channel_binding_subconversations.binding_id
                   AND binding.owner_user_id=@owner AND account.type='cloak')
             ORDER BY id FOR SHARE;
@@ -88,9 +88,9 @@ internal static class CompactionPublicationGuard
         var current = snapshot?.Transaction ?? transaction!;
         var fence = transaction is null ? "" : " FOR SHARE";
         var sql = $"""
-            SELECT jsonb_build_object('chat',COALESCE(c.provider_id,d.default_chat_provider_id),
-                'summary',d.default_compaction_provider_id)::text
-            FROM conversations c JOIN provider_defaults d ON d.owner_user_id=c.owner_user_id
+            SELECT jsonb_build_object('chat',COALESCE(c.provider_id,harness_effective_chat_provider(c.owner_user_id)),
+                'summary',d.effective_compaction_provider_id)::text
+            FROM conversations c JOIN provider_defaults d ON d.owner_user_id IS NULL
             WHERE c.id=@conversation AND c.owner_user_id=@owner{(transaction is null ? "" : " FOR SHARE OF d")};
             SELECT jsonb_build_object('reserved',reserved_completion_tokens,
                 'archive',archive_summary_target_characters,'recent',recent_summary_target_characters,
@@ -99,8 +99,8 @@ internal static class CompactionPublicationGuard
             FROM runtime_settings WHERE singleton{fence};
             SELECT jsonb_build_object('id',p.id,'type',p.type,'url',p.base_url,
                 'model',p.model,'enabled',p.enabled,'configuration',p.configuration)::text
-            FROM providers p WHERE p.owner_user_id=@owner AND (p.id=@context OR p.id=(
-                SELECT default_compaction_provider_id FROM provider_defaults WHERE owner_user_id=@owner))
+            FROM providers p WHERE (p.owner_user_id IS NULL OR p.owner_user_id=@owner) AND (p.id=@context OR p.id=(
+                SELECT effective_compaction_provider_id FROM provider_defaults WHERE owner_user_id IS NULL))
             ORDER BY p.id{fence};
             """;
         await using var command = new NpgsqlCommand(sql, connection, current);

@@ -50,7 +50,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Assert.False(await fixture.AvailableAsync());
         _ = await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.False(await fixture.AvailableAsync());
-        Assert.True(await fixture.ScalarAsync<bool>("SELECT NOT view_text AND observed_at=@at FROM channel_native_scope_permissions WHERE owner_user_id=@owner AND account_id=@account AND native_scope_id='server'", ("at", at.AddSeconds(4))));
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT NOT view_text AND observed_at=@at FROM channel_native_scope_permissions WHERE account_id=@account AND native_scope_id='server'", ("at", at.AddSeconds(4))));
     }
 
     [PostgreSqlFact]
@@ -90,6 +90,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         await fixture.FullAsync(true, null, at.AddSeconds(1)); // Forum parent does not certify every child.
         var inbox = fixture.Factory.Services.GetRequiredService<ChannelInboxStore>();
         var router = fixture.Factory.Services.GetRequiredService<ChannelSubconversationRouter>();
+        await AgeRoutesAsync(fixture.ConnectionString, fixture.Account);
         foreach (var timestamp in new DateTime?[] { null, at.AddSeconds(-1), at })
         {
             await inbox.ReceiveAsync(fixture.AccountContext, Envelope(Guid.NewGuid().ToString("N"), "allowed", "message") with
@@ -332,7 +333,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         internal Task<bool> AvailableAsync() => ScalarAsync<bool>("SELECT native_available FROM channel_bindings WHERE id=@binding");
         internal Task<string> ReasonAsync() => ScalarAsync<string>("SELECT native_availability_reason FROM channel_bindings WHERE id=@binding");
         internal async Task PermissionAsync(bool granted, DateTime at) =>
-            await ChannelNativeAvailability.ApplyScopePermissionObservationAsync(ConnectionString, Owner.Id, Account, "server", granted, at, CancellationToken.None);
+            await ChannelNativeAvailability.ApplyScopePermissionObservationAsync(ConnectionString, Account, "server", granted, at, CancellationToken.None);
         internal Task FullAsync(bool available, string? reason, DateTime at, string? thread = null) =>
             ApplyFullVisibilityForFixtureAsync(ConnectionString, Owner.Id, Account, thread, available, reason, at);
         internal async Task TopologyAsync(string kind, DateTime at, string? thread = null)

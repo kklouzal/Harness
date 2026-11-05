@@ -17,7 +17,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task MaintenanceMeasuresImmutableRunModeOrCurrentIdleMode(
         bool toolPair, bool ordinary, string? runEffort)
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(cs, $"controls-{Guid.NewGuid():N}", "Controls owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
         try
@@ -84,7 +84,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     [PostgreSqlFact]
     public async Task OversizedCompletedSummaryLeavesAuthoritativeHistoryAndPreviousProjectionIntact()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(cs, $"spill-{Guid.NewGuid():N}", "Spill owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
         try

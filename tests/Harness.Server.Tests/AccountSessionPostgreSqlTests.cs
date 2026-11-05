@@ -495,7 +495,7 @@ public sealed class AccountSessionPostgreSqlTests
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal(
-            ["contextSettings", "devices", "https", "instanceId", "languagePacks"],
+            ["contextSettings", "devices", "https", "instanceId", "languagePacks", "providers"],
             body.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
         Assert.NotEqual(Guid.Empty, body.GetProperty("instanceId").GetGuid());
         Assert.Equal(["goalLedgerMode", "revision"], body.GetProperty("contextSettings").EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));

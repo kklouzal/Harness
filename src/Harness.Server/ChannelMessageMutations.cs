@@ -34,19 +34,52 @@ internal sealed class ChannelMessageMutationService(
         CancellationToken cancellationToken)
     {
         input = ChannelMessageMutationContract.Validate(input);
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, account.OwnerUserId, cancellationToken);
+        // An edit or deletion carries no trusted author, and neither it nor its address chooses an owner: it
+        // follows its original message's receipt, whoever holds the address now (spec 10.3). With no such
+        // receipt there is nothing it could change and no owner to keep its content for.
+        const string stream = "mutation";
+        Guid owner;
+        await using (var system = await SystemDb.OpenAsync(_connectionString, cancellationToken))
+        {
+            if (await ChannelRouteAdmission.ReceiptExistsAsync(system, account.Id, stream, input.EventKey, cancellationToken)) return;
+            string? rejected = null;
+            IReadOnlyList<Guid> owners = [];
+            if (await ChannelRouteAdmission.ReadUsableGenerationAsync(system, null, account, cancellationToken) is null)
+                rejected = "connection_fenced";
+            else
+            {
+                owners = await ChannelRouteAdmission.ReadSourceOwnersAsync(system, account.Id, input.NativeMessageId, cancellationToken);
+                rejected = owners.Count == 0 ? "source_not_found" : owners.Count > 1 ? "ambiguous_source" : null;
+            }
+            if (rejected is not null)
+            {
+                await ChannelRouteAdmission.RejectAsync(system, null, account.Id, stream, input.EventKey, input.NativeMessageId,
+                    rejected, null, null, cancellationToken);
+                return;
+            }
+            owner = owners[0];
+        }
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
 
         await using (var ownerLock = new NpgsqlCommand(
             "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
         {
-            ownerLock.Parameters.AddWithValue("owner", account.OwnerUserId);
+            ownerLock.Parameters.AddWithValue("owner", owner);
             if (await ownerLock.ExecuteScalarAsync(cancellationToken) is null)
                 return;
         }
 
         var mutationId = Guid.NewGuid();
+        var sourceLineage = await ReadSourceLineageAsync(connection, transaction, owner, account.Id, input.NativeMessageId, cancellationToken);
+        if (!await ChannelRouteAdmission.InsertReceiptAsync(connection, transaction, mutationId, account.Id, stream, input.EventKey,
+                input.NativeMessageId, sourceLineage is null ? "source_not_found" : "admitted", sourceLineage?.Route, sourceLineage?.ConnectionGeneration,
+                cancellationToken))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return;
+        }
         const string insertSql = """
             INSERT INTO channel_message_mutations (
                 id, owner_user_id, account_id, event_key, kind,
@@ -54,13 +87,13 @@ internal sealed class ChannelMessageMutationService(
                 content, attachments)
             VALUES (@id, @owner, @account, @event_key, @kind, @message_id,
                     @scope_id, @conversation_id, @content, @attachments)
-            ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING
+            ON CONFLICT (account_id, event_key) DO NOTHING
             RETURNING id;
             """;
         await using (var insert = new NpgsqlCommand(insertSql, connection, transaction))
         {
             insert.Parameters.AddWithValue("id", mutationId);
-            insert.Parameters.AddWithValue("owner", account.OwnerUserId);
+            insert.Parameters.AddWithValue("owner", owner);
             insert.Parameters.AddWithValue("account", account.Id);
             insert.Parameters.AddWithValue("event_key", input.EventKey);
             insert.Parameters.AddWithValue("kind", input.Kind);
@@ -78,7 +111,7 @@ internal sealed class ChannelMessageMutationService(
         }
 
         var sources = await ReadSourcesAsync(
-            connection, transaction, account, input, cancellationToken);
+            connection, transaction, owner, account, input, cancellationToken);
         if (sources.Count != 1)
         {
             await FinishAsync(connection, transaction, mutationId,
@@ -89,15 +122,23 @@ internal sealed class ChannelMessageMutationService(
             await transaction.CommitAsync(cancellationToken);
             return;
         }
+        // The original's route generation has ended: its input, turn and replies are fenced, and an edit
+        // cannot revive them or reach what a later generation admitted.
+        if (sourceLineage is null || !await IsSourceCurrentAsync(connection, transaction, sources[0].Id, cancellationToken))
+        {
+            await FinishAsync(connection, transaction, mutationId, "ignored", "route_fenced", null, null, null, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return;
+        }
 
         var source = await LockRunAsync(
-            connection, transaction, account.OwnerUserId, sources[0], cancellationToken);
+            connection, transaction, owner, sources[0], cancellationToken);
         Guid? cancelledRunId = null;
         Guid? steeredRunId = null;
         ChannelSourceGeneration? steeredGeneration = null;
         string? steeredReplacement = null;
         var cleanupGeneration = new ChannelSourceGeneration(
-            account.OwnerUserId, account.Id, source.Id, source.MutationRevision);
+            owner, account.Id, source.Id, source.MutationRevision);
         IReadOnlyList<ChannelAttachmentReference>? retainedAttachments = null;
         var discardAllAttachments = false;
         var stateChanged = false;
@@ -171,7 +212,7 @@ internal sealed class ChannelMessageMutationService(
                 if (attachmentsChanged)
                 {
                     var cancelled = await RunCancellationPersistence.CancelInTransactionAsync(
-                        connection, transaction, account.OwnerUserId, editRunId,
+                        connection, transaction, owner, editRunId,
                         cancellationToken);
                     if (cancelled is not null)
                     {
@@ -204,7 +245,7 @@ internal sealed class ChannelMessageMutationService(
                     // same durable source is then returned to the inbox so its
                     // edited content becomes the next ordered turn.
                     var cancelled = await RunCancellationPersistence.CancelInTransactionAsync(
-                        connection, transaction, account.OwnerUserId, editRunId,
+                        connection, transaction, owner, editRunId,
                         cancellationToken);
                     if (cancelled is not null)
                     {
@@ -245,7 +286,7 @@ internal sealed class ChannelMessageMutationService(
                  && source.RunStatus is "queued" or "running")
         {
             var cancelled = await RunCancellationPersistence.CancelInTransactionAsync(
-                connection, transaction, account.OwnerUserId, deleteRunId,
+                connection, transaction, owner, deleteRunId,
                 cancellationToken);
             if (cancelled is not null)
             {
@@ -258,7 +299,7 @@ internal sealed class ChannelMessageMutationService(
                         source.Id, source.RunId, cancellationToken);
                     await transaction.CommitAsync(cancellationToken);
                     if (cancelled.StartedAt is not null) cancellationCoordinator.Cancel(deleteRunId);
-                    broadcaster.NotifyDurableStateChanged(account.OwnerUserId, source.ConversationId!.Value);
+                    broadcaster.NotifyDurableStateChanged(owner, source.ConversationId!.Value);
                     return;
                 }
                 const string markSql = """
@@ -307,7 +348,7 @@ internal sealed class ChannelMessageMutationService(
         await ownerDb.DisposeAsync();
 
         if (stateChanged && source.ConversationId is { } changedConversation)
-            goalLedgerObserver?.NotifyEvidence(account.OwnerUserId, changedConversation, invalidatesProjection: true);
+            goalLedgerObserver?.NotifyEvidence(owner, changedConversation, invalidatesProjection: true);
         if (cancelledRunId is { } cancelledId)
             cancellationCoordinator.Cancel(cancelledId);
         if (steeredRunId is { } steeredId && steeredGeneration is { } generation)
@@ -342,7 +383,7 @@ internal sealed class ChannelMessageMutationService(
             }
             else if (source.ConversationId is { } steeredConversation)
             {
-                new ContextInjectionRecorder(_connectionString, account.OwnerUserId, steeredConversation, steeredId, logger).CaptureWireText(
+                new ContextInjectionRecorder(_connectionString, owner, steeredConversation, steeredId, logger).CaptureWireText(
                     new("steering", "Channel edit preface", "native_steer", EditSteeringPreface.TrimEnd(), "after"));
             }
         }
@@ -355,16 +396,46 @@ internal sealed class ChannelMessageMutationService(
             await DiscardAttachmentsAsync(
                 cleanupGeneration, retainedAttachments, cleanupCommit.Token);
         if (stateChanged && source.ConversationId is { } conversationId)
-            broadcaster.NotifyDurableStateChanged(account.OwnerUserId, conversationId);
+            broadcaster.NotifyDurableStateChanged(owner, conversationId);
         runWakeSignal.Signal();
         inboxWakeSignal.Signal();
         typingWakeSignal.Signal();
         activityWakeSignal.Signal();
     }
 
+    private sealed record SourceLineage(ChannelRoute Route, long? ConnectionGeneration);
+
+    private static async Task<SourceLineage?> ReadSourceLineageAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid account, string nativeMessageId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT binding_id, route_generation, connection_generation, created_at FROM channel_event_receipts
+            WHERE account_id=@account AND native_message_id=@message AND stream='inbound'
+              AND disposition='admitted' AND owner_user_id=@owner
+            ORDER BY created_at, id LIMIT 1;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("account", account);
+        command.Parameters.AddWithValue("message", nativeMessageId);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new(new(reader.GetGuid(0), owner, reader.GetInt64(1), reader.GetDateTime(3), true), reader.GetInt64(2))
+            : null;
+    }
+
+    private static async Task<bool> IsSourceCurrentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid source, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT harness_channel_lineage_current(binding_id, route_generation, connection_generation) FROM channel_inbound_events WHERE id=@id",
+            connection, transaction);
+        command.Parameters.AddWithValue("id", source);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
     private static async Task<List<SourceMessage>> ReadSourcesAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
+        Guid owner,
         ChannelAccountContext account,
         ChannelMessageMutationEnvelope input,
         CancellationToken cancellationToken)
@@ -387,7 +458,7 @@ internal sealed class ChannelMessageMutationService(
             FOR UPDATE OF e;
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
-        command.Parameters.AddWithValue("owner", account.OwnerUserId);
+        command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("account", account.Id);
         command.Parameters.AddWithValue("message_id", input.NativeMessageId);
         AddNullableText(command, "scope_id", input.NativeScopeId);

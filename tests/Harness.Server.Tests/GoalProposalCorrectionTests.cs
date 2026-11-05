@@ -7,6 +7,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class GoalProposalCorrectionTests
 {
     private const string Rejected = "{\"decision\":\"apply\",\"operations\":{},\"secret_provider_field\":\"PRIVATE_SOURCE\"}";
@@ -228,7 +229,7 @@ public sealed class GoalProposalCorrectionTests
 
     private static async Task Verify(string scenario)
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"goal-correction-{Guid.NewGuid():N}", "Goal correction");
         var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
@@ -239,7 +240,7 @@ public sealed class GoalProposalCorrectionTests
             var registry = new ProviderRegistryStore(config);
             var provider = (await registry.GetDefaultChatAsync(owner.Id, token))!;
             await Sql("""
-                UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id=@owner;
+                UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id IS NULL;
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Correction','Do the work');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Correction');
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@run,@owner,@conversation,'running',clock_timestamp());

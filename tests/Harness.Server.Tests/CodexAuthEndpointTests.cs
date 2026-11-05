@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -16,10 +17,23 @@ public sealed class CodexAuthEndpointTests
         DateTimeOffset.UtcNow.AddHours(1);
 
     private const string AuthenticationPath = "/api/provider-plugins/codex/authentication";
-    private const string RefreshPath = AuthenticationPath + "/refresh";
+    private const string RefreshPath = "/api/account/providers/codex/refresh";
+    private const string ErasePath = "/api/account/providers/codex/erase";
     private const string LoginPath = AuthenticationPath + "/login";
     private static readonly string[] StatusFields =
         ["accountType", "authenticated", "displayIdentifier", "known", "planType", "runtimeState", "unresolved", "verifiedAt"];
+
+    // The account routes answer with the Account panel's view, which reads the owner's configurations from the database.
+    private static async Task WithOwnerAsync(Func<CurrentUser, string, Task> test)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"codex-account-{Guid.NewGuid():N}", "Codex account"));
+        try { await test(owner, connectionString); }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    private static JsonElement CodexKind(JsonDocument view) => view.RootElement.GetProperty("kinds").EnumerateArray()
+        .Single(kind => kind.GetProperty("kind").GetString() == ProviderTypes.Codex);
 
     // Every follow-up names a sign-in this owner and session started (spec 9.2.3), so the test starts one.
     private static async Task StartLoginAsync(HttpClient client)
@@ -49,33 +63,42 @@ public sealed class CodexAuthEndpointTests
         Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
     }
 
-    // Spec 9.2.3: starting or replacing a sign-in needs a recently confirmed password. Following one up does not.
+    // Spec 9.2.3: starting or replacing a sign-in, or erasing the account, needs a recently confirmed password. Following a sign-in up does not.
     [Fact]
-    public async Task OnlyStartingASignInRequiresFreshAuthentication()
+    public async Task OnlyStartingASignInOrErasingRequiresFreshAuthentication()
     {
         await using var factory = new CodexAuthFactory(new StubAccountService());
         using var client = factory.CreateClient();
         var endpoints = factory.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>()
-            .Where(endpoint => endpoint.RoutePattern.RawText?.StartsWith("/api/provider-plugins/{providerType}/authentication", StringComparison.Ordinal) == true).ToArray();
+            .Where(endpoint => endpoint.RoutePattern.RawText?.StartsWith("/api/provider-plugins/{providerType}/authentication", StringComparison.Ordinal) == true
+                || endpoint.RoutePattern.RawText?.StartsWith("/api/account/providers", StringComparison.Ordinal) == true).ToArray();
         Assert.NotEmpty(endpoints);
         var fresh = endpoints.Where(endpoint => endpoint.Metadata.GetMetadata<RequireFreshAuthenticationAttribute>() is not null).ToArray();
-        var start = Assert.Single(fresh);
-        Assert.Equal("/api/provider-plugins/{providerType}/authentication/login", start.RoutePattern.RawText);
-        Assert.Contains("POST", start.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods);
+        Assert.Equal(
+            ["/api/account/providers/{kind}/erase", "/api/provider-plugins/{providerType}/authentication/login"],
+            fresh.Select(endpoint => endpoint.RoutePattern.RawText).Order());
+        Assert.All(fresh, endpoint => Assert.Contains("POST", endpoint.Metadata.GetMetadata<HttpMethodMetadata>()!.HttpMethods));
     }
 
-    [Fact]
-    public async Task Account_UnauthenticatedIsNormalBoundedStatus()
+    [PostgreSqlFact]
+    public Task Account_UnauthenticatedIsNormalBoundedStatus() => WithOwnerAsync(async (owner, connectionString) =>
     {
         var service = new StubAccountService
         {
             ReadAccount = _ => Task.FromResult(new CodexAccountStatus(
                 null, null, null, null, RequiresOpenaiAuth: true))
         };
-        await using var factory = new CodexAuthFactory(service);
+        await using var factory = new CodexAuthFactory(service, user: owner, connectionString: connectionString);
         using var client = factory.CreateClient();
 
-        using var response = await client.PostAsync(RefreshPath, null);
+        using var refresh = await client.PostAsync(RefreshPath, null);
+        var view = await refresh.Content.ReadAsStringAsync();
+        Assert.Equal(HttpStatusCode.OK, refresh.StatusCode);
+        Assert.Equal("no-store", refresh.Headers.CacheControl?.ToString());
+        using (var panel = JsonDocument.Parse(view))
+            Assert.Equal("signed_out", CodexKind(panel).GetProperty("status").GetProperty("state").GetString());
+
+        using var response = await client.GetAsync(AuthenticationPath);
         var text = await response.Content.ReadAsStringAsync();
         using var body = JsonDocument.Parse(text);
 
@@ -84,12 +107,15 @@ public sealed class CodexAuthEndpointTests
         Assert.False(body.RootElement.GetProperty("authenticated").GetBoolean());
         Assert.True(body.RootElement.GetProperty("known").GetBoolean());
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
-        Assert.DoesNotContain("token", text, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("auth.json", text, StringComparison.OrdinalIgnoreCase);
-    }
+        foreach (var answer in new[] { view, text })
+        {
+            Assert.DoesNotContain("token", answer, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("auth.json", answer, StringComparison.OrdinalIgnoreCase);
+        }
+    });
 
-    [Fact]
-    public async Task ProviderAuthenticationContractIsNeutralAndCapabilityRouted()
+    [PostgreSqlFact]
+    public Task ProviderAuthenticationContractIsNeutralAndCapabilityRouted() => WithOwnerAsync(async (owner, connectionString) =>
     {
         var service = new StubAccountService
         {
@@ -97,7 +123,7 @@ public sealed class CodexAuthEndpointTests
                 "chatgpt", "owner@example.test", "plus", true,
                 RequiresOpenaiAuth: false))
         };
-        await using var factory = new CodexAuthFactory(service);
+        await using var factory = new CodexAuthFactory(service, user: owner, connectionString: connectionString);
         using var client = factory.CreateClient();
 
         using var refresh = await client.PostAsync(RefreshPath, null);
@@ -115,10 +141,10 @@ public sealed class CodexAuthEndpointTests
         Assert.False(body.RootElement.TryGetProperty("requiresOpenaiAuth", out _));
         Assert.Equal(HttpStatusCode.NotFound, unsupported.StatusCode);
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
-    }
+    });
 
-    [Fact]
-    public async Task Account_AuthenticatedReconcilesTheCurrentOwner()
+    [PostgreSqlFact]
+    public Task Account_AuthenticatedReconcilesTheCurrentOwner() => WithOwnerAsync(async (owner, connectionString) =>
     {
         var service = new StubAccountService
         {
@@ -126,7 +152,7 @@ public sealed class CodexAuthEndpointTests
                 "chatgpt", "owner@example.test", "plus", true, RequiresOpenaiAuth: false))
         };
         var reconciler = new StubProviderReconciler();
-        await using var factory = new CodexAuthFactory(service, reconciler);
+        await using var factory = new CodexAuthFactory(service, reconciler, user: owner, connectionString: connectionString);
         using var client = factory.CreateClient();
 
         // A passive read reconciles nothing: it changes no state and starts no Pod.
@@ -138,9 +164,77 @@ public sealed class CodexAuthEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(1, reconciler.CallCount);
-        Assert.Equal(CodexAuthFactory.User.Id, reconciler.OwnerUserId);
+        Assert.Equal(owner.Id, reconciler.OwnerUserId);
         Assert.NotNull(reconciler.VisibleModels);
-    }
+    });
+
+    // A failed live check is the panel's to report: nothing raw from the CLI reaches the owner.
+    [PostgreSqlFact]
+    public Task Account_FailedRefreshKeepsTheLastStateAndSaysSoWithoutDetail() => WithOwnerAsync(async (owner, connectionString) =>
+    {
+        var service = new StubAccountService
+        {
+            ReadAccount = _ => throw new CodexAppServerProtocolException("sensitive /var/lib/harness/codex path and raw protocol")
+        };
+        await using var factory = new CodexAuthFactory(service, user: owner, connectionString: connectionString);
+        using var client = factory.CreateClient();
+
+        using var response = await client.PostAsync(RefreshPath, null);
+        var text = await response.Content.ReadAsStringAsync();
+        using var body = JsonDocument.Parse(text);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(CodexKind(body).GetProperty("status").GetProperty("refreshFailed").GetBoolean());
+        Assert.Equal("unknown", CodexKind(body).GetProperty("status").GetProperty("state").GetString());
+        Assert.DoesNotContain("sensitive", text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("/var/lib", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("protocol", text, StringComparison.OrdinalIgnoreCase);
+    });
+
+    // AC83. The call takes no account argument, so it can only ever reach the caller's own.
+    [PostgreSqlFact]
+    public Task Erase_AnswersWithTheEmptiedAccountAndReportsAFenceOrFailureWithoutDetail() => WithOwnerAsync(async (owner, connectionString) =>
+    {
+        var erased = 0;
+        var service = new StubAccountService
+        {
+            ReadAccount = _ => Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, RequiresOpenaiAuth: false)),
+            EraseAccount = _ => { erased++; return Task.CompletedTask; }
+        };
+        await using (var factory = new CodexAuthFactory(service, user: owner, connectionString: connectionString))
+        using (var client = factory.CreateClient())
+        {
+            using (var refresh = await client.PostAsync(RefreshPath, null)) Assert.Equal(HttpStatusCode.OK, refresh.StatusCode);
+            using var response = await client.PostAsync(ErasePath, null);
+            var text = await response.Content.ReadAsStringAsync();
+            using var body = JsonDocument.Parse(text);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+            Assert.Equal(1, erased);
+            var kind = CodexKind(body);
+            Assert.Equal("signed_out", kind.GetProperty("status").GetProperty("state").GetString());
+            Assert.Equal(JsonValueKind.Null, kind.GetProperty("status").GetProperty("displayIdentifier").ValueKind);
+            Assert.Empty(kind.GetProperty("models").EnumerateArray());
+            Assert.DoesNotContain("owner@example.test", text, StringComparison.Ordinal);
+            using var unknown = await client.PostAsync("/api/account/providers/llama.cpp/erase", null);
+            Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+        }
+
+        await using (var factory = new CodexAuthFactory(new StubAccountService { EraseAccount = _ => throw new CodexLoginCapacityException() },
+            user: owner, connectionString: connectionString))
+        using (var client = factory.CreateClient())
+        using (var fenced = await client.PostAsync(ErasePath, null))
+            Assert.Equal(HttpStatusCode.Conflict, fenced.StatusCode);
+
+        await using (var factory = new CodexAuthFactory(new StubAccountService { EraseAccount = _ => throw new ProviderUnavailableException("sensitive detail") },
+            user: owner, connectionString: connectionString))
+        using (var client = factory.CreateClient())
+        using (var failed = await client.PostAsync(ErasePath, null))
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, failed.StatusCode);
+            Assert.DoesNotContain("sensitive", await failed.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+        }
+    });
 
     [Fact]
     public async Task Start_ReturnsOnlyOpaqueBrowserContractAndBoundedPollingMetadata()
@@ -317,13 +411,11 @@ public sealed class CodexAuthEndpointTests
         };
         await using var unavailableFactory = new CodexAuthFactory(unavailable);
         using var unavailableClient = unavailableFactory.CreateClient();
-        using var read = await unavailableClient.PostAsync(RefreshPath, null);
         using var start = await unavailableClient.PostAsync(
             "/api/provider-plugins/codex/authentication/login", null);
 
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, read.StatusCode);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, start.StatusCode);
-        var bodies = await read.Content.ReadAsStringAsync() + await start.Content.ReadAsStringAsync();
+        var bodies = await start.Content.ReadAsStringAsync();
         Assert.DoesNotContain("sensitive", bodies, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("/var/lib", bodies, StringComparison.Ordinal);
         Assert.DoesNotContain("protocol", bodies, StringComparison.OrdinalIgnoreCase);
@@ -432,7 +524,9 @@ public sealed class CodexAuthEndpointTests
     private sealed class CodexAuthFactory(
         ICodexAccountService accountService,
         ICodexProviderReconciler? providerReconciler = null,
-        TimeProvider? timeProvider = null)
+        TimeProvider? timeProvider = null,
+        CurrentUser? user = null,
+        string? connectionString = null)
         : HarnessWebApplicationFactory
     {
         internal static CurrentUser User { get; } =
@@ -440,6 +534,9 @@ public sealed class CodexAuthEndpointTests
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
+            if (connectionString is not null)
+                builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                    new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }));
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
@@ -448,7 +545,7 @@ public sealed class CodexAuthEndpointTests
                     new StaticRuntimeSettingsAccessor(
                         RuntimeSettingsDefaults.DefaultReservedCompletionTokens));
                 services.RemoveAll<CurrentIdentity>();
-                services.AddSingleton(new CurrentIdentity(User));
+                services.AddSingleton(new CurrentIdentity(user ?? User));
                 services.RemoveAll<IOwnerRuntimes>();
                 services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(native: new InProcessNativeWorker(accountService)));
                 services.RemoveAll<INativeProviderMetadata>();
@@ -491,6 +588,8 @@ public sealed class CodexAuthEndpointTests
 
     private sealed class StubAccountService : ICodexAccountService
     {
+        internal Func<CancellationToken, Task> EraseAccount { get; init; } = _ => Task.CompletedTask;
+        public Task EraseAccountAsync(CancellationToken cancellationToken = default) => EraseAccount(cancellationToken);
         internal Func<CancellationToken, Task<CodexAccountStatus>> ReadAccount { get; init; } =
             _ => Task.FromResult(new CodexAccountStatus(null, null, null, null, true));
         internal Func<string?, uint?, bool?, CancellationToken, Task<CodexAppServerProtocol.ModelListResponse>> ListModels { get; init; } =

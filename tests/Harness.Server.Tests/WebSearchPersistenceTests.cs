@@ -27,7 +27,7 @@ public sealed class WebSearchPersistenceTests
             order.Add("renamed");
             renamed = true;
         });
-        var saved = await store.UpdateAsync(fixture.Owner, Replace(), default, () => order.Add("invalidated"));
+        var saved = await store.UpdateAsync(Replace(), default, () => order.Add("invalidated"));
         Assert.Equal(new[] { "renamed", "invalidated" }, order);
         Assert.True(saved.KeyConfigured);
         Assert.DoesNotContain(FixtureKey, JsonSerializer.Serialize(saved), StringComparison.Ordinal);
@@ -51,21 +51,21 @@ public sealed class WebSearchPersistenceTests
             LinuxDirectoryDurability.Synchronize(path, "Web Search fixture directory", noFollow);
         }, (source, target) => { File.Move(source, target, overwrite: true); renamed = true; });
         var failure = await Assert.ThrowsAsync<WebSearchException>(() =>
-            store.UpdateAsync(fixture.Owner, Replace(), default, () => invalidations++));
+            store.UpdateAsync(Replace(), default, () => invalidations++));
         Assert.Same(injected, failure.InnerException);
         AssertPrivate(failure);
         Assert.Equal(1, invalidations);
         using var visible = JsonDocument.Parse(await File.ReadAllBytesAsync(fixture.FilePath));
         var revision = visible.RootElement.GetProperty("revision").GetGuid();
         Assert.Equal(FixtureKey, visible.RootElement.GetProperty("apiKey").GetString());
-        AssertPrivate(await Assert.ThrowsAsync<WebSearchException>(() => store.ReadAsync(fixture.Owner, default)));
+        AssertPrivate(await Assert.ThrowsAsync<WebSearchException>(() => store.ReadAsync(default)));
         failSync = false;
-        var confirmed = await store.ReadAsync(fixture.Owner, default);
+        var confirmed = await store.ReadAsync(default);
         Assert.Equal(revision, confirmed.Revision);
         Assert.Equal(FixtureKey, confirmed.Key);
         Assert.Equal(1, invalidations);
         Assert.Equal("settings_conflict", (await Assert.ThrowsAsync<WebSearchException>(() =>
-            store.UpdateAsync(fixture.Owner, Replace(), default))).Code);
+            store.UpdateAsync(Replace(), default))).Code);
     }
 
     [Fact]
@@ -80,14 +80,13 @@ public sealed class WebSearchPersistenceTests
             if (failSync && publications == 2) throw new IOException("Injected retirement sync failure.");
             LinuxDirectoryDurability.Synchronize(path, "Web Search fixture directory", noFollow);
         }, (source, target) => { File.Move(source, target, overwrite: true); publications++; });
-        var saved = await store.UpdateAsync(fixture.Owner, Replace(), default);
+        var saved = await store.UpdateAsync(Replace(), default);
         failSync = true;
-        await Assert.ThrowsAsync<WebSearchException>(() => store.UpdateAsync(fixture.Owner,
-            new(saved.Revision, false, "moderate", "US", "en", "remove"), default));
+        await Assert.ThrowsAsync<WebSearchException>(() => store.UpdateAsync(new(saved.Revision, false, "moderate", "US", "en", "remove"), default));
         using (var visible = JsonDocument.Parse(await File.ReadAllBytesAsync(fixture.FilePath)))
             Assert.Equal(JsonValueKind.Null, visible.RootElement.GetProperty("apiKey").ValueKind);
         failSync = false;
-        var confirmed = await store.ReadAsync(fixture.Owner, default);
+        var confirmed = await store.ReadAsync(default);
         Assert.Null(confirmed.Key);
         Assert.False(confirmed.Preferences.Enabled);
         Assert.Equal(2, publications);
@@ -114,7 +113,7 @@ public sealed class WebSearchPersistenceTests
             if (!cleanupSync) throw cleanup;
             File.Delete(path);
         });
-        var failure = await Assert.ThrowsAsync<WebSearchException>(() => store.UpdateAsync(fixture.Owner, Replace(), default));
+        var failure = await Assert.ThrowsAsync<WebSearchException>(() => store.UpdateAsync(Replace(), default));
         var compound = Assert.IsType<AggregateException>(failure.InnerException);
         Assert.Equal(new Exception[] { primary, cleanup }, compound.InnerExceptions);
         AssertPrivate(failure);
@@ -147,16 +146,16 @@ public sealed class WebSearchPersistenceTests
             publishes++;
         };
         var first = new WebSearchSettingsStore(root, sync, publish, File.Delete);
-        Assert.Equal(Guid.Empty, (await first.ReadAsync(fixture.Owner, default)).Revision);
+        Assert.Equal(Guid.Empty, (await first.ReadAsync(default)).Revision);
         Assert.False(Directory.Exists(root));
-        await Assert.ThrowsAsync<WebSearchException>(() => first.UpdateAsync(fixture.Owner, Replace(), default));
+        await Assert.ThrowsAsync<WebSearchException>(() => first.UpdateAsync(Replace(), default));
         Assert.True(Directory.Exists(root));
         Assert.Empty(Directory.EnumerateFiles(root));
         visited.Clear();
         var restarted = new WebSearchSettingsStore(root, sync, publish, File.Delete);
-        await restarted.UpdateAsync(fixture.Owner, Replace(), default);
+        await restarted.UpdateAsync(Replace(), default);
         Assert.Equal(1, publishes);
-        Assert.Equal(FixtureKey, (await restarted.ReadAsync(fixture.Owner, default)).Key);
+        Assert.Equal(FixtureKey, (await restarted.ReadAsync(default)).Key);
     }
 
     [Fact]
@@ -170,11 +169,11 @@ public sealed class WebSearchPersistenceTests
         Directory.CreateSymbolicLink(link, target);
         var strict = new WebSearchSettingsStore(link + Path.DirectorySeparatorChar);
         Assert.Equal("configuration_unavailable", (await Assert.ThrowsAsync<WebSearchException>(() =>
-            strict.UpdateAsync(fixture.Owner, Replace(), default))).Code);
+            strict.UpdateAsync(Replace(), default))).Code);
         Assert.Empty(Directory.EnumerateFileSystemEntries(target));
         var trusted = new WebSearchSettingsStore(Path.Combine(link, "private-settings"));
-        var saved = await trusted.UpdateAsync(fixture.Owner, Replace(), default);
-        Assert.Equal(saved.Revision, (await trusted.ReadAsync(fixture.Owner, default)).Revision);
+        var saved = await trusted.UpdateAsync(Replace(), default);
+        Assert.Equal(saved.Revision, (await trusted.ReadAsync(default)).Revision);
     }
 
     private static WebSearchSettingsUpdate Replace() => new(Guid.Empty, true, "moderate", "US", "en", "replace", FixtureKey);
@@ -193,8 +192,7 @@ public sealed class WebSearchPersistenceTests
     {
         private readonly string container = Directory.CreateTempSubdirectory("harness-web-search-persistence-").FullName;
         internal string Root => Path.Combine(container, "settings");
-        internal Guid Owner { get; } = Guid.NewGuid();
-        internal string FilePath => Path.Combine(Root, Owner.ToString("N") + ".json");
+        internal string FilePath => Path.Combine(Root, "instance.json");
         internal WebSearchSettingsStore Store(Action<string, bool> sync,
             Action<string, string> publish, Action<string>? remove = null) => new(Root, sync, publish, remove ?? File.Delete);
         public void Dispose() => Directory.Delete(container, recursive: true);

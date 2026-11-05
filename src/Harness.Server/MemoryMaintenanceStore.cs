@@ -217,7 +217,7 @@ internal sealed partial class MemoryMaintenanceStore
                   FROM provider_defaults defaults
                   JOIN providers embedding_provider
                     ON embedding_provider.id = defaults.default_embedding_provider_id
-                   AND embedding_provider.owner_user_id = defaults.owner_user_id
+                   AND embedding_provider.owner_user_id IS NULL
                    AND embedding_provider.enabled
                    AND embedding_provider.embedding_dimensions IS NOT NULL
                   JOIN agent_memory_wiki_pages page
@@ -225,7 +225,7 @@ internal sealed partial class MemoryMaintenanceStore
                    AND page.agent_id = agent.id
                   LEFT JOIN memory_consolidation_page_state indexed
                     ON indexed.page_id = page.id
-                  WHERE defaults.owner_user_id = agent.owner_user_id
+                  WHERE defaults.owner_user_id IS NULL
                     -- A completed lexical fallback must not turn a NULL vector
                     -- into an immediate retry loop against the unchanged failed
                     -- profile. The normal daily gate still retries it. Fresh
@@ -1530,7 +1530,7 @@ internal sealed partial class MemoryMaintenanceStore
             || pages.Count is < 1 or > ConsolidationEmbeddingBatchSize
             || pages.Select(page => page.PageId).Distinct().Count() != pages.Count
             || pages.Any(page => page.Revision <= 0 || page.Revision > run.TargetRevision.Value)
-            || provider.OwnerUserId != run.OwnerUserId || !provider.Enabled) return false;
+            || !provider.VisibleTo(run.OwnerUserId) || !provider.Enabled) return false;
         var fingerprint = EmbeddingIndexProfile.Fingerprint(provider);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;

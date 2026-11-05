@@ -11,7 +11,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     [PostgreSqlFact]
     public async Task MultiUserBlockFollowsTheBindingForEstimatesAndTheRunSnapshotForMaintenance()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"conversation-multi-user-{Guid.NewGuid():N}", "Compaction owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -36,7 +36,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
             var bindingId = Guid.NewGuid();
             await ExecuteMultiUserAsync(connectionString, """
-                INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
                 VALUES(@account,@owner,'Multi-user account','test-managed-channel','{}','authenticated',TRUE);
                 INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,
                     conversation_kind,native_scope_id,native_conversation_id,multi_user)

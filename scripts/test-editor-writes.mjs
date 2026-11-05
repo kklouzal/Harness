@@ -205,8 +205,9 @@ async function scenario(name, view, body, configure = () => {}) {
         const created = { ...provider, ...request.postDataJSON(), id: ids.newProvider, isDefaultChat: false }
         state.providers.push(created); return json(created, 201)
       }
-      return json(state.providers)
+      return json(state.providers.map(item => ({ ...item, scope: 'instance' })))
     }
+    if (p === '/api/admin/providers') return json({ providers: state.providers, unavailableDefaultRoles: [] })
     if (p === '/api/provider-plugins') return json([providerPlugin])
     if (p === `/api/providers/${ids.provider}/models`) return json(catalog)
     if (p === '/api/agents') return json(state.agentDeleted ? [] : [{ id: ids.agent, ownerUserId: 'fixture-user', name: 'Fixture agent', systemPrompt: '' }])

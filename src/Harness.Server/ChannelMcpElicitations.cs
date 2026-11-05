@@ -396,7 +396,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
     private readonly Dictionary<Guid, (long FailedAt, TimeSpan Delay)> _retryAt = [];
     private readonly OwnerRotation _rotation = new();
 
-    private sealed record Card(Guid Id, ChannelAccountContext Account, ChannelQuestionRetirement? Retirement);
+    private sealed record Card(Guid Id, Guid OwnerUserId, ChannelAccountContext Account, ChannelQuestionRetirement? Retirement);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -486,12 +486,12 @@ internal sealed class ChannelMcpElicitationCardWorker(
         // A pending request past its expiry can no longer be answered (an answer requires
         // expires_at in the future), so its card is retired as expired.
         const string sql = """
-            SELECT o.id, a.id, a.owner_user_id, a.type, a.configuration::text,
+            SELECT o.id, a.id, a.state_namespace, a.type, a.configuration::text,
                    o.conversation_kind, o.native_scope_id, o.native_conversation_id, o.native_thread_id,
                    o.native_target_user_id, o.native_group_id, o.external_message_id, o.source_elicitation_id,
                    COALESCE(e.status, 'closed'), e.resolution, o.dispatched_at
             FROM channel_outbox o
-            INNER JOIN channel_accounts a ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
+            INNER JOIN channel_accounts a ON a.id=o.account_id
             LEFT JOIN mcp_elicitations e ON e.id=o.source_elicitation_id AND e.owner_user_id=o.owner_user_id
             WHERE o.owner_user_id=@owner
               AND o.source_elicitation_id IS NOT NULL AND o.elicitation_retired_at IS NULL AND o.status='sent'
@@ -516,7 +516,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
                 string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
                 var account = new ChannelAccountContext(reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
                     ChannelConfiguration.Parse(reader.GetString(4)));
-                cards.Add(new(reader.GetGuid(0), account, Text(11) is { } messageId
+                cards.Add(new(reader.GetGuid(0), owner, account, Text(11) is { } messageId
                     ? new(reader.GetString(5), new(Text(6), reader.GetString(7), Text(8)), Text(9), Text(10), messageId,
                         reader.IsDBNull(15) ? null : reader.GetDateTime(15), reader.GetGuid(12).ToString("D"),
                         Outcome(reader.GetString(13), Text(14)))
@@ -528,7 +528,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
 
     private async Task SettleAsync(Card card, string? error, CancellationToken token)
     {
-        var owner = card.Account.OwnerUserId;
+        var owner = card.OwnerUserId;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
         await using var command = new NpgsqlCommand("""
             UPDATE channel_outbox
@@ -543,7 +543,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
 
     private async Task<int> FailAsync(Card card, string error, CancellationToken token)
     {
-        var owner = card.Account.OwnerUserId;
+        var owner = card.OwnerUserId;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
         await using var command = new NpgsqlCommand("""
             UPDATE channel_outbox

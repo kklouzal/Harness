@@ -176,7 +176,7 @@ public sealed class RuntimeLifecyclePostgreSqlTests
             INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Runtime agent','Work carefully.');
             INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
             SELECT @conversation,@owner,@agent,'Runtime test',id,model FROM providers
-            WHERE owner_user_id=@owner AND type='llama.cpp' ORDER BY display_order,id LIMIT 1;
+            WHERE id=harness_effective_chat_provider(@owner);
             INSERT INTO runs(id,owner_user_id,conversation_id,request_id,status,started_at)
             VALUES(@run,@owner,@conversation,'runtime-test','running',clock_timestamp());
             INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)

@@ -710,7 +710,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             if (await owner.ExecuteScalarAsync(token) is not Guid) throw new SkillLearningStaleException();
         }
         await using (var selected = new NpgsqlCommand("""
-            SELECT id FROM providers WHERE id=@provider AND owner_user_id=@owner AND enabled FOR KEY SHARE;
+            SELECT id FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) AND enabled FOR KEY SHARE;
             """, connection, transaction))
         {
             selected.Parameters.AddWithValue("provider", provider); selected.Parameters.AddWithValue("owner", job.Owner);

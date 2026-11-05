@@ -2,10 +2,10 @@ import type { Dispatch, FormEvent, SetStateAction } from 'react'
 import { AcknowledgedResponseError, api as defaultApi, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import type { Conversation, GoalLedgerDeploymentStatus, ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
+import { isRecord } from './jsonValues.ts'
 import { decodeProviderDeletionPreview, providerDeletionBlocker, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
 import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import {
-  decodeProviders,
   decodeProviderStatus,
   providerDraft,
   providerRequest,
@@ -43,6 +43,8 @@ export type SettingsDom = {
 export type ProviderListEnvironment = {
   providerPlugins: ProviderPluginDescriptor[]
   providerLoadGenerationRef: Ref<number>
+  providerListPath: string
+  decodeProviderList: (value: unknown, plugins: ProviderPluginDescriptor[]) => ProviderRecord[]
   setProviders: Setter<ProviderRecord[]>
   setProvidersLoading: Setter<boolean>
   setProviderError: Setter<string | null>
@@ -52,7 +54,7 @@ export type ProviderListEnvironment = {
 
 export function createProviderListLoader(environment: ProviderListEnvironment) {
   const {
-    providerPlugins, providerLoadGenerationRef, setProviders, setProvidersLoading, setProviderError,
+    providerPlugins, providerLoadGenerationRef, providerListPath, decodeProviderList, setProviders, setProvidersLoading, setProviderError,
     setSelectedSettingsProviderId, api,
   } = environment
   async function loadProviders(
@@ -64,8 +66,8 @@ export function createProviderListLoader(environment: ProviderListEnvironment) {
     setProvidersLoading(true)
     setProviderError(null)
     try {
-      const loaded = decodeProviders(await api<unknown>(
-        '/api/providers', signal ? { signal } : undefined), plugins)
+      const loaded = decodeProviderList(await api<unknown>(
+        providerListPath, signal ? { signal } : undefined), plugins)
       if (!isCurrent()) return false
       setProviders(loaded)
       setSelectedSettingsProviderId((current) => loaded.some((provider) => provider.id === current)
@@ -407,7 +409,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderNotice(null)
     let removed = false
     try {
-      await api<void>(providerDeletionPath(preview), { method: 'DELETE' })
+      const removal = await api<unknown>(providerDeletionPath(preview), { method: 'DELETE' })
       acknowledgeContextControlChange()
       removed = true
       setProviderRemovalReview(null)
@@ -424,7 +426,9 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
           setContextEstimate(null)
         }
       }
-      setProviderNotice('Provider removed. Conversations and historical attribution were preserved.')
+      setProviderNotice(isRecord(removal) && removal.status === 'retiring'
+        ? 'Provider disabled. Its removal finishes when other accounts\' work on it settles; conversations and historical attribution are preserved.'
+        : 'Provider removed. Conversations and historical attribution were preserved.')
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Provider removal failed.'
       setProviderError(removed ? `Provider was removed, but refreshing the updated conversations failed: ${message}` : message)

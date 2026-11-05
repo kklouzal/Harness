@@ -69,7 +69,7 @@ function createServer() {
   }
 }
 
-const noContext = new Set(['/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate',
+const noContext = new Set(['/api/client/upgrade', '/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate',
   '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/recovery-email/verify'])
 const managedRow = (overrides) => ({ id: 'dddddddd-0000-4000-8000-000000000001', username: 'carol', displayName: 'Carol', role: 'User', state: 'pending', createdAt: stamp, activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [], ...overrides })
 
@@ -95,6 +95,7 @@ async function handle(server, route, labels) {
     return reply({ error: 'This page\'s security token is out of date. Reload and try again.', code: 'antiforgery_failed' }, 400)
   }
 
+  if (pathname === '/api/client/upgrade') return reply({ retired: 1 })
   if (pathname === '/api/auth/state') return reply(server.state())
   if (pathname === '/api/auth/login') {
     const { username, password } = request.postDataJSON()
@@ -118,6 +119,14 @@ async function handle(server, route, labels) {
     server.fresh = true
     return empty()
   }
+  if (pathname === '/api/account/providers') return reply({
+    kinds: [
+      { kind: 'codex', displayName: 'Codex', status: { state: 'unknown', accountType: null, displayIdentifier: null, planType: null, refreshFailed: false, verifiedAt: null }, models: [], configurations: [] },
+      { kind: 'claude-code', displayName: 'Claude Code', status: { state: 'signed_out', accountType: null, displayIdentifier: null, planType: null, refreshFailed: false, verifiedAt: stamp }, models: [], configurations: [] },
+    ],
+    defaultChat: { personalProviderId: null, instanceDefault: null, options: [] },
+  })
+  if (pathname === '/api/provider-plugins') return reply([])
   if (pathname === '/api/client/bootstrap') return reply({
     instanceId, contextSettings: { revision: 7, goalLedgerMode: 'disabled' }, languagePacks: [{ id: 'rust', language: 'Rust' }],
     https: server.bootstrapHttps, devices: { registered: 2, onTransitionRoot: 1 },
@@ -142,6 +151,7 @@ async function handle(server, route, labels) {
   if (pathname === '/api/provider/status') return reply({ provider: 'Shared provider', model: 'small', status: 'reachable', contextMaximum: 8192, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed', providerRuntime: null })
   if (pathname === '/api/provider-plugins') return reply([])
   if (pathname === '/api/providers') return reply([])
+  if (pathname === '/api/admin/providers') return reply({ providers: [], unavailableDefaultRoles: [] })
   if (pathname === '/api/health/live') return reply({ status: 'live' })
   if (pathname === '/api/health/ready') return reply({ status: 'ready', database: 'ready' })
   if (pathname === '/api/push/configuration') return reply({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
@@ -243,6 +253,10 @@ try {
 
   await check('an anonymous visitor gets Login, and nothing private is requested or restored', async () => {
     await first.goto(origin)
+    // The upgrade entry runs once before anything else, and replaces the document that fetched it.
+    await signInForm(first).waitFor()
+    assert.equal(server.log[0].pathname, '/api/client/upgrade')
+    assert.equal(server.log.filter((entry) => entry.pathname === '/api/client/upgrade').length, 1)
     await first.evaluate(async () => {
       // What the single-owner client left behind.
       await caches.open('harness-push-v1')
@@ -504,12 +518,26 @@ try {
     assert.equal(await first.locator('.status-list').getByText('Alice Renamed').count(), 1, 'The shell follows without a remount')
   })
 
-  await check('the Account page lists own sessions and shows no provider or runtime panel before their routes exist', async () => {
+  await check('the Account page lists own sessions and shows no runtime panel before its route exists', async () => {
     await first.getByRole('button', { name: /^Sessions/ }).click()
     await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
     await first.getByText('This browser').waitFor()
     await first.getByRole('button', { name: 'Sign out other sessions' }).waitFor()
-    assert.equal(await first.getByRole('button', { name: /Providers|Execution/ }).count(), 0)
+    assert.equal(await first.getByRole('button', { name: /Execution/ }).count(), 0)
+  })
+
+  await check('Account Providers offers only the two personal kinds from last-known state, and wakes nothing', async () => {
+    const before = server.log.length
+    await first.getByRole('button', { name: /^Providers/ }).click()
+    await first.getByRole('heading', { name: 'Codex', exact: true }).waitFor()
+    await first.getByRole('heading', { name: 'Claude Code', exact: true }).waitFor()
+    await first.getByText('Not checked yet').waitFor()
+    await first.getByText('Sign-in required when last checked').waitFor()
+    await first.getByText('no shared chat service').waitFor()
+    const requested = server.log.slice(before).map((entry) => entry.pathname)
+    assert.ok(requested.includes('/api/account/providers'))
+    assert.deepEqual(requested.filter((path) => /authentication|refresh|\/models|\/status/.test(path)), [])
+    await first.getByRole('button', { name: /^Sessions/ }).click()
   })
 
   await check('a 401 tears the session down to Login with an explanation', async () => {

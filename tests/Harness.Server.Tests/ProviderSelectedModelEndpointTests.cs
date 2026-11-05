@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Configuration;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -174,27 +175,33 @@ public sealed class ProviderSelectedModelEndpointTests
     }
 
     private static ProviderConfig Provider() => new(
-        Guid.NewGuid(), TestApplicationFactory.User.Id, "Catalog provider", SelectedModelPlugin.Type,
+        Guid.NewGuid(), null, "Catalog provider", SelectedModelPlugin.Type,
         null, "configured-model", TimeSpan.FromSeconds(60), true, 0);
 
     private sealed class CatalogFactory(ProviderConfig provider, SelectedModelPlugin plugin)
         : HarnessWebApplicationFactory
     {
-        protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureServices(services =>
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
-            services.RemoveAll<IHostedService>();
-            services.RemoveAll<CurrentIdentity>();
-            services.RemoveAll<IProviderRegistryReader>();
-            services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
-            services.AddSingleton<IProviderRegistryReader>(new StaticProviderReader(provider));
-            services.AddSingleton<IProviderPlugin>(plugin);
-        });
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = NoDatabase }));
+            builder.ConfigureServices(services =>
+            {
+                services.RemoveAll<IHostedService>();
+                services.RemoveAll<CurrentIdentity>();
+                services.RemoveAll<IProviderRegistryReader>();
+                // Discovering a shared kind's catalog is shared-provider management.
+                services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User with { Role = AccountRoles.Administrator }));
+                services.AddSingleton<IProviderRegistryReader>(new StaticProviderReader(provider));
+                services.AddSingleton<IProviderPlugin>(plugin);
+            });
+        }
     }
 
     private sealed class StaticProviderReader(ProviderConfig provider) : IProviderRegistryReader
     {
         public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) =>
-            Task.FromResult<ProviderConfig?>(provider.Id == providerId && provider.OwnerUserId == ownerUserId ? provider : null);
+            Task.FromResult<ProviderConfig?>(provider.Id == providerId && provider.VisibleTo(ownerUserId) ? provider : null);
         public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
             Task.FromResult<ProviderConfig?>(null);
         public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) =>

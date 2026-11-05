@@ -29,11 +29,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                         INSERT INTO conversation_compactions (id, owner_user_id, conversation_id, status,
                             cutoff_kind, cutoff_source_id, cutoff_created_at, source_unit_count, source_rendered_tokens,
                             source_digest, output_rendered_tokens, context_tokens_before, context_tokens_after,
-                            context_maximum_tokens, context_usage_unit, model, content, recent_content, completed_at)
+                            context_maximum_tokens, context_usage_unit, model, content, recent_content, completed_at,
+                            provider_id, provider_name, provider_type, provider_base_url, provider_model,
+                            provider_request_timeout_seconds, provider_configuration)
                         SELECT gen_random_uuid(), @owner, @conversation, 'succeeded', 'ordinary_turn', m.id, m.created_at,
                             1, 20, repeat('b', 64), 100, 180, 120, 200, 'tokens', 'summary-model', 'Summary.', '',
-                            clock_timestamp()
-                        FROM messages m WHERE m.conversation_id=@conversation AND m.run_id IS NULL AND m.role='assistant'
+                            clock_timestamp(), p.id, p.name, p.type, p.base_url, 'summary-model',
+                            p.request_timeout_seconds, p.configuration
+                        FROM messages m JOIN providers p ON p.id=harness_effective_chat_provider(@owner)
+                        WHERE m.conversation_id=@conversation AND m.run_id IS NULL AND m.role='assistant'
                         RETURNING id)
                     UPDATE execution_scopes SET active_compaction_id=(SELECT id FROM compaction)
                     WHERE conversation_id=@conversation AND owner_user_id=@owner AND kind='ordinary';

@@ -147,6 +147,7 @@ export type ChannelBinding = NodeAssignment & {
   enabled: boolean
   nativeAvailable: boolean
   nativeAvailabilityReason: string | null
+  suspendedReason: 'owner_ineligible' | 'connection_deleted' | 'connection_identity_changed' | null
   nativeObservedAt: string | null
   revision: number
   createdAt: string
@@ -431,6 +432,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || typeof item.enabled !== 'boolean'
         || typeof item.nativeAvailable !== 'boolean'
         || !nullableString(item.nativeAvailabilityReason, 100)
+        || !(item.suspendedReason === undefined || item.suspendedReason === null
+          || item.suspendedReason === 'owner_ineligible' || item.suspendedReason === 'connection_deleted'
+          || item.suspendedReason === 'connection_identity_changed')
         || item.nativeObservedAt !== null && !timestamp(item.nativeObservedAt)
         || !integer(item.revision) || !timestamp(item.createdAt)
         || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)) {
@@ -487,6 +491,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       enabled: item.enabled,
       nativeAvailable: item.nativeAvailable,
       nativeAvailabilityReason: item.nativeAvailabilityReason,
+      suspendedReason: item.suspendedReason ?? null,
       nativeObservedAt: item.nativeObservedAt,
       revision: item.revision,
       createdAt: item.createdAt,

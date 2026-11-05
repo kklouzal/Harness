@@ -213,7 +213,7 @@ public sealed class StorageGovernancePostgreSqlTests
                     INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
                     VALUES (@message, @owner, @conversation, 'user', 'attached');
                     INSERT INTO channel_accounts (
-                        id, owner_user_id, name, type, authentication_state)
+                        id, state_namespace, name, type, authentication_state)
                     VALUES (@account, @owner, 'archive-test', 'cloak', 'unconfigured');
                     INSERT INTO channel_inbound_events (
                         id, owner_user_id, account_id, event_key, kind, conversation_kind,
@@ -229,14 +229,14 @@ public sealed class StorageGovernancePostgreSqlTests
                         '[{"NativeId":"file","FileName":"private.txt","Kind":"file","MediaType":null,"ByteLength":null,"Address":{"ScopeId":null,"ConversationId":"room","ThreadId":null}}]'::jsonb,
                         'ignored', 'not_authorized', @old);
                     INSERT INTO channel_topology_events (
-                        id, owner_user_id, account_id, event_key, kind,
+                        id, account_id, event_key, kind,
                         native_scope_id, status, occurred_at, created_at, updated_at)
                     VALUES
-                      (@old_topology, @owner, @account, 'old-topology',
+                      (@old_topology, @account, 'old-topology',
                        'scope_changed', 'server', 'applied', @old, @old, @old),
-                      (@recent_topology, @owner, @account, 'recent-topology',
+                      (@recent_topology, @account, 'recent-topology',
                        'scope_changed', 'server', 'applied', @recent, @recent, @recent),
-                      (@failed_topology, @owner, @account, 'failed-topology',
+                      (@failed_topology, @account, 'failed-topology',
                        'scope_changed', 'server', 'failed', @old, @old, @old);
                     INSERT INTO channel_message_mutations (
                         id, owner_user_id, account_id, event_key, kind,

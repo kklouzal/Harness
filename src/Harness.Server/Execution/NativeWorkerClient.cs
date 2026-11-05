@@ -184,6 +184,9 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
         await RequireSuccessAsync(response, deadline.Token);
     }
 
+    public Task<NativeAuthScope> EraseAccountAsync(NativeCall call, CancellationToken cancellationToken) =>
+        CallAsync<NativeAuthScope>("v1/auth/erase", call, null, NativeBridgeLimits.MaxControlBytes, cancellationToken);
+
     public Task<CodexAuthenticationDiagnosticResult> DiagnoseAsync(NativeCall call, CancellationToken cancellationToken) =>
         CallAsync<CodexAuthenticationDiagnosticResult>("v1/auth/diagnose", call, null, NativeBridgeLimits.MaxControlBytes, cancellationToken);
 

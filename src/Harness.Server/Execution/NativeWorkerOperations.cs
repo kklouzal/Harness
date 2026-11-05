@@ -9,6 +9,30 @@ internal interface INativeAccountOperations
     Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(string loginId, CancellationToken cancellationToken);
     Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(string loginId, string authorizationCode, CancellationToken cancellationToken) =>
         throw new UnsupportedProviderCapabilityException("authentication", "Browser authorization code submission");
+    Task EraseAccountAsync(CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Removes a native home's account state: everything the CLI owns, without reading any of it. Only Harness's own journal and the
+/// empty managed directory stay. No vendor logout: it would need the network and a pinned-binary contract, and erasing must work
+/// without either. Tokens already issued stay valid at the vendor until they expire or the owner revokes them there.
+/// </summary>
+internal static class NativeHomeErasure
+{
+    internal const string JournalDirectory = ".harness";
+    internal const string ManagedDirectory = "work";
+
+    internal static void Erase(string home)
+    {
+        foreach (var entry in new DirectoryInfo(home).EnumerateFileSystemInfos())
+        {
+            if (entry.Name is JournalDirectory or ManagedDirectory) continue;
+            // A link is removed as a link, whatever it points at. Recursive deletion does not follow one either.
+            if (entry is DirectoryInfo directory && directory.LinkTarget is null) directory.Delete(recursive: true);
+            else entry.Delete();
+        }
+        LinuxDirectoryDurability.Synchronize(home, "Native home");
+    }
 }
 
 /// <summary>A worker's adapters and what it knows of their state. One instance per process; a process serves one owner.</summary>
@@ -111,6 +135,12 @@ internal sealed class NativeWorkerOperations(
                 // It already settled and was retired, or its own 15-minute expiry still ends it: it cannot block the reconnect.
             }
         }
+    }
+
+    internal async Task<NativeAuthScope> EraseAccountAsync(string kind, CancellationToken cancellationToken)
+    {
+        await For(kind).Account.EraseAccountAsync(cancellationToken);
+        return await ReadAuthScopeAsync(kind, cancellationToken);
     }
 
     internal Task<CodexAuthenticationDiagnosticResult> DiagnoseAsync(CancellationToken cancellationToken) =>

@@ -12,6 +12,51 @@ public sealed class NativeProviderMetadataPostgreSqlTests
     private static IConfiguration Configuration(string connectionString) => new ConfigurationBuilder()
         .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build();
 
+    // A failed check flags the row and keeps what it knew; a good one clears the flag; an erase leaves only the fact and its generation.
+    [PostgreSqlFact]
+    public async Task AFailedCheckKeepsTheLastStateAndAnEraseLeavesNothingBehind()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"native-meta-{Guid.NewGuid():N}", "Owner"));
+        try
+        {
+            var store = new NativeProviderMetadataStore(Configuration(cs));
+            await store.MarkRefreshFailedAsync(owner.Id, ProviderTypes.Codex, Token);
+            var first = await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token);
+            Assert.True(first!.RefreshFailed);
+            Assert.Null(first.Authenticated);
+
+            var verified = DateTimeOffset.UtcNow;
+            await store.SaveAccountAsync(owner.Id, ProviderTypes.Codex, new(true, "chatgpt", "owner@example.test", "plus", 3, false), verified, Token);
+            await store.SaveCatalogAsync(owner.Id, ProviderTypes.Codex, [new ProviderModel("kept-model")], 3, "native:1", verified, Token);
+            Assert.False((await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token))!.RefreshFailed);
+
+            await store.MarkRefreshFailedAsync(owner.Id, ProviderTypes.Codex, Token);
+            var failed = await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token);
+            Assert.True(failed!.RefreshFailed);
+            Assert.True(failed.Authenticated);
+            Assert.Equal("owner@example.test", failed.DisplayIdentifier);
+            Assert.Equal("kept-model", Assert.Single(failed.Models!).Id);
+
+            var erasedAt = verified.AddSeconds(1);
+            await store.SaveErasedAsync(owner.Id, ProviderTypes.Codex, 4, erasedAt, Token);
+            var erased = await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token);
+            Assert.False(erased!.Authenticated);
+            Assert.Null(erased.AccountType);
+            Assert.Null(erased.DisplayIdentifier);
+            Assert.Null(erased.PlanType);
+            Assert.Equal(4, erased.AuthGeneration);
+            Assert.Null(erased.Models);
+            Assert.Null(erased.CatalogAuthGeneration);
+            Assert.False(erased.RefreshFailed);
+
+            // A check that started before the erase and finishes after it cannot bring the account back.
+            await store.SaveAccountAsync(owner.Id, ProviderTypes.Codex, new(true, "chatgpt", "owner@example.test", "plus", 3, false), verified, Token);
+            Assert.False((await store.ReadAsync(owner.Id, ProviderTypes.Codex, Token))!.Authenticated);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task EachOwnerSeesOnlyTheirOwnAccountAndCatalog()
     {

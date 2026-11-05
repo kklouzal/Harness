@@ -276,22 +276,21 @@ internal sealed class ChannelAttachmentIngressService(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT type, configuration::text
+            SELECT type, configuration::text, state_namespace, connection_generation
             FROM channel_accounts
-            WHERE id=@account AND owner_user_id=@owner AND enabled
+            WHERE id=@account AND enabled AND retired_at IS NULL
               AND authentication_state IN ('not_required','authenticated');
             """;
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account", receipt.AccountId);
-        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
             throw new ChannelAttachmentUnavailableException(
                 "The channel account became unavailable while downloading an attachment.",
                 retryable: false);
-        return new(receipt.AccountId, receipt.OwnerUserId, reader.GetString(0),
-            ChannelConfiguration.Parse(reader.GetString(1)));
+        return new(receipt.AccountId, reader.GetGuid(2), reader.GetString(0),
+            ChannelConfiguration.Parse(reader.GetString(1)), reader.GetInt64(3));
     }
 
     private async Task<(Guid Id, long ByteLength, Guid ConversationId)?> ReadExistingAsync(

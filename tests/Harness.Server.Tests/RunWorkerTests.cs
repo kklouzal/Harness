@@ -4567,7 +4567,8 @@ public sealed partial class RunWorkerPostgreSqlTests
     [PostgreSqlFact]
     public async Task MemorySearchAndGetHideStorageTopologyBehindNeutralResults()
     {
-        var fixture = await CreateFixture();
+        await using var schema = new PrivatePostgresSchema();
+        var fixture = await CreateFixtureWithInstanceEmbeddings(schema);
         try
         {
             var wikiStore = new MemoryWikiStore(fixture.ConnectionString);
@@ -4729,7 +4730,8 @@ public sealed partial class RunWorkerPostgreSqlTests
     [PostgreSqlFact]
     public async Task SuccessfulMemoryToolsPersistResultsInProviderAndRunSequenceOrder()
     {
-        var fixture = await CreateFixture();
+        await using var schema = new PrivatePostgresSchema();
+        var fixture = await CreateFixtureWithInstanceEmbeddings(schema);
         try
         {
             var providerCalls = 0;
@@ -4782,7 +4784,8 @@ public sealed partial class RunWorkerPostgreSqlTests
     [PostgreSqlFact]
     public async Task MemoryToolResultIsReconstructedByteExactlyAfterContextReload()
     {
-        var fixture = await CreateFixture();
+        await using var schema = new PrivatePostgresSchema();
+        var fixture = await CreateFixtureWithInstanceEmbeddings(schema);
         try
         {
             // The fixture's two earlier messages are queued for indexing; that coverage
@@ -5643,24 +5646,30 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand("""
                     INSERT INTO channel_accounts (
-                        id, owner_user_id, name, type, configuration,
+                        id, state_namespace, name, type, configuration,
                         authentication_state, authentication_display_name, enabled)
                     VALUES (@account, @owner, 'Attachment route', 'cloak', '{}'::jsonb,
                             'authenticated', 'test-bot', TRUE);
+                    INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id, display_name,
+                        conversation_kind, native_scope_id, native_conversation_id, enabled)
+                    SELECT @binding, owner_user_id, @account, agent_id, id, 'Attachment route', 'group', 'server', 'room', TRUE
+                    FROM conversations WHERE id=@conversation;
                     INSERT INTO channel_inbound_events (
                         id, owner_user_id, account_id, event_key, kind,
                         conversation_kind, native_scope_id, native_conversation_id,
                         native_user_id, native_message_id, native_group_id, content,
-                        occurred_at, status, disposition, conversation_id, run_id)
+                        occurred_at, status, disposition, conversation_id, run_id,
+                        binding_id, route_generation, connection_generation)
                     VALUES (@event, @owner, @account, @event_key, 'message',
                             'group', 'server', 'room', 'user', 'message', 'group',
                             'send a file', clock_timestamp(), 'admitted', 'admitted',
-                            @conversation, @run);
+                            @conversation, @run, @binding, 1, 1);
                     UPDATE runs SET channel_origin_event_id=@event WHERE id=@run;
                     """, connection);
                 command.Parameters.AddWithValue("account", accountId);
                 command.Parameters.AddWithValue("event", eventId);
                 command.Parameters.AddWithValue("event_key", $"message:{eventId:N}");
+                command.Parameters.AddWithValue("binding", Guid.NewGuid());
                 command.Parameters.AddWithValue("owner", fixture.UserId);
                 command.Parameters.AddWithValue("conversation", fixture.ConversationId);
                 command.Parameters.AddWithValue("run", fixture.RunId);
@@ -6600,8 +6609,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await corrupt.ExecuteNonQueryAsync();
             }
 
-            await TestDatabase.InitializeAsync(configuration);
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
 
             await using var verify = new NpgsqlConnection(schemaConnectionString);
             await verify.OpenAsync();
@@ -6651,9 +6660,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    private static async Task<Fixture> CreateFixture(bool isolated = false)
+    private static async Task<Fixture> CreateFixture(bool isolated = false, string? schemaConnectionString = null)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = schemaConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
         var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString,
             $"worker-{Guid.NewGuid():N}",
@@ -6693,6 +6702,30 @@ public sealed partial class RunWorkerPostgreSqlTests
         await command.ExecuteNonQueryAsync();
         await transaction.CommitAsync();
         return new Fixture(connectionString, user.Id, agentId, conversationId, runId);
+    }
+
+    // For a test that depends on what one instance holds once, such as its global rules or its embedding default,
+    // which the shared schema cannot pin down while other classes run beside it. The schema goes with the test.
+    private static async Task<Fixture> CreatePrivateInstanceFixture(PrivatePostgresSchema schema)
+    {
+        await schema.InitializeAsync();
+        var fixture = await CreateFixture(schemaConnectionString: schema.ConnectionString);
+        await schema.GrantRuntimeAsync();
+        return fixture;
+    }
+
+    private static async Task<Fixture> CreateFixtureWithInstanceEmbeddings(PrivatePostgresSchema schema)
+    {
+        var fixture = await CreatePrivateInstanceFixture(schema);
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using (var pending = new NpgsqlCommand("UPDATE provider_registry_imports SET embedding_imported=FALSE", connection, transaction))
+            await pending.ExecuteNonQueryAsync();
+        await ProviderRegistryStore.ImportConfiguredServicesAsync(connection, transaction, PostgresTestSupport.Configuration(
+            fixture.ConnectionString, "unused", "unused", "http://stub/prefix/", "test-model", "1"), CancellationToken.None);
+        await transaction.CommitAsync();
+        return fixture;
     }
 
     private static async Task ConfigureCodexProvider(Fixture fixture)

@@ -76,10 +76,9 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
                 await Task.Delay(TimeSpan.FromMilliseconds(10), deadline.Token);
             }
             await using (var deletion = new NpgsqlCommand(
-                "DELETE FROM providers WHERE id=@provider AND owner_user_id=@owner", ownerConnection, transaction))
+                "DELETE FROM providers WHERE id=@provider AND owner_user_id IS NULL", ownerConnection, transaction))
             {
                 deletion.Parameters.AddWithValue("provider", fixture.Provider.Id);
-                deletion.Parameters.AddWithValue("owner", fixture.Owner.Id);
                 Assert.Equal(1, await deletion.ExecuteNonQueryAsync(deadline.Token));
             }
             await transaction.CommitAsync(deadline.Token);
@@ -110,7 +109,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
 
         internal static async Task<GoalRegistrationFixture> Create()
         {
-            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var cs = InstanceScope.ConnectionString!;
             var name = "goal-registration-" + Guid.NewGuid().ToString("N");
             var scoped = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = name }.ConnectionString;
             var config = PostgresTestSupport.Configuration(scoped, name, "Goal registration owner");
@@ -125,10 +124,10 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
                     await connection.OpenAsync(token);
                     await using var seed = new NpgsqlCommand("""
                         INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,configuration,display_order)
-                        SELECT @provider,@owner,'Independent goal snapshot',p.type,p.base_url,p.model,
+                        SELECT @provider,NULL,'Independent goal snapshot',p.type,p.base_url,p.model,
                             p.request_timeout_seconds,TRUE,p.configuration,0
                         FROM provider_defaults defaults JOIN providers p ON p.id=defaults.default_chat_provider_id
-                        WHERE defaults.owner_user_id=@owner;
+                        WHERE defaults.owner_user_id IS NULL;
                         """, connection);
                     seed.Parameters.AddWithValue("provider", providerId); seed.Parameters.AddWithValue("owner", owner.Id);
                     await seed.ExecuteNonQueryAsync(token);

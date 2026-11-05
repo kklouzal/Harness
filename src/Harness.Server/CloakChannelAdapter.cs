@@ -365,13 +365,13 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
     }
 
     private string AccountDirectory(ChannelAccountContext account) =>
-        Path.Combine(settings.StatePath, account.OwnerUserId.ToString("N"), account.Id.ToString("N"));
+        Path.Combine(settings.StatePath, account.StateNamespace.ToString("N"), account.Id.ToString("N"));
 
     private string EnsureAccountDirectory(ChannelAccountContext account)
     {
         Directory.CreateDirectory(settings.StatePath);
         SetDirectoryMode(settings.StatePath);
-        var owner = Path.Combine(settings.StatePath, account.OwnerUserId.ToString("N"));
+        var owner = Path.Combine(settings.StatePath, account.StateNamespace.ToString("N"));
         Directory.CreateDirectory(owner);
         RequirePrivateDirectory(owner);
         SetDirectoryMode(owner);
@@ -396,7 +396,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
     {
         if (!OperatingSystem.IsLinux()) return;
         SynchronizeDirectory(AccountDirectory(account));
-        SynchronizeDirectory(Path.Combine(settings.StatePath, account.OwnerUserId.ToString("N")));
+        SynchronizeDirectory(Path.Combine(settings.StatePath, account.StateNamespace.ToString("N")));
         ConfirmConfiguredAncestors();
     }
 

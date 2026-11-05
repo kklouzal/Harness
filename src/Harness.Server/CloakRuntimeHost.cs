@@ -717,7 +717,7 @@ internal sealed class CloakRuntimeHost(
 
     private static ChannelVoiceActivityEntry UtteranceDrop(ChannelAccountContext account, CloakVoiceUtterance utterance,
         string outcome) =>
-        new(account.OwnerUserId, account.Id, "utterance", utterance.StartedAt ?? utterance.OccurredAt ?? DateTime.UtcNow,
+        new(null, account.Id, "utterance", utterance.StartedAt ?? utterance.OccurredAt ?? DateTime.UtcNow,
             utterance.ScopeId, utterance.ConversationId, utterance.NativeUserId, utterance.EndedAt,
             utterance.NativeMessageId, Detail: new { outcome, turn = utterance.Turn });
 
@@ -736,7 +736,7 @@ internal sealed class CloakRuntimeHost(
         int? participants = value.TryGetProperty("participants", out var count) && count.ValueKind == JsonValueKind.Number
             && count.TryGetInt32(out var number) && number >= 0 ? number : null;
         var reason = Text("reason", 50);
-        return new(account.OwnerUserId, account.Id, kind, occurredAt, Text("scopeId"), Text("conversationId"),
+        return new(null, account.Id, kind, occurredAt, Text("scopeId"), Text("conversationId"),
             Text("userId"), Detail: kind switch
             {
                 "bot_attached" => new { participants },
@@ -1240,7 +1240,7 @@ internal sealed class CloakRuntimeHost(
             // persisted observation floor for the replacement generation.
             await bridge.CleanupHeldAccountAsync(account.Context.Id);
             var nativeObservedAtFloor = await ChannelNativeAvailability.ReadObservedAtFloorAsync(
-                _connectionString, account.Context.OwnerUserId, account.Context.Id, cancellationToken);
+                _connectionString, account.Context.Id, cancellationToken);
             var readyObserved = 0;
             await _gate.WaitAsync(cancellationToken);
             try { InstallVoiceMetadataLocked(account.Context, account.Revision, voice); }
@@ -1388,7 +1388,7 @@ internal sealed class CloakRuntimeHost(
                     finally { _gate.Release(); }
                     if (observedAt is { } at)
                         await ChannelNativeAvailability.ApplyScopePermissionObservationAsync(
-                            _connectionString, account.OwnerUserId, account.Id, serverId!, viewText, at, CancellationToken.None);
+                            _connectionString, account.Id, serverId!, viewText, at, CancellationToken.None);
                     await _gate.WaitAsync();
                     try
                     {
@@ -1844,9 +1844,9 @@ internal sealed class CloakRuntimeHost(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, type, configuration::text, revision
+            SELECT id, state_namespace, type, configuration::text, revision, connection_generation
             FROM channel_accounts
-            WHERE type = 'cloak' AND enabled
+            WHERE type = 'cloak' AND enabled AND retired_at IS NULL
               AND authentication_state = 'authenticated';
             """;
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
@@ -1857,7 +1857,7 @@ internal sealed class CloakRuntimeHost(
         {
             var context = new ChannelAccountContext(
                 reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
-                ChannelConfiguration.Parse(reader.GetString(3)));
+                ChannelConfiguration.Parse(reader.GetString(3)), reader.GetInt64(5));
             result.Add(context.Id, new(context, reader.GetInt64(4),
                 CloakAccountConfiguration.Parse(context.Configuration)));
         }
@@ -1878,7 +1878,7 @@ internal sealed class CloakRuntimeHost(
                        binding.native_conversation_id, binding.id
                 FROM channel_bindings binding
                 WHERE binding.account_id=account.id
-                  AND binding.owner_user_id=account.owner_user_id
+                  AND binding.owner_user_id=@owner
                   AND binding.enabled AND binding.native_available
                   AND binding.channel_mode='text'
                   AND binding.conversation_kind='group'
@@ -1887,7 +1887,7 @@ internal sealed class CloakRuntimeHost(
                   AND binding.native_thread_id IS NULL
                 LIMIT @overflow_ordinal
             ) target
-            WHERE account.owner_user_id=@owner AND account.type='cloak' AND account.enabled
+            WHERE account.type='cloak' AND account.enabled AND account.retired_at IS NULL
               AND account.authentication_state='authenticated'
             ORDER BY account.id, target.native_scope_id,
                      target.native_conversation_id, target.id;
@@ -1920,7 +1920,9 @@ internal sealed class CloakRuntimeHost(
         return mutable.ToDictionary(
             item => item.Key,
             item => new CloakForumTargetSet(
-                item.Value.Targets.AsReadOnly(), item.Value.Overflowed));
+                item.Value.Targets.OrderBy(target => target.ScopeId, StringComparer.Ordinal)
+                    .ThenBy(target => target.ConversationId, StringComparer.Ordinal).ToList().AsReadOnly(),
+                item.Value.Overflowed));
     }
 
     internal static async Task<Dictionary<Guid, CloakVoiceConfiguration>>
@@ -1930,20 +1932,19 @@ internal sealed class CloakRuntimeHost(
     {
         const string sql = """
             WITH accounts AS (
-                SELECT id, owner_user_id, voice_follow_target_user_id
+                SELECT id
                 FROM channel_accounts
-                WHERE owner_user_id=@owner AND type='cloak' AND enabled
+                WHERE type='cloak' AND enabled AND retired_at IS NULL
                   AND authentication_state='authenticated'
             )
-            SELECT a.id, a.voice_follow_target_user_id,
-                   target.native_scope_id, target.native_conversation_id
+            SELECT a.id, target.native_scope_id, target.native_conversation_id
             FROM accounts a
-            LEFT JOIN LATERAL (
+            CROSS JOIN LATERAL (
                 SELECT binding.id AS binding_id, binding.native_scope_id,
                        binding.native_conversation_id
                 FROM channel_bindings binding
                 WHERE binding.account_id=a.id
-                  AND binding.owner_user_id=a.owner_user_id
+                  AND binding.owner_user_id=@owner
                   AND binding.enabled AND binding.native_available
                   AND binding.channel_mode='voice'
                   AND binding.conversation_kind='group'
@@ -1951,11 +1952,20 @@ internal sealed class CloakRuntimeHost(
                   AND binding.native_scope_id IS NOT NULL
                   AND binding.native_thread_id IS NULL
                 LIMIT @target_overflow_ordinal
-            ) target ON TRUE
+            ) target
             ORDER BY a.id, target.native_scope_id,
                      target.native_conversation_id, target.binding_id;
             """;
+        // Following is the connection's, known with or without a binding; targets are each owner's bindings.
         var mutable = new Dictionary<Guid, MutableVoiceConfiguration>();
+        await using (var connection = await SystemDb.OpenAsync(connectionString, cancellationToken))
+        await using (var follow = new NpgsqlCommand("""
+            SELECT id, voice_follow_target_user_id FROM channel_accounts
+            WHERE type='cloak' AND enabled AND retired_at IS NULL AND authentication_state='authenticated';
+            """, connection))
+        await using (var reader = await follow.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken))
+                mutable.Add(reader.GetGuid(0), new(reader.IsDBNull(1) ? null : reader.GetString(1)));
         foreach (var owner in await ChannelOwners.ActiveAsync(connectionString, cancellationToken))
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
@@ -1966,25 +1976,21 @@ internal sealed class CloakRuntimeHost(
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                var accountId = reader.GetGuid(0);
-                if (!mutable.TryGetValue(accountId, out var item))
-                {
-                    item = new(reader.IsDBNull(1) ? null : reader.GetString(1));
-                    mutable.Add(accountId, item);
-                }
-                if (reader.IsDBNull(2)) continue;
+                if (!mutable.TryGetValue(reader.GetGuid(0), out var item)) continue;
                 if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
                 {
                     item.TargetsOverflowed = true;
                     continue;
                 }
-                item.Targets.Add(new(reader.GetString(2), reader.GetString(3)));
+                item.Targets.Add(new(reader.GetString(1), reader.GetString(2)));
             }
         }
         return mutable.ToDictionary(
             item => item.Key,
             item => new CloakVoiceConfiguration(
-                item.Value.FollowUserId, item.Value.Targets.AsReadOnly(),
+                item.Value.FollowUserId,
+                item.Value.Targets.OrderBy(target => target.ScopeId, StringComparer.Ordinal)
+                    .ThenBy(target => target.ConversationId, StringComparer.Ordinal).ToList().AsReadOnly(),
                 item.Value.TargetsOverflowed));
     }
 
@@ -2006,11 +2012,11 @@ internal sealed class CloakRuntimeHost(
                        binding.channel_mode, binding.id
                 FROM channel_bindings binding
                 WHERE binding.account_id=account.id
-                  AND binding.owner_user_id=account.owner_user_id
+                  AND binding.owner_user_id=@owner
                   AND binding.enabled
                 LIMIT @overflow_ordinal
             ) target
-            WHERE account.owner_user_id=@owner AND account.type='cloak' AND account.enabled
+            WHERE account.type='cloak' AND account.enabled AND account.retired_at IS NULL
               AND account.authentication_state='authenticated'
             ORDER BY account.id, target.native_scope_id NULLS FIRST,
                      target.native_conversation_id,
@@ -2048,7 +2054,10 @@ internal sealed class CloakRuntimeHost(
         return mutable.ToDictionary(
             item => item.Key,
             item => new CloakBindingTargetSet(
-                item.Value.Targets.AsReadOnly(), item.Value.Overflowed));
+                item.Value.Targets.OrderBy(target => target.ScopeId ?? "", StringComparer.Ordinal)
+                    .ThenBy(target => target.ConversationId, StringComparer.Ordinal)
+                    .ThenBy(target => target.ThreadId ?? "", StringComparer.Ordinal).ToList().AsReadOnly(),
+                item.Value.Overflowed));
     }
 
     internal static async Task ApplyBindingVisibilityAsync(
@@ -2061,16 +2070,17 @@ internal sealed class CloakRuntimeHost(
             .Where(observation => observation.Reason != "visibility_unknown")
             .ToArray();
         if (definitive.Length == 0) return;
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, account.OwnerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        foreach (var observation in definitive)
+        // One connection, any number of binding owners: each observation applies to whichever owner's binding
+        // holds that address, in that owner's transaction, and is a no-op for the others.
+        foreach (var owner in await ChannelOwners.OfConnectionAsync(connectionString, account.Id, cancellationToken))
         {
-            await ChannelNativeAvailability.ApplyCompleteBindingObservationAsync(connection, transaction,
-                account.OwnerUserId, account.Id, observation.ScopeId, observation.ConversationId,
-                observation.ThreadId, observation.Available, observation.Reason, snapshot.ObservedAt, cancellationToken);
+            await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken);
+            foreach (var observation in definitive)
+                await ChannelNativeAvailability.ApplyCompleteBindingObservationAsync(ownerDb.Connection, ownerDb.Transaction,
+                    owner, account.Id, observation.ScopeId, observation.ConversationId,
+                    observation.ThreadId, observation.Available, observation.Reason, snapshot.ObservedAt, cancellationToken);
+            await ownerDb.CommitAsync(cancellationToken);
         }
-        await transaction.CommitAsync(cancellationToken);
     }
 
     private Task WriteStatusAsync(
@@ -2107,12 +2117,11 @@ internal sealed class CloakRuntimeHost(
         const string sql = """
             UPDATE channel_account_runtime
             SET last_error=@warning, updated_at=clock_timestamp()
-            WHERE account_id=@account_id AND owner_user_id=@owner_user_id;
+            WHERE account_id=@account_id;
             """;
         await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", account.Id);
-        command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
         command.Parameters.Add("warning", NpgsqlDbType.Text).Value =
             (object?)(warning is null
                 ? null
@@ -2131,12 +2140,12 @@ internal sealed class CloakRuntimeHost(
     {
         const string sql = """
             INSERT INTO channel_account_runtime (
-                account_id, owner_user_id, status, bot_id, bot_display_name,
+                account_id, status, bot_id, bot_display_name,
                 last_error, connected_at)
             VALUES (
-                @account_id, @owner_user_id, @status, @bot_id, @display_name,
+                @account_id, @status, @bot_id, @display_name,
                 @error, CASE WHEN @status = 'ready' THEN clock_timestamp() ELSE NULL END)
-            ON CONFLICT (account_id, owner_user_id) DO UPDATE
+            ON CONFLICT (account_id) DO UPDATE
             SET status = EXCLUDED.status,
                 bot_id = COALESCE(EXCLUDED.bot_id, channel_account_runtime.bot_id),
                 bot_display_name = COALESCE(
@@ -2156,7 +2165,6 @@ internal sealed class CloakRuntimeHost(
             await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
             await using var command = new NpgsqlCommand(sql, connection);
             command.Parameters.AddWithValue("account_id", account.Id);
-            command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
             command.Parameters.AddWithValue("status", status);
             command.Parameters.Add("bot_id", NpgsqlDbType.Text).Value =
                 (object?)botId ?? DBNull.Value;
@@ -2167,6 +2175,7 @@ internal sealed class CloakRuntimeHost(
                     ? null
                     : CloakBridgeLauncher.Bound(error, 1_000)) ?? DBNull.Value;
             await command.ExecuteNonQueryAsync(cancellationToken);
+            await ReconcileNativeIdentityAsync(connection, account.Id, botId, cancellationToken);
         }
         catch (PostgresException exception) when (exception.SqlState == "23503")
         {
@@ -2391,6 +2400,25 @@ internal sealed class CloakRuntimeHost(
         return changed;
     }
 
+    // The identity the connection actually authenticated. Its first report is recorded. A different one means the
+    // native addresses of its bindings no longer prove the same destinations (spec 10.3): the row's trigger ends
+    // the connection generation and queues every owner's reconciliation, and the revision restarts the bridge.
+    private static async Task ReconcileNativeIdentityAsync(
+        NpgsqlConnection connection, Guid account, string? botId, CancellationToken cancellationToken)
+    {
+        if (botId is null) return;
+        await using var command = new NpgsqlCommand("""
+            UPDATE channel_accounts
+            SET native_identity=@bot,
+                revision=CASE WHEN native_identity IS NULL THEN revision ELSE revision+1 END,
+                updated_at=CASE WHEN native_identity IS NULL THEN updated_at ELSE clock_timestamp() END
+            WHERE id=@account AND native_identity IS DISTINCT FROM @bot;
+            """, connection);
+        command.Parameters.AddWithValue("account", account);
+        command.Parameters.AddWithValue("bot", botId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private async Task MarkStoppedAsync(Guid accountId, CancellationToken cancellationToken)
     {
         const string sql = """
@@ -2433,14 +2461,13 @@ internal sealed class CloakRuntimeHost(
             UPDATE channel_accounts
             SET authentication_state='invalid', enabled=FALSE,
                 revision=revision+1, updated_at=clock_timestamp()
-            WHERE id=@account_id AND owner_user_id=@owner_user_id
+            WHERE id=@account_id
               AND revision=@revision
               AND authentication_state='authenticated';
             """;
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", account.Id);
-        command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
         command.Parameters.AddWithValue("revision", revision);
         var changed = await command.ExecuteNonQueryAsync(cancellationToken) == 1;
         if (changed) wakeSignal.Signal();

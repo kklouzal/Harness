@@ -1049,13 +1049,14 @@ public sealed class MemoryWikiStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task QueueMigrationReconcilesDuplicatesAndEnforcesActiveExactContentUniqueness()
     {
+        // Replaces the table with its legacy shape, so it needs a schema nothing else is using, and a real migration.
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         var connectionString = schema.ConnectionString;
         var username = $"memory-partial-{Guid.NewGuid():N}";
         var displayName = "Memory Partial";
-        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, username, displayName));
+        var configuration = PostgresTestSupport.Configuration(connectionString, username, displayName);
+        var owner = await TestDatabase.InitializeAsync(configuration);
         var agent = Guid.NewGuid();
         await InsertAgent(connectionString, owner.Id, agent, "partial-agent");
         var oldest = Guid.NewGuid();
@@ -1090,8 +1091,8 @@ public sealed class MemoryWikiStorePostgreSqlTests
 
         try
         {
-            await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-                connectionString, username, displayName));
+            await DatabaseInitializer.MigrateAsync(configuration);
+            await schema.GrantRuntimeAsync();
             var queue = new MemoryEditQueue(connectionString);
             var queued = await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "duplicate");
             Assert.Equal(oldest, queued.Id);
@@ -1145,8 +1146,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 await installLegacyIndex.ExecuteNonQueryAsync();
             }
 
-            await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-                connectionString, username, displayName));
+            await DatabaseInitializer.MigrateAsync(configuration);
             await using var inspectIndex = new NpgsqlCommand("""
                 SELECT pg_get_indexdef(indexrelid)
                 FROM pg_index

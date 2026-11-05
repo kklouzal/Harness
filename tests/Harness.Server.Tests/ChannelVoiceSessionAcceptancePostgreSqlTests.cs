@@ -153,7 +153,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             _queue = new(settings, Spools);
             Contexts = new(configuration);
             Contexts.Observe(Account, 1, _session, Session(OriginalTarget));
-            var provider = new ProviderConfig(Guid.NewGuid(), account.OwnerUserId, "Session acceptance STT",
+            var provider = new ProviderConfig(Guid.NewGuid(), account.StateNamespace, "Session acceptance STT",
                 Provider.Descriptor.Type, null, "fixture", TimeSpan.FromSeconds(20), true, 0);
             var speech = new ProviderSpeechService(new VoiceContextSpeechRegistry(provider), new ProviderAdapterCatalog([Provider]));
             _worker = new(_queue, speech, services.GetRequiredService<CloakRuntimeHost>(),
@@ -193,7 +193,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 SELECT native_scope_id,native_conversation_id,native_user_id,content,channel_mode
                 FROM channel_inbound_events WHERE owner_user_id=@owner AND account_id=@account;
                 """, connection);
-            command.Parameters.AddWithValue("owner", Account.OwnerUserId);
+            command.Parameters.AddWithValue("owner", Account.StateNamespace);
             command.Parameters.AddWithValue("account", Account.Id);
             var inputs = new List<SessionAcceptedInput>();
             await using var reader = await command.ExecuteReaderAsync(_deadline.Token);

@@ -31,7 +31,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.Equal(value ?? false, (await Json(response)).GetProperty("requireAgentName").GetBoolean());
             }
 
-            var accountBefore = await fixture.Client.GetStringAsync("/api/channel-accounts");
+            var accountBefore = await AccountJsonAsync(fixture.Client, fixture.AccountId);
             using var join = await fixture.Client.PostAsync($"/api/channel-bindings/{bindingId}/voice/join", null);
             Assert.Equal(HttpStatusCode.OK, join.StatusCode);
             Assert.True(fixture.Plugin.IsVoiceConnected(fixture.AccountId));
@@ -70,7 +70,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.False(await fixture.StoredAsync(bindingId));
             Assert.False(fixture.Plugin.IsVoiceConnected(fixture.AccountId));
             Assert.Equal(conversation, binding.GetProperty("conversationId").GetGuid());
-            Assert.Equal(accountBefore, await fixture.Client.GetStringAsync("/api/channel-accounts"));
+            Assert.Equal(accountBefore, await AccountJsonAsync(fixture.Client, fixture.AccountId));
 
             body["requireAgentName"] = true;
             body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
@@ -152,7 +152,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt)
                     VALUES(@agent,@owner,'Voice name schema agent','Answer carefully.');
-                INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,
+                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,
                     authentication_state,enabled)
                     VALUES(@account,@owner,'Schema account','test-managed-channel','{}',
                            'not_required',TRUE);

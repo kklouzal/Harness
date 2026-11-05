@@ -2,7 +2,7 @@ internal static class GoalLedgerEndpoints
 {
     internal static void MapGoalLedger(this WebApplication app)
     {
-        app.MapGet("/api/goal-ledger/status", GetStatusAsync);
+        app.MapGet("/api/goal-ledger/status", GetStatusAsync).RequireAdministrator();
     }
 
     private static async Task<IResult> GetStatusAsync(

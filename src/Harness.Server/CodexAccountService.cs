@@ -135,6 +135,8 @@ internal interface ICodexAccountService
     Task<CodexLoginCompletion> CancelLoginAsync(
         string loginId,
         CancellationToken cancellationToken = default);
+    Task EraseAccountAsync(CancellationToken cancellationToken = default) =>
+        throw new UnsupportedProviderCapabilityException(ProviderTypes.Codex, "Account erasure");
 }
 
 internal sealed class CodexLoginCapacityException : Exception
@@ -190,6 +192,35 @@ internal sealed class CodexAccountService(
 
     /// <summary>Sign-ins still open, each of which pins the Pod (spec 13.3) until it settles or expires.</summary>
     internal int PendingLoginCount => _loginSessions.Values.Count(session => !session.Completion.Task.IsCompleted);
+
+    /// <summary>
+    /// The same fence as a sign-in: BeginLoginAsync refuses while any turn, read or login holds the scope, and its durable marker
+    /// blocks new ones. So an interruption reads back as unresolved, never as an account that might still be there unnoticed.
+    /// </summary>
+    public async Task EraseAccountAsync(CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var attempt = await authenticationScope.BeginLoginAsync(cancellationToken);
+        bool retired;
+        try { retired = await connectionHost.RetireIdleAsync(cancellationToken); }
+        catch
+        {
+            await authenticationScope.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Unresolved);
+            throw;
+        }
+        if (!retired)
+        {
+            await authenticationScope.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Unchanged);
+            throw new CodexLoginCapacityException();
+        }
+        try { NativeHomeErasure.Erase(settings.HomePath); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            await authenticationScope.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Unresolved);
+            throw new ProviderUnavailableException("The Codex account could not be completely erased. Sign in or try again.", exception);
+        }
+        await authenticationScope.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Succeeded);
+    }
 
     public async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
     {

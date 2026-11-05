@@ -12,50 +12,128 @@ namespace Harness.Server.Tests;
 
 public sealed class ProviderStatusEndpointTests
 {
-    [Fact]
-    public async Task CodexStatusUsesAppServerAccountWithoutHttpAdapterResolution()
+    // A status read is passive (spec 9.2.4): it reports what is last known, and neither the native client nor HTTP is touched.
+    [PostgreSqlFact]
+    public async Task CodexStatusAnswersFromLastKnownMetadataWithoutProbing()
     {
-        var handler = new StubHandler(_ =>
-            throw new InvalidOperationException("HTTP transport must not be used for Codex."));
-        var provider = new ProviderConfig(
-            Guid.NewGuid(),
-            TestApplicationFactory.User.Id,
-            "Codex subscription",
-            ProviderTypes.Codex,
-            null,
-            "gpt-codex",
-            TimeSpan.FromSeconds(30),
-            true,
-            0);
-        await using var factory = new ProviderFactory(
-            handler,
-            provider,
-            new StaticCodexAccountService(new CodexAccountStatus(
-                "chatgpt", "owner@example.invalid", "pro", true, true)));
-        using var client = factory.CreateClient();
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"codex-status-{Guid.NewGuid():N}", "Codex status");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        try
+        {
+            var handler = new StubHandler(_ =>
+                throw new InvalidOperationException("HTTP transport must not be used for Codex."));
+            var provider = new ProviderConfig(
+                Guid.NewGuid(),
+                owner.Id,
+                "Codex subscription",
+                ProviderTypes.Codex,
+                null,
+                "gpt-codex",
+                TimeSpan.FromSeconds(30),
+                true,
+                0);
+            var account = new StaticCodexAccountService(new CodexAccountStatus(
+                "chatgpt", "owner@example.invalid", "pro", true, true));
+            await using var factory = new ProviderFactory(handler, provider, account, owner, connectionString);
+            using var client = factory.CreateClient();
 
-        using var response = await client.GetAsync("/api/provider/status");
-        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            async Task<JsonDocument> ReadAsync()
+            {
+                using var response = await client.GetAsync("/api/provider/status");
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            }
 
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(ProviderTypes.Codex, body.RootElement.GetProperty("provider").GetString());
-        Assert.Equal("gpt-codex", body.RootElement.GetProperty("model").GetString());
-        // A passive read checked nothing, so it says so: it neither starts the Pod nor claims a signed-in or signed-out account.
-        Assert.Equal("unverified", body.RootElement.GetProperty("status").GetString());
-        Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
-        Assert.Equal("unavailable", body.RootElement.GetProperty("contextCapabilityStatus").GetString());
-        Assert.Equal("unavailable", body.RootElement.GetProperty("compatibilityStatus").GetString());
-        Assert.Empty(handler.Requests);
+            using (var body = await ReadAsync())
+            {
+                Assert.Equal(ProviderTypes.Codex, body.RootElement.GetProperty("provider").GetString());
+                Assert.Equal("gpt-codex", body.RootElement.GetProperty("model").GetString());
+                Assert.Equal("unknown", body.RootElement.GetProperty("status").GetString());
+                Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("verifiedAt").ValueKind);
+                Assert.Equal("unavailable", body.RootElement.GetProperty("contextCapabilityStatus").GetString());
+                Assert.Equal("unavailable", body.RootElement.GetProperty("compatibilityStatus").GetString());
+            }
+
+            var statuses = new NativeProviderMetadataStore(configuration);
+            var verifiedAt = new DateTimeOffset(2026, 11, 5, 12, 0, 0, TimeSpan.Zero);
+            await statuses.SaveAccountAsync(owner.Id, ProviderTypes.Codex,
+                new NativeAuthStatusReply(true, null, null, null, 1, false), verifiedAt, TestContext.Current.CancellationToken);
+            using (var body = await ReadAsync())
+            {
+                Assert.Equal("signed_in", body.RootElement.GetProperty("status").GetString());
+                Assert.Equal(verifiedAt, body.RootElement.GetProperty("verifiedAt").GetDateTimeOffset());
+            }
+
+            await statuses.SaveAccountAsync(owner.Id, ProviderTypes.Codex,
+                new NativeAuthStatusReply(false, null, null, null, 1, false), verifiedAt.AddSeconds(1), TestContext.Current.CancellationToken);
+            using (var body = await ReadAsync())
+                Assert.Equal("sign_in_required", body.RootElement.GetProperty("status").GetString());
+            using (var perProvider = await client.GetAsync($"/api/providers/{provider.Id}/status"))
+            using (var body = JsonDocument.Parse(await perProvider.Content.ReadAsStringAsync()))
+                Assert.Equal("sign_in_required", body.RootElement.GetProperty("status").GetString());
+
+            // An interrupted sign-in reads back as needing one, whatever the account was before.
+            await statuses.SaveAccountAsync(owner.Id, ProviderTypes.Codex,
+                new NativeAuthStatusReply(true, null, null, null, 2, true), verifiedAt.AddSeconds(2), TestContext.Current.CancellationToken);
+            using (var body = await ReadAsync())
+                Assert.Equal("sign_in_required", body.RootElement.GetProperty("status").GetString());
+
+            Assert.Empty(handler.Requests);
+            Assert.Equal(0, account.Reads);
+            Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
     [Fact]
     public async Task CapabilitiesSeparateDeclaredVerifiedUnavailableAndUnverifiedTruth()
     {
+        var handler = new StubHandler(request => request.RequestUri!.AbsolutePath == "/prefix/v1/models"
+            ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            : new HttpResponseMessage(HttpStatusCode.NoContent));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(),
+            null,
+            "Shared service",
+            ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"),
+            "test-model",
+            TimeSpan.FromSeconds(30),
+            true,
+            0);
+        await using var factory = new ProviderFactory(handler, provider);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync($"/api/providers/{provider.Id}/capabilities");
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+        var verified = (ProviderCapabilities)body.RootElement.GetProperty("verifiedCapabilities").GetInt32();
+        var unavailable = (ProviderCapabilities)body.RootElement.GetProperty("unavailableCapabilities").GetInt32();
+        var unverified = (ProviderCapabilities)body.RootElement.GetProperty("unverifiedCapabilities").GetInt32();
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.True(verified.HasFlag(ProviderCapabilities.Health));
+        Assert.True(unavailable.HasFlag(ProviderCapabilities.ModelCatalog));
+        Assert.True(unverified.HasFlag(ProviderCapabilities.Chat));
+        Assert.Contains("health", body.RootElement
+            .GetProperty("verifiedCapabilityNames").EnumerateArray()
+            .Select(item => item.GetString()));
+        Assert.Contains("modelCatalog", body.RootElement
+            .GetProperty("unavailableCapabilityNames").EnumerateArray()
+            .Select(item => item.GetString()));
+    }
+
+    // These probes would launch a native client, so a native provider's capabilities stay unverified until real use.
+    [PostgreSqlFact]
+    public async Task NativeCapabilitiesStayUnverifiedAndProbeNothing()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"codex-caps-{Guid.NewGuid():N}", "Codex capabilities"));
         var handler = new StubHandler(_ =>
             throw new InvalidOperationException("HTTP transport must not be used for Codex."));
         var provider = new ProviderConfig(
             Guid.NewGuid(),
-            TestApplicationFactory.User.Id,
+            owner.Id,
             "Codex subscription",
             ProviderTypes.Codex,
             null,
@@ -63,11 +141,9 @@ public sealed class ProviderStatusEndpointTests
             TimeSpan.FromSeconds(30),
             true,
             0);
-        await using var factory = new ProviderFactory(
-            handler,
-            provider,
-            new StaticCodexAccountService(new CodexAccountStatus(
-                "chatgpt", "owner@example.invalid", "pro", true, true)));
+        var account = new StaticCodexAccountService(new CodexAccountStatus(
+            "chatgpt", "owner@example.invalid", "pro", true, true));
+        await using var factory = new ProviderFactory(handler, provider, account, owner, connectionString);
         using var client = factory.CreateClient();
 
         // The capabilities read is passive: before anything is verified, none of this can be known.
@@ -80,14 +156,11 @@ public sealed class ProviderStatusEndpointTests
             Assert.Contains("modelCatalog", before.RootElement.GetProperty("unavailableCapabilityNames").EnumerateArray().Select(item => item.GetString()));
         }
         Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
+        Assert.Equal(0, account.Reads);
 
         // An explicit refresh verifies what it can, and the next passive read reports its result.
-        using (var refresh = await client.PostAsync($"/api/providers/{provider.Id}/refresh", null))
-        {
+        using (var refresh = await client.PostAsync("/api/account/providers/codex/refresh", null))
             Assert.Equal(HttpStatusCode.OK, refresh.StatusCode);
-            using var refreshed = JsonDocument.Parse(await refresh.Content.ReadAsStringAsync());
-            Assert.Equal("reachable", refreshed.RootElement.GetProperty("status").GetString());
-        }
         Assert.Contains(((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).Acquired, item => item.Purpose == OwnerRuntimePurpose.Native);
 
         using var response = await client.GetAsync(
@@ -116,6 +189,8 @@ public sealed class ProviderStatusEndpointTests
             .GetProperty("unverifiedCapabilityNames").EnumerateArray()
             .Select(item => item.GetString()));
         Assert.Empty(handler.Requests);
+        Assert.Equal(1, account.Reads);
+        await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
     }
 
     [Fact]
@@ -173,10 +248,13 @@ public sealed class ProviderStatusEndpointTests
             "/prefix/v1/stats" when statsServed => TensorFoldServerStatsTests.Json(TensorFoldServerStatsTests.StatsV1),
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
-        await using var factory = new ProviderFactory(handler, new ProviderConfig(
-            Guid.Parse("8d0a8a43-9f8e-4b7a-8a4d-5f0e2f3c1a11"), TestApplicationFactory.User.Id, "TensorFold",
+        var tensorFold = new ProviderConfig(
+            Guid.Parse("8d0a8a43-9f8e-4b7a-8a4d-5f0e2f3c1a11"), null, "TensorFold",
             ProviderTypes.TensorFold, new Uri("http://provider.invalid/prefix/v1/"), "test-model",
-            TimeSpan.FromSeconds(120), true, 0));
+            TimeSpan.FromSeconds(120), true, 0);
+        // Volatile server load is for operators.
+        await using var factory = new ProviderFactory(handler, tensorFold,
+            user: TestApplicationFactory.User with { Role = AccountRoles.Administrator });
         using var client = factory.CreateClient();
 
         using var response = await client.GetAsync("/api/provider/status", TestContext.Current.CancellationToken);
@@ -209,6 +287,13 @@ public sealed class ProviderStatusEndpointTests
         }
         Assert.Single(handler.Requests, item => item.Uri.AbsolutePath == "/prefix/v1/stats");
         Assert.DoesNotContain("provider.invalid", text, StringComparison.Ordinal);
+
+        await using var ordinaryFactory = new ProviderFactory(handler, tensorFold);
+        using var ordinaryClient = ordinaryFactory.CreateClient();
+        using var ordinary = await ordinaryClient.GetAsync("/api/provider/status", TestContext.Current.CancellationToken);
+        using var ordinaryBody = JsonDocument.Parse(await ordinary.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(JsonValueKind.Null, ordinaryBody.RootElement.GetProperty("providerRuntime").ValueKind);
+        Assert.Single(handler.Requests, item => item.Uri.AbsolutePath == "/prefix/v1/stats");
     }
 
     [Theory]
@@ -317,13 +402,16 @@ public sealed class ProviderStatusEndpointTests
     private sealed class ProviderFactory(
         StubHandler handler,
         ProviderConfig? provider = null,
-        ICodexAccountService? codexAccountService = null) : HarnessWebApplicationFactory
+        ICodexAccountService? codexAccountService = null,
+        CurrentUser? user = null,
+        string? connectionString = null) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
                 new Dictionary<string, string?>
                 {
+                    ["ConnectionStrings:Postgres"] = connectionString ?? NoDatabase,
                     ["LlamaCpp:BaseUrl"] = "http://provider.invalid/prefix/",
                     ["LlamaCpp:Model"] = "test-model",
                     ["LlamaCpp:RequestTimeoutSeconds"] = "120"
@@ -334,11 +422,11 @@ public sealed class ProviderStatusEndpointTests
                 services.RemoveAll<CurrentIdentity>();
                 services.RemoveAll<IProviderRegistryReader>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
-                services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
+                services.AddSingleton(new CurrentIdentity(user ?? TestApplicationFactory.User));
                 services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(
                     provider ?? new ProviderConfig(
                         Guid.Parse("324691ef-c96e-4375-a08d-215189fb6964"),
-                        TestApplicationFactory.User.Id,
+                        null,
                         "Default chat",
                         "llama.cpp",
                         new Uri("http://provider.invalid/prefix/"),
@@ -347,7 +435,7 @@ public sealed class ProviderStatusEndpointTests
                         true,
                         0)));
                 if (codexAccountService is not null)
-                    NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(codexAccountService));
+                    NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(codexAccountService), durableMetadata: connectionString is not null);
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
@@ -357,12 +445,17 @@ public sealed class ProviderStatusEndpointTests
 
     private sealed class StaticCodexAccountService(CodexAccountStatus status) : ICodexAccountService
     {
+        internal int Reads { get; private set; }
+
         public Task<CodexLoginCompletion> CancelLoginAsync(
             string loginId, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
-            Task.FromResult(status);
+        public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
+        {
+            Reads++;
+            return Task.FromResult(status);
+        }
 
         public Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
             string? cursor = null,

@@ -42,7 +42,7 @@ public sealed partial class SubagentStoreTests
             // without the block: a pinned run measures its snapshot, an unpinned pass the binding,
             // and a subagent child is never bound (docs/channels.md#multi-user-channels).
             await f.Execute("""
-                INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
                 VALUES(@account,@owner,'Multi-user account','test-managed-channel','{}','authenticated',TRUE);
                 INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,
                     conversation_kind,native_scope_id,native_conversation_id,multi_user)

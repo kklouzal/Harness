@@ -272,12 +272,12 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
                    b.revision, b.routing_mode, sc.native_subconversation_id, b.project_id
             FROM channel_accounts a
             INNER JOIN channel_bindings b
-                ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
+                ON b.account_id = a.id
             LEFT JOIN channel_binding_subconversations sc
               ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
              AND sc.native_subconversation_id=@native_thread_id
              AND b.routing_mode='subconversation'
-            WHERE a.id = @account_id AND a.owner_user_id = @owner_user_id
+            WHERE a.id = @account_id AND b.owner_user_id = @owner_user_id
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
               AND b.enabled
@@ -432,12 +432,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             INSERT INTO conversations (id, owner_user_id, agent_id, title)
             SELECT @id, @owner_user_id, @agent_id, @title
             WHERE EXISTS (
-                SELECT 1
-                FROM provider_defaults d
-                INNER JOIN providers p
-                    ON p.id = d.default_chat_provider_id
-                   AND p.owner_user_id = d.owner_user_id
-                WHERE d.owner_user_id = @owner_user_id
+                SELECT 1 FROM providers p
+                WHERE p.id = harness_effective_chat_provider(@owner_user_id)
                   AND p.enabled)
             RETURNING id;
             """, connection, transaction);
@@ -467,7 +463,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             FROM conversations source
             INNER JOIN providers p
                 ON p.id = source.provider_id
-               AND p.owner_user_id = source.owner_user_id
+               AND (p.owner_user_id IS NULL OR p.owner_user_id=source.owner_user_id)
             WHERE source.id = @source_conversation_id
               AND source.owner_user_id = @owner_user_id
               AND p.enabled

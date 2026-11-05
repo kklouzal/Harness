@@ -21,7 +21,7 @@ public sealed partial class MemoryStorePostgreSqlTests(ITestOutputHelper output)
         const int sources = 1000;
         const string query = "complete source target";
         await fixture.UpdateDefaultEmbeddingProviderAsync("plan-fixture-1536", dimensions);
-        var configuration = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!, "unused", "Unused");
+        var configuration = PostgresTestSupport.Configuration(InstanceScope.ConnectionString!, "unused", "Unused");
         var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
             .GetDefaultEmbeddingAsync(fixture.OwnerA, token));
         var queryVector = Enumerable.Range(0, dimensions).Select(i => i % 2 == 0 ? 1f : -1f).ToArray();
@@ -31,7 +31,7 @@ public sealed partial class MemoryStorePostgreSqlTests(ITestOutputHelper output)
         var contents = Enumerable.Range(0, sources).Select(i => i == 0
             ? "complete source target: retain the entire original text, not a chunk excerpt"
             : $"synthetic memory source {i}").ToArray();
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(token);
         await using (var seed = new NpgsqlCommand("""
             INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
