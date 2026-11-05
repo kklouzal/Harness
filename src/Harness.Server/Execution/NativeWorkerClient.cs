@@ -613,7 +613,7 @@ internal sealed class NativeTurnPump
     private void DispatchTool(NativeFrame frame)
     {
         var wire = frame.Call ?? throw Violation("A tool frame named no call.");
-        // Tool frames are outside the stream bound and held until answered, so only the call and its preceding output may ride one.
+        // A tool frame's call is outside the stream bound and held until answered, so only the call and its preceding output may ride one.
         if (frame with { Call = null, Output = null } != new NativeFrame(frame.Seq, NativeFrameTypes.Tool))
             throw Violation("A native worker's tool frame carried fields a tool frame has no use for.");
         var seq = frame.Seq;
@@ -625,6 +625,9 @@ internal sealed class NativeTurnPump
         if (!_seenCalls.Add(call.CallId)) throw Violation("A native worker repeated a tool call.");
         if (wire.OversizedArgumentBytes is <= HarnessProviderLimits.MaxToolArgumentsBytes) throw Violation("A native worker misreported an oversized tool call.");
         var preceding = ProviderResultContract.ValidateOrderedOutput(frame.Output ?? []);
+        // That output is held until answered as well, so it counts against the stream's bound like any other output.
+        foreach (var item in preceding) _streamBytes += Encoding.UTF8.GetByteCount(item.Content);
+        if (_streamBytes > NativeBridgeLimits.MaxStreamBytes) throw Violation("The native worker's stream exceeded its size limit.");
         ClearPartial();
         // A stop was requested: nothing new is dispatched, whatever the worker says it observed before hearing.
         if (Volatile.Read(ref _cancelRequested) != 0)

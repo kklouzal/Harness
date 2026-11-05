@@ -15,7 +15,7 @@ internal static class NativeBridgeLimits
     internal const int MaxEnvelopeHeaderBytes = 4 * 1024;
     // Terminal frames carry both output bounds twice (aggregate and ordered), JSON-escaped.
     internal const int MaxFrameBytes = HarnessProviderLimits.MaxConversationRequestBytes;
-    // Everything but tool invocations, which are individually bounded and each held until the server replies.
+    // Everything but a tool frame's call, which the tool limits bound and which is held until the server replies. Heartbeats carry nothing.
     internal const long MaxStreamBytes = HarnessProviderLimits.MaxProviderStreamBytes;
     internal const int MaxTurnRequestBytes = HarnessProviderLimits.MaxMediaRequestBytes;
     internal const int MaxReplyBytes = HarnessProviderLimits.MaxMediaRequestBytes;
