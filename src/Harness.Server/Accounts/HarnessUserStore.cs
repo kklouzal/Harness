@@ -50,8 +50,7 @@ internal sealed class HarnessUserStore(IConfiguration configuration) :
 
     public async Task<IdentityResult> UpdateAsync(HarnessAccount user, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var update = new NpgsqlCommand("""
             UPDATE users SET username=@username, normalized_username=@normalized, display_name=@display,
@@ -99,8 +98,7 @@ internal sealed class HarnessUserStore(IConfiguration configuration) :
 
     private async Task<HarnessAccount?> ReadOneAsync(string sql, object value, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("value", value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

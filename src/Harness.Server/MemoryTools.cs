@@ -917,8 +917,8 @@ internal sealed partial class MemoryStore
     }
 
     private readonly Dictionary<Guid, BackfillSweep> _backfill = [];
-    private readonly OwnerVisitRotation _backfillRotation = new();
-    private readonly OwnerVisitRotation _indexClaimRotation = new();
+    private readonly OwnerRotation _backfillRotation = new();
+    private readonly OwnerRotation _indexClaimRotation = new();
 
     private const string EmbeddingProfilesSql = """
         embedding_profiles AS MATERIALIZED (
@@ -945,7 +945,7 @@ internal sealed partial class MemoryStore
         var visited = 0;
         for (var batches = 0; batches < MaxBackfillBatchesPerPass && pending.TryDequeue(out var next); batches++)
         {
-            _backfillRotation.Visited(next.Owner);
+            _backfillRotation.Served(next.Owner);
             visited += await EnqueueBackfillBatchAsync(next.Owner, next.Sweep, cancellationToken);
             if (!next.Sweep.Complete) pending.Enqueue(next);
         }

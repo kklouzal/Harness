@@ -212,9 +212,7 @@ internal sealed class ExecJobWorker(
     // owners the lock is released, so each owner's claim counts again; the ceiling still holds per claim.
     internal const string ClaimSql = $$"""
             WITH capacity AS (
-                SELECT count(*) FILTER (WHERE timeout_seconds<>-1) AS finite,
-                       count(*) FILTER (WHERE timeout_seconds=-1) AS service
-                FROM exec_jobs WHERE {{ExecJobSchedulingPolicy.OccupiedSql}}
+                SELECT occupied_finite AS finite, occupied_service AS service FROM harness_exec_capacity()
             ), waiting AS MATERIALIZED (
                 (SELECT id,owner_user_id,conversation_id,created_at,timeout_seconds
                  FROM exec_jobs WHERE owner_user_id=@owner AND status='queued' AND timeout_seconds<>-1

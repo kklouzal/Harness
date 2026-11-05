@@ -61,7 +61,9 @@ internal static class OwnerDb
     internal static string? TestAssumedRole { get; set; }
 
     internal static string Resolve(string connectionString) =>
-        TestAssumedRole is null ? connectionString : $"{connectionString};Options=-c role={TestAssumedRole}";
+        TestAssumedRole is null || connectionString.Contains("Options=", StringComparison.OrdinalIgnoreCase)
+            ? connectionString
+            : $"{connectionString};Options=-c role={TestAssumedRole}";
 
     /// <summary>
     /// A transaction for <paramref name="ownerUserId"/> that rolls back unless committed. Use this for
@@ -221,10 +223,48 @@ internal sealed class OwnerRotation
     {
         lock (_gate) _lastServed = owner;
     }
-}
 
-internal static class OwnerConversionMarker
-{
-    // Removed when the store conversion finishes: marks a site whose owner still needs deriving.
-    internal static Guid OWNER_REQUIRED => throw new InvalidOperationException("Unconverted owner site.");
+    /// <summary>
+    /// The first claim any active owner yields, one owner's transaction at a time. The owner is recorded
+    /// before its claim runs, so one whose claim fails is passed over on the next pass.
+    /// </summary>
+    internal async Task<T?> ClaimFirstAsync<T>(
+        string connectionString, Func<Guid, CancellationToken, Task<T?>> claim, CancellationToken cancellationToken)
+        where T : class
+    {
+        foreach (var owner in Order(await AccountDirectory.ActiveOwnersAsync(connectionString, cancellationToken)))
+        {
+            Served(owner);
+            if (await claim(owner, cancellationToken) is { } claimed) return claimed;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Claims up to <paramref name="limit"/> items across active owners: an equal share each, then another
+    /// round among owners who filled theirs, so an idle pass costs one claim per owner.
+    /// </summary>
+    internal async Task<IReadOnlyList<T>> ClaimUpToAsync<T>(
+        string connectionString, int limit, Func<Guid, int, CancellationToken, Task<IReadOnlyList<T>>> claim,
+        CancellationToken cancellationToken)
+    {
+        IReadOnlyList<Guid> owners = Order(await AccountDirectory.ActiveOwnersAsync(connectionString, cancellationToken));
+        var claimed = new List<T>();
+        var share = Math.Max(1, limit / Math.Max(1, owners.Count));
+        while (owners.Count > 0 && claimed.Count < limit)
+        {
+            var filled = new List<Guid>();
+            foreach (var owner in owners)
+            {
+                var take = Math.Min(share, limit - claimed.Count);
+                if (take == 0) break;
+                Served(owner);
+                var batch = await claim(owner, take, cancellationToken);
+                claimed.AddRange(batch);
+                if (batch.Count == take) filled.Add(owner);
+            }
+            owners = filled;
+        }
+        return claimed;
+    }
 }

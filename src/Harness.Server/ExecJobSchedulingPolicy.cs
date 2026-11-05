@@ -50,17 +50,12 @@ internal sealed record ExecJobSchedulingPolicy(
     internal async Task<Capacity> ReadCapacityAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid ownerId, CancellationToken token)
     {
+        // Instance-wide lanes, read through their definer: under row-level security a plain count sees one owner.
         await using var command = new NpgsqlCommand($$"""
-            SELECT count(*) FILTER (WHERE status='running' AND timeout_seconds<>-1),
-                   count(*) FILTER (WHERE status='running' AND timeout_seconds=-1),
-                   count(*) FILTER (WHERE status='queued'),
-                   count(*) FILTER (WHERE owner_user_id=@owner),
-                   count(*) FILTER (WHERE timeout_seconds=-1),
-                   count(*) FILTER (WHERE {{OccupiedSql}} AND timeout_seconds<>-1),
-                   count(*) FILTER (WHERE {{OccupiedSql}} AND timeout_seconds=-1),
-                   count(*) FILTER (WHERE {{OccupiedSql}} AND status<>'running' AND timeout_seconds<>-1),
-                   count(*) FILTER (WHERE {{OccupiedSql}} AND status<>'running' AND timeout_seconds=-1)
-            FROM exec_jobs WHERE status='queued' OR {{OccupiedSql}};
+            SELECT running_finite, running_service, queued,
+                   (SELECT count(*) FROM exec_jobs WHERE owner_user_id=@owner AND (status='queued' OR {{OccupiedSql}})),
+                   service_total, occupied_finite, occupied_service, quarantined_finite, quarantined_service
+            FROM harness_exec_capacity();
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", ownerId);
         await using var reader = await command.ExecuteReaderAsync(token);

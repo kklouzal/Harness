@@ -6175,6 +6175,8 @@ internal sealed class DatabaseInitializer(
             version.Parameters.AddWithValue("version", SchemaVersion);
             await version.ExecuteNonQueryAsync(cancellationToken);
         }
+        await using (var projections = new NpgsqlCommand(SystemProjections.Sql, connection, transaction))
+            await projections.ExecuteNonQueryAsync(cancellationToken);
         await RowLevelSecurity.ApplyAsync(connection, transaction, configuration, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }

@@ -78,7 +78,7 @@ internal sealed class ChannelTopologyStore(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-    private readonly ChannelOwnerRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     internal async Task ReceiveAsync(
         ChannelAccountContext account,

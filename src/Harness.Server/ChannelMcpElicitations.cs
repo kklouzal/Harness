@@ -394,7 +394,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
     // Each card's next attempt: a TimeProvider.GetTimestamp() reading and the backoff after it, an
     // elapsed interval that a wall-clock step cannot stall.
     private readonly Dictionary<Guid, (long FailedAt, TimeSpan Delay)> _retryAt = [];
-    private readonly ChannelOwnerRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     private sealed record Card(Guid Id, ChannelAccountContext Account, ChannelQuestionRetirement? Retirement);
 

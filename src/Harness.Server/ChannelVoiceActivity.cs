@@ -41,7 +41,7 @@ internal sealed class ChannelVoiceActivityWorker(
     // Key -> GetTimestamp() of the last successful "thinking" write.
     private readonly Dictionary<Target, long> _shown = [];
     private readonly Dictionary<Target, Retry> _retries = [];
-    private readonly ChannelOwnerRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     internal sealed record Target(Guid AccountId, string ScopeId);
     private sealed record Retry(bool Thinking, int Failures, long FailedAt, TimeSpan Delay);

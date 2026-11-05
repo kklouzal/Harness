@@ -18,15 +18,53 @@ namespace Harness.Server.Tests;
 /// </summary>
 internal static class TestDatabase
 {
+    internal const string RuntimeRole = "harness_test_runtime";
+    private const string RawSetting = "HARNESS_TEST_POSTGRES";
+    private static readonly Lazy<string?> Shared = new(ResolveConnectionString);
+    private static readonly SemaphoreSlim MigrationGate = new(1, 1);
+    private static readonly HashSet<string> Migrated = new(StringComparer.Ordinal);
+
+    // Fixtures log in as the schema owner, which row-level security does not bind, while all application
+    // code assumes the restricted serving role, as production logs in as it. So every PostgreSQL test
+    // exercises the policies, and a statement with no owner context fails its test instead of passing.
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    internal static void AssumeRuntimeRole() => OwnerDb.TestAssumedRole = RuntimeRole;
+
+    /// <summary>The run's own schema: concurrent runs and old leftovers in `public` cannot affect it.</summary>
+    internal static string? ConnectionString => Shared.Value;
+
+    private static string? ResolveConnectionString()
+    {
+        var raw = Environment.GetEnvironmentVariable(RawSetting);
+        if (string.IsNullOrEmpty(raw)) return null;
+        var schema = Environment.GetEnvironmentVariable("HARNESS_TEST_SCHEMA") ?? "harness_suite";
+        using (var connection = new NpgsqlConnection(raw))
+        {
+            connection.Open();
+            using var create = new NpgsqlCommand($"CREATE SCHEMA IF NOT EXISTS \"{schema}\"", connection);
+            create.ExecuteNonQuery();
+        }
+        return new NpgsqlConnectionStringBuilder(raw) { SearchPath = $"{schema},public" }.ConnectionString;
+    }
+
     internal static async Task<CurrentUser> InitializeAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
     {
         var identityKey = configuration["TrustedLan:IdentityKey"] ?? "test-user";
         var displayName = configuration["TrustedLan:DisplayName"] ?? "Test User";
         var connectionString = configuration.GetConnectionString("Postgres")!;
-        // The account exists before migration, because provider import still seeds every existing user.
-        await DatabaseInitializer.MigrateAsync(configuration, cancellationToken);
+        // A repeated migration takes exclusive locks the suite's parallel classes would wait on, so one per schema.
+        await MigrationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (Migrated.Add(connectionString)) await DatabaseInitializer.MigrateAsync(configuration, cancellationToken);
+        }
+        finally { MigrationGate.Release(); }
         var user = await ProvisionAsync(connectionString, identityKey, displayName, cancellationToken);
-        await DatabaseInitializer.MigrateAsync(configuration, cancellationToken);
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return user;
     }
 

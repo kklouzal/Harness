@@ -47,7 +47,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
 
     private CodingStore Store => service.Store;
     private GitEngine Engine => service.Engine;
-    private readonly OwnerVisitRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     private sealed record TaskClaim(Guid Owner, Guid Project, string Task);
 

@@ -234,7 +234,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<SkillLearningJob?> NextAsync(CancellationToken token) => (await SelectAsync(token)).Job;
 
-    private readonly OwnerVisitRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     // Selection starts model work, so it visits active owners only, and returns the first job any yields.
     internal async Task<SkillLearningSelection> SelectAsync(CancellationToken token)
@@ -242,7 +242,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         var progressed = false;
         foreach (var owner in _rotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, token)))
         {
-            _rotation.Visited(owner);
+            _rotation.Served(owner);
             var selection = await SelectAsync(owner, token);
             if (selection.Job is not null) return selection;
             progressed |= selection.MadeProgress;

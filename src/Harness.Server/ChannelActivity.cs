@@ -160,7 +160,7 @@ internal sealed class ChannelActivityWorker(
     private readonly TimeSpan _providerDelay = ReadProviderDelay(configuration);
     private readonly Dictionary<Guid, ChannelTurnActivity> _applied = [];
     private readonly Dictionary<Guid, ActivityRetry> _retries = [];
-    private readonly ChannelOwnerRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

@@ -73,7 +73,7 @@ internal sealed class ChannelInboxStore(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-    private readonly ChannelOwnerRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     internal async Task ReceiveAsync(
         ChannelAccountContext account,
@@ -1296,7 +1296,7 @@ internal sealed class ChannelTypingWorker(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-    private readonly ChannelOwnerRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
     private Dictionary<Guid, ChannelTypingTarget> _active = [];
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -1475,7 +1475,7 @@ internal sealed class ChannelOutboxStore(
 
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
     private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
-    private readonly ChannelOwnerRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     internal async Task EnqueueResponseAsync(
         Guid ownerUserId,

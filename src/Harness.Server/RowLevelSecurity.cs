@@ -75,13 +75,20 @@ internal static class RowLevelSecurity
         "harness_schema_version", "harness_schema_migrations", "runtime_settings", "channel_account_runtime", "channel_accounts",
         "channel_native_scope_permissions", "command_templates", "companion_instances", "language_pack_installations",
         "mcp_credentials", "mcp_oauth_flows", "mcp_server_prompts", "mcp_server_tools", "mcp_servers", "mcp_tool_definitions",
-        "provider_registry_imports", "channel_projection_checkpoints", "user_execution_runtimes",
+        "provider_registry_imports", "channel_projection_checkpoints", "user_execution_runtimes", "web_push_endpoint_claims",
     ];
 
-    private static string Policy(string table, string predicate) => $"""
-        ALTER TABLE {table} ENABLE ROW LEVEL SECURITY;
-        DROP POLICY IF EXISTS harness_owner ON {table};
-        CREATE POLICY harness_owner ON {table} USING ({predicate}) WITH CHECK ({predicate});
+    // Only touches a table whose state differs: ALTER and DROP POLICY take exclusive locks, so a repeated
+    // migration must not block work when nothing changed.
+    private static string Policy(string table, string predicate) => $$"""
+        DO $policy$ BEGIN
+            IF NOT (SELECT relrowsecurity FROM pg_class WHERE oid = '{{table}}'::regclass) THEN
+                ALTER TABLE {{table}} ENABLE ROW LEVEL SECURITY;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_policy WHERE polrelid = '{{table}}'::regclass AND polname = 'harness_owner') THEN
+                CREATE POLICY harness_owner ON {{table}} USING ({{predicate}}) WITH CHECK ({{predicate}});
+            END IF;
+        END $policy$;
 
         """;
 
@@ -107,11 +114,13 @@ internal static class RowLevelSecurity
     {
         var quoted = new NpgsqlCommandBuilder().QuoteIdentifier(role);
         return $"""
-            GRANT USAGE ON SCHEMA public TO {quoted};
-            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {quoted};
-            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {quoted};
-            GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO {quoted};
-            REVOKE INSERT, UPDATE, DELETE ON harness_schema_version, harness_schema_migrations, provider_registry_imports FROM {quoted};
+            DO $grants$ BEGIN
+                EXECUTE format('GRANT USAGE ON SCHEMA %I TO {quoted}', current_schema());
+                EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO {quoted}', current_schema());
+                EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA %I TO {quoted}', current_schema());
+                EXECUTE format('GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA %I TO {quoted}', current_schema());
+            END $grants$;
+            REVOKE INSERT, UPDATE, DELETE ON harness_schema_version, provider_registry_imports FROM {quoted};
             """;
     }
 
@@ -119,7 +128,7 @@ internal static class RowLevelSecurity
     {
         await using (var policies = new NpgsqlCommand(PoliciesSql(), connection, transaction))
             await policies.ExecuteNonQueryAsync(cancellationToken);
-        var role = configuration[RuntimeRoleSetting];
+        var role = configuration[RuntimeRoleSetting] ?? OwnerDb.TestAssumedRole;
         if (string.IsNullOrWhiteSpace(role)) return;
         await using var grants = new NpgsqlCommand(GrantsSql(role), connection, transaction);
         await grants.ExecuteNonQueryAsync(cancellationToken);

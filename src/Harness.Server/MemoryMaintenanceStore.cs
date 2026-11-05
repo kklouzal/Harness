@@ -64,8 +64,8 @@ internal sealed partial class MemoryMaintenanceStore
 
     internal MemoryMaintenanceStore(string connectionString) => _connectionString = connectionString;
 
-    private readonly OwnerVisitRotation _claimRotation = new();
-    private readonly OwnerVisitRotation _scheduleRotation = new();
+    private readonly OwnerRotation _claimRotation = new();
+    private readonly OwnerRotation _scheduleRotation = new();
 
     // Schedule scans run once a minute at most. Only active owners get new runs: these start model work.
     internal async Task EnsureDueRunsAsync(CancellationToken cancellationToken = default)
@@ -73,7 +73,7 @@ internal sealed partial class MemoryMaintenanceStore
         foreach (var owner in _scheduleRotation.Order(
                      await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken)))
         {
-            _scheduleRotation.Visited(owner);
+            _scheduleRotation.Served(owner);
             await EnsureDueRunsAsync(owner, cancellationToken);
         }
     }

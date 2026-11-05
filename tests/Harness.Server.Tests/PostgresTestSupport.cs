@@ -188,7 +188,7 @@ internal sealed class NoopExecRuntime : IExecRuntime
 
 internal sealed class PostgreSqlFactAttribute : FactAttribute
 {
-    internal static string? ConnectionString => Environment.GetEnvironmentVariable("HARNESS_TEST_POSTGRES");
+    internal static string? ConnectionString => TestDatabase.ConnectionString;
 
     public PostgreSqlFactAttribute(
         [CallerFilePath] string sourceFilePath = "",

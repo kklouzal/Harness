@@ -5,7 +5,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class ChannelOwnerRotationTests
+public sealed class OwnerRotationTests
 {
     private static readonly Guid[] Owners =
     [
@@ -17,7 +17,7 @@ public sealed class ChannelOwnerRotationTests
     [Fact]
     public void StartsAfterTheLastServedOwnerAndWrapsAround()
     {
-        var rotation = new ChannelOwnerRotation();
+        var rotation = new OwnerRotation();
         Assert.Equal(Owners, rotation.Order(Owners));
         rotation.Served(Owners[0]);
         Assert.Equal([Owners[1], Owners[2], Owners[0]], rotation.Order(Owners));
@@ -28,7 +28,7 @@ public sealed class ChannelOwnerRotationTests
     [Fact]
     public void AnOwnerWhoLeftKeepsTheirPlaceInTheCycle()
     {
-        var rotation = new ChannelOwnerRotation();
+        var rotation = new OwnerRotation();
         rotation.Served(Owners[1]);
         Assert.Equal([Owners[2], Owners[0]], rotation.Order([Owners[0], Owners[2]]));
     }

@@ -216,7 +216,7 @@ internal sealed class PostgresKeyRepository(IConfiguration configuration) : IXml
 
     public IReadOnlyCollection<XElement> GetAllElements()
     {
-        using var connection = new NpgsqlConnection(_connectionString);
+        using var connection = new NpgsqlConnection(OwnerDb.Resolve(_connectionString));
         connection.Open();
         using var command = new NpgsqlCommand("SELECT xml FROM data_protection_keys ORDER BY created_at", connection);
         using var reader = command.ExecuteReader();
@@ -227,7 +227,7 @@ internal sealed class PostgresKeyRepository(IConfiguration configuration) : IXml
 
     public void StoreElement(XElement element, string friendlyName)
     {
-        using var connection = new NpgsqlConnection(_connectionString);
+        using var connection = new NpgsqlConnection(OwnerDb.Resolve(_connectionString));
         connection.Open();
         using var command = new NpgsqlCommand("INSERT INTO data_protection_keys (friendly_name, xml) VALUES (@name, @xml)", connection);
         command.Parameters.AddWithValue("name", friendlyName);

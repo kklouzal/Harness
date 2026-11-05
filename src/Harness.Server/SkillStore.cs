@@ -620,13 +620,13 @@ internal sealed class SkillStore
         var removed = 0;
         foreach (var owner in _retentionRotation.Order(await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken)))
         {
-            _retentionRotation.Visited(owner);
+            _retentionRotation.Served(owner);
             removed += await RetireInactiveAsync(owner, cutoff, cancellationToken);
         }
         return removed;
     }
 
-    private readonly OwnerVisitRotation _retentionRotation = new();
+    private readonly OwnerRotation _retentionRotation = new();
 
     private async Task<int> RetireInactiveAsync(Guid owner, DateTime cutoff, CancellationToken cancellationToken)
     {

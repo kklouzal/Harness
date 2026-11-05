@@ -782,7 +782,7 @@ internal sealed class UserNotificationWorker(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
     private readonly WebPushTransport? _push = settings.Enabled ? new(settings) : null;
-    private readonly OwnerVisitRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -799,7 +799,7 @@ internal sealed class UserNotificationWorker(
                     foreach (var owner in _rotation.Order(
                                  await AccountDirectory.ActiveOwnersAsync(_connectionString, stoppingToken)))
                     {
-                        _rotation.Visited(owner);
+                        _rotation.Served(owner);
                         await ProcessOwnerAsync(owner, stoppingToken);
                     }
                     if (lastCleanup is not { } last || System.Diagnostics.Stopwatch.GetElapsedTime(last) >= TimeSpan.FromHours(6))

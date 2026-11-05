@@ -194,7 +194,7 @@ internal sealed class StorageGovernanceStore
             reader.GetInt64(18), false, reader.GetInt64(19), reader.GetInt64(20));
     }
 
-    private readonly OwnerVisitRotation _rotation = new();
+    private readonly OwnerRotation _rotation = new();
 
     // Retention visits every account in any state (spec 8.3), one owner's bounded work at a time. The
     // rotation passes over an owner whose cleanup failed, so a retry reaches the others first.
@@ -208,7 +208,7 @@ internal sealed class StorageGovernanceStore
         var total = 0;
         foreach (var owner in _rotation.Order(owners))
         {
-            _rotation.Visited(owner);
+            _rotation.Served(owner);
             total += await operation(owner, cancellationToken);
         }
         return total;
@@ -347,7 +347,7 @@ internal sealed class StorageGovernanceStore
     {
         var owners = new HashSet<Guid>(await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken));
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var journal = new NpgsqlCommand("SELECT DISTINCT owner_user_id FROM managed_attachment_retirements", connection);
+        await using var journal = new NpgsqlCommand("SELECT harness_retirement_journal_owners()", connection);
         await using var reader = await journal.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));
         return [.. owners.Order()];

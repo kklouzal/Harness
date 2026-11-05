@@ -321,7 +321,7 @@ internal sealed partial class MemoryEditQueue
         return receipt;
     }
 
-    private readonly OwnerVisitRotation _claimRotation = new();
+    private readonly OwnerRotation _claimRotation = new();
 
     internal async Task<IReadOnlyList<MemoryEditRequest>> ClaimBatchAsync(
         int limit,
