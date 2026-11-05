@@ -246,7 +246,7 @@ internal sealed class CompanionDeviceSession
         await foreach (var update in _stateWrites.Reader.ReadAllAsync(token))
             try
             {
-                await _persistence.ApplyDeviceStateAsync(DeviceId, update, _time.GetUtcNow(), token);
+                await _persistence.ApplyDeviceStateAsync(Presence.OwnerUserId, DeviceId, update, _time.GetUtcNow(), token);
             }
             catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException)
             {

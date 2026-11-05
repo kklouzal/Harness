@@ -214,7 +214,7 @@ public sealed class CompanionCertificatesTests
     public void NodeLabelsOnlyDisambiguateActiveDuplicates()
     {
         CompanionDevice Device2(string? hostname, string state) => new(
-            Guid.NewGuid(), state, hostname, null, null, null, null, null, null, null, DateTimeOffset.UtcNow, null, null, null,
+            Guid.NewGuid(), Guid.NewGuid(), state, hostname, null, null, null, null, null, null, null, DateTimeOffset.UtcNow, null, null, null,
             null, null, null, null, null, null, null, null, null, null, null, null, null, null, false, null);
         var a = Device2("dev-01", "active");
         var b = Device2("dev-01", "active");

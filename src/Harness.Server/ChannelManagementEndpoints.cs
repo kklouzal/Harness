@@ -587,12 +587,12 @@ internal static partial class ChannelManagementEndpoints
     {
         var bindings = await ReadBindingsAsync(
             configuration, identity.User.Id, null, cancellationToken);
-        return Results.Ok(await WithNodesAsync(bindings, nodes, cancellationToken));
+        return Results.Ok(await WithNodesAsync(identity.User.Id, bindings, nodes, cancellationToken));
     }
 
-    private static async Task<IReadOnlyList<ChannelBindingResponse>> WithNodesAsync(IReadOnlyList<ChannelBindingResponse> bindings, NodeDirectory nodes, CancellationToken cancellationToken)
+    private static async Task<IReadOnlyList<ChannelBindingResponse>> WithNodesAsync(Guid owner, IReadOnlyList<ChannelBindingResponse> bindings, NodeDirectory nodes, CancellationToken cancellationToken)
     {
-        var summaries = await nodes.ReadAsync(cancellationToken);
+        var summaries = await nodes.ReadAsync(owner, cancellationToken);
         return bindings.Select(binding => binding with { Node = NodeDirectory.Summary(binding.NodeId, summaries) }).ToArray();
     }
 
@@ -621,7 +621,7 @@ internal static partial class ChannelManagementEndpoints
     {
         if (!TryNormalizeBinding(request, out var input, out var error))
             return Invalid(error!);
-        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(request.NodeId.Id, null, cancellationToken) is { } nodeRefused)
+        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(identity.User.Id, request.NodeId.Id, null, cancellationToken) is { } nodeRefused)
             return NodeRefused(nodeRefused);
         var providerValidation = await ValidateProviderSelectionAsync(
             request, providerRegistry, providerAdapters, providerPlugins,
@@ -703,7 +703,7 @@ internal static partial class ChannelManagementEndpoints
 
         var created = await ReadBindingsAsync(
             configuration, identity.User.Id, bindingId, cancellationToken);
-        return Results.Json((await WithNodesAsync(created, nodes, cancellationToken)).Single(), statusCode: StatusCodes.Status201Created);
+        return Results.Json((await WithNodesAsync(identity.User.Id, created, nodes, cancellationToken)).Single(), statusCode: StatusCodes.Status201Created);
     }
 
     private static async Task<IResult> UpdateBindingAsync(
@@ -722,7 +722,7 @@ internal static partial class ChannelManagementEndpoints
             return Invalid("Expected revision must be non-negative.");
         if (!TryNormalizeBinding(request, out var input, out var error))
             return Invalid(error!);
-        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(request.NodeId.Id,
+        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(identity.User.Id, request.NodeId.Id,
                 await CurrentBindingNodeAsync(configuration, identity.User.Id, bindingId, cancellationToken), cancellationToken) is { } nodeRefused)
             return NodeRefused(nodeRefused);
         var providerValidation = await ValidateProviderSelectionAsync(
@@ -1039,7 +1039,7 @@ internal static partial class ChannelManagementEndpoints
 
         var updated = await ReadBindingsAsync(
             configuration, identity.User.Id, bindingId, cancellationToken);
-        return Results.Ok((await WithNodesAsync(updated, nodes, cancellationToken)).Single());
+        return Results.Ok((await WithNodesAsync(identity.User.Id, updated, nodes, cancellationToken)).Single());
     }
 
     private static async Task<IResult> StartFreshConversationAsync(

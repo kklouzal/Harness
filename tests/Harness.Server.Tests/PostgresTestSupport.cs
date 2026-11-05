@@ -68,6 +68,36 @@ internal static class PostgresTestSupport
     }
 }
 
+/// <summary>
+/// A schema of its own for one test class, for what exists once per database: the instance record and
+/// counts across every owner. Classes beside it in the shared database neither see it nor disturb it.
+/// </summary>
+public sealed class PrivatePostgresSchema : IAsyncLifetime
+{
+    private readonly string _name = $"harness_private_{Guid.NewGuid():N}";
+
+    internal string ConnectionString { get; private set; } = "";
+
+    public async ValueTask InitializeAsync()
+    {
+        if (PostgreSqlFactAttribute.ConnectionString is not { Length: > 0 } shared) return;
+        await using var connection = new NpgsqlConnection(shared);
+        await connection.OpenAsync();
+        await using var create = new NpgsqlCommand($"CREATE SCHEMA \"{_name}\"", connection);
+        await create.ExecuteNonQueryAsync();
+        ConnectionString = new NpgsqlConnectionStringBuilder(shared) { SearchPath = $"{_name},public" }.ConnectionString;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (ConnectionString.Length == 0) return;
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync();
+        await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{_name}\" CASCADE", connection);
+        await drop.ExecuteNonQueryAsync();
+    }
+}
+
 internal sealed class DatabaseApplicationFactory(
     string connectionString,
     CurrentUser user,

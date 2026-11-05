@@ -30,6 +30,7 @@ public sealed class CompanionDeviceRouterTests
     {
         internal readonly List<DeviceHelloUpdate> Hellos = [];
         internal readonly List<DeviceStateUpdate> States = [];
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<Guid> Owners = [];
         internal int LastSeenWrites;
         internal bool DeviceActive = true;
 
@@ -37,27 +38,32 @@ public sealed class CompanionDeviceRouterTests
             Task.FromResult(new CompanionWelcomeContext("https://companion.example.test", 1, "stable",
                 new CompanionUpdateOffer("9.9.9+abc", new string('a', 64), 123, "executable")));
 
-        public Task<bool> ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
+        public Task<bool> ApplyHelloAsync(Guid ownerUserId, Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
         {
+            Owners.Enqueue(ownerUserId);
             lock (Hellos) Hellos.Add(update);
             return Task.FromResult(DeviceActive);
         }
 
-        public Task ApplyDeviceStateAsync(Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
+        public Task ApplyDeviceStateAsync(Guid ownerUserId, Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken)
         {
+            Owners.Enqueue(ownerUserId);
             lock (States) States.Add(update);
             return Task.CompletedTask;
         }
 
-        public Task TouchLastSeenAsync(Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken)
+        public Task TouchLastSeenAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken)
         {
+            Owners.Enqueue(ownerUserId);
             Interlocked.Increment(ref LastSeenWrites);
             return Task.CompletedTask;
         }
     }
 
+    private static readonly Guid DeviceOwner = Guid.Parse("66666666-6666-4666-8666-666666666666");
+
     private static CompanionDevice DeviceRow(Guid id) => new(
-        id, "active", "dev-01", "linux", null, "x86_64", null, null, null, null, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null, null,
+        id, DeviceOwner, "active", "dev-01", "linux", null, "x86_64", null, null, null, null, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, null, null,
         null, null, null, null, null, null, null, null, null, null, null, null, null, null, false, null);
 
     private sealed class Duplex(Stream read, Stream write) : Stream
@@ -214,6 +220,7 @@ public sealed class CompanionDeviceRouterTests
             Assert.False(router.HasCapability(id, "recording.start"));
             var presence = router.GetPresence(id)!;
             Assert.Equal("dev-01", presence.Hostname);
+            Assert.Equal(DeviceOwner, presence.OwnerUserId);
             Assert.Equal("aabb", Assert.Single(persistence.Hellos).CredentialSerial);
             Assert.IsType<CompanionDeviceConnected>(await events.Events.ReadAsync(TestContext.Current.CancellationToken));
 
@@ -221,6 +228,7 @@ public sealed class CompanionDeviceRouterTests
             await connection.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
             Assert.False(router.IsOnline(id));
             Assert.Equal(1, persistence.LastSeenWrites);
+            Assert.Equal([DeviceOwner, DeviceOwner], persistence.Owners);
             Assert.IsType<CompanionDeviceDisconnected>(await events.Events.ReadAsync(TestContext.Current.CancellationToken));
         }
     }

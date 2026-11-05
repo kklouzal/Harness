@@ -55,25 +55,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    private sealed class SqlBook(string connectionString, Guid owner) : INodeBookSource
-    {
-        public async Task<NodeBook> ReadAsync(CancellationToken cancellationToken)
-        {
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync(cancellationToken);
-            await using var command = new NpgsqlCommand(
-                "SELECT id, COALESCE(hostname,'pc'), state, last_seen_at, update_state FROM companion_devices WHERE owner_user_id=@owner AND state<>'pending'", connection);
-            command.Parameters.AddWithValue("owner", owner);
-            var rows = new List<NodeBookEntry>();
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-                rows.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
-                    reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
-            return new(rows);
-        }
-    }
-
-    private static async Task<Guid> InsertDeviceAsync(Fixture fixture, string hostname, string state = "active")
+    private static async Task<Guid> InsertDeviceAsync(Fixture fixture, string hostname, string state = "active", Guid? owner = null)
     {
         var id = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -84,15 +66,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                     CASE WHEN @state='revoked' THEN clock_timestamp() END);
             """, connection);
         insert.Parameters.AddWithValue("id", id);
-        insert.Parameters.AddWithValue("owner", fixture.UserId);
+        insert.Parameters.AddWithValue("owner", owner ?? fixture.UserId);
         insert.Parameters.AddWithValue("state", state);
         insert.Parameters.AddWithValue("hostname", hostname);
         await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
         return id;
     }
 
-    private static CompanionDevicePresence Present(Guid device, string hostname = "dev-01", bool stopped = false, string[]? capabilities = null) => new(
-        device, Guid.NewGuid(), 1, 1, hostname, "linux", "x86_64", "1", capabilities ?? ["process", "pty", "file", "artifact", "desktop", "recording"],
+    private static CompanionDevicePresence Present(Guid owner, Guid device, string hostname = "dev-01", bool stopped = false, string[]? capabilities = null) => new(
+        device, owner, Guid.NewGuid(), 1, 1, hostname, "linux", "x86_64", "1", capabilities ?? ["process", "pty", "file", "artifact", "desktop", "recording"],
         new(true, "x11", null), [new("bash", "/bin/bash")], "/home/me", stopped, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(30));
 
     private static async Task<NodeRig> NodeRigAsync(string hostname = "dev-01", bool online = true)
@@ -102,10 +84,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         var device = await InsertDeviceAsync(fixture, hostname);
         var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
         var router = new FakeDeviceRouter();
-        if (online) router.Presences[device] = Present(device, hostname);
+        if (online) router.Presences[device] = Present(fixture.UserId, device, hostname);
         var workspaces = Workspace(fixture);
-        var identity = new CurrentIdentity(new CurrentUser(fixture.UserId, "Node test"));
-        var service = new NodeToolService(router, new PostgresDeviceCallJournal(configuration, identity), new SqlBook(fixture.ConnectionString, fixture.UserId),
+        var service = new NodeToolService(router, new PostgresDeviceCallJournal(configuration), new CompanionNodeBookSource(new CompanionDeviceStore(configuration)),
             configuration, workspaces, TimeProvider.System, new MediaAdmission(workspaces, null, configuration, TimeProvider.System),
             options: new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) });
         return new NodeRig { Fixture = fixture, Device = device, Router = router, Service = service, Workspaces = workspaces };
@@ -327,9 +308,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         switch (state)
         {
             case "offline": rig.Router.Presences.Clear(); break;
-            case "stopped": rig.Router.Presences[rig.Device] = Present(rig.Device, stopped: true); break;
+            case "stopped": rig.Router.Presences[rig.Device] = Present(rig.Fixture.UserId, rig.Device, stopped: true); break;
             case "updating": await rig.SqlAsync("UPDATE companion_devices SET update_state='applying' WHERE id=@device"); break;
-            case "capability": rig.Router.Presences[rig.Device] = Present(rig.Device, capabilities: ["file"]); break;
+            case "capability": rig.Router.Presences[rig.Device] = Present(rig.Fixture.UserId, rig.Device, capabilities: ["file"]); break;
             case "revoked": await rig.SqlAsync("UPDATE companion_devices SET state='revoked', revoked_at=clock_timestamp() WHERE id=@device"); break;
         }
         var harness = new RecordingExecRuntime(rig.Workspaces);
@@ -454,6 +435,56 @@ public sealed partial class RunWorkerPostgreSqlTests
 
     private static CompanionStreamChunk Stream(string text, long offset = 0) =>
         new(Convert.ToBase64String(Encoding.UTF8.GetBytes(text)), offset, offset + text.Length, 0, false);
+
+    // Spec 15.3: the claiming run's owner decides what exists. Another owner's device is unknown by name and
+    // by ID, online or not, and a hostname they share is this owner's device with no suffix to give it away.
+    [PostgreSqlFact]
+    public async Task ARunSeesOnlyItsOwnersNodes()
+    {
+        await using var rig = await NodeRigAsync();
+        var other = await TestDatabase.ProvisionAsync(rig.Fixture.ConnectionString, $"node-other-{Guid.NewGuid():N}", "Other owner");
+        try
+        {
+            var twin = await InsertDeviceAsync(rig.Fixture, "dev-01", owner: other.Id);
+            var distinct = await InsertDeviceAsync(rig.Fixture, "theirs", owner: other.Id);
+            rig.Router.Presences[twin] = Present(other.Id, twin, "dev-01");
+            rig.Router.Presences[distinct] = Present(other.Id, distinct, "theirs");
+            var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+            Assert.Equal(rig.Fixture.UserId, claim.OwnerUserId);
+            var results = await NodeTurnAsync(rig, claim, [
+                (NodeTools.DesktopViewName, new { node = distinct.ToString("D") }),
+                (NodeTools.DesktopViewName, new { node = twin.ToString("D") }),
+                (NodeTools.DesktopViewName, new { node = "theirs" })]);
+            foreach (var result in results)
+            {
+                var receipt = JsonNode.Parse(result.Content)!;
+                Assert.Equal(NodeErrors.NodeUnknown, (string)receipt["code"]!);
+                Assert.Equal(["harness", "dev-01"], receipt["available_nodes"]!.AsArray().Select(node => (string)node!));
+            }
+            Assert.Empty(rig.Router.Calls);
+            await using var session = rig.Service.OpenRun(claim);
+            var frame = await session.FrameContentAsync(true, true, rig.Token);
+            Assert.Contains("dev-01", frame, StringComparison.Ordinal);
+            Assert.DoesNotContain("theirs", frame, StringComparison.Ordinal);
+            Assert.DoesNotContain("dev-01-", frame, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(rig.Fixture.ConnectionString, other.Id);
+        }
+    }
+
+    // The session's owner came from its own authentication; a run for anyone else sends it nothing.
+    [PostgreSqlFact]
+    public async Task ASessionAuthenticatedForAnotherOwnerReceivesNothing()
+    {
+        await using var rig = await NodeRigAsync();
+        rig.Router.Presences[rig.Device] = Present(Guid.NewGuid(), rig.Device);
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var results = await NodeTurnAsync(rig, claim, [(ExecTool.Name, new { command = "pwd", node = "dev-01" })]);
+        Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, (string)JsonNode.Parse(results[0].Content)!["code"]!);
+        Assert.Empty(rig.Router.Calls);
+    }
 
     [PostgreSqlFact]
     public async Task ShellAndCwdAreRefusedOnHarnessAndDesktopToolsNeedADevice()
@@ -829,8 +860,8 @@ public sealed partial class RunWorkerPostgreSqlTests
     private static NodeToolService WithJobs(NodeRig rig, DeviceJobSupervisor supervisor)
     {
         var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
-        return new(rig.Router, new PostgresDeviceCallJournal(configuration, new CurrentIdentity(new CurrentUser(rig.Fixture.UserId, "Node test"))),
-            new SqlBook(rig.Fixture.ConnectionString, rig.Fixture.UserId), configuration, rig.Workspaces, TimeProvider.System,
+        return new(rig.Router, new PostgresDeviceCallJournal(configuration),
+            new CompanionNodeBookSource(new CompanionDeviceStore(configuration)), configuration, rig.Workspaces, TimeProvider.System,
             new MediaAdmission(rig.Workspaces, null, configuration, TimeProvider.System), supervisor,
             new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) });
     }

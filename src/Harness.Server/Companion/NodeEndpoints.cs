@@ -37,10 +37,10 @@ internal sealed class NodeDirectory(INodeBookSource books, CompanionDeviceStore 
 {
     internal static readonly NodeSummary Harness = new(null, "harness", "Harness", "active", true, false, false, false, null, null, [], null);
 
-    internal async Task<IReadOnlyDictionary<Guid, NodeSummary>> ReadAsync(CancellationToken cancellationToken)
+    internal async Task<IReadOnlyDictionary<Guid, NodeSummary>> ReadAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        var book = await books.ReadAsync(cancellationToken);
-        var rows = (await devices.ListDevicesAsync(includeRevoked: true, cancellationToken)).ToDictionary(device => device.Id);
+        var book = await books.ReadAsync(ownerUserId, cancellationToken);
+        var rows = (await devices.ListDevicesAsync(ownerUserId, includeRevoked: true, cancellationToken)).ToDictionary(device => device.Id);
         var summaries = new Dictionary<Guid, NodeSummary>();
         foreach (var entry in book.Devices)
         {
@@ -57,11 +57,14 @@ internal sealed class NodeDirectory(INodeBookSource books, CompanionDeviceStore 
     internal static NodeSummary Summary(Guid? nodeId, IReadOnlyDictionary<Guid, NodeSummary> summaries) => nodeId is not { } id ? Harness
         : summaries.GetValueOrDefault(id) ?? new(id, "device", id.ToString("D")[..8], "revoked", false, false, false, true, null, null, [], null);
 
-    /// <summary>A new selection must be an active device. Repeating the current one, even if revoked, changes nothing.</summary>
-    internal async Task<(string Code, string Message)?> ValidateSelectionAsync(Guid? requested, Guid? current, CancellationToken cancellationToken)
+    /// <summary>
+    /// A new selection must be this owner's active device; another owner's is the same as none at all.
+    /// Repeating the current one, even if revoked, changes nothing.
+    /// </summary>
+    internal async Task<(string Code, string Message)?> ValidateSelectionAsync(Guid ownerUserId, Guid? requested, Guid? current, CancellationToken cancellationToken)
     {
         if (requested is not { } id || id == current) return null;
-        var book = await books.ReadAsync(cancellationToken);
+        var book = await books.ReadAsync(ownerUserId, cancellationToken);
         var entry = book.Find(id);
         return entry is null ? (NodeErrors.NodeUnknown, "That device does not exist.")
             : entry.Removed ? ("node_removed", "That device was removed from Harness and cannot be selected.")
@@ -80,7 +83,7 @@ internal static class NodeEndpoints
         app.MapPut("/api/conversations/{conversationId:guid}/node-selection", SaveSelectionAsync);
     }
 
-    private static async Task<IResult> ListAsync(HttpRequest request, NodeDirectory nodes, CancellationToken cancellationToken)
+    private static async Task<IResult> ListAsync(HttpRequest request, CurrentIdentity identity, NodeDirectory nodes, CancellationToken cancellationToken)
     {
         var included = request.Query["include"];
         if (included.Count > 16) return Results.BadRequest(new { error = "include may name at most 16 devices." });
@@ -90,7 +93,7 @@ internal static class NodeEndpoints
             if (!Guid.TryParse(value, out var id)) return Results.BadRequest(new { error = "include must be device IDs." });
             ids.Add(id);
         }
-        var summaries = await nodes.ReadAsync(cancellationToken);
+        var summaries = await nodes.ReadAsync(identity.User.Id, cancellationToken);
         var active = summaries.Values.Where(node => !node.Removed).OrderBy(node => node.Label, StringComparer.OrdinalIgnoreCase).ToArray();
         var extra = summaries.Values.Where(node => node.Removed && ids.Contains(node.Id!.Value)).OrderBy(node => node.Label, StringComparer.OrdinalIgnoreCase);
         return Results.Ok(new { nodes = new[] { NodeDirectory.Harness }.Concat(active).Concat(extra).ToArray(), hasActiveDevice = active.Length > 0 });
@@ -122,9 +125,9 @@ internal static class NodeEndpoints
             : null;
     }
 
-    private static async Task<object> ViewAsync(Guid conversationId, SelectionFacts facts, NodeDirectory nodes, CancellationToken cancellationToken)
+    private static async Task<object> ViewAsync(Guid ownerUserId, Guid conversationId, SelectionFacts facts, NodeDirectory nodes, CancellationToken cancellationToken)
     {
-        var summaries = await nodes.ReadAsync(cancellationToken);
+        var summaries = await nodes.ReadAsync(ownerUserId, cancellationToken);
         var active = summaries.Values.Where(node => !node.Removed).OrderBy(node => node.Label, StringComparer.OrdinalIgnoreCase).ToList();
         var selected = NodeDirectory.Summary(facts.NodeId, summaries);
         var options = new List<NodeSummary> { NodeDirectory.Harness };
@@ -156,7 +159,7 @@ internal static class NodeEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         var facts = await ReadFactsAsync(connection, null, identity.User.Id, conversationId, cancellationToken);
-        return facts is null ? Results.NotFound() : Results.Ok(await ViewAsync(conversationId, facts, nodes, cancellationToken));
+        return facts is null ? Results.NotFound() : Results.Ok(await ViewAsync(identity.User.Id, conversationId, facts, nodes, cancellationToken));
     }
 
     private static IResult Error(int status, string code, string error) => Results.Json(new { error, code }, statusCode: status);
@@ -174,7 +177,7 @@ internal static class NodeEndpoints
         var requested = request.NodeId.Id;
         if (requested != facts.NodeId)
         {
-            if (await nodes.ValidateSelectionAsync(requested, facts.NodeId, cancellationToken) is { } invalid)
+            if (await nodes.ValidateSelectionAsync(identity.User.Id, requested, facts.NodeId, cancellationToken) is { } invalid)
                 return Error(invalid.Code == NodeErrors.NodeUnknown ? StatusCodes.Status404NotFound : StatusCodes.Status409Conflict, invalid.Code, invalid.Message);
             await using (var active = new NpgsqlCommand(
                 "SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running'));", connection, transaction))
@@ -192,6 +195,6 @@ internal static class NodeEndpoints
         }
         await transaction.CommitAsync(cancellationToken);
         broadcaster.NotifyDurableStateChanged(identity.User.Id, conversationId);
-        return Results.Ok(await ViewAsync(conversationId, facts with { NodeId = requested }, nodes, cancellationToken));
+        return Results.Ok(await ViewAsync(identity.User.Id, conversationId, facts with { NodeId = requested }, nodes, cancellationToken));
     }
 }

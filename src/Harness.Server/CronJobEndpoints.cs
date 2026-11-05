@@ -21,7 +21,7 @@ internal static class CronJobEndpoints
         var jobs = await store.ListAsync(
             currentIdentity.User.Id, agentId, cancellationToken);
         if (jobs is null) return Results.NotFound();
-        var summaries = await nodes.ReadAsync(cancellationToken);
+        var summaries = await nodes.ReadAsync(currentIdentity.User.Id, cancellationToken);
         return Results.Ok(jobs.Select(job => new CronJobView(job, NodeDirectory.Summary(job.NodeId, summaries))).ToArray());
     }
 
@@ -68,7 +68,7 @@ internal static class CronJobEndpoints
             request, providerRegistry, providerAdapters, providerPlugins,
             currentIdentity.User.Id, cancellationToken);
         if (validation.Error is not null) return validation.Error;
-        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(request.NodeId.Id, null, cancellationToken) is { } nodeRefused)
+        if (request.NodeId.Set && await nodes.ValidateSelectionAsync(currentIdentity.User.Id, request.NodeId.Id, null, cancellationToken) is { } nodeRefused)
             return Results.BadRequest(new { error = nodeRefused.Message, code = nodeRefused.Code });
 
         var result = await store.CreateAsync(
@@ -82,7 +82,7 @@ internal static class CronJobEndpoints
             });
         wakeSignal.Signal();
         return Results.Created($"/api/cron-jobs/{result.Job!.Id}",
-            new CronJobView(result.Job, NodeDirectory.Summary(result.Job.NodeId, await nodes.ReadAsync(cancellationToken))));
+            new CronJobView(result.Job, NodeDirectory.Summary(result.Job.NodeId, await nodes.ReadAsync(currentIdentity.User.Id, cancellationToken))));
     }
 
     private static async Task<IResult> UpdateAsync(
@@ -107,7 +107,7 @@ internal static class CronJobEndpoints
         if (request.NodeId.Set)
         {
             var existing = await store.GetAsync(currentIdentity.User.Id, jobId, cancellationToken);
-            if (await nodes.ValidateSelectionAsync(request.NodeId.Id, existing?.NodeId, cancellationToken) is { } nodeRefused)
+            if (await nodes.ValidateSelectionAsync(currentIdentity.User.Id, request.NodeId.Id, existing?.NodeId, cancellationToken) is { } nodeRefused)
                 return Results.BadRequest(new { error = nodeRefused.Message, code = nodeRefused.Code });
         }
 
@@ -127,7 +127,7 @@ internal static class CronJobEndpoints
                 error = "The scheduled job or provider changed since it was loaded. Refresh and try again."
             });
         wakeSignal.Signal();
-        return Results.Ok(new CronJobView(result.Job!, NodeDirectory.Summary(result.Job!.NodeId, await nodes.ReadAsync(cancellationToken))));
+        return Results.Ok(new CronJobView(result.Job!, NodeDirectory.Summary(result.Job!.NodeId, await nodes.ReadAsync(currentIdentity.User.Id, cancellationToken))));
     }
 
     private static async Task<IResult> DeleteAsync(

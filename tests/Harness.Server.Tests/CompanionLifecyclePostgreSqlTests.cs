@@ -8,7 +8,7 @@ namespace Harness.Server.Tests;
 
 // The server's half of the trust lifecycle (specification section 10.3), hostname propagation and the
 // generation-aware HTTPS builders, against PostgreSQL and the fake API server and cert-manager.
-public sealed class CompanionLifecyclePostgreSqlTests
+public sealed class CompanionLifecyclePostgreSqlTests(PrivatePostgresSchema schema) : IClassFixture<PrivatePostgresSchema>
 {
     private sealed class Clock : TimeProvider
     {
@@ -18,7 +18,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
 
     private sealed class Fixture : IAsyncDisposable
     {
-        internal readonly string ConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        internal required string ConnectionString { get; init; }
         internal readonly CompanionTestPki Pki = new("CN=Harness Local CA", "CN=Harness Device CA");
         internal readonly CompanionTestPki G2 = new("CN=Harness Local CA G2", "CN=Harness Device CA G2");
         internal readonly CompanionFakeKubernetes Api = new();
@@ -26,21 +26,22 @@ public sealed class CompanionLifecyclePostgreSqlTests
         internal readonly Clock Time = new();
         internal readonly string Directory = Path.Combine(Path.GetTempPath(), "harness-lifecycle-" + Guid.NewGuid().ToString("N"));
         internal CurrentUser Owner = null!;
+        private readonly List<Guid> _extraOwners = [];
         internal CompanionInstanceStore Instances = null!;
         internal CompanionDeviceStore Devices = null!;
         internal KubernetesHttpsAutomation Automation = null!;
         internal CompanionLifecycleWorker Worker = null!;
 
-        internal static async Task<Fixture> CreateAsync(bool manageIngress = true)
+        internal static async Task<Fixture> CreateAsync(PrivatePostgresSchema schema, bool manageIngress = true)
         {
-            var fixture = new Fixture();
+            var fixture = new Fixture { ConnectionString = schema.ConnectionString };
             fixture.Owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 fixture.ConnectionString, $"lifecycle-{Guid.NewGuid():N}", "Lifecycle"));
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(
                 [new KeyValuePair<string, string?>("ConnectionStrings:Postgres", fixture.ConnectionString)]).Build();
-            var identity = new CurrentIdentity(fixture.Owner);
-            fixture.Instances = new CompanionInstanceStore(configuration, identity, NullLogger<CompanionInstanceStore>.Instance);
-            fixture.Devices = new CompanionDeviceStore(configuration, identity);
+            await fixture.ResetInstanceAsync();
+            fixture.Instances = new CompanionInstanceStore(configuration, NullLogger<CompanionInstanceStore>.Instance);
+            fixture.Devices = new CompanionDeviceStore(configuration);
             System.IO.Directory.CreateDirectory(fixture.Directory);
             var tokenPath = Path.Combine(fixture.Directory, "token");
             await File.WriteAllTextAsync(tokenPath, new string('t', 32));
@@ -54,6 +55,41 @@ public sealed class CompanionLifecyclePostgreSqlTests
             fixture.Worker = new CompanionLifecycleWorker(settings, new CompanionTrustBundleClient("harness", client), fixture.Trust, fixture.Instances,
                 fixture.Devices, new KubernetesCertificateSigner(settings, client), fixture.Automation, readiness, fixture.Time, NullLogger<CompanionLifecycleWorker>.Instance);
             return fixture;
+        }
+
+        // Each test starts from a fresh instance; the record itself outlives every owner.
+        private async Task ResetInstanceAsync()
+        {
+            await using var connection = new NpgsqlConnection(ConnectionString);
+            await connection.OpenAsync();
+            await using var delete = new NpgsqlCommand("DELETE FROM companion_instances", connection);
+            await delete.ExecuteNonQueryAsync();
+        }
+
+        internal async Task<Guid> AddOwnerAsync()
+        {
+            var user = await TestDatabase.ProvisionAsync(ConnectionString, $"lifecycle-other-{Guid.NewGuid():N}", "Other owner");
+            _extraOwners.Add(user.Id);
+            return user.Id;
+        }
+
+        internal async Task<Guid> ActiveDeviceAsync(Guid owner, string? urlAck = null, string? urlError = null, int? rootAck = null)
+        {
+            var id = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(ConnectionString);
+            await connection.OpenAsync();
+            await using var insert = new NpgsqlCommand(
+                """
+                INSERT INTO companion_devices (id, owner_user_id, state, public_key_spki, spki_sha256, registered_at, companion_url_ack, companion_url_error, successor_root_ack)
+                VALUES (@id, @owner, 'active', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(), @ack, @error, @root)
+                """, connection);
+            insert.Parameters.AddWithValue("id", id);
+            insert.Parameters.AddWithValue("owner", owner);
+            insert.Parameters.Add("ack", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)urlAck ?? DBNull.Value;
+            insert.Parameters.Add("error", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)urlError ?? DBNull.Value;
+            insert.Parameters.Add("root", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)rootAck ?? DBNull.Value;
+            await insert.ExecuteNonQueryAsync();
+            return id;
         }
 
         internal Task ProjectAsync()
@@ -88,7 +124,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
         public async ValueTask DisposeAsync()
         {
             System.IO.Directory.Delete(Directory, recursive: true);
-            await PostgresTestSupport.DeleteUsers(ConnectionString, Owner.Id);
+            await PostgresTestSupport.DeleteUsers(ConnectionString, [Owner.Id, .. _extraOwners]);
             Pki.Dispose();
             G2.Dispose();
             Api.Dispose();
@@ -106,7 +142,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task GenerationOneObjectsAndTheBundleAreCreatedAndHostnamesPersisted()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         var status = await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("Harness-Companion.Example.Test."), Token);
         Assert.Equal("harness.example.test", status.Hostname);
@@ -147,7 +183,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task TheCompanionHostnameFieldOmittedKeepsNullClearsAndAChangePutsTwoNamesOnTheLeaf()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("first.example.test"), Token);
         Assert.Equal(["first.example.test"], DnsNames(fixture.Api));
@@ -174,7 +210,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task SavingOnlyTheBrowserHostnameCannotTakeTheCompanionsName()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("devices.example.test"), Token);
         await Assert.ThrowsAsync<ArgumentException>(() => fixture.Automation.ConfigureAsync("Devices.Example.Test", CompanionHostnameUpdate.Unchanged, Token));
@@ -190,7 +226,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task AHostnameChangeClearsAnErrorAboutThePreviousName()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("first.example.test"), Token);
         var deviceId = Guid.NewGuid();
@@ -206,19 +242,21 @@ public sealed class CompanionLifecyclePostgreSqlTests
             insert.Parameters.AddWithValue("owner", fixture.Owner.Id);
             await insert.ExecuteNonQueryAsync(Token);
         }
-        await using var read = new NpgsqlCommand("SELECT companion_url_error FROM companion_devices WHERE id = @id", connection);
-        read.Parameters.AddWithValue("id", deviceId);
+        // The name is the instance's, so the warning goes for every owner's device at once.
+        var otherDevice = await fixture.ActiveDeviceAsync(await fixture.AddOwnerAsync(), "https://first.example.test", "https://second.example.test: no such host");
+        await using var read = new NpgsqlCommand("SELECT count(*) FROM companion_devices WHERE id = ANY(@ids) AND companion_url_error IS NOT NULL", connection);
+        read.Parameters.AddWithValue("ids", new[] { deviceId, otherDevice });
         // Only the old name going, the moment a device still on it most needs its warning kept.
         await fixture.Instances.SetCompanionHostnameAsync("first.example.test", null, null, Token);
-        Assert.NotEqual(DBNull.Value, await read.ExecuteScalarAsync(Token));
+        Assert.Equal(2L, await read.ExecuteScalarAsync(Token));
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("third.example.test"), Token);
-        Assert.Equal(DBNull.Value, await read.ExecuteScalarAsync(Token));
+        Assert.Equal(0L, await read.ExecuteScalarAsync(Token));
     }
 
     [PostgreSqlFact]
     public async Task TheOldNameStaysUntilDevicesAcknowledgeOrTheOverlapEnds()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("first.example.test"), Token);
         var deviceId = Guid.NewGuid();
@@ -239,8 +277,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
         Assert.Equal(["second.example.test", "first.example.test"], DnsNames(fixture.Api));
 
         // Until it moves, the device's acknowledgment names the old URL. Then it acknowledges.
-        await fixture.Devices.ApplyDeviceStateAsync(deviceId, new DeviceStateUpdate(null, null, null, null, null, null, null, null, null,
-            "https://second.example.test", null, null, null, null), fixture.Time.Now, Token);
+        await fixture.Devices.ApplyDeviceStateAsync(fixture.Owner.Id, deviceId, UrlAck("https://second.example.test"), fixture.Time.Now, Token);
         await fixture.Worker.TickAsync(Token);
         Assert.Equal(["second.example.test"], DnsNames(fixture.Api));
 
@@ -257,7 +294,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task ScheduledCutoverMovesBothLeavesAndAPutAfterItCannotBringTheOldRootBack()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("companion.example.test"), Token);
         await fixture.StageAsync(TimeSpan.FromDays(10));
@@ -310,7 +347,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task AnAttemptLeftOpenByACrashAfterCutoverIsClosed()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("companion.example.test"), Token);
         await fixture.StageAsync(TimeSpan.FromMinutes(1));
@@ -329,7 +366,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task ACutoverThatCannotIssueIsBlockedRestoredAndRetried()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("companion.example.test"), Token);
         await fixture.StageAsync(TimeSpan.FromMinutes(1));
@@ -371,7 +408,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task AnIncompleteStagedGenerationBlocksRatherThanCuttingOver()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Unchanged, Token);
         var staged = await fixture.StageAsync(TimeSpan.Zero);
@@ -389,24 +426,14 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task AFreshDatabaseAdoptsTheBundlesInstanceButARegisteredOneRefuses()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var bundleInstance = Guid.NewGuid();
         fixture.Api.SeedBundle(fixture.Pki.Bundle(bundleInstance));
         await fixture.Worker.TickAsync(Token);
         Assert.Equal(bundleInstance, (await fixture.Instances.GetInstanceAsync(Token)).InstanceId);
 
-        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-        {
-            await connection.OpenAsync(Token);
-            await using var insert = new NpgsqlCommand(
-                """
-                INSERT INTO companion_devices (id, owner_user_id, state, public_key_spki, spki_sha256, registered_at)
-                VALUES (@id, @owner, 'active', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp())
-                """, connection);
-            insert.Parameters.AddWithValue("id", Guid.NewGuid());
-            insert.Parameters.AddWithValue("owner", fixture.Owner.Id);
-            await insert.ExecuteNonQueryAsync(Token);
-        }
+        // Any owner's registration protects the instance, whichever account would have noticed.
+        await fixture.ActiveDeviceAsync(await fixture.AddOwnerAsync());
         fixture.Api.SeedBundle(fixture.Pki.Bundle(Guid.NewGuid()));
         await Assert.ThrowsAsync<InvalidDataException>(() => fixture.Worker.TickAsync(Token));
     }
@@ -414,7 +441,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task ARestartDuringAnApiOutageKeepsThePersistedTrustState()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var instance = await fixture.Instances.GetInstanceAsync(Token);
         fixture.Api.SeedBundle(fixture.Pki.Bundle(instance.InstanceId));
         await fixture.Worker.TickAsync(Token);
@@ -438,7 +465,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task StartupBackfillsTheManagedHostnameFromTheCertificate()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Unchanged, Token);
         await fixture.Instances.SetManagedHostnameAsync(null, Token);
@@ -449,7 +476,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task DisableRemovesLeavesButRetainsRootsAndTheDeviceCa()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("companion.example.test"), Token);
         var status = await fixture.Automation.DisableAsync(Token);
@@ -472,7 +499,7 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [InlineData(true)]
     public async Task IngressRequestsFollowTheSetting(bool manageIngress)
     {
-        await using var fixture = await Fixture.CreateAsync(manageIngress);
+        await using var fixture = await Fixture.CreateAsync(schema, manageIngress);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
         if (!manageIngress) fixture.Api.FailWhen = (_, path) => path.Contains("/ingresses/", StringComparison.Ordinal);
 
@@ -501,13 +528,158 @@ public sealed class CompanionLifecyclePostgreSqlTests
     [PostgreSqlFact]
     public async Task MaintenanceExpiresSetupsAndRetriesCertificateRequestDeletion()
     {
-        await using var fixture = await Fixture.CreateAsync();
-        var (device, enrollment) = await fixture.Devices.CreateEnrollmentAsync("linux", "x86_64", "installer", fixture.Time.Now.AddMinutes(1), Token);
-        Assert.Equal(SetupSecretResult.Replaced, await fixture.Devices.ReplaceSetupSecretAsync(enrollment.Id, new byte[32], null, null, fixture.Time.Now, Token));
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var (device, enrollment) = await fixture.Devices.CreateEnrollmentAsync(fixture.Owner.Id, "linux", "x86_64", "installer", fixture.Time.Now.AddMinutes(1), Token);
+        Assert.Equal(SetupSecretResult.Replaced, await fixture.Devices.ReplaceSetupSecretAsync(fixture.Owner.Id, enrollment.Id, new byte[32], null, null, fixture.Time.Now, Token));
         fixture.Time.Now += TimeSpan.FromMinutes(2);
         await fixture.Worker.TickAsync(Token);
-        Assert.Equal("expired", (await fixture.Devices.GetEnrollmentAsync(enrollment.Id, Token))!.State);
-        Assert.Equal("pending", (await fixture.Devices.GetDeviceAsync(device.Id, Token))!.State);
+        Assert.Equal("expired", (await fixture.Devices.GetEnrollmentAsync(fixture.Owner.Id, enrollment.Id, Token))!.State);
+        Assert.Equal("pending", (await fixture.Devices.GetDeviceAsync(fixture.Owner.Id, device.Id, Token))!.State);
+    }
+
+    private static DeviceStateUpdate UrlAck(string url) =>
+        new(null, null, null, null, null, null, null, null, null, url, null, null, null, null);
+
+    // AC91: the old name waits for every owner's devices. One owner's acknowledgment cannot end it for
+    // another's, nor can it be made on another's behalf; the 30-day overlap still ends it for a device behind.
+    [PostgreSqlFact]
+    public async Task AHostnameChangeDoesNotCompleteOnOneOwnersAcknowledgment()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("first.example.test"), Token);
+        var other = await fixture.AddOwnerAsync();
+        var mine = await fixture.ActiveDeviceAsync(fixture.Owner.Id, "https://first.example.test");
+        var theirs = await fixture.ActiveDeviceAsync(other, "https://first.example.test");
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("second.example.test"), Token);
+
+        await fixture.Devices.ApplyDeviceStateAsync(fixture.Owner.Id, mine, UrlAck("https://second.example.test"), fixture.Time.Now, Token);
+        await fixture.Worker.TickAsync(Token);
+        Assert.Equal(["second.example.test", "first.example.test"], DnsNames(fixture.Api));
+        Assert.Equal("first.example.test", (await fixture.Instances.GetInstanceAsync(Token)).CompanionPreviousHostname);
+
+        // A write naming the wrong owner lands nowhere.
+        await fixture.Devices.ApplyDeviceStateAsync(fixture.Owner.Id, theirs, UrlAck("https://second.example.test"), fixture.Time.Now, Token);
+        await fixture.Worker.TickAsync(Token);
+        Assert.Equal(["second.example.test", "first.example.test"], DnsNames(fixture.Api));
+
+        await fixture.Devices.ApplyDeviceStateAsync(other, theirs, UrlAck("https://second.example.test"), fixture.Time.Now, Token);
+        await fixture.Worker.TickAsync(Token);
+        Assert.Equal(["second.example.test"], DnsNames(fixture.Api));
+        Assert.Null((await fixture.Instances.GetInstanceAsync(Token)).CompanionPreviousHostname);
+
+        // A revoked device is not eligible, and the overlap still ends the wait for an active one behind.
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("third.example.test"), Token);
+        await fixture.Devices.RevokeDeviceAsync(other, theirs, fixture.Time.Now, Token);
+        await fixture.Worker.TickAsync(Token);
+        Assert.Equal(["third.example.test", "second.example.test"], DnsNames(fixture.Api));
+        fixture.Time.Now += HttpsAutomationSettings.CompanionHostnameOverlap + TimeSpan.FromMinutes(1);
+        await fixture.Worker.TickAsync(Token);
+        Assert.Equal(["third.example.test"], DnsNames(fixture.Api));
+    }
+
+    // AC91's root half: staging ends at its date, so no owner's acknowledgment of the successor can end it.
+    [PostgreSqlFact]
+    public async Task ARootTransitionDoesNotCompleteOnOneOwnersAcknowledgment()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
+        await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("companion.example.test"), Token);
+        await fixture.StageAsync(TimeSpan.FromDays(10));
+        await fixture.ActiveDeviceAsync(fixture.Owner.Id, rootAck: 2);
+        await fixture.ActiveDeviceAsync(await fixture.AddOwnerAsync());
+        await fixture.Worker.TickAsync(Token);
+        Assert.Equal("staging", fixture.Api.ReadBundle()!.Phase);
+        Assert.Equal(1, fixture.Api.ReadBundle()!.ActiveGeneration);
+        Assert.Equal("harness-local-ca", IssuerOf(fixture.Api, "harness-tls"));
+        var instance = await fixture.Instances.GetInstanceAsync(Token);
+        Assert.Equal("staging", instance.TransitionPhase);
+        Assert.Equal(1, instance.TrustGeneration);
+    }
+
+    // One proxy serves every owner's devices, so its reload evidence counts them all.
+    [PostgreSqlFact]
+    public async Task ProxyCertificateEvidenceCountsEveryOwnersDevices()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var other = await fixture.AddOwnerAsync();
+        foreach (var owner in new[] { fixture.Owner.Id, other })
+        {
+            var device = await fixture.ActiveDeviceAsync(owner);
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var online = new NpgsqlCommand(
+                "UPDATE companion_devices SET session_generation = 1, last_seen_at = clock_timestamp(), server_cert_not_after = @old WHERE id = @id", connection);
+            online.Parameters.AddWithValue("id", device);
+            online.Parameters.AddWithValue("old", DateTimeOffset.UtcNow.AddDays(1));
+            await online.ExecuteNonQueryAsync(Token);
+        }
+        Assert.Equal(2, await fixture.Instances.CountDevicesBehindCompanionCertificateAsync(DateTimeOffset.UtcNow.AddDays(30), Token));
+    }
+
+    // Issuance cleanup reaches every owner a page at a time, and each owner's work stays that owner's.
+    [PostgreSqlFact]
+    public async Task MaintenanceReachesEveryOwnerInBoundedPages()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var owners = new List<Guid> { fixture.Owner.Id };
+        for (var index = 0; index < CompanionDeviceStore.MaxMaintenanceOwnersPerTick; index++) owners.Add(await fixture.AddOwnerAsync());
+        var setups = new List<(Guid Owner, Guid Enrollment)>();
+        foreach (var owner in owners)
+        {
+            var (_, enrollment) = await fixture.Devices.CreateEnrollmentAsync(owner, "linux", "x86_64", "installer", fixture.Time.Now.AddMinutes(1), Token);
+            setups.Add((owner, enrollment.Id));
+        }
+        fixture.Time.Now += TimeSpan.FromMinutes(2);
+        var due = await fixture.Devices.ListOwnersDueForMaintenanceAsync(fixture.Time.Now, Token);
+        Assert.Equal(CompanionDeviceStore.MaxMaintenanceOwnersPerTick, due.Count);
+
+        await fixture.Worker.TickAsync(Token);
+        var states = new List<string>();
+        foreach (var (owner, enrollment) in setups) states.Add((await fixture.Devices.GetEnrollmentAsync(owner, enrollment, Token))!.State);
+        Assert.Equal(CompanionDeviceStore.MaxMaintenanceOwnersPerTick, states.Count(state => state == "expired"));
+        Assert.Single(states, state => state == "pending");
+
+        await fixture.Worker.TickAsync(Token);
+        foreach (var (owner, enrollment) in setups)
+            Assert.Equal("expired", (await fixture.Devices.GetEnrollmentAsync(owner, enrollment, Token))!.State);
+        Assert.Empty(await fixture.Devices.ListOwnersDueForMaintenanceAsync(fixture.Time.Now, Token));
+    }
+
+    [PostgreSqlFact]
+    public async Task CertificateRequestCleanupReachesEveryOwner()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var other = await fixture.AddOwnerAsync();
+        var operations = new List<Guid>();
+        foreach (var owner in new[] { fixture.Owner.Id, other })
+        {
+            var device = await fixture.ActiveDeviceAsync(owner);
+            var operation = Guid.NewGuid();
+            operations.Add(operation);
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var insert = new NpgsqlCommand(
+                """
+                INSERT INTO companion_issuances (operation_id, owner_user_id, device_id, kind, state, csr_der, csr_sha256, public_key_spki, spki_sha256,
+                    issuer_generation, request_name, failure, completed_at)
+                VALUES (@operation, @owner, @device, 'renewal', 'failed', '\x00', decode(repeat('00', 32), 'hex'), '\x00', decode(repeat('00', 32), 'hex'),
+                    1, @name, 'registration_removed', clock_timestamp())
+                """, connection);
+            insert.Parameters.AddWithValue("operation", operation);
+            insert.Parameters.AddWithValue("owner", owner);
+            insert.Parameters.AddWithValue("device", device);
+            insert.Parameters.AddWithValue("name", CompanionEnrollmentService.RequestName(operation));
+            await insert.ExecuteNonQueryAsync(Token);
+        }
+        await fixture.Worker.TickAsync(Token);
+        string[] requests;
+        lock (fixture.Api.Requests) requests = [.. fixture.Api.Requests];
+        foreach (var operation in operations)
+            Assert.Contains(requests, request => request.StartsWith("DELETE ", StringComparison.Ordinal)
+                && request.EndsWith(CompanionEnrollmentService.RequestName(operation), StringComparison.Ordinal));
+        Assert.Empty(await fixture.Devices.ListUndeletedRequestsAsync(fixture.Owner.Id, Token));
+        Assert.Empty(await fixture.Devices.ListUndeletedRequestsAsync(other, Token));
     }
 
     [Fact]

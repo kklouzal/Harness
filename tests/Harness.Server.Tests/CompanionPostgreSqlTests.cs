@@ -16,7 +16,7 @@ namespace Harness.Server.Tests;
 
 // Enrollment, renewal, device authentication and removal through the real routes and PostgreSQL. The
 // signer stands in for cert-manager and signs for real, so everything downstream sees true certificates.
-public sealed class CompanionPostgreSqlTests
+public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : IClassFixture<PrivatePostgresSchema>
 {
     private sealed class FakeSigner(CompanionTestPki pki) : ICompanionCertificateSigner
     {
@@ -65,7 +65,7 @@ public sealed class CompanionPostgreSqlTests
 
     private sealed class Fixture : IAsyncDisposable
     {
-        internal readonly string ConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        internal required string ConnectionString { get; init; }
         internal readonly AdjustableTime Time = new();
         internal readonly CompanionTestPki Pki = new();
         internal readonly FakeSigner Signer;
@@ -76,12 +76,14 @@ public sealed class CompanionPostgreSqlTests
         internal Guid InstanceId;
         internal CompanionDeviceRouter Router = null!;
         internal string PayloadRoot = null!;
+        private readonly List<IAsyncDisposable> _extra = [];
+        private readonly List<Guid> _extraOwners = [];
 
         internal Fixture() => Signer = new FakeSigner(Pki);
 
-        internal static async Task<Fixture> CreateAsync(bool withPayloads = true, bool kestrel = false)
+        internal static async Task<Fixture> CreateAsync(PrivatePostgresSchema schema, bool withPayloads = true, bool kestrel = false)
         {
-            var fixture = new Fixture();
+            var fixture = new Fixture { ConnectionString = schema.ConnectionString };
             await fixture.InitializeAsync(withPayloads, kestrel);
             return fixture;
         }
@@ -92,7 +94,28 @@ public sealed class CompanionPostgreSqlTests
                 ConnectionString, $"companion-{Guid.NewGuid():N}", "Companion test"));
             PayloadRoot = Path.Combine(Path.GetTempPath(), "harness-companion-tests-" + Guid.NewGuid().ToString("N"));
             if (withPayloads) WritePayloads();
-            Factory = new DatabaseApplicationFactory(ConnectionString, Owner, configureServices: services =>
+            await using (var connection = new NpgsqlConnection(ConnectionString))
+            {
+                // Each test starts from a fresh instance; the record itself outlives every owner.
+                await connection.OpenAsync();
+                await using var reset = new NpgsqlCommand("DELETE FROM companion_instances", connection);
+                await reset.ExecuteNonQueryAsync();
+            }
+            Factory = NewFactory(Owner);
+            if (kestrel) Factory.UseKestrel(0);
+            Owners = Factory.CreateClient();
+            Devices = kestrel ? new HttpClient { BaseAddress = Factory.ClientOptions.BaseAddress } : Factory.Server.CreateClient();
+            Devices.DefaultRequestHeaders.Add(ApiProxyKeyGate.CompanionHeaderName, HarnessWebApplicationFactory.CompanionProxyKey);
+            Router = Factory.Services.GetRequiredService<CompanionDeviceRouter>();
+            var instances = Factory.Services.GetRequiredService<CompanionInstanceStore>();
+            InstanceId = (await instances.GetInstanceAsync(CancellationToken.None)).InstanceId;
+            await instances.SetManagedHostnameAsync("harness.example.test", CancellationToken.None);
+            await instances.SetCompanionHostnameAsync("harness-companion.example.test", null, null, CancellationToken.None);
+            Factory.Services.GetRequiredService<CompanionTrustView>().Publish(Pki.Bundle(InstanceId));
+        }
+
+        private DatabaseApplicationFactory NewFactory(CurrentUser user, bool noBrowserIdentity = false) =>
+            new(ConnectionString, user, configureServices: services =>
             {
                 services.RemoveAll<TimeProvider>();
                 services.AddSingleton<TimeProvider>(Time);
@@ -106,17 +129,35 @@ public sealed class CompanionPostgreSqlTests
                     new ConfigurationBuilder().AddInMemoryCollection(
                         [new KeyValuePair<string, string?>(CompanionPayloadStore.RootConfigurationKey, PayloadRoot)]).Build(),
                     sp.GetRequiredService<ILogger<CompanionPayloadStore>>()));
+                if (noBrowserIdentity)
+                {
+                    // As in production: an account exists only inside a request that signed in as one.
+                    services.RemoveAll<CurrentIdentity>();
+                    services.AddScoped<CurrentIdentity>();
+                }
             });
-            if (kestrel) Factory.UseKestrel(0);
-            Owners = Factory.CreateClient();
-            Devices = kestrel ? new HttpClient { BaseAddress = Factory.ClientOptions.BaseAddress } : Factory.Server.CreateClient();
+
+        // A second account on the same database and the same instance, signed in on its own host.
+        internal async Task<SecondOwner> AddOwnerAsync()
+        {
+            var user = await TestDatabase.ProvisionAsync(ConnectionString, $"companion-other-{Guid.NewGuid():N}", "Other owner");
+            _extraOwners.Add(user.Id);
+            var factory = NewFactory(user);
+            _extra.Add(factory);
+            factory.Services.GetRequiredService<CompanionTrustView>().Publish(Pki.Bundle(InstanceId));
+            return new(user, factory, factory.CreateClient());
+        }
+
+        // The machine routes as a device sees them: from here Devices reaches a host where no account can be signed in.
+        internal DatabaseApplicationFactory UseMachineOnlyHost()
+        {
+            var factory = NewFactory(Owner, noBrowserIdentity: true);
+            _extra.Add(factory);
+            factory.Services.GetRequiredService<CompanionTrustView>().Publish(Pki.Bundle(InstanceId));
+            Devices.Dispose();
+            Devices = factory.Server.CreateClient();
             Devices.DefaultRequestHeaders.Add(ApiProxyKeyGate.CompanionHeaderName, HarnessWebApplicationFactory.CompanionProxyKey);
-            Router = Factory.Services.GetRequiredService<CompanionDeviceRouter>();
-            var instances = Factory.Services.GetRequiredService<CompanionInstanceStore>();
-            InstanceId = (await instances.GetInstanceAsync(CancellationToken.None)).InstanceId;
-            await instances.SetManagedHostnameAsync("harness.example.test", CancellationToken.None);
-            await instances.SetCompanionHostnameAsync("harness-companion.example.test", null, null, CancellationToken.None);
-            Factory.Services.GetRequiredService<CompanionTrustView>().Publish(Pki.Bundle(InstanceId));
+            return factory;
         }
 
         private void WritePayloads()
@@ -145,31 +186,40 @@ public sealed class CompanionPostgreSqlTests
             }));
         }
 
+        // The test clients say HTTPS, as a signed-in browser's proxy does. This one came in over plain HTTP.
+        internal HttpClient PlainHttpOwner()
+        {
+            var client = Factory.CreateClient();
+            client.DefaultRequestHeaders.Remove(OwnerOriginGate.ForwardedProtoHeader);
+            return client;
+        }
+
         internal HttpRequestMessage HttpsOwner(HttpMethod method, string path) => new(method, path)
         {
             Headers = { { "X-Forwarded-Proto", "https" } }
         };
 
-        internal async Task<(Guid EnrollmentId, Guid DeviceId)> CreateEnrollmentAsync(string platform = "linux")
+        internal async Task<(Guid EnrollmentId, Guid DeviceId)> CreateEnrollmentAsync(string platform = "linux", HttpClient? owner = null)
         {
             using var request = HttpsOwner(HttpMethod.Post, "/api/devices/enrollments");
             request.Content = JsonContent.Create(new { platform, architecture = "x86_64", delivery = "installer" });
-            using var response = await Owners.SendAsync(request);
+            using var response = await (owner ?? Owners).SendAsync(request);
             Assert.Equal(HttpStatusCode.Created, response.StatusCode);
             var json = await response.Content.ReadFromJsonAsync<JsonElement>();
             return (json.GetProperty("enrollmentId").GetGuid(), json.GetProperty("deviceId").GetGuid());
         }
 
-        internal async Task<string> DownloadRegistrationAsync(Guid enrollmentId)
+        internal async Task<string> DownloadRegistrationAsync(Guid enrollmentId, HttpClient? owner = null)
         {
             using var request = HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{enrollmentId}/registration");
-            using var response = await Owners.SendAsync(request);
+            using var response = await (owner ?? Owners).SendAsync(request);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             var json = await response.Content.ReadFromJsonAsync<JsonElement>();
             return json.GetProperty("enrollment_secret").GetString()!;
         }
 
         internal sealed record Enrolled(Guid DeviceId, ECDsa Key, string LeafPem, string Serial);
+        internal sealed record SecondOwner(CurrentUser User, DatabaseApplicationFactory Factory, HttpClient Client);
 
         internal object EnrollBody(Guid enrollmentId, Guid deviceId, Guid operationId, string secret, byte[] csr, Guid? instance = null) => new
         {
@@ -186,10 +236,10 @@ public sealed class CompanionPostgreSqlTests
             version = "0.1.0+abcdef012345"
         };
 
-        internal async Task<Enrolled> EnrollAsync()
+        internal async Task<Enrolled> EnrollAsync(HttpClient? owner = null)
         {
-            var (enrollmentId, deviceId) = await CreateEnrollmentAsync();
-            var secret = await DownloadRegistrationAsync(enrollmentId);
+            var (enrollmentId, deviceId) = await CreateEnrollmentAsync(owner: owner);
+            var secret = await DownloadRegistrationAsync(enrollmentId, owner);
             var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             var csr = CompanionTestPki.DeviceCsr(key, deviceId);
             using var response = await Devices.PostAsJsonAsync("/api/companion/enroll", EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), secret, csr));
@@ -259,8 +309,9 @@ public sealed class CompanionPostgreSqlTests
             Owners?.Dispose();
             Devices?.Dispose();
             if (Factory is not null) await Factory.DisposeAsync();
+            foreach (var factory in _extra) await factory.DisposeAsync();
             if (Directory.Exists(PayloadRoot)) Directory.Delete(PayloadRoot, recursive: true);
-            await PostgresTestSupport.DeleteUsers(ConnectionString, Owner.Id);
+            await PostgresTestSupport.DeleteUsers(ConnectionString, [Owner.Id, .. _extraOwners]);
             Pki.Dispose();
         }
     }
@@ -287,10 +338,11 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task SupportReportsTheFeatureAndMissingPayloadsCleanly()
     {
-        await using var fixture = await Fixture.CreateAsync(withPayloads: false);
+        await using var fixture = await Fixture.CreateAsync(schema, withPayloads: false);
         var json = await fixture.Owners.GetFromJsonAsync<JsonElement>("/api/devices/support", TestContext.Current.CancellationToken);
         Assert.True(json.GetProperty("available").GetBoolean());
-        Assert.False(json.GetProperty("https").GetBoolean());
+        // The origin gate admits an owner route only over HTTPS, so a request that got this far came in on it.
+        Assert.True(json.GetProperty("https").GetBoolean());
         Assert.Equal("https://harness.example.test/", json.GetProperty("httpsUrl").GetString());
         Assert.Equal(0, json.GetProperty("targets").GetArrayLength());
         Assert.Equal("This Harness image carries no companion payloads.", json.GetProperty("payloadProblem").GetString());
@@ -306,9 +358,9 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task SetupMaterialIsRefusedOverPlainHttp()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var (enrollmentId, _) = await fixture.CreateEnrollmentAsync();
-        var plain = fixture.Factory.CreateClient();
+        using var plain = fixture.PlainHttpOwner();
         foreach (var path in new[] { $"/api/devices/enrollments/{enrollmentId}/setup", $"/api/devices/enrollments/{enrollmentId}/registration" })
         {
             using var response = await plain.GetAsync(path, TestContext.Current.CancellationToken);
@@ -324,7 +376,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task TheManagedHostnameSatisfiesTheHttpsRuleWhileTheIngressExists()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/devices/enrollments")
         {
             Content = JsonContent.Create(new { platform = "linux", architecture = "x86_64", delivery = "installer" })
@@ -338,7 +390,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task TheGenericInstallerIsThePayloadWithNoTrailerAndComesOnlyOverHttps()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         const string path = "/api/devices/installers/linux/x86_64";
         using var request = fixture.HttpsOwner(HttpMethod.Get, path);
         using var response = await fixture.Owners.SendAsync(request);
@@ -356,10 +408,10 @@ public sealed class CompanionPostgreSqlTests
         Assert.Equal(path, target.GetProperty("genericInstallerPath").GetString());
         Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(bytes)), target.GetProperty("sha256").GetString());
 
-        using var plain = new HttpRequestMessage(HttpMethod.Get, path);
-        plain.Headers.TryAddWithoutValidation("Host", "localhost");
-        using var refused = await fixture.Owners.SendAsync(plain);
+        using var plain = fixture.PlainHttpOwner();
+        using var refused = await plain.GetAsync(path, TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        Assert.Contains("https_required", await refused.Content.ReadAsStringAsync(TestContext.Current.CancellationToken), StringComparison.Ordinal);
 
         using var unknownRequest = fixture.HttpsOwner(HttpMethod.Get, "/api/devices/installers/windows/..%2F..%2Fsecret");
         using var unknown = await fixture.Owners.SendAsync(unknownRequest);
@@ -369,7 +421,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task EachSetupDownloadCarriesAFreshSecretAndRecordsTheDigestOfItsBytes()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
         async Task<(byte[] Bytes, string Digest)> DownloadAsync()
         {
@@ -415,7 +467,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task EnrollmentRegistersOneDeviceAndTheSameOperationReturnsTheSameResult()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
         var secret = await fixture.DownloadRegistrationAsync(enrollmentId);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -467,7 +519,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task EnrollmentRefusals()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
         var secret = await fixture.DownloadRegistrationAsync(enrollmentId);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -496,7 +548,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task AnExpiredUnboundSecretIsRefusedButABoundOperationFinishesAfterExpiry()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var (unboundId, unboundDevice) = await fixture.CreateEnrollmentAsync();
         var unboundSecret = await fixture.DownloadRegistrationAsync(unboundId);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -528,7 +580,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task IssuancePendingIsRetryableAndLeavesTheOperationOpen()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
@@ -555,7 +607,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task RenewalIssuesFromTheRegisteredKeyAndALostResponseRetrievesTheSameResult()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
@@ -589,7 +641,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task RenewalProofRefusals()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
@@ -671,7 +723,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task AnExpiredChallengeIsRefusedWithItsOwnCode()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
@@ -687,7 +739,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task ChallengesAreBoundedPerDeviceAndAcceptOnlyAKnownInstance()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
@@ -724,7 +776,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task RevocationDuringEnrollmentAndRenewalPreventsRevival()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
         var secret = await fixture.DownloadRegistrationAsync(enrollmentId);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -760,7 +812,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task RemovalLeavesATombstoneAndDeniesEverything()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var (pendingEnrollment, pendingDevice) = await fixture.CreateEnrollmentAsync();
@@ -807,7 +859,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task DeviceAuthenticationRefusals()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         const string Route = "/api/companion/connect";
@@ -858,7 +910,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task TheRealConnectRouteAdmitsAVerifiedDeviceAndAWelcomeFollowsHello()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var client = fixture.Factory.Server.CreateWebSocketClient();
@@ -885,7 +937,7 @@ public sealed class CompanionPostgreSqlTests
         Assert.Equal("0.1.0+abcdef012345", welcome.RootElement.GetProperty("update").GetProperty("version").GetString());
         Assert.True(fixture.Router.IsOnline(enrolled.DeviceId));
 
-        var row = await fixture.Factory.Services.GetRequiredService<CompanionDeviceStore>().GetDeviceAsync(enrolled.DeviceId, TestContext.Current.CancellationToken);
+        var row = await fixture.Factory.Services.GetRequiredService<CompanionDeviceStore>().GetDeviceAsync(fixture.Owner.Id, enrolled.DeviceId, TestContext.Current.CancellationToken);
         Assert.Equal("dev-01-renamed", row!.Hostname);
         Assert.Equal("https://harness-companion.example.test", row.CompanionUrlAck);
         Assert.Equal("abcd", row.ServerCertSerial);
@@ -910,7 +962,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task ARealHttpConnectionUpgradesThroughTheScopedMiddlewareAndOwnerRoutesDoNot()
     {
-        await using var fixture = await Fixture.CreateAsync(kestrel: true);
+        await using var fixture = await Fixture.CreateAsync(schema, kestrel: true);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var baseAddress = fixture.Factory.ClientOptions.BaseAddress;
@@ -951,7 +1003,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task UpdateRoutesServeTheCarriedVersionWithRanges()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         using var manifest = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
@@ -984,7 +1036,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task TheTrustRoutePublishesTheContractsDocument()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var json = await fixture.Devices.GetFromJsonAsync<JsonElement>("/api/companion/trust", TestContext.Current.CancellationToken);
         Assert.Equal(1, json.GetProperty("schema").GetInt32());
         Assert.Equal(fixture.InstanceId, json.GetProperty("instance_id").GetGuid());
@@ -1006,7 +1058,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task TheRestoreResetRevokesRegistrationsAndUnusedSetupsAndReenrollmentWorks()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var (pendingEnrollment, pendingDevice) = await fixture.CreateEnrollmentAsync();
@@ -1040,7 +1092,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task IssuanceUsesTheStagedDeviceCaOnlyForDevicesThatInstalledItsRoot()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         using var staged = new CompanionTestPki("CN=Test Harness Root G2", "CN=Test Device CA G2");
@@ -1062,7 +1114,7 @@ public sealed class CompanionPostgreSqlTests
         Assert.Equal("harness-device-issuer", fixture.Signer.LastIssuer);
 
         var store = fixture.Factory.Services.GetRequiredService<CompanionDeviceStore>();
-        await store.ApplyDeviceStateAsync(enrolled.DeviceId, new DeviceStateUpdate(null, null, null, null, null, 1, 2, null, null, null, null, null, null, null),
+        await store.ApplyDeviceStateAsync(fixture.Owner.Id, enrolled.DeviceId, new DeviceStateUpdate(null, null, null, null, null, 1, 2, null, null, null, null, null, null, null),
             DateTimeOffset.UtcNow, TestContext.Current.CancellationToken);
         fixture.Signer.ChainOverride = der => staged.SignChain(der);
         var operation2 = Guid.NewGuid();
@@ -1091,7 +1143,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task ARenewedDeviceCaWithTheSameKeyStillAuthenticatesOldLeaves()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         var enrolled = await fixture.EnrollAsync();
         using var key = enrolled.Key;
         var now = DateTimeOffset.UtcNow;
@@ -1116,20 +1168,23 @@ public sealed class CompanionPostgreSqlTests
         }
     }
 
+    private static Task<bool> HasColumnAsync(Fixture fixture, string table, string column) => Scalar<bool>(fixture,
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=@table AND column_name=@column)",
+        ("table", table), ("column", column));
+
     [PostgreSqlFact]
-    public async Task TheSchemaIsAdditiveAndIdempotentWithNodeSelectionColumns()
+    public async Task TheSchemaIsIdempotentWithNodeSelectionColumns()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         foreach (var (table, column) in new[]
         {
             ("conversations", "default_node_id"), ("channel_bindings", "node_id"), ("channel_bindings", "node_restricted"), ("cron_jobs", "node_id"),
             ("runs", "default_node_id"), ("runs", "node_scope"), ("exec_jobs", "device_id"), ("exec_jobs", "device_job_id"),
             ("conversation_node_state", "working_directory"), ("companion_devices", "owner_user_id"), ("companion_enrollments", "owner_user_id"),
-            ("companion_issuances", "owner_user_id"), ("companion_renewal_challenges", "owner_user_id"), ("companion_instances", "owner_user_id")
+            ("companion_issuances", "owner_user_id"), ("companion_renewal_challenges", "owner_user_id"), ("companion_instances", "singleton")
         })
-            Assert.True(await Scalar<bool>(fixture,
-                "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name=@table AND column_name=@column)",
-                ("table", table), ("column", column)), $"{table}.{column}");
+            Assert.True(await HasColumnAsync(fixture, table, column), $"{table}.{column}");
+        Assert.False(await HasColumnAsync(fixture, "companion_instances", "owner_user_id"));
         // Running initialization again changes nothing and fails on nothing.
         var repeat = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             fixture.ConnectionString, $"companion-repeat-{Guid.NewGuid():N}", "Repeat"));
@@ -1140,7 +1195,7 @@ public sealed class CompanionPostgreSqlTests
     [PostgreSqlFact]
     public async Task TheManagedHostnameIsAdmittedFromPersistedStateAloneAndFollowsMutations()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(schema);
         async Task<HttpStatusCode> WithHostAsync(string host)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, "/api/me");
@@ -1156,5 +1211,335 @@ public sealed class CompanionPostgreSqlTests
         Assert.Equal(HttpStatusCode.Forbidden, await WithHostAsync("harness.example.test"));
         await instances.SetManagedHostnameAsync(null, TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.Forbidden, await WithHostAsync("other.example.test"));
+    }
+
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    private static async Task<(HttpStatusCode Status, string Body)> ReadAsync(HttpResponseMessage response) =>
+        (response.StatusCode, await response.Content.ReadAsStringAsync(Token));
+
+    // Two owners' computers can share a hostname. Each sees only its own, under its plain name, with no
+    // disambiguating suffix that would reveal the other, and each one's catalog follows only its own devices.
+    [PostgreSqlFact]
+    public async Task TwoOwnersDevicesWithTheSameHostnameStaySeparateInCatalogs()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var other = await fixture.AddOwnerAsync();
+        var third = await fixture.AddOwnerAsync();
+        var mine = await fixture.EnrollAsync();
+        using var mineKey = mine.Key;
+        var theirs = await fixture.EnrollAsync(other.Client);
+        using var theirsKey = theirs.Key;
+
+        foreach (var (client, device) in new[] { (fixture.Owners, mine.DeviceId), (other.Client, theirs.DeviceId) })
+        {
+            var nodes = await client.GetFromJsonAsync<JsonElement>("/api/nodes", Token);
+            Assert.True(nodes.GetProperty("hasActiveDevice").GetBoolean());
+            var listed = nodes.GetProperty("nodes").EnumerateArray().ToArray();
+            Assert.Equal(["Harness", "dev-01"], listed.Select(node => node.GetProperty("label").GetString()));
+            Assert.Equal(device, listed[1].GetProperty("id").GetGuid());
+            var owned = await client.GetFromJsonAsync<JsonElement>("/api/devices", Token);
+            var row = Assert.Single(owned.GetProperty("devices").EnumerateArray());
+            Assert.Equal(device, row.GetProperty("id").GetGuid());
+            Assert.Equal("dev-01", row.GetProperty("nodeLabel").GetString());
+        }
+        var none = await third.Client.GetFromJsonAsync<JsonElement>("/api/nodes", Token);
+        Assert.False(none.GetProperty("hasActiveDevice").GetBoolean());
+
+        // The tool catalog's condition, and the books a run routes by.
+        var books = fixture.Factory.Services.GetRequiredService<INodeBookSource>();
+        Assert.Equal(mine.DeviceId, Assert.Single((await books.ReadAsync(fixture.Owner.Id, Token)).Devices).Id);
+        Assert.Equal(theirs.DeviceId, Assert.Single((await books.ReadAsync(other.User.Id, Token)).Devices).Id);
+        Assert.Empty((await books.ReadAsync(third.User.Id, Token)).Devices);
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Token);
+        Task<bool> HasTools(Guid owner) => NodeSelectionStore.HasNodeToolsAsync(connection, null, owner, null, NodeScopes.AnyDevice, Token);
+        Assert.True(await HasTools(fixture.Owner.Id));
+        Assert.True(await HasTools(other.User.Id));
+        Assert.False(await HasTools(third.User.Id));
+
+        // One owner removing its device changes only its own catalog.
+        using (var removed = await fixture.Owners.DeleteAsync($"/api/devices/{mine.DeviceId}", Token))
+            Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        Assert.False(await HasTools(fixture.Owner.Id));
+        Assert.True(await HasTools(other.User.Id));
+    }
+
+    // A foreign ID answers byte for byte as an ID that does not exist, on every owner route that takes one.
+    [PostgreSqlFact]
+    public async Task AnotherOwnersIdsAnswerExactlyLikeAbsentOnes()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var other = await fixture.AddOwnerAsync();
+        var (foreignEnrollment, foreignPending) = await fixture.CreateEnrollmentAsync();
+        var foreign = await fixture.EnrollAsync();
+        using var key = foreign.Key;
+        var absent = Guid.NewGuid();
+
+        async Task SameAsAbsentAsync(Func<Guid, HttpRequestMessage> build, Guid id)
+        {
+            using var foreignRequest = build(id);
+            using var foreignResponse = await other.Client.SendAsync(foreignRequest, Token);
+            using var absentRequest = build(absent);
+            using var absentResponse = await other.Client.SendAsync(absentRequest, Token);
+            var (foreignStatus, foreignBody) = await ReadAsync(foreignResponse);
+            var (absentStatus, absentBody) = await ReadAsync(absentResponse);
+            Assert.Equal(HttpStatusCode.NotFound, foreignStatus);
+            Assert.Equal(absentStatus, foreignStatus);
+            Assert.Equal(absentBody.Replace(absent.ToString("D"), "ID"), foreignBody.Replace(id.ToString("D"), "ID"));
+        }
+        await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Delete, $"/api/devices/{id}"), foreign.DeviceId);
+        await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Delete, $"/api/devices/{id}"), foreignPending);
+        await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{id}/registration"), foreignEnrollment);
+        await SameAsAbsentAsync(id => fixture.HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{id}/setup"), foreignEnrollment);
+
+        // Selecting one for a conversation, and asking for a removed node by its ID.
+        var conversation = await PostgresTestSupport.CreateConversation(other.Client);
+        using var foreignSelect = await other.Client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/node-selection", new { nodeId = foreign.DeviceId }, Token);
+        using var absentSelect = await other.Client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/node-selection", new { nodeId = absent }, Token);
+        Assert.Equal(HttpStatusCode.NotFound, foreignSelect.StatusCode);
+        Assert.Equal(await absentSelect.Content.ReadAsStringAsync(Token), await foreignSelect.Content.ReadAsStringAsync(Token));
+        var included = await other.Client.GetFromJsonAsync<JsonElement>($"/api/nodes?include={foreign.DeviceId}", Token);
+        Assert.Equal("Harness", Assert.Single(included.GetProperty("nodes").EnumerateArray()).GetProperty("label").GetString());
+
+        // None of that touched the device, and its owner still has it.
+        var store = fixture.Factory.Services.GetRequiredService<CompanionDeviceStore>();
+        Assert.Null(await store.GetDeviceAsync(other.User.Id, foreign.DeviceId, Token));
+        Assert.Equal("active", (await store.GetDeviceAsync(fixture.Owner.Id, foreign.DeviceId, Token))!.State);
+        Assert.Equal("pending", (await store.GetDeviceAsync(fixture.Owner.Id, foreignPending, Token))!.State);
+        Assert.Null(await store.GetEnrollmentAsync(other.User.Id, foreignEnrollment, Token));
+        Assert.Null(await store.RevokeDeviceAsync(other.User.Id, foreign.DeviceId, DateTimeOffset.UtcNow, Token));
+    }
+
+    // AC51, AC92: enrollment, renewal, updates, connection and unregister on a host where no account can be
+    // signed in. Each proof finds its registration, and from there everything runs as the stored owner.
+    [PostgreSqlFact]
+    public async Task ADeviceWithNoBrowserIdentityEnrollsRenewsConnectsAndBindsItsStoredOwner()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var other = await fixture.AddOwnerAsync();
+        var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
+        var secret = await fixture.DownloadRegistrationAsync(enrollmentId);
+        var machine = fixture.UseMachineOnlyHost();
+        await using (var scope = machine.Services.CreateAsyncScope())
+            Assert.Throws<InvalidOperationException>(() => scope.ServiceProvider.GetRequiredService<CurrentIdentity>().User);
+
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var csr = CompanionTestPki.DeviceCsr(key, deviceId);
+        using var enrolled = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll", fixture.EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), secret, csr), Token);
+        Assert.Equal(HttpStatusCode.OK, enrolled.StatusCode);
+        var enrollment = await enrolled.Content.ReadFromJsonAsync<JsonElement>(Token);
+        var store = machine.Services.GetRequiredService<CompanionDeviceStore>();
+        var row = await store.FindDeviceForProofAsync(deviceId, Token);
+        Assert.Equal(fixture.Owner.Id, row!.OwnerUserId);
+        Assert.Equal("active", row.State);
+        Assert.Null(await store.GetDeviceAsync(other.User.Id, deviceId, Token));
+
+        var operation = Guid.NewGuid();
+        var challenge = await fixture.ChallengeAsync(deviceId, operation, csr);
+        Assert.Equal(fixture.Owner.Id, (await store.GetChallengeAsync(fixture.Owner.Id, challenge.GetProperty("challenge_id").GetGuid(), Token))!.OwnerUserId);
+        Assert.Null(await store.GetChallengeAsync(other.User.Id, challenge.GetProperty("challenge_id").GetGuid(), Token));
+        using var renewed = await fixture.RenewAsync(deviceId, operation, csr, Fixture.SignProof(key, challenge));
+        Assert.Equal(HttpStatusCode.OK, renewed.StatusCode);
+        var renewal = await renewed.Content.ReadFromJsonAsync<JsonElement>(Token);
+        Assert.Equal(fixture.Owner.Id, (await store.GetIssuanceAsync(fixture.Owner.Id, operation, Token))!.OwnerUserId);
+        Assert.Null(await store.GetIssuanceAsync(other.User.Id, operation, Token));
+
+        var leaf = renewal.GetProperty("certificate_chain_pem")[0].GetString()!;
+        using (var manifest = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", leaf))
+            Assert.Equal(HttpStatusCode.OK, manifest.StatusCode);
+        Assert.NotEqual(renewal.GetProperty("serial").GetString(), enrollment.GetProperty("serial").GetString());
+
+        var client = machine.Server.CreateWebSocketClient();
+        client.ConfigureRequest = request =>
+        {
+            request.Headers[ApiProxyKeyGate.CompanionHeaderName] = HarnessWebApplicationFactory.CompanionProxyKey;
+            request.Headers[CompanionClientAuthenticator.VerifyHeader] = "SUCCESS";
+            request.Headers[CompanionClientAuthenticator.CertificateHeader] = Uri.EscapeDataString(leaf);
+        };
+        using var socket = await client.ConnectAsync(new Uri("ws://localhost/api/companion/connect"), Token);
+        var hello = JsonSerializer.SerializeToNode(new CompanionHelloFrame(
+            1, 1, "dev-01-renamed", "linux", "Ubuntu 26.04", "x86_64", "0.1.0+abcdef012345", [],
+            new CompanionDesktopReadiness(false, null, "no session"), [], renewal.GetProperty("serial").GetString()!,
+            new CompanionTrustState(1, null, null, null), new CompanionServerCertSeen("ab", "2027-01-01T00:00:00Z"), false,
+            new CompanionUpdateState("current", null, null), "/home/u", "https://harness-companion.example.test"), CompanionFrames.ReadOptions)!.AsObject();
+        hello["type"] = "hello";
+        await socket.SendAsync(Encoding.UTF8.GetBytes(hello.ToJsonString()), WebSocketMessageType.Text, true, Token);
+        var buffer = new byte[64 * 1024];
+        var received = await socket.ReceiveAsync(buffer.AsMemory(), Token);
+        using (var welcome = JsonDocument.Parse(buffer.AsMemory(0, received.Count)))
+            Assert.Equal("welcome", welcome.RootElement.GetProperty("type").GetString());
+        var router = machine.Services.GetRequiredService<CompanionDeviceRouter>();
+        Assert.Equal(fixture.Owner.Id, router.GetPresence(deviceId)!.OwnerUserId);
+        // The hello's write filtered on the stored owner, so landing at all shows the session carries it.
+        Assert.Equal("dev-01-renamed", (await store.GetDeviceAsync(fixture.Owner.Id, deviceId, Token))!.Hostname);
+
+        using var unregister = new HttpRequestMessage(HttpMethod.Post, "/api/companion/unregister");
+        Fixture.AddIdentity(unregister, leaf);
+        using var unregistered = await fixture.Devices.SendAsync(unregister, Token);
+        Assert.Equal(HttpStatusCode.NoContent, unregistered.StatusCode);
+        Assert.Equal("revoked", (await store.GetDeviceAsync(fixture.Owner.Id, deviceId, Token))!.State);
+    }
+
+    // AC52's journal half: a call ID is global, its record is not. The same ID under another owner is a
+    // conflict that reveals and changes nothing, and that owner cannot journal a call to this device at all.
+    [PostgreSqlFact]
+    public async Task ACallReplayedUnderAnotherOwnerIsAConflictThatChangesNothing()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var other = await fixture.AddOwnerAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var journal = fixture.Factory.Services.GetRequiredService<IDeviceCallJournal>();
+        var call = Guid.NewGuid();
+        var digest = SHA256.HashData("request"u8);
+        var expiry = DateTimeOffset.UtcNow.AddMinutes(1);
+        Task<(CallReservation Status, JournaledCall? Existing)> Reserve(Guid owner, Guid id) =>
+            journal.ReserveAsync(owner, id, enrolled.DeviceId, null, null, "process.start", digest, expiry, Token);
+        Assert.Equal(CallReservation.Reserved, (await Reserve(fixture.Owner.Id, call)).Status);
+
+        var replay = await Reserve(other.User.Id, call);
+        Assert.Equal(CallReservation.Conflict, replay.Status);
+        Assert.Null(replay.Existing);
+        await journal.CompleteAsync(other.User.Id, call, "completed", null, null, Token);
+        var repeat = await Reserve(fixture.Owner.Id, call);
+        Assert.Equal(CallReservation.Duplicate, repeat.Status);
+        Assert.Equal("started", repeat.Existing!.State);
+
+        await journal.CompleteAsync(fixture.Owner.Id, call, "completed", null, null, Token);
+        Assert.Equal("completed", (await Reserve(fixture.Owner.Id, call)).Existing!.State);
+        var refused = await Assert.ThrowsAsync<PostgresException>(() => Reserve(other.User.Id, Guid.NewGuid()));
+        Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, refused.SqlState);
+    }
+
+    // AC90: the instance is no account's. Removing the one who configured it leaves its UUID, names and
+    // trust, and every other owner's device keeps working under them.
+    [PostgreSqlFact]
+    public async Task DeletingAnOwnerLeavesTheInstanceAndAnotherOwnersDevices()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var other = await fixture.AddOwnerAsync();
+        var instances = other.Factory.Services.GetRequiredService<CompanionInstanceStore>();
+        await instances.SaveTrustDocumentAsync("{}", 1, "stable", null, null, null, null, Token);
+        var before = await instances.GetInstanceAsync(Token);
+        Assert.Equal(fixture.InstanceId, before.InstanceId);
+        var mine = await fixture.EnrollAsync();
+        using var mineKey = mine.Key;
+        var theirs = await fixture.EnrollAsync(other.Client);
+        using var theirsKey = theirs.Key;
+
+        await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.Owner.Id);
+        Assert.Equal(before, await instances.GetInstanceAsync(Token));
+        Assert.Equal(1L, await Scalar<long>(fixture, "SELECT count(*) FROM companion_instances"));
+        var store = other.Factory.Services.GetRequiredService<CompanionDeviceStore>();
+        Assert.Null(await store.FindDeviceForProofAsync(mine.DeviceId, Token));
+        Assert.Equal("active", (await store.GetDeviceAsync(other.User.Id, theirs.DeviceId, Token))!.State);
+        using var manifest = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", theirs.LeafPem);
+        Assert.Equal(HttpStatusCode.OK, manifest.StatusCode);
+    }
+
+    private const string OwnerKeyedInstanceTable = """
+        DROP TABLE companion_instances;
+        CREATE TABLE companion_instances (
+            owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+            instance_id uuid NOT NULL UNIQUE,
+            managed_hostname text CHECK (char_length(managed_hostname) BETWEEN 1 AND 253),
+            companion_hostname text CHECK (char_length(companion_hostname) BETWEEN 1 AND 253),
+            companion_previous_hostname text CHECK (char_length(companion_previous_hostname) BETWEEN 1 AND 253),
+            companion_hostname_changed_at timestamptz,
+            trust_generation integer NOT NULL DEFAULT 1 CHECK (trust_generation BETWEEN 1 AND 9),
+            transition_phase text NOT NULL DEFAULT 'stable'
+                CHECK (transition_phase IN ('stable', 'staging', 'cutover', 'cleanup', 'blocked')),
+            transition_generation integer CHECK (transition_generation BETWEEN 2 AND 9),
+            transition_started_at timestamptz,
+            transition_cutover_at timestamptz,
+            transition_failure text CHECK (char_length(transition_failure) <= 2000),
+            cutover_attempt_started_at timestamptz,
+            cutover_web_revision bigint,
+            cutover_companion_revision bigint,
+            cutover_retry_at timestamptz,
+            trust_document text CHECK (octet_length(trust_document) <= 1048576),
+            updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        );
+        """;
+
+    private static async Task SqlAsync(Fixture fixture, string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(Token);
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+        await command.ExecuteNonQueryAsync(Token);
+    }
+
+    private static Task MigrateAsync(Fixture fixture) => DatabaseInitializer.MigrateAsync(
+        PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), Token);
+
+    // The record from before accounts keeps everything it knew, in place, and a repeat changes nothing.
+    [PostgreSqlFact]
+    public async Task AnOwnerKeyedInstanceRecordBecomesTheInstancesInPlace()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var instance = Guid.NewGuid();
+        var started = new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero);
+        await SqlAsync(fixture, OwnerKeyedInstanceTable + """
+            INSERT INTO companion_instances (owner_user_id, instance_id, managed_hostname, companion_hostname, companion_previous_hostname,
+                companion_hostname_changed_at, trust_generation, transition_phase, transition_generation, transition_started_at, transition_cutover_at,
+                transition_failure, cutover_attempt_started_at, cutover_web_revision, cutover_companion_revision, cutover_retry_at, trust_document)
+            VALUES (@owner, @instance, 'harness.example.test', 'new.example.test', 'old.example.test', @at, 3, 'blocked', 4, @at, @at, 'waiting', @at, 7, 8, @at, '{"trust":true}');
+            """, ("owner", fixture.Owner.Id), ("instance", instance), ("at", started));
+        var expected = new CompanionInstance(instance, "harness.example.test", "new.example.test", "old.example.test", started, 3, "blocked", 4, started, started,
+            "waiting", started, 7, 8, started, """{"trust":true}""");
+
+        await MigrateAsync(fixture);
+        var store = new CompanionInstanceStore(new ConfigurationBuilder().AddInMemoryCollection(
+            [new KeyValuePair<string, string?>("ConnectionStrings:Postgres", fixture.ConnectionString)]).Build(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<CompanionInstanceStore>.Instance);
+        Assert.Equal(expected, await store.GetInstanceAsync(Token));
+        Assert.False(await HasColumnAsync(fixture, "companion_instances", "owner_user_id"));
+
+        await MigrateAsync(fixture);
+        Assert.Equal(expected, await store.GetInstanceAsync(Token));
+        var second = await Assert.ThrowsAsync<PostgresException>(() =>
+            SqlAsync(fixture, "INSERT INTO companion_instances (instance_id) VALUES (@id)", ("id", Guid.NewGuid())));
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, second.SqlState);
+        var notSingleton = await Assert.ThrowsAsync<PostgresException>(() =>
+            SqlAsync(fixture, "INSERT INTO companion_instances (singleton, instance_id) VALUES (FALSE, @id)", ("id", Guid.NewGuid())));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, notSingleton.SqlState);
+
+        await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.Owner.Id);
+        Assert.Equal(expected, await store.GetInstanceAsync(Token));
+    }
+
+    // Two instance identities need a person's decision: the migration stops with its explanation and leaves
+    // both as they were, and it works once the operator has chosen.
+    [PostgreSqlFact]
+    public async Task MoreThanOneOwnerKeyedInstanceRecordIsRefusedUntilAnOperatorChooses()
+    {
+        await using var fixture = await Fixture.CreateAsync(schema);
+        var other = await fixture.AddOwnerAsync();
+        var kept = Guid.NewGuid();
+        await SqlAsync(fixture, OwnerKeyedInstanceTable + """
+            INSERT INTO companion_instances (owner_user_id, instance_id, managed_hostname) VALUES (@first, @kept, 'kept.example.test'), (@second, @dropped, 'dropped.example.test');
+            """, ("first", fixture.Owner.Id), ("second", other.User.Id), ("kept", kept), ("dropped", Guid.NewGuid()));
+        try
+        {
+            var refused = await Assert.ThrowsAsync<PostgresException>(() => MigrateAsync(fixture));
+            Assert.Contains("2 owner-keyed rows", refused.MessageText, StringComparison.Ordinal);
+            Assert.Contains("delete the other rows", refused.Hint, StringComparison.Ordinal);
+            Assert.True(await HasColumnAsync(fixture, "companion_instances", "owner_user_id"));
+            Assert.Equal(2L, await Scalar<long>(fixture, "SELECT count(*) FROM companion_instances"));
+
+            await SqlAsync(fixture, "DELETE FROM companion_instances WHERE instance_id <> @kept", ("kept", kept));
+            await MigrateAsync(fixture);
+            Assert.Equal(kept, await Scalar<Guid>(fixture, "SELECT instance_id FROM companion_instances"));
+            Assert.Equal("kept.example.test", await Scalar<string>(fixture, "SELECT managed_hostname FROM companion_instances"));
+        }
+        finally
+        {
+            // Whatever failed above, the next test in this schema needs a table it can migrate.
+            await SqlAsync(fixture, "DELETE FROM companion_instances");
+            await MigrateAsync(fixture);
+        }
     }
 }

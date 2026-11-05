@@ -28,6 +28,7 @@ internal sealed record CompanionCallOutcome(Guid CallId, string Status, JsonElem
 
 internal sealed record CompanionDevicePresence(
     Guid DeviceId,
+    Guid OwnerUserId,
     Guid SessionId,
     long Generation,
     int Protocol,
@@ -119,9 +120,9 @@ internal interface ICompanionRouterPersistence
 {
     Task<CompanionWelcomeContext> GetWelcomeContextAsync(string os, string architecture, string version, CancellationToken cancellationToken);
     /// <summary>False when the device is no longer active: it was revoked after this connection authenticated.</summary>
-    Task<bool> ApplyHelloAsync(Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
-    Task ApplyDeviceStateAsync(Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
-    Task TouchLastSeenAsync(Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken);
+    Task<bool> ApplyHelloAsync(Guid ownerUserId, Guid deviceId, DeviceHelloUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
+    Task ApplyDeviceStateAsync(Guid ownerUserId, Guid deviceId, DeviceStateUpdate update, DateTimeOffset now, CancellationToken cancellationToken);
+    Task TouchLastSeenAsync(Guid ownerUserId, Guid deviceId, DateTimeOffset now, CancellationToken cancellationToken);
 }
 
 internal sealed record CompanionWelcomeContext(string? CompanionUrl, long TrustGeneration, string TrustPhase, CompanionUpdateOffer? Update);
@@ -139,8 +140,9 @@ internal sealed class CompanionRouterOptions
     internal TimeSpan UploadStall { get; init; } = TimeSpan.FromSeconds(60);
 }
 
-// The session registry: at most one live session per device, with generations so that a delayed
-// close from a replaced connection can never mark the device offline.
+// The session registry, one for the instance: at most one live session per device, with generations so
+// that a delayed close from a replaced connection can never mark the device offline. Device IDs are
+// globally unique, and each session's presence carries the owner its authentication established.
 internal sealed class CompanionDeviceRouter(
     ICompanionRouterPersistence persistence,
     TimeProvider time,
@@ -269,14 +271,14 @@ internal sealed class CompanionDeviceRouter(
             var sessionId = Guid.NewGuid();
             var now = time.GetUtcNow();
             context = await persistence.GetWelcomeContextAsync(hello.Os, hello.Arch, hello.Version, cancellationToken);
-            if (!await persistence.ApplyHelloAsync(device.Device.Id, ToUpdate(hello, device, generation), now, cancellationToken))
+            if (!await persistence.ApplyHelloAsync(device.Owner, device.Device.Id, ToUpdate(hello, device, generation), now, cancellationToken))
             {
                 await RefuseAsync(socket, new CompanionRefusedFrame(
                     CompanionProtocol.Errors.RegistrationRemoved, "This device's registration was removed.", false));
                 return;
             }
             var presence = new CompanionDevicePresence(
-                device.Device.Id, sessionId, generation, protocol, hello.Hostname, hello.Os, hello.Arch, hello.Version,
+                device.Device.Id, device.Owner, sessionId, generation, protocol, hello.Hostname, hello.Os, hello.Arch, hello.Version,
                 hello.Capabilities, hello.Desktop, hello.Shells, hello.Home, hello.AgentStopped, now, device.NotAfter);
             session = new CompanionDeviceSession(socket, presence, device.NotAfter, persistence, this, time, logger, _options);
             _sessions[device.Device.Id] = session;
@@ -303,7 +305,7 @@ internal sealed class CompanionDeviceRouter(
             if (removed)
                 try
                 {
-                    await persistence.TouchLastSeenAsync(device.Device.Id, time.GetUtcNow(), CancellationToken.None);
+                    await persistence.TouchLastSeenAsync(device.Owner, device.Device.Id, time.GetUtcNow(), CancellationToken.None);
                 }
                 catch (Exception exception) when (exception is Npgsql.NpgsqlException or TimeoutException or InvalidOperationException)
                 {

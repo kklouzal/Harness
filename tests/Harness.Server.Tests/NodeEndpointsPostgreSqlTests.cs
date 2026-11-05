@@ -89,7 +89,7 @@ public sealed class NodeEndpointsPostgreSqlTests
         var active = await rig.DeviceAsync("dev-01");
         var revoked = await rig.DeviceAsync("old-pc", "revoked");
         await rig.DeviceAsync("abandoned", "pending");
-        rig.Router.Presences[active] = new(active, Guid.NewGuid(), 1, 1, "dev-01", "linux", "x86_64", "1", ["process"], new(true, "x11", null), [], "/home/me", true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        rig.Router.Presences[active] = new(active, rig.Owner.Id, Guid.NewGuid(), 1, 1, "dev-01", "linux", "x86_64", "1", ["process"], new(true, "x11", null), [], "/home/me", true, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
 
         var listed = await rig.Client.GetFromJsonAsync<JsonElement>("/api/nodes", Rig.Token);
         Assert.True(listed.GetProperty("hasActiveDevice").GetBoolean());

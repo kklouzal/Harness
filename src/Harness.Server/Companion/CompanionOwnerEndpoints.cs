@@ -2,7 +2,8 @@ using System.Text.Json;
 using Npgsql;
 
 // The owner side of device management (docs/api.md#devices). Protected by the web proxy key and the
-// origin gate like every owner route; setup material additionally requires HTTPS.
+// origin gate like every owner route; setup material additionally requires HTTPS. Each route acts on the
+// signed-in account's own devices: another account's look exactly like ones that do not exist.
 internal static class CompanionOwnerEndpoints
 {
     internal static void MapCompanionOwner(this WebApplication app)
@@ -19,11 +20,12 @@ internal static class CompanionOwnerEndpoints
     internal sealed record CreateEnrollmentRequest(string Platform, string Architecture, string Delivery);
 
     private static async Task<IResult> ListAsync(
-        bool? includeRevoked, CompanionDeviceStore devices, ICompanionDeviceRouter router, CompanionPayloadStore payloads, CancellationToken cancellationToken)
+        bool? includeRevoked, CurrentIdentity identity, CompanionDeviceStore devices, ICompanionDeviceRouter router, CompanionPayloadStore payloads, CancellationToken cancellationToken)
     {
-        var rows = await devices.ListDevicesAsync(includeRevoked == true, cancellationToken);
+        var owner = identity.User.Id;
+        var rows = await devices.ListDevicesAsync(owner, includeRevoked == true, cancellationToken);
         var labels = CompanionDeviceManagement.NodeLabels(rows);
-        var enrollments = await devices.ListOpenEnrollmentsAsync(cancellationToken);
+        var enrollments = await devices.ListOpenEnrollmentsAsync(owner, cancellationToken);
         return Results.Ok(new
         {
             devices = rows.Select(device => DeviceView(device, labels[device.Id], router, payloads)).ToArray(),
@@ -130,7 +132,7 @@ internal static class CompanionOwnerEndpoints
     }
 
     private static async Task<IResult> CreateEnrollmentAsync(
-        CreateEnrollmentRequest request, HttpRequest http, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionTrustView trust,
+        CreateEnrollmentRequest request, HttpRequest http, CurrentIdentity identity, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionTrustView trust,
         CompanionPayloadStore payloads, HttpsAutomationSettings settings, ICompanionHttpsRule https, TimeProvider time, CancellationToken cancellationToken)
     {
         if (request.Delivery is not ("installer" or "registration"))
@@ -143,7 +145,7 @@ internal static class CompanionOwnerEndpoints
         if (target is null && (request.Delivery == "installer" || payloads.Manifest is not null))
             return Results.BadRequest(new { error = "Harness carries no companion for this platform and architecture.", code = "setup_invalid" });
         var (device, enrollment) = await devices.CreateEnrollmentAsync(
-            request.Platform, request.Architecture, request.Delivery, time.GetUtcNow() + CompanionDeviceManagement.EnrollmentLifetime, cancellationToken);
+            identity.User.Id, request.Platform, request.Architecture, request.Delivery, time.GetUtcNow() + CompanionDeviceManagement.EnrollmentLifetime, cancellationToken);
         return Results.Json(new
         {
             enrollmentId = enrollment.Id,
@@ -186,17 +188,18 @@ internal static class CompanionOwnerEndpoints
     // digest of exactly these bytes is recorded before they leave, in the transaction that swaps
     // the secret, so the comparison of section 6.2 works from any browser.
     private static async Task DownloadSetupAsync(
-        Guid id, HttpContext context, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionDeviceManagement management,
+        Guid id, HttpContext context, CurrentIdentity identity, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionDeviceManagement management,
         CompanionPayloadStore payloads, ICompanionHttpsRule https, TimeProvider time)
     {
         var cancellationToken = context.RequestAborted;
+        var owner = identity.User.Id;
         var instance = await instances.GetInstanceAsync(cancellationToken);
         if (!https.IsHttps(context.Request, instance))
         {
             await HttpsRequired(instance).ExecuteAsync(context);
             return;
         }
-        var enrollment = await devices.GetEnrollmentAsync(id, cancellationToken);
+        var enrollment = await devices.GetEnrollmentAsync(owner, id, cancellationToken);
         if (enrollment is null)
         {
             await RefuseSetup(SetupSecretResult.NotFound)!.ExecuteAsync(context);
@@ -220,7 +223,7 @@ internal static class CompanionOwnerEndpoints
         var trailer = CompanionDeviceManagement.BuildTrailer(json);
         var path = payloads.PathOf(payload);
         var digest = await CompanionDeviceManagement.DigestSetupAsync(path, trailer, cancellationToken);
-        var result = await devices.ReplaceSetupSecretAsync(id, secretHash, digest, payload.SetupFileName, time.GetUtcNow(), cancellationToken);
+        var result = await devices.ReplaceSetupSecretAsync(owner, id, secretHash, digest, payload.SetupFileName, time.GetUtcNow(), cancellationToken);
         if (RefuseSetup(result) is { } refusal)
         {
             await refusal.ExecuteAsync(context);
@@ -236,12 +239,13 @@ internal static class CompanionOwnerEndpoints
     }
 
     private static async Task<IResult> DownloadRegistrationAsync(
-        Guid id, HttpContext context, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionDeviceManagement management,
+        Guid id, HttpContext context, CurrentIdentity identity, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionDeviceManagement management,
         ICompanionHttpsRule https, TimeProvider time, CancellationToken cancellationToken)
     {
+        var owner = identity.User.Id;
         var instance = await instances.GetInstanceAsync(cancellationToken);
         if (!https.IsHttps(context.Request, instance)) return HttpsRequired(instance);
-        var enrollment = await devices.GetEnrollmentAsync(id, cancellationToken);
+        var enrollment = await devices.GetEnrollmentAsync(owner, id, cancellationToken);
         if (enrollment is null) return RefuseSetup(SetupSecretResult.NotFound)!;
         var registration = await management.BuildRegistrationAsync(enrollment, cancellationToken);
         if (registration is null)
@@ -249,7 +253,7 @@ internal static class CompanionOwnerEndpoints
         var (json, secretHash) = registration.Value;
         var digest = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(json));
         var fileName = $"harness-registration-{enrollment.DeviceId:D}.json";
-        var result = await devices.ReplaceSetupSecretAsync(id, secretHash, digest, fileName, time.GetUtcNow(), cancellationToken);
+        var result = await devices.ReplaceSetupSecretAsync(owner, id, secretHash, digest, fileName, time.GetUtcNow(), cancellationToken);
         if (RefuseSetup(result) is { } refusal) return refusal;
         MarkPrivate(context.Response);
         return Results.File(json, "application/json", fileName, enableRangeProcessing: false);
@@ -293,8 +297,8 @@ internal static class CompanionOwnerEndpoints
         await context.Response.SendFileAsync(payloads.PathOf(payload), cancellationToken);
     }
 
-    private static async Task<IResult> RemoveAsync(Guid id, CompanionDeviceManagement management, CancellationToken cancellationToken) =>
-        await management.RevokeAsync(id, cancellationToken)
+    private static async Task<IResult> RemoveAsync(Guid id, CurrentIdentity identity, CompanionDeviceManagement management, CancellationToken cancellationToken) =>
+        await management.RevokeAsync(identity.User.Id, id, cancellationToken)
             ? Results.NoContent()
             : Results.NotFound(new { error = "This device does not exist." });
 }

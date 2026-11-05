@@ -13,22 +13,24 @@ internal sealed record JournaledCall(Guid CallId, string Method, string State, J
 /// The Harness side of durable duplicate suppression (specification 13.3). The reservation commits
 /// before a frame leaves, and the same ID with a changed request is a conflict, so a retry can never
 /// become a second effect. It provides suppression with explicit uncertainty, not exactly-once effects.
+/// Every operation names the run's owner: the same ID under another owner is a conflict that reveals and
+/// changes nothing of the record.
 /// </summary>
 internal interface IDeviceCallJournal
 {
     /// <summary>Commits accepted and then started before the caller sends. A failure here means nothing is sent.</summary>
-    Task<(CallReservation Status, JournaledCall? Existing)> ReserveAsync(Guid callId, Guid deviceId, Guid? runId, Guid? toolExecutionId,
+    Task<(CallReservation Status, JournaledCall? Existing)> ReserveAsync(Guid ownerUserId, Guid callId, Guid deviceId, Guid? runId, Guid? toolExecutionId,
         string method, byte[] requestSha256, DateTimeOffset admissionExpiry, CancellationToken cancellationToken);
 
-    Task CompleteAsync(Guid callId, string state, JsonElement? result, string? errorCode, CancellationToken cancellationToken);
+    Task CompleteAsync(Guid ownerUserId, Guid callId, string state, JsonElement? result, string? errorCode, CancellationToken cancellationToken);
 }
 
-internal sealed class PostgresDeviceCallJournal(IConfiguration configuration, CurrentIdentity identity) : IDeviceCallJournal
+internal sealed class PostgresDeviceCallJournal(IConfiguration configuration) : IDeviceCallJournal
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
 
-    public async Task<(CallReservation Status, JournaledCall? Existing)> ReserveAsync(Guid callId, Guid deviceId, Guid? runId, Guid? toolExecutionId,
+    public async Task<(CallReservation Status, JournaledCall? Existing)> ReserveAsync(Guid ownerUserId, Guid callId, Guid deviceId, Guid? runId, Guid? toolExecutionId,
         string method, byte[] requestSha256, DateTimeOffset admissionExpiry, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -41,7 +43,7 @@ internal sealed class PostgresDeviceCallJournal(IConfiguration configuration, Cu
             """, connection))
         {
             insert.Parameters.AddWithValue("call", callId);
-            insert.Parameters.AddWithValue("owner", identity.User.Id);
+            insert.Parameters.AddWithValue("owner", ownerUserId);
             insert.Parameters.AddWithValue("device", deviceId);
             insert.Parameters.Add("run", NpgsqlDbType.Uuid).Value = (object?)runId ?? DBNull.Value;
             insert.Parameters.Add("tool", NpgsqlDbType.Uuid).Value = (object?)toolExecutionId ?? DBNull.Value;
@@ -55,7 +57,7 @@ internal sealed class PostgresDeviceCallJournal(IConfiguration configuration, Cu
             FROM companion_device_calls WHERE call_id=@call AND owner_user_id=@owner;
             """, connection);
         existing.Parameters.AddWithValue("call", callId);
-        existing.Parameters.AddWithValue("owner", identity.User.Id);
+        existing.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return (CallReservation.Conflict, null);
         if (reader.GetString(0) != method || !reader.GetFieldValue<byte[]>(1).AsSpan().SequenceEqual(requestSha256))
@@ -65,7 +67,7 @@ internal sealed class PostgresDeviceCallJournal(IConfiguration configuration, Cu
             reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5)));
     }
 
-    public async Task CompleteAsync(Guid callId, string state, JsonElement? result, string? errorCode, CancellationToken cancellationToken)
+    public async Task CompleteAsync(Guid ownerUserId, Guid callId, string state, JsonElement? result, string? errorCode, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -76,7 +78,7 @@ internal sealed class PostgresDeviceCallJournal(IConfiguration configuration, Cu
             WHERE call_id=@call AND owner_user_id=@owner;
             """, connection);
         command.Parameters.AddWithValue("call", callId);
-        command.Parameters.AddWithValue("owner", identity.User.Id);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("state", state);
         command.Parameters.Add("result", NpgsqlDbType.Text).Value = (object?)BoundedResult(result) ?? DBNull.Value;
         command.Parameters.Add("code", NpgsqlDbType.Text).Value = (object?)errorCode ?? DBNull.Value;
@@ -148,7 +150,7 @@ internal sealed class DeviceCallRunner(ICompanionDeviceRouter router, IDeviceCal
     internal static readonly TimeSpan ReconnectPoll = TimeSpan.FromMilliseconds(500);
     internal const string JournalUnavailableCode = "call_journal_unavailable";
 
-    internal async Task<CompanionCallOutcome> CallAsync(Guid deviceId, CompanionCall call, Guid? toolExecutionId, int step, CancellationToken cancellationToken)
+    internal async Task<CompanionCallOutcome> CallAsync(Guid ownerUserId, Guid deviceId, CompanionCall call, Guid? toolExecutionId, int step, CancellationToken cancellationToken)
     {
         if (!CompanionProtocol.EffectfulMethods.Contains(call.Method) || toolExecutionId is null)
             return await router.CallAsync(deviceId, call, cancellationToken);
@@ -161,7 +163,7 @@ internal sealed class DeviceCallRunner(ICompanionDeviceRouter router, IDeviceCal
         (CallReservation Status, JournaledCall? Existing) reservation;
         try
         {
-            reservation = await journal.ReserveAsync(callId, deviceId, call.RunId, toolExecutionId, call.Method, digest, deadline, cancellationToken);
+            reservation = await journal.ReserveAsync(ownerUserId, callId, deviceId, call.RunId, toolExecutionId, call.Method, digest, deadline, cancellationToken);
         }
         catch (Exception exception) when (exception is NpgsqlException or TimeoutException or InvalidOperationException)
         {
@@ -187,7 +189,7 @@ internal sealed class DeviceCallRunner(ICompanionDeviceRouter router, IDeviceCal
                 // The run stopped while asking. What is known so far is still the honest result.
             }
         }
-        await RecordAsync(callId, outcome);
+        await RecordAsync(ownerUserId, callId, outcome);
         return outcome;
     }
 
@@ -244,7 +246,7 @@ internal sealed class DeviceCallRunner(ICompanionDeviceRouter router, IDeviceCal
     }
 
     // A failed write after the effect loses only the record; the outcome already in hand stays true.
-    private async Task RecordAsync(Guid callId, CompanionCallOutcome outcome)
+    private async Task RecordAsync(Guid ownerUserId, Guid callId, CompanionCallOutcome outcome)
     {
         var state = outcome.Status switch
         {
@@ -256,7 +258,7 @@ internal sealed class DeviceCallRunner(ICompanionDeviceRouter router, IDeviceCal
         try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await journal.CompleteAsync(callId, state, outcome.Result, outcome.Error?.Code, deadline.Token);
+            await journal.CompleteAsync(ownerUserId, callId, state, outcome.Result, outcome.Error?.Code, deadline.Token);
         }
         catch (Exception exception) when (exception is NpgsqlException or TimeoutException or OperationCanceledException or InvalidOperationException)
         {

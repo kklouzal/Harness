@@ -6,7 +6,7 @@ internal sealed partial class NodeRunSession
 {
     private async Task<NodeToolOutcome> CopyAsync(NodeCopyPlan plan, NodeToolRequest request, CancellationToken cancellationToken)
     {
-        var book = await Service.Books.ReadAsync(cancellationToken);
+        var book = await Service.Books.ReadAsync(Claim.OwnerUserId, cancellationToken);
         foreach (var side in new[] { plan.From, plan.To })
             if (side.IsDevice && Preflight(side, book, "artifact") is { } refused) return NodeToolOutcome.Failed(refused);
         var scratch = Service.NewScratchDirectory();
