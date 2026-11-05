@@ -716,6 +716,52 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task SettlingAFencedRunWaitsForItsPersistenceWithoutBlockingThatPersistencesOwnerReferences()
+    {
+        await using var fixture = await GlobalConnection.CreateAsync();
+        var (binding, _) = await fixture.BindAsync(fixture.Other, "room");
+        var (run, _) = await AdmitTurnAsync(fixture, "work", "room");
+        await fixture.Exec("UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", ("id", binding));
+
+        // Run persistence: the run row locked, then rows whose foreign keys reference the owner (KEY SHARE).
+        await using var persistence = new NpgsqlConnection(fixture.Cs);
+        await persistence.OpenAsync();
+        await using var transaction = await persistence.BeginTransactionAsync();
+        await using (var setup = new NpgsqlCommand("SET LOCAL statement_timeout='20s'; SELECT 1 FROM runs WHERE id=@run FOR UPDATE",
+            persistence, transaction))
+        {
+            setup.Parameters.AddWithValue("run", run);
+            await setup.ExecuteScalarAsync();
+        }
+        await using var pid = new NpgsqlCommand("SELECT pg_backend_pid()", persistence, transaction);
+        var persistencePid = (int)(await pid.ExecuteScalarAsync())!;
+
+        // Settlement takes the owner row, then waits for the run.
+        var settling = fixture.Lifecycle.SettleOwnerAsync(fixture.Other.Id, CancellationToken.None);
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+        {
+            await using var monitor = new NpgsqlConnection(fixture.Cs);
+            await monitor.OpenAsync(deadline.Token);
+            await using var blocked = new NpgsqlCommand(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE @pid = ANY(pg_blocking_pids(pid)))", monitor);
+            blocked.Parameters.AddWithValue("pid", persistencePid);
+            while (await blocked.ExecuteScalarAsync(deadline.Token) is not true && !settling.IsCompleted)
+                await Task.Delay(5, deadline.Token);
+        }
+        Assert.False(settling.IsCompleted);
+
+        // The persistence's owner reference is not blocked by the settlement's owner lock: no 40P01 either side.
+        await using (var reference = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@owner FOR KEY SHARE", persistence, transaction))
+        {
+            reference.Parameters.AddWithValue("owner", fixture.Other.Id);
+            await reference.ExecuteScalarAsync();
+        }
+        await transaction.CommitAsync();
+        Assert.True(await settling.WaitAsync(TimeSpan.FromSeconds(10)) > 0);
+        Assert.Equal("cancelled", await fixture.Scalar<string>("SELECT status FROM runs WHERE id=@id", ("id", run)));
+    }
+
+    [PostgreSqlFact]
     public async Task TheProjectionHasNoPrivateContentAndOnlyItsBindingWritesIt()
     {
         await using var fixture = await GlobalConnection.CreateAsync();

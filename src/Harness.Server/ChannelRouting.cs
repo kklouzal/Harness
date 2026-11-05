@@ -553,9 +553,14 @@ internal sealed class ChannelRouteLifecycle(
         return settled;
     }
 
+    // Serializes with what changes the owner's authority or purges them (AccountStore and AccountPurge take FOR
+    // UPDATE), with channel turn creation and message mutations (FOR UPDATE), admission (FOR SHARE) and other
+    // settlements. Not FOR UPDATE: that also conflicts with the KEY SHARE every foreign-key reference to the
+    // owner takes, so run persistence, which locks its run and then inserts rows referencing the owner, would
+    // wait on this lock while this settlement waits on that run (40P01).
     private static async Task<bool> LockOwnerAsync(OwnerTransaction ownerDb, Guid owner, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@owner FOR UPDATE", ownerDb.Connection, ownerDb.Transaction);
+        await using var command = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@owner FOR NO KEY UPDATE", ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("owner", owner);
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
