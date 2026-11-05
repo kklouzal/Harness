@@ -788,6 +788,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             : new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
         public void MarkActivity(Guid owner) { }
         public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) => GetStatusAsync(owner, cancellationToken);
+        public Task ApplyNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     // AC80 on the real worker: its pathname can be exactly the platform's bound.
@@ -1339,6 +1340,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
         public void MarkActivity(Guid owner) { }
         public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) => GetStatusAsync(owner, cancellationToken);
+        public Task ApplyNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     /// <summary>A hostile or broken worker: real HTTP over a real socket, with whatever frames its script writes.</summary>
