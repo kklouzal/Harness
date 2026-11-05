@@ -1,7 +1,7 @@
 using System.Text.Json;
 
 /// <summary>What the coordinator observed of a Pod. `Terminated` means every container has a terminated state.</summary>
-internal sealed record OwnerPodObservation(string Name, string Uid, Guid Owner, Guid Generation, string Phase, bool Terminated, bool AllRunning, string? WaitingReason);
+internal sealed record OwnerPodObservation(string Name, string Uid, Guid Owner, Guid Generation, string Phase, bool Terminated, bool AllRunning, string? WaitingReason, bool AnyTerminated = false);
 
 /// <summary>The narrow Kubernetes surface of owner Pods. Deletion always names the exact UID.</summary>
 internal interface IOwnerPodApi
@@ -148,6 +148,6 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
                 if (state.TryGetProperty("waiting", out var wait) && wait.TryGetProperty("reason", out var reason)) waiting = reason.GetString();
             }
         return new OwnerPodObservation(metadata.GetProperty("name").GetString()!, metadata.GetProperty("uid").GetString()!, owner, generation, phase,
-            total > 0 && terminated == total, total > 0 && running == total, waiting);
+            total > 0 && terminated == total, total > 0 && running == total, waiting, terminated > 0);
     }
 }

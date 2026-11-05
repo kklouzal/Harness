@@ -338,7 +338,8 @@ internal sealed class OwnerRuntimeCoordinator(
             cancellationToken.ThrowIfCancellationRequested();
             var pod = await pods.GetPodAsync(podName, cancellationToken);
             if (pod is { AllRunning: true }) return;
-            if (pod is { Terminated: true } || pod?.Phase is "Failed" or "Succeeded")
+            // One component is enough: nothing restarts it, so the rest of the deadline could only keep the person waiting (a bad native home, found in staging).
+            if (pod is { AnyTerminated: true } || pod?.Phase is "Failed" or "Succeeded")
                 throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "The execution environment exited during startup.");
             if (timeProvider.GetUtcNow() >= deadline)
                 throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed,
