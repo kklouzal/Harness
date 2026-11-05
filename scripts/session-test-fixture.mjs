@@ -31,6 +31,8 @@ export const clientBootstrap = (overrides = {}) => ({
 export async function installSessionRoutes(page, { auth = authState, bootstrap = clientBootstrap } = {}) {
   await page.route('**/api/auth/state', (route) => route.fulfill({ json: auth() }))
   await page.route('**/api/client/bootstrap', (route) => route.fulfill({ json: bootstrap() }))
+  // Not offered here, so scripts keep one document per navigation; account-session-ui covers the real entry.
+  await page.route('**/api/client/upgrade', (route) => route.fulfill({ status: 404, json: {} }))
   await page.route('**/api/auth/activity', (route) => route.fulfill({ status: 204 }))
 }
 

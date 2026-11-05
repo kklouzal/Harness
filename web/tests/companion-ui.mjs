@@ -150,7 +150,8 @@ async function open(browser, origin, width, height, s) {
       return json([])
     }
     if (pathname === `/api/providers/${providerId}/models`) return json(catalog)
-    if (pathname === '/api/providers') return json([provider])
+    if (pathname === '/api/providers') return json([{ ...provider, scope: 'instance' }])
+    if (pathname === '/api/admin/providers') return json({ providers: [provider], unavailableDefaultRoles: [] })
     if (pathname === '/api/provider-plugins') return json([plugin])
     if (pathname === '/api/settings') return json(settings)
     if (pathname === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null, providerReason: null, fallback: null })
