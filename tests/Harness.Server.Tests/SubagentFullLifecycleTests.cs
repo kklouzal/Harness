@@ -120,7 +120,7 @@ public sealed partial class SubagentStoreTests
                     Assert.True((await request.OrderedToolCallback!(new(question, []), f.Token)).Success);
                     return new("question-thread", "question-turn", null, null, [], new(null, null, null), HarnessFinishReason.Completed);
                 });
-                await ExecuteLifecycleRun(f, new(root), claim, executor, inline, null);
+                await ExecuteLifecycleRun(f, TestWorkspaces.Create(root), claim, executor, inline, null);
                 Assert.Equal(1, turns);
                 Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM pending_user_questions WHERE owner_user_id=@owner"));
                 await f.Store.SettleAsync(f.Parent.OwnerUserId, claim.Id, f.Token);
@@ -155,7 +155,7 @@ public sealed partial class SubagentStoreTests
                         && message.Content!.Contains("must be the final tool", StringComparison.Ordinal));
                     return Task.FromResult(new HarnessTurnResult(null, null, "Delegated review is queued.", null, [], new(null, null, null), HarnessFinishReason.Completed));
                 });
-                await ExecuteLifecycleRun(f, new(root), f.Parent, executor, false, null);
+                await ExecuteLifecycleRun(f, TestWorkspaces.Create(root), f.Parent, executor, false, null);
                 Assert.Equal(2, turns);
                 Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE parent_run_id=@run"));
                 Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM tool_executions WHERE run_id=@run AND status='malformed_arguments'"));
@@ -184,7 +184,7 @@ public sealed partial class SubagentStoreTests
                         && message.Content!.Contains("No outstanding subagents", StringComparison.Ordinal));
                     return Task.FromResult(new HarnessTurnResult(null, null, "Completed independent work.", null, [], new(null, null, null), HarnessFinishReason.Completed));
                 });
-                await ExecuteLifecycleRun(f, new(root), f.Parent, executor, false, null);
+                await ExecuteLifecycleRun(f, TestWorkspaces.Create(root), f.Parent, executor, false, null);
                 Assert.Equal(2, turns);
                 Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM tool_executions WHERE run_id=@run AND status='execution_failed'"));
                 Assert.Equal("succeeded", await f.Scalar("SELECT status FROM runs WHERE id=@run"));
