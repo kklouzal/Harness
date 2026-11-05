@@ -254,6 +254,70 @@ public sealed partial class MemoryStorePostgreSqlTests
             fixture.OwnerA))!);
     }
 
+    // AC100: one shared endpoint swaps its model at equal width while two owners index and search.
+    [PostgreSqlFact]
+    public async Task ASharedEndpointSwapIsOneSerializedTransitionWithStaleCommitsRejectedAndEveryOwnerRebuilt()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var space = 0;
+        var handler = new EmbeddingHandler(_ => space switch { 0 => [1, 0, 0], 1 => [0, 1, 0], _ => [0, 0, 1] });
+        var store = fixture.Store(handler);
+        var mine = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "owner a private source");
+        var theirs = await fixture.InsertMessageAsync(fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "owner b private source");
+        await IndexAsync(fixture, store, mine);
+        await IndexAsync(fixture, store, theirs);
+        var before = (byte[])(await QueryAsync(
+            "SELECT harness_embedding_profile_fingerprint(p) FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id IS NULL",
+            fixture.OwnerA))!;
+
+        space = 1;
+        var indexed = handler.Inputs.Count;
+        Assert.Equal(1, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+        // Sampled in that owner's transaction: nothing of the other owner's reached the endpoint.
+        Assert.DoesNotContain(handler.Inputs.Skip(indexed), input => input.Contains("owner b"));
+        Assert.Equal((1, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        // One shared generation: the other owner's check neither advances it again nor needs its own.
+        Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerB));
+        Assert.Equal((1, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerB));
+
+        // A commit still holding the old fingerprint is rejected for any owner.
+        foreach (var owner in new[] { fixture.OwnerA, fixture.OwnerB })
+        {
+            await using var scope = await OwnerDb.BeginAsync(InstanceScope.ConnectionString!, owner, CancellationToken.None);
+            Assert.False(await EmbeddingIndexProfile.LockCurrentAsync(scope.Connection, scope.Transaction, owner, before, CancellationToken.None));
+        }
+        // Neither owner's old vectors are compared with the new space.
+        Assert.Empty(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "private", 10, CancellationToken.None));
+        Assert.Empty(await store.SearchAsync(fixture.OwnerB, fixture.AgentOtherOwner, "private", 10, CancellationToken.None));
+
+        // Both owners are queued by the rotation and rebuilt, each still seeing only its own source.
+        await store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.True(await fixture.JobExistsAsync(mine));
+        Assert.True(await fixture.JobExistsAsync(theirs));
+        await IndexAsync(fixture, store, mine);
+        await IndexAsync(fixture, store, theirs);
+        Assert.Equal(await fixture.ReadMemoryIdAsync(mine),
+            Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "private", 10, CancellationToken.None)).Id);
+        Assert.Equal(await fixture.ReadMemoryIdAsync(theirs),
+            Assert.Single(await store.SearchAsync(fixture.OwnerB, fixture.AgentOtherOwner, "private", 10, CancellationToken.None)).Id);
+
+        // The transition waits for a configuration edit holding the instance lock, then applies.
+        space = 2;
+        await using (var edit = new NpgsqlConnection(InstanceScope.ConnectionString))
+        {
+            await edit.OpenAsync();
+            await using var transaction = await edit.BeginTransactionAsync();
+            await using (var hold = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", edit, transaction))
+                await hold.ExecuteScalarAsync();
+            var transition = SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA);
+            await Task.Delay(750);
+            Assert.False(transition.IsCompleted);
+            await transaction.RollbackAsync();
+            Assert.Equal(1, await transition);
+        }
+        Assert.Equal((2, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerB));
+    }
+
     // The global pass is bounded per pass but pages with an owner cursor, so owners beyond the first
     // page are verified on later passes instead of never (each pass previously re-read the same page).
     [PostgreSqlFact]

@@ -70,7 +70,7 @@ internal static class LanguagePackEndpoints
                     sessions = Array.Empty<object>()
                 });
             }
-        });
+        }).RequireAdministrator();
         return app;
     }
 
