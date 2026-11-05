@@ -1,7 +1,9 @@
 /// <summary>
 /// The fixed owner Pod (spec 12-14): an execution container and a native-provider worker, separate process
-/// namespaces, disjoint mounts, no API token, and one narrow initializer. No field comes from a request;
-/// the admission policy checks the same shape, so a change here needs one there.
+/// namespaces, disjoint mounts, no API token, and one narrow initializer. Beside it, the fixed Claude sign-in Pod:
+/// that same native container alone, since a pending login's loopback listener must share a network namespace with
+/// no agent command (spec 13.1). No field comes from a request; the admission policy checks the same two shapes,
+/// so a change here needs one there.
 /// </summary>
 internal static class OwnerPodTemplate
 {
@@ -9,45 +11,85 @@ internal static class OwnerPodTemplate
     internal const string ManagedByValue = "harness-server";
     internal const string OwnerLabel = "harness.kklouzal.com/owner";
     internal const string GenerationLabel = "harness.kklouzal.com/generation";
+    internal const string RoleLabel = "harness.kklouzal.com/role";
+    internal const string RoleOwner = "owner";
+    internal const string RoleSignIn = "native-sign-in";
+    internal const string RoleEnvironmentVariable = "HARNESS_RUNTIME_ROLE";
     private const long WorkspaceUid = 1654;
     internal const string InitializerCommand =
         "chown root:1654 /workspaces && chmod 1770 /workspaces && test ! -L /workspaces/projects && mkdir -p /workspaces/projects "
         + "&& chown root:1654 /workspaces/projects && chmod 1770 /workspaces/projects";
 
+    private static readonly object Hardened = new
+    {
+        runAsUser = WorkspaceUid,
+        runAsGroup = WorkspaceUid,
+        runAsNonRoot = true,
+        allowPrivilegeEscalation = false,
+        readOnlyRootFilesystem = true,
+        capabilities = new { drop = new[] { "ALL" } },
+        seccompProfile = new { type = "RuntimeDefault" }
+    };
+
+    private static object[] IdentityEnvironment(Guid owner, Guid generation) =>
+    [
+        new { name = "HARNESS_RUNTIME_OWNER", value = owner.ToString("D") },
+        new { name = "HARNESS_RUNTIME_GENERATION", value = generation.ToString("D") },
+        new { name = "HARNESS_RUNTIME_POD_UID", valueFrom = new { fieldRef = new { fieldPath = "metadata.uid" } } }
+    ];
+
+    private static object NativeContainer(OwnerRuntimeSettings settings, object[] environment) => new
+    {
+        name = "native",
+        image = settings.NativeImage,
+        env = environment,
+        securityContext = Hardened,
+        // Idle measurements only so far (worker about 95 MiB, app-server about 95, each Claude session about 150): see the
+        // multi-user ledger's MD22. Real inference with real contexts is staging's to measure before this is final.
+        resources = new
+        {
+            requests = new { cpu = "50m", memory = "128Mi" },
+            limits = new { cpu = "1", memory = "1Gi" }
+        },
+        startupProbe = new { exec = new { command = HealthCommand(OwnerRuntimeSettings.NativeControlInPod) }, periodSeconds = 1, failureThreshold = 110 },
+        volumeMounts = new object[]
+        {
+            new { name = "native-home", mountPath = "/var/lib/harness/native" },
+            new { name = "native-control", mountPath = OwnerRuntimeSettings.NativeControlInPod },
+            new { name = "native-tmp", mountPath = "/tmp" },
+            new { name = "native-shm", mountPath = "/dev/shm" }
+        }
+    };
+
+    private static object[] NativeVolumes(OwnerRuntimeSettings settings, Guid owner, Guid generation) =>
+    [
+        HostDirectory("native-home", settings.HostNativeHome(owner)),
+        HostDirectory("native-control", settings.HostControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentNative)),
+        Memory("native-tmp", "256Mi"),
+        Memory("native-shm", "64Mi")
+    ];
+
+    private static object Metadata(OwnerRuntimeSettings settings, string name, Guid owner, Guid generation, string role) => new
+    {
+        name,
+        @namespace = settings.Namespace,
+        labels = new Dictionary<string, string>
+        {
+            [ManagedByLabel] = ManagedByValue,
+            [OwnerLabel] = owner.ToString("D"),
+            [GenerationLabel] = generation.ToString("D"),
+            [RoleLabel] = role
+        }
+    };
+
     internal static object Build(OwnerRuntimeSettings settings, Guid owner, Guid generation)
     {
-        var name = OwnerRuntimeSettings.PodName(owner, generation);
-        var hardened = new
-        {
-            runAsUser = WorkspaceUid,
-            runAsGroup = WorkspaceUid,
-            runAsNonRoot = true,
-            allowPrivilegeEscalation = false,
-            readOnlyRootFilesystem = true,
-            capabilities = new { drop = new[] { "ALL" } },
-            seccompProfile = new { type = "RuntimeDefault" }
-        };
-        object[] identityEnv =
-        [
-            new { name = "HARNESS_RUNTIME_OWNER", value = owner.ToString("D") },
-            new { name = "HARNESS_RUNTIME_GENERATION", value = generation.ToString("D") },
-            new { name = "HARNESS_RUNTIME_POD_UID", valueFrom = new { fieldRef = new { fieldPath = "metadata.uid" } } }
-        ];
+        var identityEnv = IdentityEnvironment(owner, generation);
         return new Dictionary<string, object?>
         {
             ["apiVersion"] = "v1",
             ["kind"] = "Pod",
-            ["metadata"] = new
-            {
-                name,
-                @namespace = settings.Namespace,
-                labels = new Dictionary<string, string>
-                {
-                    [ManagedByLabel] = ManagedByValue,
-                    [OwnerLabel] = owner.ToString("D"),
-                    [GenerationLabel] = generation.ToString("D")
-                }
-            },
+            ["metadata"] = Metadata(settings, OwnerRuntimeSettings.PodName(owner, generation), owner, generation, RoleOwner),
             ["spec"] = new
             {
                 restartPolicy = "Never",
@@ -88,7 +130,7 @@ internal static class OwnerPodTemplate
                         image = settings.ExecutionImage,
                         // Inside this generation's control leaf, where the server created it.
                         env = (object[])[.. identityEnv, new { name = "TMPDIR", value = $"{OwnerRuntimeSettings.ExecutionControlInPod}/tmp" }],
-                        securityContext = hardened,
+                        securityContext = Hardened,
                         resources = new
                         {
                             requests = new { cpu = "50m", memory = "128Mi" },
@@ -104,44 +146,45 @@ internal static class OwnerPodTemplate
                             new { name = "exec-shm", mountPath = "/dev/shm" }
                         }
                     },
-                    new
-                    {
-                        name = "native",
-                        image = settings.NativeImage,
-                        env = identityEnv,
-                        securityContext = hardened,
-                        // Idle measurements only so far (worker about 95 MiB, app-server about 95, each Claude session about 150): see the
-                        // multi-user ledger's MD22. Real inference with real contexts is staging's to measure before this is final.
-                        resources = new
-                        {
-                            requests = new { cpu = "50m", memory = "128Mi" },
-                            limits = new { cpu = "1", memory = "1Gi" }
-                        },
-                        startupProbe = new { exec = new { command = HealthCommand(OwnerRuntimeSettings.NativeControlInPod) }, periodSeconds = 1, failureThreshold = 110 },
-                        volumeMounts = new object[]
-                        {
-                            new { name = "native-home", mountPath = "/var/lib/harness/native" },
-                            new { name = "native-control", mountPath = OwnerRuntimeSettings.NativeControlInPod },
-                            new { name = "native-tmp", mountPath = "/tmp" },
-                            new { name = "native-shm", mountPath = "/dev/shm" }
-                        }
-                    }
+                    NativeContainer(settings, identityEnv)
                 },
-                volumes = new object[]
-                {
+                volumes = (object[])
+                [
                     HostDirectory("workspaces", settings.HostOwnerRoot(owner)),
                     HostDirectory("tools", settings.HostToolsRoot),
                     HostDirectory("exec-control", settings.HostControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentExecution)),
                     Memory("exec-tmp", "1Gi"),
                     Memory("exec-shm", "1Gi"),
-                    HostDirectory("native-home", settings.HostNativeHome(owner)),
-                    HostDirectory("native-control", settings.HostControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentNative)),
-                    Memory("native-tmp", "256Mi"),
-                    Memory("native-shm", "64Mi")
-                }
+                    .. NativeVolumes(settings, owner, generation)
+                ]
             }
         };
     }
+
+    /// <summary>The native container, its home and its own control leaf, and nothing else: no workspace, no execution component, no initializer.</summary>
+    internal static object BuildSignIn(OwnerRuntimeSettings settings, Guid owner, Guid signIn) => new Dictionary<string, object?>
+    {
+        ["apiVersion"] = "v1",
+        ["kind"] = "Pod",
+        ["metadata"] = Metadata(settings, OwnerRuntimeSettings.SignInPodName(owner, signIn), owner, signIn, RoleSignIn),
+        ["spec"] = new
+        {
+            restartPolicy = "Never",
+            automountServiceAccountToken = false,
+            enableServiceLinks = false,
+            shareProcessNamespace = false,
+            hostNetwork = false,
+            hostPID = false,
+            hostIPC = false,
+            nodeSelector = new Dictionary<string, string> { ["kubernetes.io/hostname"] = settings.Node },
+            terminationGracePeriodSeconds = (long)settings.TerminationGrace.TotalSeconds,
+            containers = new object[]
+            {
+                NativeContainer(settings, [.. IdentityEnvironment(owner, signIn), new { name = RoleEnvironmentVariable, value = RoleSignIn }])
+            },
+            volumes = NativeVolumes(settings, owner, signIn)
+        }
+    };
 
     // Tokenless and content-free. Anything bearing a secret stays off argv, where sandboxed commands could read /proc.
     private static string[] HealthCommand(string controlDirectory) =>

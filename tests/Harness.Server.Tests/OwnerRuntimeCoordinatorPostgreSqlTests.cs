@@ -15,6 +15,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     {
         internal readonly Dictionary<string, OwnerPodObservation> Pods = new();
         internal int Creates;
+        internal int SignInCreates;
         internal readonly List<string> Deletes = [];
         internal readonly List<(Guid Owner, IReadOnlyList<string> Ranges)> Policies = [];
         internal bool AllRunningOnCreate = true;
@@ -33,6 +34,14 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
             var uid = Guid.NewGuid().ToString();
             lock (Pods) Pods[name] = new(name, uid, owner, generation, "Running", false, AllRunningOnCreate, null);
             return uid;
+        }
+        public Task<string> CreateSignInPodAsync(Guid owner, Guid signIn, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref SignInCreates);
+            var name = OwnerRuntimeSettings.SignInPodName(owner, signIn);
+            var uid = Guid.NewGuid().ToString();
+            lock (Pods) Pods[name] = new(name, uid, owner, signIn, "Running", false, AllRunningOnCreate, null, OwnerPodTemplate.RoleSignIn);
+            return Task.FromResult(uid);
         }
         public Task<OwnerPodObservation?> GetPodAsync(string name, CancellationToken cancellationToken)
         {
@@ -75,6 +84,19 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     {
         internal NativeWorkerState State { get; set; } = new(0, 0, 0, false);
         internal bool HostsRetired { get; set; }
+        internal int Fences;
+        internal List<long?> Releases { get; } = [];
+        internal Exception? FenceFailure { get; set; }
+        public override Task<NativeAuthScope> FenceExternalSignInAsync(NativeCall call, CancellationToken cancellationToken)
+        {
+            Fences++;
+            return FenceFailure is null ? Task.FromResult(new NativeAuthScope(7, false)) : Task.FromException<NativeAuthScope>(FenceFailure);
+        }
+        public override Task<NativeAuthScope> ReleaseExternalSignInFenceAsync(NativeCall call, CancellationToken cancellationToken)
+        {
+            Releases.Add(call.AuthGeneration);
+            return Task.FromResult(new NativeAuthScope(call.AuthGeneration, false));
+        }
         public override Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken) => Task.FromResult(State);
         public override Task<NativeSettlement> RetireIdleHostsAsync(CancellationToken cancellationToken)
         {
@@ -88,6 +110,12 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     {
         internal FakeRuntime Runtime { get; } = new();
         internal FakeNative Native { get; } = new();
+        internal FakeNative SignInNative { get; } = new();
+        internal bool FailSignInConnect { get; set; }
+        public Task<INativeWorkerClient> ConnectSignInAsync(Guid owner, Guid signIn, string podUid, CancellationToken cancellationToken) =>
+            FailSignInConnect
+                ? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "no")
+                : Task.FromResult<INativeWorkerClient>(SignInNative);
         // What a real Pod gives once it is gone: both sockets refuse. A test keeps them answering to model a process outliving its API object.
         internal bool ComponentsGone { get; set; } = true;
         internal bool FailConnect { get; set; }
@@ -434,6 +462,267 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         Directory.CreateSymbolicLink(fixture.Settings.ServerNativeHome(owner), elsewhere);
         await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None));
         Assert.True(File.Exists(Path.Combine(elsewhere, "kept")));
+    }
+
+    // ---- OD9: Claude sign-in's own Pod, beside the owner's and apart from everything that manages it.
+
+    private static Task<Guid> StartSignInAsync(Fixture fixture, Guid owner, Func<INativeWorkerClient, Task>? start = null) =>
+        fixture.Coordinator.StartClaudeSignInAsync(owner, (worker, _) => start?.Invoke(worker) ?? Task.CompletedTask, CancellationToken.None);
+
+    private static async Task SignInGoneAsync(Fixture fixture, Guid owner)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (fixture.Coordinator.TryRunningClaudeSignIn(owner) is not null || fixture.Coordinator.IsClaudeSignInPending(owner)
+            || Directory.EnumerateFileSystemEntries(fixture.Settings.ServerControlRoot).Any(entry => Directory.Exists(entry) && Path.GetFileName(entry) == owner.ToString("D")
+                && Directory.EnumerateDirectories(entry).Any(leaf => !Directory.Exists(Path.Combine(leaf, OwnerRuntimeSettings.ComponentExecution)))))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The sign-in Pod's end was not established.");
+            await Task.Delay(20);
+        }
+    }
+
+    // A slot is sized for an owner Pod, 4 GiB. This is 1 GiB, and the owner may need it precisely to use the Pod they cannot yet have: it has its own small bound.
+    [PostgreSqlFact]
+    public async Task ASignInPodIsItsOwnShapeAndTakesNoExecutionSlot()
+    {
+        await using var fixture = await StartAsync(maximumActivePods: 1);
+        var (busy, owner, third, fourth) = (await fixture.OwnerAsync(), await fixture.OwnerAsync(), await fixture.OwnerAsync(), await fixture.OwnerAsync());
+        await using var lease = await fixture.Coordinator.AcquireAsync(busy, OwnerRuntimePurpose.Run, CancellationToken.None);
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.AcquireAsync(fourth, OwnerRuntimePurpose.Run, CancellationToken.None));
+
+        INativeWorkerClient? handed = null;
+        var signIn = await StartSignInAsync(fixture, owner, worker => { handed = worker; return Task.CompletedTask; });
+
+        Assert.Same(fixture.Connector.SignInNative, handed);
+        Assert.Same(fixture.Connector.SignInNative, fixture.Coordinator.TryRunningClaudeSignIn(owner));
+        Assert.True(fixture.Coordinator.IsClaudeSignInPending(owner));
+        var pod = fixture.Pods.Pods[OwnerRuntimeSettings.SignInPodName(owner, signIn)];
+        Assert.Equal(OwnerPodTemplate.RoleSignIn, pod.Role);
+        // No generation: no row, and the owner's Pod and tools stay what they were.
+        Assert.Null(await fixture.Store.GetAsync(owner, CancellationToken.None));
+        Assert.DoesNotContain(owner, fixture.Coordinator.RunningOwners);
+        Assert.Null(fixture.Coordinator.TryRunningNative(owner));
+        // Its own leaf and token, and nothing of a generation's.
+        Assert.True(File.Exists(fixture.Settings.ControlTokenPath(owner, signIn, OwnerRuntimeSettings.ComponentNative)));
+        Assert.False(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, signIn, OwnerRuntimeSettings.ComponentExecution)));
+        Assert.True(Directory.Exists(fixture.Settings.ServerNativeHome(owner)));
+        Assert.False(Directory.Exists(fixture.Settings.ServerOwnerRoot(owner)));
+
+        // One per owner, and few at once.
+        var second = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => StartSignInAsync(fixture, owner));
+        Assert.Equal(OwnerRuntimeUnavailableException.Capacity, second.Code);
+        await StartSignInAsync(fixture, third);
+        Assert.Equal(OwnerRuntimeUnavailableException.Capacity, (await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => StartSignInAsync(fixture, fourth))).Code);
+        Assert.Equal(OwnerRuntimeSettings.DefaultMaximumSignInPods, fixture.Pods.SignInCreates);
+
+        await fixture.Coordinator.EndClaudeSignInAsync(owner, signIn, CancellationToken.None);
+        await SignInGoneAsync(fixture, owner);
+        Assert.Contains(pod.Name, fixture.Pods.Deletes);
+        Assert.False(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, signIn, OwnerRuntimeSettings.ComponentNative)));
+        await StartSignInAsync(fixture, fourth);
+    }
+
+    [PostgreSqlFact]
+    public async Task ARunningWorkerIsFencedFirstAndATurnThatKeepsRunningRefusesTheSignIn()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        var ownerPods = fixture.Pods.Creates;
+
+        fixture.Connector.Native.FenceFailure = new ProviderAuthenticationCapacityException(new InvalidOperationException("a turn is running"));
+        var started = false;
+        await Assert.ThrowsAsync<ProviderAuthenticationCapacityException>(() => StartSignInAsync(fixture, owner, _ => { started = true; return Task.CompletedTask; }));
+        Assert.Equal(1, fixture.Connector.Native.Fences);
+        Assert.False(started);
+        Assert.Equal(0, fixture.Pods.SignInCreates);
+        // Refused, not fenced: nothing was marked, so there is nothing to take off.
+        Assert.Empty(fixture.Connector.Native.Releases);
+        await SignInGoneAsync(fixture, owner);
+
+        // A worker past its turns: fenced, then the Pod. The owner's Pod carries on beside it, and is not replaced.
+        fixture.Connector.Native.FenceFailure = null;
+        fixture.Connector.SignInNative.State = new(0, 1, 0, false);
+        await StartSignInAsync(fixture, owner, _ => { Assert.Equal(2, fixture.Connector.Native.Fences); started = true; return Task.CompletedTask; });
+        Assert.True(started);
+        Assert.Equal(ownerPods, fixture.Pods.Creates);
+        Assert.Same(fixture.Connector.Native, fixture.Coordinator.TryRunningNative(owner));
+        // The wait released what pinned the owner's Pod for it.
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        Assert.True(fixture.Coordinator.IsClaudeSignInPending(owner));
+    }
+
+    // Nothing launched, so nothing changed. Once it may have launched, only a new sign-in clears it.
+    [PostgreSqlFact]
+    public async Task AFailedStartLiftsTheFenceOnlyIfTheLoginNeverLaunched()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+
+        fixture.Connector.FailSignInConnect = true;
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => StartSignInAsync(fixture, owner));
+        Assert.Equal([7L], fixture.Connector.Native.Releases);
+        await SignInGoneAsync(fixture, owner);
+        Assert.Contains(fixture.Pods.Deletes, name => name.StartsWith("harness-signin-", StringComparison.Ordinal));
+
+        fixture.Connector.FailSignInConnect = false;
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => StartSignInAsync(fixture, owner, _ => throw new ProviderUnavailableException("the login may have started")));
+        Assert.Single(fixture.Connector.Native.Releases);
+        await SignInGoneAsync(fixture, owner);
+    }
+
+    // Unknown is not settled. A worker that says a login or writer remains, or says nothing, keeps Claude work out until the Pod's end is proved.
+    [PostgreSqlFact]
+    public async Task TheFenceLiftsOnTheWorkersWordOrOnProofAndAStoppedPodBlocksTheNextUntilItIsGone()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var signIn = await StartSignInAsync(fixture, owner);
+        fixture.Pods.DeletesLinger = true;
+        fixture.Connector.SignInNative.State = new(0, 0, 1, false);
+
+        await fixture.Coordinator.EndClaudeSignInAsync(owner, signIn, CancellationToken.None);
+        Assert.True(fixture.Coordinator.IsClaudeSignInPending(owner));
+        Assert.Null(fixture.Coordinator.TryRunningClaudeSignIn(owner));
+
+        // A retry waits for the old one, however briefly, and never overlaps it.
+        var retry = StartSignInAsync(fixture, owner);
+        await Task.Delay(100);
+        Assert.False(retry.IsCompleted);
+        Assert.Equal(1, fixture.Pods.SignInCreates);
+
+        fixture.Pods.DeletesLinger = false;
+        var next = await retry.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotEqual(signIn, next);
+        Assert.Equal(2, fixture.Pods.SignInCreates);
+
+        // A worker with nothing left lifts the fence at once, while its Pod takes its time.
+        fixture.Pods.DeletesLinger = true;
+        fixture.Connector.SignInNative.State = new(0, 0, 0, false);
+        await fixture.Coordinator.EndClaudeSignInAsync(owner, next, CancellationToken.None);
+        Assert.False(fixture.Coordinator.IsClaudeSignInPending(owner));
+        Assert.Contains(OwnerRuntimeSettings.SignInPodName(owner, next), fixture.Pods.Pods.Keys);
+    }
+
+    // The API emptied by someone's force-delete is no proof: the worker's socket must refuse too.
+    [PostgreSqlFact]
+    public async Task AGoneSignInPodIsNotOverUntilItsWorkerIsToo()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var signIn = await StartSignInAsync(fixture, owner);
+        fixture.Connector.ComponentsGone = false;
+        fixture.Connector.SignInNative.State = new(0, 1, 0, false);
+        lock (fixture.Pods.Pods) fixture.Pods.Pods.Clear();
+
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.True(fixture.Coordinator.IsClaudeSignInPending(owner));
+        Assert.True(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, signIn, OwnerRuntimeSettings.ComponentNative)));
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None));
+
+        fixture.Connector.ComponentsGone = true;
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await SignInGoneAsync(fixture, owner);
+    }
+
+    [PostgreSqlFact]
+    public async Task APassEndsASignInThatExpiredOrSettledWithNobodyWatching()
+    {
+        await using var fixture = await StartAsync();
+        var (expiring, unwatched) = (await fixture.OwnerAsync(), await fixture.OwnerAsync());
+
+        // A login still pending is left alone until its deadline.
+        fixture.Connector.SignInNative.State = new(0, 1, 0, false);
+        var first = await StartSignInAsync(fixture, expiring);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.True(fixture.Coordinator.IsClaudeSignInPending(expiring));
+        Assert.DoesNotContain(OwnerRuntimeSettings.SignInPodName(expiring, first), fixture.Pods.Deletes);
+        fixture.Time.Advance(OwnerRuntimeSettings.SignInLifetime + fixture.Settings.StartupDeadline + fixture.Settings.TerminationGrace);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await SignInGoneAsync(fixture, expiring);
+        Assert.Contains(OwnerRuntimeSettings.SignInPodName(expiring, first), fixture.Pods.Deletes);
+
+        var second = await StartSignInAsync(fixture, unwatched);
+        fixture.Connector.SignInNative.State = new(0, 0, 0, false);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await SignInGoneAsync(fixture, unwatched);
+        Assert.Contains(OwnerRuntimeSettings.SignInPodName(unwatched, second), fixture.Pods.Deletes);
+    }
+
+    // Purge must not retire a home a sign-in Pod still has mounted, whatever state the owner's own Pod is in.
+    [PostgreSqlFact]
+    public async Task StoppingAnAccountWaitsForItsSignInPodAndPurgeWaitsForThat()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var signIn = await StartSignInAsync(fixture, owner);
+        var credential = Path.Combine(fixture.Settings.ServerNativeHome(owner), "credential");
+        await File.WriteAllTextAsync(credential, "secret");
+        fixture.Pods.DeletesLinger = true;
+
+        var stopping = await fixture.Coordinator.StopForAccountAsync(owner, CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Draining, stopping.State);
+        Assert.Equal("sign_in_stopping", stopping.ReasonCode);
+        Assert.Contains(OwnerRuntimeSettings.SignInPodName(owner, signIn), fixture.Pods.Deletes);
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None));
+        Assert.Equal(0, await fixture.Coordinator.SweepNativeSessionsAsync(owner, CancellationToken.None));
+        Assert.True(File.Exists(credential));
+
+        fixture.Pods.DeletesLinger = false;
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.StopForAccountAsync(owner, CancellationToken.None)).State);
+        await fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None);
+        Assert.False(Directory.Exists(fixture.Settings.ServerNativeHome(owner)));
+    }
+
+    [PostgreSqlFact]
+    public async Task AnInactiveAccountCannotStartASignIn()
+    {
+        await using var fixture = await StartAsync();
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => StartSignInAsync(fixture, Guid.NewGuid()));
+        Assert.Equal(0, fixture.Pods.SignInCreates);
+    }
+
+    // A restarted server remembers no sign-in, and no row claims one: it is deleted before anything is admitted, its token with it, and a generation beside it is untouched.
+    [PostgreSqlFact]
+    public async Task ARestartDeletesAnUnclaimedSignInPodAndKeepsTheOwnersGeneration()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        var row = (await fixture.Store.GetAsync(owner, CancellationToken.None))!;
+        var signIn = await StartSignInAsync(fixture, owner);
+        var signInPod = OwnerRuntimeSettings.SignInPodName(owner, signIn);
+        var orphan = Guid.NewGuid();
+        new OwnerRuntimeFiles(fixture.Settings).PrepareSignIn(owner, orphan);
+        fixture.Pods.DeletesLinger = true;
+        var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
+            fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+
+        var reconciling = restarted.ReconcileAtStartupAsync(CancellationToken.None);
+        await Task.Delay(200);
+        Assert.False(reconciling.IsCompleted);
+        Assert.Contains(signInPod, fixture.Pods.Deletes);
+        Assert.DoesNotContain(row.PodName, fixture.Pods.Deletes);
+        lock (fixture.Pods.Pods) fixture.Pods.Pods.Remove(signInPod);
+        await reconciling.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var kept = (await fixture.Store.GetAsync(owner, CancellationToken.None))!;
+        Assert.Equal(OwnerRuntimeStates.Ready, kept.State);
+        Assert.Equal(row.Generation, kept.Generation);
+        Assert.NotNull(restarted.TryRunning(owner));
+        Assert.False(restarted.IsClaudeSignInPending(owner));
+        Assert.False(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, orphan, OwnerRuntimeSettings.ComponentNative)));
+        Assert.False(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, signIn, OwnerRuntimeSettings.ComponentNative)));
+        Assert.True(Directory.Exists(fixture.Settings.ServerControlLeaf(owner, row.Generation!.Value, OwnerRuntimeSettings.ComponentExecution)));
+        // The pass after it sees only rows, so a sign-in Pod is never taken for a generation.
+        await restarted.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
     }
 
     [PostgreSqlFact]

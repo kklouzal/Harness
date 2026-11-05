@@ -1,5 +1,5 @@
-# Where each user's agent commands and native providers run: one on-demand Pod per owner, created only
-# by the Harness server (docs/execution.md#owner-pods). Direct hostPath mounts rule out the Baseline and
+# Where each user's agent commands and native providers run: one on-demand Pod per owner, plus at most one
+# Claude sign-in Pod beside it, created only by the Harness server (docs/execution.md#owner-pods). Direct hostPath mounts rule out the Baseline and
 # Restricted Pod Security levels, so this namespace is not labeled as either. Isolation comes from the
 # admission policy below, which pins the exact Pod template, and from the network policy.
 apiVersion: v1
@@ -47,9 +47,10 @@ roleRef:
   kind: Role
   name: harness-owner-runtimes
 ---
-# Pins what can run here to the fixed template. Kubernetes RBAC cannot filter Pod creation by content, so
-# this is what stops a compromised server from mounting another owner's tree or a wider host path. Any
-# change to OwnerPodTemplate.cs needs one here. OwnerRuntimeBoundaryTests compares the two; only staging runs allowed and
+# Pins what can run here to the two fixed templates, told apart by the role label: an owner Pod, and a
+# Claude sign-in Pod that is that Pod's native container alone. Kubernetes RBAC cannot filter Pod creation by
+# content, so this is what stops a compromised server from mounting another owner's tree or a wider host path.
+# Any change to OwnerPodTemplate.cs needs one here. OwnerRuntimeBoundaryTests compares the two; only staging runs allowed and
 # rejected specifications through a real API server (AC46).
 # The two image tags below are the release tag, rewritten with every other harness-*:<tag> by the release
 # procedure, and must equal Execution__ExecutionImage and Execution__NativeImage in server.yaml. The node
@@ -79,6 +80,11 @@ spec:
       expression: "has(object.metadata.labels) && 'harness.kklouzal.com/owner' in object.metadata.labels ? object.metadata.labels['harness.kklouzal.com/owner'] : ''"
     - name: generation
       expression: "has(object.metadata.labels) && 'harness.kklouzal.com/generation' in object.metadata.labels ? object.metadata.labels['harness.kklouzal.com/generation'] : ''"
+    # A distinct value, not a looser rule: each one admits exactly its own shape, and anything else admits nothing.
+    - name: role
+      expression: "has(object.metadata.labels) && 'harness.kklouzal.com/role' in object.metadata.labels ? object.metadata.labels['harness.kklouzal.com/role'] : ''"
+    - name: signIn
+      expression: "variables.role == 'native-sign-in'"
     - name: execImage
       expression: "'harness-exec-runtime:0103a060b707'"
     - name: nativeImage
@@ -87,7 +93,12 @@ spec:
       expression: "object.spec.volumes.filter(v, has(v.hostPath))"
     - name: expectedHostPaths
       expression: >-
-        {
+        variables.signIn
+        ? {
+          'native-home': '/srv/harness/native/' + variables.owner,
+          'native-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/native'
+        }
+        : {
           'workspaces': '/srv/harness/workspaces/users/' + variables.owner,
           'tools': '/srv/harness/tools',
           'exec-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/exec',
@@ -95,7 +106,7 @@ spec:
           'native-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/native'
         }
     - name: memoryVolumes
-      expression: "['exec-tmp', 'exec-shm', 'native-tmp', 'native-shm']"
+      expression: "variables.signIn ? {'native-tmp': '256Mi', 'native-shm': '64Mi'} : {'exec-tmp': '1Gi', 'exec-shm': '1Gi', 'native-tmp': '256Mi', 'native-shm': '64Mi'}"
     - name: execMounts
       expression: >-
         {
@@ -122,35 +133,57 @@ spec:
   validations:
     - expression: "request.userInfo.username == 'system:serviceaccount:harness:harness-server'"
       message: Only the Harness server creates owner Pods.
-    - expression: "request.subResource == '' && request.operation == 'CREATE'"
+    # An admission request leaves out an empty subResource, so reading it unguarded fails every create.
+    - expression: "!has(request.subResource) && request.operation == 'CREATE'"
       message: Owner Pods are immutable, with no ephemeral containers.
     - expression: "variables.owner.matches('^' + variables.uuid + '$') && variables.generation.matches('^' + variables.uuid + '$')"
       message: Owner and generation labels must be UUIDs.
+    - expression: "variables.role == 'owner' || variables.signIn"
+      message: A Pod here is an owner Pod or a sign-in Pod.
+    # The namespace's network policy selects this label: a Pod without it would have no egress boundary at all.
+    - expression: "'app.kubernetes.io/managed-by' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/managed-by'] == 'harness-server'"
+      message: Owner Pods carry the label their network policy selects.
     - expression: "object.spec.restartPolicy == 'Never' && object.spec.automountServiceAccountToken == false && object.spec.enableServiceLinks == false"
       message: Owner Pods do not restart and have no API token.
-    - expression: "object.spec.shareProcessNamespace == false && object.spec.hostNetwork == false && object.spec.hostPID == false && object.spec.hostIPC == false"
+    # A false host namespace field is left out of the object, so has() is the check.
+    - expression: "object.spec.shareProcessNamespace == false && !has(object.spec.hostNetwork) && !has(object.spec.hostPID) && !has(object.spec.hostIPC)"
       message: Owner Pods use separate process namespaces and no host namespaces.
     - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'k8s-cp-03' && !has(object.spec.nodeName)"
       message: Owner Pods run on the storage node.
     - expression: >-
         !has(object.spec.hostAliases) && !has(object.spec.runtimeClassName) && !has(object.spec.dnsConfig)
+        && !has(object.spec.priorityClassName) && !has(object.spec.imagePullSecrets) && object.spec.dnsPolicy == 'ClusterFirst'
         && (!has(object.spec.serviceAccountName) || object.spec.serviceAccountName == 'default')
         && (!has(object.spec.securityContext) || (!has(object.spec.securityContext.sysctls)
-          && !has(object.spec.securityContext.supplementalGroups) && !has(object.spec.securityContext.fsGroup)))
+          && !has(object.spec.securityContext.supplementalGroups) && !has(object.spec.securityContext.fsGroup)
+          && !has(object.spec.securityContext.seLinuxOptions) && !has(object.spec.securityContext.appArmorProfile)))
       message: Owner Pods take no other identity, host mapping, runtime or kernel settings.
-    - expression: "object.spec.containers.size() == 2 && variables.execContainer.size() == 1 && variables.nativeContainer.size() == 1"
-      message: An owner Pod has exactly the execution and native-worker containers.
-    - expression: "variables.execContainer[0].image == variables.execImage && variables.nativeContainer[0].image == variables.nativeImage"
+    - expression: >-
+        variables.signIn
+        ? object.spec.containers.size() == 1 && variables.nativeContainer.size() == 1
+        : object.spec.containers.size() == 2 && variables.execContainer.size() == 1 && variables.nativeContainer.size() == 1
+      message: An owner Pod has exactly the execution and native-worker containers, and a sign-in Pod exactly the native worker.
+    - expression: "variables.nativeContainer[0].image == variables.nativeImage && (variables.signIn || variables.execContainer[0].image == variables.execImage)"
       message: Only the approved image pair may run.
     - expression: "!has(object.spec.ephemeralContainers)"
       message: Ephemeral containers are not allowed.
     - expression: >-
         object.spec.containers.all(c, !has(c.command) && !has(c.args) && !has(c.envFrom) && !has(c.volumeDevices)
-          && has(c.env) && c.env.all(e, e.name in variables.identityEnv)
-          && has(c.resources.limits) && 'cpu' in c.resources.limits && 'memory' in c.resources.limits)
-      message: Each container runs its image's own entry mode, with only its identity in its environment, under finite limits.
+          && !has(c.ports) && !has(c.lifecycle) && !has(c.restartPolicy)
+          && has(c.env) && c.env.all(e, (e.name in variables.identityEnv || (variables.signIn && e.name == 'HARNESS_RUNTIME_ROLE' && e.value == 'native-sign-in'))
+            && (!has(e.valueFrom) || (has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.uid'))))
+      message: Each container runs its image's own entry mode, with only its identity in its environment and no host port.
+    # What lets a worker run Claude sign-in. An owner Pod's cannot have it, by the rule above, and a sign-in Pod's cannot lack it.
+    - expression: "!variables.signIn || variables.nativeContainer[0].env.exists(e, e.name == 'HARNESS_RUNTIME_ROLE')"
+      message: A sign-in Pod's worker runs in the sign-in role.
     - expression: >-
-        object.spec.initContainers.size() == 1
+        variables.nativeContainer[0].resources.limits['cpu'] == '1' && variables.nativeContainer[0].resources.limits['memory'] == '1Gi'
+        && (variables.signIn || (variables.execContainer[0].resources.limits['cpu'] == '2' && variables.execContainer[0].resources.limits['memory'] == '3Gi'))
+      message: Owner Pods keep their fixed resource limits, which capacity is sized from.
+    - expression: "!variables.signIn || !has(object.spec.initContainers)"
+      message: A sign-in Pod touches no workspace, so it has no initializer.
+    - expression: >-
+        variables.signIn || (object.spec.initContainers.size() == 1
         && object.spec.initContainers[0].name == 'prepare-owner-root'
         && object.spec.initContainers[0].image == variables.execImage
         && !has(object.spec.initContainers[0].restartPolicy)
@@ -158,18 +191,22 @@ spec:
         && object.spec.initContainers[0].securityContext.capabilities.add.all(c, c in ['CHOWN', 'FOWNER'])
         && object.spec.initContainers[0].securityContext.capabilities.drop == ['ALL']
         && object.spec.initContainers[0].securityContext.readOnlyRootFilesystem == true
+        && object.spec.initContainers[0].securityContext.seccompProfile.type == 'RuntimeDefault'
+        && !has(object.spec.initContainers[0].args) && !has(object.spec.initContainers[0].env) && !has(object.spec.initContainers[0].envFrom)
         && object.spec.initContainers[0].securityContext.allowPrivilegeEscalation == false
         && !has(object.spec.initContainers[0].securityContext.privileged)
         && object.spec.initContainers[0].volumeMounts.size() == 1
         && object.spec.initContainers[0].volumeMounts[0].name == 'workspaces'
         && object.spec.initContainers[0].volumeMounts[0].mountPath == '/workspaces'
+        && !has(object.spec.initContainers[0].volumeMounts[0].subPath))
       message: Only the fixed initializer may run as root.
     - expression: >-
         object.spec.containers.all(c,
-          c.securityContext.runAsUser == 1654 && c.securityContext.runAsNonRoot == true
+          c.securityContext.runAsUser == 1654 && c.securityContext.runAsGroup == 1654 && c.securityContext.runAsNonRoot == true
           && c.securityContext.allowPrivilegeEscalation == false && c.securityContext.readOnlyRootFilesystem == true
           && c.securityContext.capabilities.drop == ['ALL'] && !has(c.securityContext.capabilities.add)
-          && !has(c.securityContext.privileged) && c.securityContext.seccompProfile.type == 'RuntimeDefault')
+          && !has(c.securityContext.privileged) && c.securityContext.seccompProfile.type == 'RuntimeDefault'
+          && !has(c.securityContext.procMount) && !has(c.securityContext.seLinuxOptions) && !has(c.securityContext.appArmorProfile))
       message: Regular containers are unprivileged.
     - expression: >-
         variables.hostVolumes.size() == size(variables.expectedHostPaths)
@@ -177,13 +214,16 @@ spec:
           && v.hostPath.path == variables.expectedHostPaths[v.name] && v.hostPath.type == 'Directory')
       message: Host paths must be exactly this owner's leaves.
     - expression: >-
-        object.spec.volumes.all(v, has(v.hostPath) || (v.name in variables.memoryVolumes && has(v.emptyDir) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit)))
+        object.spec.volumes.all(v, has(v.hostPath)
+          || (v.name in variables.memoryVolumes && has(v.emptyDir) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit) && v.emptyDir.sizeLimit == variables.memoryVolumes[v.name]))
       message: The only other volumes are bounded memory scratch.
     - expression: >-
-        variables.execContainer[0].volumeMounts.all(m, m.name in variables.execMounts && m.mountPath == variables.execMounts[m.name] && !has(m.subPath))
-        && variables.nativeContainer[0].volumeMounts.all(m, m.name in variables.nativeMounts && m.mountPath == variables.nativeMounts[m.name] && !has(m.subPath))
+        (variables.signIn || (variables.execContainer[0].volumeMounts.size() == size(variables.execMounts)
+          && variables.execContainer[0].volumeMounts.all(m, m.name in variables.execMounts && m.mountPath == variables.execMounts[m.name] && !has(m.subPath) && !has(m.subPathExpr))))
+        && variables.nativeContainer[0].volumeMounts.size() == size(variables.nativeMounts)
+        && variables.nativeContainer[0].volumeMounts.all(m, m.name in variables.nativeMounts && m.mountPath == variables.nativeMounts[m.name] && !has(m.subPath) && !has(m.subPathExpr))
       message: Each component mounts only its own state, where the template puts it.
-    - expression: "variables.execContainer[0].volumeMounts.exists(m, m.name == 'tools' && m.readOnly == true)"
+    - expression: "variables.signIn || variables.execContainer[0].volumeMounts.exists(m, m.name == 'tools' && m.readOnly == true)"
       message: Shared tools are read-only.
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -221,6 +261,11 @@ spec:
   enableDefaultDeny:
     ingress: true
     egress: true
+  # Without an ingress section Cilium leaves ingress enforcement off, whatever enableDefaultDeny says (measured on 1.19: endpoint
+  # "POLICY (ingress) Disabled", another namespace's Pod connected to an owner's listener). Probes are exec, so nothing needs in.
+  ingressDeny:
+    - fromEntities:
+        - all
   egress:
     - toEndpoints:
         - matchLabels:

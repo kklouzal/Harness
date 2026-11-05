@@ -42,6 +42,20 @@ internal interface IOwnerRuntimes
     /// it reports stopped; a generation whose end cannot be proved stays quarantined and is reported as such (spec 16.3).
     /// </summary>
     Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Claude sign-in in its own Pod, the only place it ever runs (spec 13.1). Fences a running worker's Claude work, starts the Pod and hands its
+    /// worker to <paramref name="start"/>, which starts the login. Returns the sign-in's identity. One per owner: a second is a capacity refusal,
+    /// as is a running turn that does not finish in time, and in that case nothing changed and no Pod was created.
+    /// </summary>
+    Task<Guid> StartClaudeSignInAsync(Guid owner, Func<INativeWorkerClient, CancellationToken, Task> start, CancellationToken cancellationToken) =>
+        throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, "This deployment has no execution environments.");
+    /// <summary>Its worker while it is the owner's sign-in. Never starts anything, like TryRunningNative.</summary>
+    INativeWorkerClient? TryRunningClaudeSignIn(Guid owner) => null;
+    /// <summary>A login may still be writing this owner's Claude credentials. While true no Claude work is admitted for them, in any Pod.</summary>
+    bool IsClaudeSignInPending(Guid owner) => false;
+    /// <summary>It settled, or its owner gave up on it: the Pod goes. Safe to repeat, and a no-op for a sign-in that is no longer the owner's.</summary>
+    Task EndClaudeSignInAsync(Guid owner, Guid signIn, CancellationToken cancellationToken) => Task.CompletedTask;
 }
 
 /// <summary>
@@ -60,6 +74,9 @@ internal interface IOwnerNativeStateRetirement
 internal interface IOwnerRuntimeConnector
 {
     Task<OwnerRuntimeConnection> ConnectAsync(Guid owner, Guid generation, string podUid, CancellationToken cancellationToken);
+    /// <summary>A sign-in Pod has the one component, on its own leaf, proving the same identity plus its role.</summary>
+    Task<INativeWorkerClient> ConnectSignInAsync(Guid owner, Guid signIn, string podUid, CancellationToken cancellationToken) =>
+        throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "This connector has no sign-in Pods.");
     /// <summary>True when neither component accepts a connection: each is its container's PID 1, so its container's processes ended.</summary>
     Task<bool> BothComponentsGoneAsync(Guid owner, Guid generation, CancellationToken cancellationToken);
 }
@@ -84,7 +101,7 @@ internal interface IOwnerRuntimeRecovery
 }
 
 /// <summary>
-/// One owner, one Pod (spec 13). Concurrent requesters join one start. Admission, drain and capacity go
+/// One owner, one Pod (spec 13), plus at most one Claude sign-in Pod beside it. Concurrent requesters join one start. Admission, drain and capacity go
 /// through PostgreSQL conditional transitions, so a restarted server reconciles rather than overlaps. An
 /// identity that cannot be proved terminated stays reserved and blocks replacement: there is no
 /// force-delete-and-replace path and no fallback to another runtime.
@@ -118,11 +135,33 @@ internal sealed class OwnerRuntimeCoordinator(
         internal string? PodUid;
         // What the owner's policy object was last set to, so an unchanged list costs no API call.
         internal string? AppliedAllowlist;
+        // In memory by design: a restarted server deletes every sign-in Pod, since no row claims one. Set under Gate, cleared once its end is proved.
+        internal volatile SignInPod? SignIn;
+    }
+
+    // One owner's Claude sign-in Pod. Not a generation: it has no row, holds no slot of MaximumActivePods, and recovery never sees it.
+    private sealed class SignInPod(Guid id, string podName, DateTimeOffset expiresAt)
+    {
+        internal Guid Id { get; } = id;
+        internal string PodName { get; } = podName;
+        internal DateTimeOffset ExpiresAt { get; } = expiresAt;
+        internal CancellationTokenSource Starting { get; } = new();
+        internal TaskCompletionSource Gone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal volatile INativeWorkerClient? Worker;
+        // The starter has returned, so no create can still arrive: only then can absence from the API mean gone.
+        internal volatile bool StartDone;
+        internal volatile bool LoginStarted;
+        internal volatile bool Stopping;
+        // The worker itself said no login or writer remains. Until then the fence holds, however the Pod is doing.
+        internal volatile bool Settled;
+        internal int Watching;
     }
 
     private readonly ConcurrentDictionary<Guid, Entry> _entries = new();
     private readonly TaskCompletionSource _reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _closing = new();
     private int _waiters;
+    private int _signInPods;
 
     private Entry EntryFor(Guid owner) => _entries.GetOrAdd(owner, static key => new Entry(key));
 
@@ -149,7 +188,7 @@ internal sealed class OwnerRuntimeCoordinator(
             : new OwnerRuntimeStatus(row.State, row.Generation, row.LastActivityAt, row.ReasonCode, row.State == OwnerRuntimeStates.Quarantined);
     }
 
-    public async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
+    private async Task WaitForReconciliationAsync(CancellationToken cancellationToken)
     {
         try { await _reconciled.Task.WaitAsync(settings.StartupDeadline, timeProvider, cancellationToken); }
         catch (TimeoutException)
@@ -157,6 +196,11 @@ internal sealed class OwnerRuntimeCoordinator(
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed,
                 "Execution environments are not available yet: the server has not finished reconciling them.");
         }
+    }
+
+    public async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
+    {
+        await WaitForReconciliationAsync(cancellationToken);
         var entry = EntryFor(owner);
         var waiters = Interlocked.Increment(ref _waiters);
         if (Interlocked.Increment(ref entry.Waiters) > MaximumWaitersPerOwner || waiters > MaximumWaiters)
@@ -201,6 +245,11 @@ internal sealed class OwnerRuntimeCoordinator(
         await entry.Gate.WaitAsync(cancellationToken);
         try
         {
+            if (entry.SignIn is { } signIn)
+            {
+                RequestSignInStop(entry, signIn);
+                await TryFinishSignInAsync(entry, signIn, cancellationToken);
+            }
             if (await store.GetAsync(owner, cancellationToken) is { } row && row.Generation is { } generation && row.PodName is not null)
                 switch (row.State)
                 {
@@ -231,7 +280,10 @@ internal sealed class OwnerRuntimeCoordinator(
                 }
         }
         finally { entry.Gate.Release(); }
-        return await GetStatusAsync(owner, cancellationToken);
+        var status = await GetStatusAsync(owner, cancellationToken);
+        // Stopped is what purge waits for, and a sign-in Pod still has the native home mounted.
+        return entry.SignIn is not null && status.State == OwnerRuntimeStates.Stopped
+            ? status with { State = OwnerRuntimeStates.Draining, ReasonCode = "sign_in_stopping" } : status;
     }
 
     // Under the gate every start takes, so a start cannot begin while the home goes. Purge has already made the account inactive.
@@ -242,7 +294,7 @@ internal sealed class OwnerRuntimeCoordinator(
         try
         {
             var row = await store.GetAsync(owner, cancellationToken);
-            if (entry.Connection is not null || row is not null && row.State != OwnerRuntimeStates.Stopped)
+            if (entry.Connection is not null || entry.SignIn is not null || row is not null && row.State != OwnerRuntimeStates.Stopped)
                 throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
                     "This account's execution environment has not been proved stopped.");
             files.EraseNativeHome(owner);
@@ -260,7 +312,7 @@ internal sealed class OwnerRuntimeCoordinator(
         try
         {
             var row = await store.GetAsync(owner, cancellationToken);
-            return entry.Connection is not null || row is not null && row.State != OwnerRuntimeStates.Stopped
+            return entry.Connection is not null || entry.SignIn is not null || row is not null && row.State != OwnerRuntimeStates.Stopped
                 ? 0 : files.SweepNativeSessions(owner, timeProvider.GetUtcNow());
         }
         finally { entry.Gate.Release(); }
@@ -268,13 +320,209 @@ internal sealed class OwnerRuntimeCoordinator(
 
     private string ConnectionString => ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
-    private async Task<OwnerRuntimeConnection> StartAsync(Entry entry, CancellationToken cancellationToken)
+    // ---- Claude sign-in. The fence spans Pods in three layers, each covering what the one before cannot: this server refuses Claude work
+    // while a sign-in is pending; a running worker's exclusive lease proves its turns ended before the durable mark goes in the shared home;
+    // and every worker reads that mark at each admission, whichever Pod it is in and whatever this process remembers.
+
+    public INativeWorkerClient? TryRunningClaudeSignIn(Guid owner) =>
+        _entries.TryGetValue(owner, out var entry) && entry.SignIn is { Stopping: false } signIn ? signIn.Worker : null;
+
+    public bool IsClaudeSignInPending(Guid owner) =>
+        _entries.TryGetValue(owner, out var entry) && entry.SignIn is { Settled: false };
+
+    public async Task<Guid> StartClaudeSignInAsync(Guid owner, Func<INativeWorkerClient, CancellationToken, Task> start, CancellationToken cancellationToken)
+    {
+        await WaitForReconciliationAsync(cancellationToken);
+        var entry = EntryFor(owner);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(settings.StartupDeadline + settings.TerminationGrace);
+        var (signIn, running) = await ReserveSignInAsync(entry, deadline.Token);
+        using var starting = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, signIn.Starting.Token);
+        var token = starting.Token;
+        NativeAuthScope? fenced = null;
+        var launching = false;
+        try
+        {
+            if (running is not null)
+            {
+                // Pinned through the wait, so the Pod whose turns this waits for cannot be idle-stopped from under it.
+                try { fenced = await running.FenceExternalSignInAsync(new(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid()), token); }
+                finally { Interlocked.Decrement(ref entry.Leases); }
+            }
+            files.PrepareNativeHome(owner);
+            // The same step as an owner Pod's start, so whatever it establishes about the network boundary holds here too.
+            var allowlist = await AccountDirectory.NetworkAllowlistAsync(ConnectionString, owner, token);
+            await pods.ApplyNetworkAllowlistAsync(owner, allowlist, token);
+            entry.AppliedAllowlist = AllowlistKey(allowlist);
+            files.PrepareSignIn(owner, signIn.Id);
+            var uid = await pods.CreateSignInPodAsync(owner, signIn.Id, token);
+            await WaitForRunningAsync(signIn.PodName, timeProvider.GetUtcNow() + settings.StartupDeadline, token);
+            var worker = await connector.ConnectSignInAsync(owner, signIn.Id, uid, token);
+            signIn.Worker = worker;
+            launching = true;
+            await start(worker, token);
+            signIn.LoginStarted = true;
+            signIn.StartDone = true;
+            return signIn.Id;
+        }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            // Nothing launched, so nothing changed: the owner's account must not read as a sign-in that went wrong.
+            if (!launching && fenced is { Unresolved: false, Generation: { } generation } && entry.Connection?.Native is { } owning)
+                try { await owning.ReleaseExternalSignInFenceAsync(new(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid(), AuthGeneration: generation), CancellationToken.None); }
+                catch (Exception failure) when (failure is ProviderUnavailableException or HttpRequestException or IOException or OperationCanceledException)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Could not lift the sign-in fence of generation {Generation}; the account needs a sign-in.", generation);
+                }
+            signIn.StartDone = true;
+            RequestSignInStop(entry, signIn);
+            if (exception is OwnerRuntimeUnavailableException or OperationCanceledException or ProviderAuthenticationCapacityException or ProviderUnavailableException
+                or ProviderProtocolException or UnsupportedProviderCapabilityException) throw;
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Sign-in Pod start failed for {SignIn}", signIn.Id);
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "The sign-in environment did not start.");
+        }
+    }
+
+    // Under the gate, like a start: the account check, the running worker and any writer of an earlier generation are all read together.
+    private async Task<(SignInPod SignIn, INativeWorkerClient? Running)> ReserveSignInAsync(Entry entry, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            Task? stopping = null;
+            await entry.Gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (!await AccountDirectory.IsActiveAsync(ConnectionString, entry.Owner, cancellationToken))
+                    throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.AccountInactive, "This account cannot start work.");
+                if (entry.SignIn is { } current)
+                {
+                    if (!current.Stopping) throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity, "A sign-in is already in progress for this account.");
+                    stopping = current.Gone.Task;
+                }
+                else
+                {
+                    if (entry.Connection is null) await SettlePreviousGenerationAsync(entry, cancellationToken);
+                    if (Interlocked.Increment(ref _signInPods) > settings.MaximumSignInPods)
+                    {
+                        Interlocked.Decrement(ref _signInPods);
+                        throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity, "Too many sign-ins are in progress. Try again in a few minutes.");
+                    }
+                    var id = Guid.NewGuid();
+                    var signIn = new SignInPod(id, OwnerRuntimeSettings.SignInPodName(entry.Owner, id),
+                        timeProvider.GetUtcNow() + settings.StartupDeadline + OwnerRuntimeSettings.SignInLifetime + settings.TerminationGrace);
+                    entry.SignIn = signIn;
+                    var running = entry.Connection?.Native;
+                    if (running is not null) Interlocked.Increment(ref entry.Leases);
+                    return (signIn, running);
+                }
+            }
+            finally { entry.Gate.Release(); }
+            // The previous one was told to stop, and a retry right after a cancel should not be refused for it.
+            await stopping.WaitAsync(cancellationToken);
+        }
+    }
+
+    public async Task EndClaudeSignInAsync(Guid owner, Guid signIn, CancellationToken cancellationToken)
+    {
+        if (!_entries.TryGetValue(owner, out var entry) || entry.SignIn is not { } current || current.Id != signIn) return;
+        await TryMarkSignInSettledAsync(current, cancellationToken);
+        RequestSignInStop(entry, current);
+    }
+
+    private async Task TryMarkSignInSettledAsync(SignInPod signIn, CancellationToken cancellationToken)
+    {
+        if (signIn.Worker is not { } worker) return;
+        try
+        {
+            var state = await worker.GetStateAsync(cancellationToken);
+            if (state is { PendingLogins: 0, CredentialWriters: 0, Quarantined: false }) signIn.Settled = true;
+        }
+        catch (Exception exception) when (exception is ProviderUnavailableException or HttpRequestException or IOException
+            || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            // Unknown is not settled: the fence holds until the Pod's end is proved.
+            if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(exception, "Could not read sign-in {SignIn}'s state", signIn.Id);
+        }
+    }
+
+    private void RequestSignInStop(Entry entry, SignInPod signIn)
+    {
+        signIn.Stopping = true;
+        signIn.Starting.Cancel();
+        if (Interlocked.Exchange(ref signIn.Watching, 1) == 0) _ = WatchSignInStopAsync(entry, signIn);
+    }
+
+    // Prompt, so a new attempt or a purge is not left waiting for the next pass, which remains what finishes anything this gives up on.
+    private async Task WatchSignInStopAsync(Entry entry, SignInPod signIn)
+    {
+        await Task.Yield();
+        var giveUp = timeProvider.GetUtcNow() + 2 * settings.TerminationGrace;
+        try
+        {
+            while (!await TryFinishSignInAsync(entry, signIn, _closing.Token) && timeProvider.GetUtcNow() < giveUp)
+                await Task.Delay(PollInterval, timeProvider, _closing.Token);
+        }
+        catch (OperationCanceledException) when (_closing.IsCancellationRequested) { }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Stopping sign-in {SignIn} failed; the next pass retries it.", signIn.Id);
+        }
+    }
+
+    // Same proof as a generation's: gone from the API by its exact identity, and its socket refusing, since a force-delete also empties the API.
+    private async Task<bool> TryFinishSignInAsync(Entry entry, SignInPod signIn, CancellationToken cancellationToken)
+    {
+        if (!signIn.StartDone) return false;
+        if (await pods.GetPodAsync(signIn.PodName, cancellationToken) is { } pod)
+        {
+            await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+            if (await pods.GetPodAsync(signIn.PodName, cancellationToken) is not null) return false;
+        }
+        if (!await connector.BothComponentsGoneAsync(entry.Owner, signIn.Id, cancellationToken)) return false;
+        files.RetireGeneration(entry.Owner, signIn.Id);
+        (signIn.Worker as IDisposable)?.Dispose();
+        if (Interlocked.CompareExchange(ref entry.SignIn, null, signIn) == signIn) Interlocked.Decrement(ref _signInPods);
+        signIn.Gone.TrySetResult();
+        return true;
+    }
+
+    // Expiry, a Pod that died, and a sign-in that settled with nobody watching: it ended, so the Pod goes.
+    private async Task ReviewSignInAsync(Entry entry, SignInPod signIn, CancellationToken cancellationToken)
+    {
+        if (!signIn.StartDone)
+        {
+            if (timeProvider.GetUtcNow() >= signIn.ExpiresAt) signIn.Starting.Cancel();
+            return;
+        }
+        if (signIn.Stopping)
+        {
+            await TryFinishSignInAsync(entry, signIn, cancellationToken);
+            return;
+        }
+        var pod = await pods.GetPodAsync(signIn.PodName, cancellationToken);
+        if (timeProvider.GetUtcNow() >= signIn.ExpiresAt || pod is null || pod.Terminated)
+        {
+            RequestSignInStop(entry, signIn);
+            return;
+        }
+        if (!signIn.LoginStarted) return;
+        await TryMarkSignInSettledAsync(signIn, cancellationToken);
+        if (signIn.Settled) RequestSignInStop(entry, signIn);
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        await _closing.CancelAsync();
+        await base.StopAsync(cancellationToken);
+    }
+
+    // Draining finishes first; a request during drain waits for the next generation, never the closing one. What is left blocks: it may still be writing.
+    private async Task SettlePreviousGenerationAsync(Entry entry, CancellationToken cancellationToken)
     {
         var owner = entry.Owner;
         var existing = await store.GetAsync(owner, cancellationToken);
         if (existing is not null && existing.State != OwnerRuntimeStates.Stopped)
         {
-            // Draining finishes first; a request during drain waits for the next generation, never the closing one.
             if (existing.State == OwnerRuntimeStates.Draining)
             {
                 await WaitForSettledAsync(entry, existing, cancellationToken);
@@ -286,7 +534,12 @@ internal sealed class OwnerRuntimeCoordinator(
                 throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
                     "This execution environment is waiting for its previous processes to be confirmed stopped.");
         }
+    }
 
+    private async Task<OwnerRuntimeConnection> StartAsync(Entry entry, CancellationToken cancellationToken)
+    {
+        var owner = entry.Owner;
+        await SettlePreviousGenerationAsync(entry, cancellationToken);
         files.PrepareOwner(owner);
         var allowlist = await AccountDirectory.NetworkAllowlistAsync(ConnectionString, owner, cancellationToken);
         var generation = Guid.NewGuid();
@@ -440,6 +693,12 @@ internal sealed class OwnerRuntimeCoordinator(
             await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
         }
         await WaitForUnclaimedPodsAsync(unclaimed, cancellationToken);
+        // A sign-in Pod is always unclaimed here: no row is ever written for one, and this server cannot follow its sign-in up. Its mark stays in the home,
+        // so that account reads as needing a sign-in. Its socket must refuse too, as for any Pod whose end stands between it and a writer on that home.
+        foreach (var pod in unclaimed.Where(pod => pod.Role == OwnerPodTemplate.RoleSignIn))
+            if (!await connector.BothComponentsGoneAsync(pod.Owner, pod.Generation, cancellationToken))
+                throw new InvalidOperationException($"Sign-in Pod {pod.Name} has left the API, but its worker has not been proved stopped.");
+        files.RemoveOrphanSignInLeaves();
         foreach (var row in rows)
         {
             if (row.State is OwnerRuntimeStates.Ready && row.Generation is { } generation && row.PodUid is { } uid)
@@ -520,6 +779,15 @@ internal sealed class OwnerRuntimeCoordinator(
             {
                 if (logger.IsEnabled(LogLevel.Warning))
                     logger.LogWarning(exception, "Reconciling generation {Generation} failed; retrying next pass.", generation);
+            }
+        }
+        foreach (var entry in _entries.Values)
+        {
+            if (entry.SignIn is not { } signIn) continue;
+            try { await ReviewSignInAsync(entry, signIn, cancellationToken); }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Reviewing sign-in {SignIn} failed; retrying next pass.", signIn.Id);
             }
         }
     }

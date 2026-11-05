@@ -21,6 +21,8 @@ internal class UnusedNativeWorker : INativeWorkerClient
     public virtual Task<NativeLoginCompletion> SubmitLoginCodeAsync(NativeCall call, string loginId, string authorizationCode, CancellationToken cancellationToken) => throw Unused();
     public virtual Task AbandonLoginsAsync(CancellationToken cancellationToken) => throw Unused();
     public virtual Task<NativeAuthScope> EraseAccountAsync(NativeCall call, CancellationToken cancellationToken) => throw Unused();
+    public virtual Task<NativeAuthScope> FenceExternalSignInAsync(NativeCall call, CancellationToken cancellationToken) => throw Unused();
+    public virtual Task<NativeAuthScope> ReleaseExternalSignInFenceAsync(NativeCall call, CancellationToken cancellationToken) => throw Unused();
     public virtual Task<CodexAuthenticationDiagnosticResult> DiagnoseAsync(NativeCall call, CancellationToken cancellationToken) => throw Unused();
     public virtual Task<string> ReadContinuationScopeAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken) => throw Unused();
     public virtual Task<NativeCatalogReply> ListModelsAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken) => throw Unused();
@@ -86,6 +88,8 @@ internal sealed class InProcessNativeWorker : INativeWorkerClient
     public Task<NativeLoginCompletion> SubmitLoginCodeAsync(NativeCall call, string loginId, string authorizationCode, CancellationToken cancellationToken) => _operations.SubmitLoginCodeAsync(Record(call).Kind, loginId, authorizationCode, cancellationToken);
     public Task AbandonLoginsAsync(CancellationToken cancellationToken) => _operations.AbandonLoginsAsync(cancellationToken);
     public Task<NativeAuthScope> EraseAccountAsync(NativeCall call, CancellationToken cancellationToken) => _operations.EraseAccountAsync(Record(call).Kind, cancellationToken);
+    public Task<NativeAuthScope> FenceExternalSignInAsync(NativeCall call, CancellationToken cancellationToken) => _operations.FenceExternalSignInAsync(Record(call).Kind, cancellationToken);
+    public Task<NativeAuthScope> ReleaseExternalSignInFenceAsync(NativeCall call, CancellationToken cancellationToken) => _operations.ReleaseExternalSignInFenceAsync(Record(call).Kind, call.AuthGeneration!.Value, cancellationToken);
     public async Task<CodexAuthenticationDiagnosticResult> DiagnoseAsync(NativeCall call, CancellationToken cancellationToken)
     {
         try { return await _operations.DiagnoseAsync(cancellationToken); }
@@ -173,7 +177,9 @@ internal sealed class WorkerFixture : IAsyncDisposable
         Client = new NativeWorkerClient(options.SocketPath, Path.Combine(root, "token" + options.Generation.ToString("N")[..6]));
     }
 
-    internal static async Task<WorkerFixture> StartAsync(Guid owner, string? root)
+    internal string Root => _root;
+
+    internal static async Task<WorkerFixture> StartAsync(Guid owner, string? root, string role = OwnerPodTemplate.RoleOwner)
     {
         var ownsRoot = root is null;
         root ??= Directory.CreateTempSubdirectory("hnw-").FullName;
@@ -187,11 +193,11 @@ internal sealed class WorkerFixture : IAsyncDisposable
         var generation = Guid.NewGuid();
         var token = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         var options = new NativeWorkerOptions(Path.Combine(root, generation.ToString("N")[..8] + ".sock"), token, owner, generation, "pod-" + generation.ToString("N")[..8],
-            nativeRoot, Path.Combine(binary, "codex"), Path.Combine(binary, "claude"));
+            nativeRoot, Path.Combine(binary, "codex"), Path.Combine(binary, "claude"), Role: role);
         var fixture = new WorkerFixture(root, ownsRoot, options);
         await File.WriteAllTextAsync(Path.Combine(root, "token" + generation.ToString("N")[..6]), token);
         fixture._app = await NativeWorkerHost.StartAsync(options);
-        await fixture.Client.HandshakeAsync(fixture.Instance, owner, generation, options.PodUid, TestContext.Current.CancellationToken);
+        await fixture.Client.HandshakeAsync(fixture.Instance, owner, generation, options.PodUid, TestContext.Current.CancellationToken, role);
         return fixture;
     }
 

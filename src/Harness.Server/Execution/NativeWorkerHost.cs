@@ -16,7 +16,8 @@ internal sealed record NativeWorkerOptions(
     string CodexExecutable = CodexSettings.DefaultExecutablePath,
     string ClaudeExecutable = ClaudeCodeSettings.DefaultExecutablePath,
     string CodexVersion = CodexSettings.DefaultRequiredVersion,
-    TimeSpan? Heartbeat = null)
+    TimeSpan? Heartbeat = null,
+    string Role = OwnerPodTemplate.RoleOwner)
 {
     internal string CodexHome => Path.Combine(NativeRoot, "codex");
     internal string ClaudeHome => Path.Combine(NativeRoot, "claude");
@@ -46,7 +47,8 @@ internal static class NativeWorkerHost
             RequiredGuid("HARNESS_RUNTIME_OWNER"), RequiredGuid("HARNESS_RUNTIME_GENERATION"),
             Environment.GetEnvironmentVariable("HARNESS_RUNTIME_POD_UID") is { Length: > 0 } uid ? uid
                 : throw new InvalidOperationException("The native worker has no Pod identity."),
-            DefaultNativeRoot);
+            DefaultNativeRoot,
+            Role: RequiredRole());
         // Refused sockets count as this container's termination evidence, which holds only for its PID 1.
         if (Environment.ProcessId != 1)
             throw new InvalidOperationException("The native worker must own PID 1 of its container.");
@@ -54,6 +56,14 @@ internal static class NativeWorkerHost
         await using var app = await StartAsync(options);
         await app.WaitForShutdownAsync();
     }
+
+    // Absent is the owner Pod's worker, which cannot start Claude sign-in. Only the sign-in Pod's template sets this.
+    private static string RequiredRole() => Environment.GetEnvironmentVariable(OwnerPodTemplate.RoleEnvironmentVariable) switch
+    {
+        null => OwnerPodTemplate.RoleOwner,
+        OwnerPodTemplate.RoleSignIn => OwnerPodTemplate.RoleSignIn,
+        _ => throw new InvalidOperationException("The native worker's role is invalid.")
+    };
 
     private static Guid RequiredGuid(string name) =>
         Guid.TryParse(Environment.GetEnvironmentVariable(name), out var value) && value != Guid.Empty ? value
@@ -129,7 +139,8 @@ internal static class NativeWorkerHost
                 () => (codexAccounts.PendingLoginCount + claudeAccounts.PendingLoginCount,
                     claudeAccounts.UnsettledWriterCount,
                     host.IsQuarantined),
-                host.RetireIdleAsync);
+                host.RetireIdleAsync,
+                options.Role);
         });
     }
 
@@ -147,7 +158,8 @@ internal static class NativeWorkerHost
         {
             if (request.Owner != options.Owner || request.Generation != options.Generation
                 || !string.Equals(request.PodUid, options.PodUid, StringComparison.Ordinal)
-                || request.Protocol != NativeWorkerClient.ProtocolVersion || request.InstanceId == Guid.Empty)
+                || request.Protocol != NativeWorkerClient.ProtocolVersion || request.InstanceId == Guid.Empty
+                || !string.Equals(request.Role, options.Role, StringComparison.Ordinal))
                 return false;
             lock (_gate)
             {
@@ -209,6 +221,11 @@ internal static class NativeWorkerHost
                 return;
             }
             context.Items[EnvelopeItem] = envelope;
+            if (options.Role == OwnerPodTemplate.RoleSignIn && !SignInPodServes(context.Request.Path, envelope))
+            {
+                await WriteErrorAsync(context, StatusCodes.Status404NotFound, NativeBridgeError.Unsupported, "A sign-in worker serves Claude sign-in only.");
+                return;
+            }
             try { await next(context); }
             catch (BridgeRefusal refusal) when (!context.Response.HasStarted) { await WriteErrorAsync(context, refusal.Status, refusal.Code, refusal.Message); }
             catch (Exception exception) when (!context.Response.HasStarted && Map(exception) is { } mapped)
@@ -226,7 +243,7 @@ internal static class NativeWorkerHost
                 return;
             }
             await WriteAsync(context, new NativeWorkerIdentity(request.InstanceId, binding.Owner, binding.Generation, binding.PodUid,
-                NativeWorkerClient.ProtocolVersion, RuntimeIdentity.Current, options.CodexVersion, ClaudeCodeSettings.DefaultRequiredVersion));
+                NativeWorkerClient.ProtocolVersion, RuntimeIdentity.Current, options.CodexVersion, ClaudeCodeSettings.DefaultRequiredVersion, options.Role));
         });
         app.MapGet("/v1/state", (HttpContext context) => WriteAsync(context, operations.ReadState()));
         app.MapPost("/v1/settle", async (HttpContext context) =>
@@ -273,6 +290,17 @@ internal static class NativeWorkerHost
             await operations.AbandonLoginsAsync(context.RequestAborted);
             context.Response.StatusCode = StatusCodes.Status204NoContent;
         });
+        app.MapPost("/v1/auth/fence", (HttpContext context) => Tracked(operations, context, async () =>
+        {
+            RequireLoginAuthority(context);
+            await WriteAsync(context, await operations.FenceExternalSignInAsync(Kind(context), context.RequestAborted));
+        }));
+        app.MapPost("/v1/auth/fence/release", (HttpContext context) => Tracked(operations, context, async () =>
+        {
+            RequireLoginAuthority(context);
+            await WriteAsync(context, await operations.ReleaseExternalSignInFenceAsync(Kind(context), Envelope(context).AuthGeneration
+                ?? throw new BridgeRefusal(StatusCodes.Status400BadRequest, NativeBridgeError.Invalid, "A fence's release names its generation."), context.RequestAborted));
+        }));
         app.MapPost("/v1/auth/erase", (HttpContext context) => Tracked(operations, context, async () =>
         {
             RequireLoginAuthority(context);
@@ -357,6 +385,15 @@ internal static class NativeWorkerHost
             return Task.CompletedTask;
         });
     }
+
+    // The sign-in Pod runs no turn and holds no other kind's work: signing in, watching that settle, and reading what it left.
+    private static readonly HashSet<string> SignInPodRoutes = new(StringComparer.Ordinal)
+    {
+        "/v1/state", "/v1/settle", "/v1/auth/scope", "/v1/auth/status", "/v1/auth/start", "/v1/auth/poll", "/v1/auth/cancel", "/v1/auth/submit-code", "/v1/catalog/list"
+    };
+
+    private static bool SignInPodServes(PathString path, NativeEnvelope envelope) =>
+        path.Value is { } route && SignInPodRoutes.Contains(route) && envelope.NativeKind is null or ProviderTypes.ClaudeCode;
 
     private static NativeEnvelope Envelope(HttpContext context) => (NativeEnvelope)context.Items[EnvelopeItem]!;
 

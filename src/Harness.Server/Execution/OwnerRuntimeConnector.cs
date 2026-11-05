@@ -17,6 +17,13 @@ internal interface INativeWorkerClient
     Task<NativeLoginCompletion> SubmitLoginCodeAsync(NativeCall call, string loginId, string authorizationCode, CancellationToken cancellationToken);
     Task AbandonLoginsAsync(CancellationToken cancellationToken);
     Task<NativeAuthScope> EraseAccountAsync(NativeCall call, CancellationToken cancellationToken);
+    /// <summary>
+    /// The owner's running worker, before Claude sign-in starts in its own Pod: waits for its Claude work to finish, then marks the home
+    /// unresolved, which every later admission reads. Returns the scope before the mark. Capacity means work is still running and nothing changed.
+    /// </summary>
+    Task<NativeAuthScope> FenceExternalSignInAsync(NativeCall call, CancellationToken cancellationToken);
+    /// <summary>The sign-in never launched, so nothing changed: the mark comes off, for the generation the fence returned.</summary>
+    Task<NativeAuthScope> ReleaseExternalSignInFenceAsync(NativeCall call, CancellationToken cancellationToken);
     Task<CodexAuthenticationDiagnosticResult> DiagnoseAsync(NativeCall call, CancellationToken cancellationToken);
     Task<string> ReadContinuationScopeAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken);
     Task<NativeCatalogReply> ListModelsAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken);
@@ -49,7 +56,7 @@ internal sealed class OwnerRuntimeConnector(OwnerRuntimeSettings settings, TimeP
             Require(identity.Owner, identity.Generation, identity.PodUid, identity.Protocol, ExecRuntimeClient.ControlProtocolVersion, owner, generation, podUid);
             var nativeIdentity = await native.HandshakeAsync(instance, owner, generation, podUid, cancellationToken);
             Require(nativeIdentity.Owner, nativeIdentity.Generation, nativeIdentity.PodUid, nativeIdentity.Protocol, NativeWorkerClient.ProtocolVersion, owner, generation, podUid);
-            if (nativeIdentity.InstanceId != instance)
+            if (nativeIdentity.InstanceId != instance || nativeIdentity.Role != OwnerPodTemplate.RoleOwner)
                 throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "The execution environment did not prove its identity.");
             return new OwnerRuntimeConnection(execution, native);
         }
@@ -73,6 +80,33 @@ internal sealed class OwnerRuntimeConnector(OwnerRuntimeSettings settings, TimeP
     {
         if (actualOwner != owner || actualGeneration != generation || !string.Equals(actualPod, podUid, StringComparison.Ordinal) || actualProtocol != protocol)
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "The execution environment did not prove its identity.");
+    }
+
+    // Its own socket, token and handshake. The worker's role is part of what it proves, so neither Pod can stand in for the other.
+    public async Task<INativeWorkerClient> ConnectSignInAsync(Guid owner, Guid signIn, string podUid, CancellationToken cancellationToken)
+    {
+        var instance = await instanceId(cancellationToken);
+        var native = new NativeWorkerClient(
+            settings.ControlSocketPath(owner, signIn, OwnerRuntimeSettings.ComponentNative),
+            settings.ControlTokenPath(owner, signIn, OwnerRuntimeSettings.ComponentNative));
+        try
+        {
+            var identity = await native.HandshakeAsync(instance, owner, signIn, podUid, cancellationToken, OwnerPodTemplate.RoleSignIn);
+            Require(identity.Owner, identity.Generation, identity.PodUid, identity.Protocol, NativeWorkerClient.ProtocolVersion, owner, signIn, podUid);
+            if (identity.InstanceId != instance || identity.Role != OwnerPodTemplate.RoleSignIn)
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "The sign-in environment did not prove its identity.");
+            return native;
+        }
+        catch (ProviderUnavailableException exception)
+        {
+            native.Dispose();
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, exception.Message);
+        }
+        catch
+        {
+            native.Dispose();
+            throw;
+        }
     }
 
     public async Task<bool> BothComponentsGoneAsync(Guid owner, Guid generation, CancellationToken cancellationToken) =>

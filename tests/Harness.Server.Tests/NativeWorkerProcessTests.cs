@@ -27,7 +27,7 @@ public sealed class NativeWorkerProcessTests : IDisposable
         return Path.Combine(directory, "src", "Harness.Server", "bin", "Debug", "net10.0");
     }
 
-    private ProcessStartInfo Start(bool pidOne)
+    private ProcessStartInfo Start(bool pidOne, string? role = null)
     {
         var bubblewrap = Find("bwrap");
         Assert.SkipWhen(bubblewrap is null, "bubblewrap provides the worker's PID namespace on this host.");
@@ -58,6 +58,7 @@ public sealed class NativeWorkerProcessTests : IDisposable
             ("ASPNETCORE_HTTP_PORTS", ""), ("PATH", "/usr/bin:/bin"), ("DOTNET_ROOT", Path.GetDirectoryName(dotnet)!)
         })
             arguments.AddRange(["--setenv", name, value]);
+        if (role is not null) arguments.AddRange(["--setenv", OwnerPodTemplate.RoleEnvironmentVariable, role]);
         arguments.AddRange(["--chdir", "/tmp/app", dotnet, "/tmp/app/Harness.Server.dll", NativeWorkerHost.InvocationArgument]);
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         return start;
@@ -123,6 +124,51 @@ public sealed class NativeWorkerProcessTests : IDisposable
         }
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         Assert.False(File.Exists(socket));
+    }
+
+    // The role is what the sign-in Pod's template sets and what the policy pins: the real entry point takes it from there and nowhere else.
+    [Fact]
+    public async Task TheEntryPointTakesItsRoleFromItsEnvironment()
+    {
+        using var process = Process.Start(Start(pidOne: true, OwnerPodTemplate.RoleSignIn))!;
+        var logs = new[] { process.StandardOutput.ReadToEndAsync(Token), process.StandardError.ReadToEndAsync(Token) };
+        var socket = Path.Combine(_root, "control", OwnerRuntimeSettings.SocketFileName);
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (!File.Exists(socket))
+        {
+            if (process.HasExited)
+            {
+                var output = await logs[0] + await logs[1];
+                Assert.SkipWhen(output.Contains("bwrap:", StringComparison.Ordinal), "This host does not allow the namespaces bubblewrap needs: " + output);
+                Assert.Fail("The worker exited during startup: " + output);
+            }
+            Assert.True(DateTime.UtcNow < deadline, "The worker did not create its socket.");
+            await Task.Delay(50, Token);
+        }
+        try
+        {
+            using var refused = new NativeWorkerClient(socket, Path.Combine(_root, "control", "token"));
+            await Assert.ThrowsAsync<ProviderUnavailableException>(() => refused.HandshakeAsync(Guid.NewGuid(), _owner, _generation, PodUid, Token));
+            using var client = new NativeWorkerClient(socket, Path.Combine(_root, "control", "token"));
+            Assert.Equal(OwnerPodTemplate.RoleSignIn, (await client.HandshakeAsync(Guid.NewGuid(), _owner, _generation, PodUid, Token, OwnerPodTemplate.RoleSignIn)).Role);
+            var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
+            var challenge = await client.StartLoginAsync(call, Token);
+            await client.CancelLoginAsync(call, challenge.LoginId, Token);
+        }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+    }
+
+    [Fact]
+    public async Task TheEntryPointRefusesARoleItDoesNotKnow()
+    {
+        using var process = Process.Start(Start(pidOne: true, "anything-else"))!;
+        var output = process.StandardOutput.ReadToEndAsync(Token);
+        var errors = process.StandardError.ReadToEndAsync(Token);
+        await process.WaitForExitAsync(Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
+        var text = await output + await errors;
+        Assert.SkipWhen(text.Contains("bwrap:", StringComparison.Ordinal), "This host does not allow the namespaces bubblewrap needs: " + text);
+        Assert.NotEqual(0, process.ExitCode);
+        Assert.Contains("role is invalid", text, StringComparison.Ordinal);
     }
 
     // Refused sockets count as termination evidence only because the worker is its container's PID 1.

@@ -40,23 +40,34 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
         Directory.CreateDirectory(settings.ServerNativeHome(owner), OwnerOnly);
     }
 
+    /// <summary>The sign-in Pod mounts only the native home, so nothing about the owner's workspace is touched for it.</summary>
+    internal void PrepareNativeHome(Guid owner)
+    {
+        RequireBacking();
+        Directory.CreateDirectory(settings.ServerNativeHome(owner), OwnerOnly);
+    }
+
     internal void PrepareGeneration(Guid owner, Guid generation)
     {
-        foreach (var component in new[] { OwnerRuntimeSettings.ComponentExecution, OwnerRuntimeSettings.ComponentNative })
+        PrepareComponent(owner, generation, OwnerRuntimeSettings.ComponentExecution);
+        Directory.CreateDirectory(Path.Combine(settings.ServerControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentExecution), ExecutionTemporaryDirectory), OwnerOnly);
+        PrepareComponent(owner, generation, OwnerRuntimeSettings.ComponentNative);
+    }
+
+    /// <summary>Its own leaf and token, in the same layout: a sign-in never shares a socket or token with a generation.</summary>
+    internal void PrepareSignIn(Guid owner, Guid signIn) => PrepareComponent(owner, signIn, OwnerRuntimeSettings.ComponentNative);
+
+    private void PrepareComponent(Guid owner, Guid generation, string component)
+    {
+        Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, component), OwnerOnly);
+        using var stream = new FileStream(settings.ControlTokenPath(owner, generation, component), new FileStreamOptions
         {
-            Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, component), OwnerOnly);
-            if (component == OwnerRuntimeSettings.ComponentExecution)
-                Directory.CreateDirectory(Path.Combine(settings.ServerControlLeaf(owner, generation, component), ExecutionTemporaryDirectory), OwnerOnly);
-            var tokenPath = settings.ControlTokenPath(owner, generation, component);
-            using var stream = new FileStream(tokenPath, new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-            });
-            stream.Write(System.Text.Encoding.ASCII.GetBytes(Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))));
-            stream.Flush(flushToDisk: true);
-        }
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.Write,
+            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
+        });
+        stream.Write(System.Text.Encoding.ASCII.GetBytes(Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))));
+        stream.Flush(flushToDisk: true);
     }
 
     /// <summary>
@@ -113,6 +124,19 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
             if (!directory.Exists || directory.LinkTarget is not null) return false;
             if (current == home) return true;
         }
+    }
+
+    /// <summary>
+    /// A restarted server remembers no sign-in, and has just proved none of their Pods remains. A leaf with no execution component is one
+    /// of theirs: every generation has both, and is otherwise left to its row. Its token must not outlive the only process that had it.
+    /// </summary>
+    internal void RemoveOrphanSignInLeaves()
+    {
+        if (!Directory.Exists(settings.ServerControlRoot)) return;
+        foreach (var owner in new DirectoryInfo(settings.ServerControlRoot).EnumerateDirectories())
+            foreach (var leaf in owner.EnumerateDirectories())
+                if (Guid.TryParse(leaf.Name, out _) && !Directory.Exists(Path.Combine(leaf.FullName, OwnerRuntimeSettings.ComponentExecution)))
+                    leaf.Delete(recursive: true);
     }
 
     /// <summary>Removes a settled generation's control files. Unresolved evidence lives in journals, not here.</summary>

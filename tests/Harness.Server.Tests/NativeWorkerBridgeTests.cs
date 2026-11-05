@@ -24,14 +24,25 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var worker in _workers) await worker.DisposeAsync();
+        // Newest first: a sign-in worker shares its root with the owner's worker, which owns it.
+        foreach (var worker in Enumerable.Reverse(_workers)) await worker.DisposeAsync();
     }
 
-    private async Task<WorkerFixture> WorkerAsync(Guid? owner = null, string? root = null)
+    private async Task<WorkerFixture> WorkerAsync(Guid? owner = null, string? root = null, string role = OwnerPodTemplate.RoleOwner)
     {
-        var worker = await WorkerFixture.StartAsync(owner ?? Guid.NewGuid(), root);
+        var worker = await WorkerFixture.StartAsync(owner ?? Guid.NewGuid(), root, role);
         _workers.Add(worker);
         return worker;
+    }
+
+    // The owner's sign-in Pod: its own worker on its own socket, over that owner's one home.
+    private Task<WorkerFixture> SignInPodBeside(WorkerFixture owner) => WorkerAsync(owner.Owner, owner.Root, OwnerPodTemplate.RoleSignIn);
+
+    private TwoOwners Runtimes(params WorkerFixture[] workers)
+    {
+        var runtimes = new TwoOwners(workers.Select(worker => (worker.Owner, (INativeWorkerClient)worker.Client)).ToArray());
+        runtimes.SignInPod = async owner => (await SignInPodBeside(workers.Single(worker => worker.Owner == owner))).Client;
+        return runtimes;
     }
 
     private static ProviderConfig Provider(string kind, Guid owner, string model = "probe-model", int timeoutSeconds = 30) =>
@@ -253,11 +264,12 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         // A handshake for another identity, or later for another instance, is refused. The first instance stays bound.
         var handshakes = new[]
         {
-            new NativeHandshakeRequest(good.InstanceId, Guid.NewGuid(), good.Generation, good.PodUid, NativeWorkerClient.ProtocolVersion),
-            new NativeHandshakeRequest(good.InstanceId, good.OwnerUserId, Guid.NewGuid(), good.PodUid, NativeWorkerClient.ProtocolVersion),
-            new NativeHandshakeRequest(good.InstanceId, good.OwnerUserId, good.Generation, "recycled-pod", NativeWorkerClient.ProtocolVersion),
-            new NativeHandshakeRequest(good.InstanceId, good.OwnerUserId, good.Generation, good.PodUid, NativeWorkerClient.ProtocolVersion + 1),
-            new NativeHandshakeRequest(Guid.NewGuid(), good.OwnerUserId, good.Generation, good.PodUid, NativeWorkerClient.ProtocolVersion)
+            new NativeHandshakeRequest(good.InstanceId, Guid.NewGuid(), good.Generation, good.PodUid, NativeWorkerClient.ProtocolVersion, OwnerPodTemplate.RoleOwner),
+            new NativeHandshakeRequest(good.InstanceId, good.OwnerUserId, Guid.NewGuid(), good.PodUid, NativeWorkerClient.ProtocolVersion, OwnerPodTemplate.RoleOwner),
+            new NativeHandshakeRequest(good.InstanceId, good.OwnerUserId, good.Generation, "recycled-pod", NativeWorkerClient.ProtocolVersion, OwnerPodTemplate.RoleOwner),
+            new NativeHandshakeRequest(good.InstanceId, good.OwnerUserId, good.Generation, good.PodUid, NativeWorkerClient.ProtocolVersion + 1, OwnerPodTemplate.RoleOwner),
+            new NativeHandshakeRequest(good.InstanceId, good.OwnerUserId, good.Generation, good.PodUid, NativeWorkerClient.ProtocolVersion, OwnerPodTemplate.RoleSignIn),
+            new NativeHandshakeRequest(Guid.NewGuid(), good.OwnerUserId, good.Generation, good.PodUid, NativeWorkerClient.ProtocolVersion, OwnerPodTemplate.RoleOwner)
         };
         foreach (var handshake in handshakes)
         {
@@ -603,6 +615,29 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         }
     }
 
+    // The race a held tool makes on cancel: its callback's end reaches the worker before the cancel, so the worker reports that failure, not a cancellation.
+    [Fact]
+    public async Task AFailureAfterTheCallerStoppedIsThatStopWhileOneBeforeItStaysAFailure()
+    {
+        var provider = Provider(ProviderTypes.ClaudeCode, Guid.NewGuid());
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var written = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            await written.Task;
+            await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Terminal, Failure: new NativeFailure(NativeFailure.Unavailable, "could not complete")));
+        }))
+        {
+            var stopped = worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, new([HarnessMessage.User("Hello")], provider.Model), caller.Token);
+            await caller.CancelAsync();
+            written.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stopped.WaitAsync(TimeSpan.FromSeconds(30), Token));
+        }
+        await using (var worker = await ScriptedWorker.StartAsync(turn =>
+            turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Terminal, Failure: new NativeFailure(NativeFailure.Unavailable, "could not complete")))))
+            await Assert.ThrowsAsync<ProviderUnavailableException>(() => worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, new([HarnessMessage.User("Hello")], provider.Model), Token));
+    }
+
     [Fact]
     public async Task AToolCallbackFailureOnTheServerIsTheTurnsFailure()
     {
@@ -703,7 +738,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     {
         var worker = await WorkerAsync();
         worker.SetClaudeSignedIn();
-        var inner = new TwoOwners((worker.Owner, worker.Client));
+        var inner = Runtimes(worker);
         var stoppedRuntimes = new StoppedThenRunning(inner);
         var metadata = new InMemoryNativeMetadata();
         var adapter = NativeAdapters.Claude(stoppedRuntimes, metadata);
@@ -742,9 +777,12 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         var challenge = await adapter.StartAuthenticationAsync(actor, Token);
         await adapter.SubmitAuthenticationCodeAsync(actor, challenge.LoginId, "good-code#owned-state", Token);
         Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+        // The sign-in Pod verified its own result before it went, so nothing woke the owner's Pod to learn it.
+        Assert.Equal(1, inner.Acquisitions);
+        Assert.Equal("probe-model", Assert.Single(await adapter.ListModelsAsync(preset, Token)).Id);
         var snapshot = NativeProviderSnapshot.From(preset);
         var scopeBefore = await worker.Client.ReadAuthScopeAsync(new(preset.Type), Token);
-        await metadata.SaveAccountAsync(worker.Owner, preset.Type, new(true, "claude.ai", null, null, scopeBefore.Generation, false), DateTimeOffset.UtcNow, Token);
+        await metadata.SaveCatalogAsync(worker.Owner, preset.Type, [new ProviderModel("older-account-model")], scopeBefore.Generation - 1, "native:test", DateTimeOffset.UtcNow, Token);
         await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ListModelsAsync(preset, Token));
         var after = await adapter.RefreshAsync(preset, Token);
         Assert.Equal("probe-model", Assert.Single(after.Models!).Id);
@@ -788,6 +826,10 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             : new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
         public void MarkActivity(Guid owner) { }
         public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) => GetStatusAsync(owner, cancellationToken);
+        public Task<Guid> StartClaudeSignInAsync(Guid owner, Func<INativeWorkerClient, CancellationToken, Task> start, CancellationToken cancellationToken) => inner.StartClaudeSignInAsync(owner, start, cancellationToken);
+        public INativeWorkerClient? TryRunningClaudeSignIn(Guid owner) => inner.TryRunningClaudeSignIn(owner);
+        public bool IsClaudeSignInPending(Guid owner) => inner.IsClaudeSignInPending(owner);
+        public Task EndClaudeSignInAsync(Guid owner, Guid signIn, CancellationToken cancellationToken) => inner.EndClaudeSignInAsync(owner, signIn, cancellationToken);
     }
 
     // AC80 on the real worker: its pathname can be exactly the platform's bound.
@@ -822,7 +864,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     [Fact]
     public async Task ClaudeSignInRunsThroughTheWorkerAndKeepsTheCodeOutOfArguments()
     {
-        var worker = await WorkerAsync();
+        var worker = await WorkerAsync(role: OwnerPodTemplate.RoleSignIn);
         var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
 
         var challenge = await worker.Client.StartLoginAsync(call, Token);
@@ -870,7 +912,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     {
         var alice = await WorkerAsync();
         var bob = await WorkerAsync();
-        var runtimes = new TwoOwners((alice.Owner, alice.Client), (bob.Owner, bob.Client));
+        var runtimes = Runtimes(alice, bob);
         var adapter = NativeAdapters.Claude(runtimes);
         var (aliceSession, bobSession, adminSession) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var aliceActor = new ProviderAuthenticationActor(alice.Owner, aliceSession);
@@ -909,15 +951,17 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     public async Task PollingNeverWakesOrExtendsAndTheSessionsEndCancelsTheSignIn()
     {
         var worker = await WorkerAsync();
-        var runtimes = new TwoOwners((worker.Owner, worker.Client));
+        var runtimes = Runtimes(worker);
         var authority = new AccountAuthorityRegistry();
         var adapter = NativeAdapters.Claude(runtimes, logins: NativeAdapters.Logins(runtimes, authority));
         var session = Guid.NewGuid();
         var actor = new ProviderAuthenticationActor(worker.Owner, session);
 
         var challenge = await adapter.StartAuthenticationAsync(actor, Token);
+        // Its own Pod: a sign-in wakes nothing of the owner's, and neither does following it.
         var acquired = runtimes.Acquisitions;
-        Assert.Contains(OwnerRuntimePurpose.NativeLogin, runtimes.Purposes);
+        Assert.Equal(0, acquired);
+        var signInWorker = runtimes.SignInClients.Single();
         for (var index = 0; index < 3; index++)
         {
             var poll = await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.Zero, Token);
@@ -933,7 +977,8 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             try { await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.Zero, Token); return false; }
             catch (ProviderAuthenticationSessionNotFoundException) { return true; }
         });
-        await Eventually(async () => !(await worker.Client.GetStateAsync(Token)).HasLiveWork);
+        await Eventually(async () => !(await signInWorker.GetStateAsync(Token)).HasLiveWork);
+        Assert.False(runtimes.IsSignInActive(worker.Owner));
         // Cancellation promises no rollback: the outcome stays unresolved, and only a sign-in resolves it.
         var scope = await worker.Client.ReadAuthScopeAsync(new(ProviderTypes.ClaudeCode), Token);
         Assert.True(scope.Unresolved);
@@ -947,7 +992,8 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     public async Task ARestartedServerAbandonsSignInsItCanNoLongerFollowUp()
     {
         var worker = await WorkerAsync();
-        var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid());
+        // Codex's, in the owner's worker. A Claude sign-in's Pod is deleted outright by a restarted server (spec 13.1).
+        var call = new NativeCall(ProviderTypes.Codex, OperationId: Guid.NewGuid());
         await worker.Client.StartLoginAsync(call, Token);
         Assert.True((await worker.Client.GetStateAsync(Token)).PendingLogins > 0);
         await worker.Client.AbandonLoginsAsync(Token);
@@ -961,7 +1007,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
     {
         var owner = Guid.NewGuid();
         var root = Directory.CreateTempSubdirectory("hnw-").FullName;
-        var first = await WorkerFixture.StartAsync(owner, root);
+        var first = await WorkerFixture.StartAsync(owner, root, OwnerPodTemplate.RoleSignIn);
         var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid());
         var challenge = await first.Client.StartLoginAsync(call, Token);
         await first.Client.SubmitLoginCodeAsync(call, challenge.LoginId, "good-code#owned-state", Token);
@@ -984,7 +1030,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.True(scope.Unresolved);
         Assert.Null(scope.Generation);
         // A retained file does not prove anything: inference stays blocked with valid-looking credentials on disk.
-        var runtimes = new TwoOwners((owner, third.Client));
+        var runtimes = Runtimes(third);
         var adapter = NativeAdapters.Claude(runtimes);
         var provider = Provider(ProviderTypes.ClaudeCode, owner);
         var launches = third.ClaudeLaunchCount();
@@ -1136,12 +1182,15 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         Assert.True((await worker.Client.SettleAsync(call.OperationId.Value, TimeSpan.Zero, Token)).SettlementConfirmed);
     }
 
-    private static async Task SignInThroughTheWorkerAsync(WorkerFixture worker, NativeCall call)
+    private async Task SignInThroughTheWorkerAsync(WorkerFixture worker, NativeCall call)
     {
-        var challenge = await worker.Client.StartLoginAsync(call, Token);
+        // Each kind where it runs: Codex in the owner's worker, Claude in its own Pod over the same home.
+        var login = call.Kind == ProviderTypes.Codex ? worker : await SignInPodBeside(worker);
+        var challenge = await login.Client.StartLoginAsync(call, Token);
         if (call.Kind == ProviderTypes.Codex) worker.FinishCodexLogin();
-        else await worker.Client.SubmitLoginCodeAsync(call, challenge.LoginId, "good-code#owned-state", Token);
-        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await worker.Client.PollLoginAsync(call, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+        else await login.Client.SubmitLoginCodeAsync(call, challenge.LoginId, "good-code#owned-state", Token);
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await login.Client.PollLoginAsync(call, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+        if (call.Kind != ProviderTypes.Codex) await login.StopAsync();
     }
 
     private static string HomeOf(WorkerFixture worker, string kind) => kind == ProviderTypes.Codex ? worker.Options.CodexHome : worker.Options.ClaudeHome;
@@ -1204,21 +1253,219 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         finally { Directory.Delete(outside, recursive: true); }
     }
 
-    [Theory]
-    [InlineData(ProviderTypes.Codex)]
-    [InlineData(ProviderTypes.ClaudeCode)]
-    public async Task APendingSignInFencesAnEraseWhichChangesNothing(string kind)
+    [Fact]
+    public async Task APendingCodexSignInFencesAnEraseWhichChangesNothing()
     {
         var worker = await WorkerAsync();
-        var call = new NativeCall(kind, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
+        var call = new NativeCall(ProviderTypes.Codex, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
         var challenge = await worker.Client.StartLoginAsync(call, Token);
-        var marker = Path.Combine(HomeOf(worker, kind), "stored-by-the-cli");
+        var marker = Path.Combine(worker.Options.CodexHome, "stored-by-the-cli");
         File.WriteAllText(marker, "kept");
 
         await Assert.ThrowsAsync<ProviderAuthenticationCapacityException>(() => worker.Client.EraseAccountAsync(call, Token));
 
         Assert.True(File.Exists(marker));
         await worker.Client.CancelLoginAsync(call, challenge.LoginId, Token);
+    }
+
+    // ---- OD9: Claude sign-in runs only in its own Pod, and the fence crosses Pods.
+
+    // Staging measured it: while pending, `claude auth login` listens on loopback, which an agent command in the same Pod can reach and make fail.
+    [Fact]
+    public async Task AnOwnerPodsWorkerRefusesClaudeSignInWithNoFallback()
+    {
+        var worker = await WorkerAsync();
+        var launches = worker.ClaudeLaunchCount();
+        var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
+
+        await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() => worker.Client.StartLoginAsync(call, Token));
+
+        Assert.Equal(launches, worker.ClaudeLaunchCount());
+        Assert.False((await worker.Client.GetStateAsync(Token)).HasLiveWork);
+        // Nothing changed: it is refused, not unresolved.
+        Assert.False((await worker.Client.ReadAuthScopeAsync(call, Token)).Unresolved);
+        // Codex's device-code flow opens no listener and stays where it was.
+        var codex = new NativeCall(ProviderTypes.Codex, OperationId: Guid.NewGuid());
+        var device = await worker.Client.StartLoginAsync(codex, Token);
+        await worker.Client.CancelLoginAsync(codex, device.LoginId, Token);
+    }
+
+    [Fact]
+    public async Task ASignInPodsWorkerDoesNothingElse()
+    {
+        var owner = await WorkerAsync();
+        var signIn = await SignInPodBeside(owner);
+        var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid());
+        var provider = Provider(ProviderTypes.ClaudeCode, owner.Owner);
+        var snapshot = NativeProviderSnapshot.From(provider);
+        var configured = new NativeCall(provider.Type, provider.Id, snapshot.Revision, Guid.NewGuid());
+
+        await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() => signIn.Client.StartLoginAsync(new(ProviderTypes.Codex, OperationId: Guid.NewGuid()), Token));
+        await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() => signIn.Client.EraseAccountAsync(call, Token));
+        await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() => signIn.Client.FenceExternalSignInAsync(call, Token));
+        await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() => signIn.Client.ReadContinuationScopeAsync(configured, snapshot, Token));
+        await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() => signIn.Client.ReadModelSupportAsync(configured, snapshot, Token));
+        await Assert.ThrowsAnyAsync<Exception>(() => signIn.Client.ExecuteTurnAsync(TurnCall(provider), provider, new([HarnessMessage.User("Hello")], provider.Model), Token));
+        Assert.Equal(0, signIn.ClaudeLaunchCount());
+    }
+
+    // Identity binds the role too: neither Pod can stand in for the other, and neither client takes the other's word.
+    [Fact]
+    public async Task AWorkersHandshakeBindsItsRole()
+    {
+        var owner = await WorkerAsync();
+        var signIn = await SignInPodBeside(owner);
+        Assert.Equal(OwnerPodTemplate.RoleSignIn, (await signIn.Client.HandshakeAsync(signIn.Instance, signIn.Owner, signIn.Options.Generation, signIn.Options.PodUid, Token, OwnerPodTemplate.RoleSignIn)).Role);
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => signIn.Client.HandshakeAsync(signIn.Instance, signIn.Owner, signIn.Options.Generation, signIn.Options.PodUid, Token));
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => owner.Client.HandshakeAsync(owner.Instance, owner.Owner, owner.Options.Generation, owner.Options.PodUid, Token, OwnerPodTemplate.RoleSignIn));
+    }
+
+    [Fact]
+    public async Task ARunningTurnFencesASignInInAnotherPodAndNothingChanges()
+    {
+        var worker = await WorkerAsync();
+        worker.SetClaudeSignedIn();
+        var provider = Provider(ProviderTypes.ClaudeCode, worker.Owner) with { RequestTimeout = TimeSpan.FromMinutes(5) };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        var running = worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, new(
+            [HarnessMessage.User("Hold on a tool.")], provider.Model, Tools: [Tool("exec")],
+            OrderedToolCallback: async (_, token) =>
+            {
+                entered.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                return new HarnessToolResult("unreachable", true);
+            }), caller.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(20), Token);
+        var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid());
+        var before = await worker.Client.ReadAuthScopeAsync(call, Token);
+
+        await Assert.ThrowsAsync<ProviderAuthenticationCapacityException>(() => worker.Client.FenceExternalSignInAsync(call, Token));
+
+        Assert.Equal(before, await worker.Client.ReadAuthScopeAsync(call, Token));
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(30), Token));
+    }
+
+    // How a running worker learns the new generation: from the home, at its next admission. Nobody has to tell it.
+    [Fact]
+    public async Task AFencedWorkerRefusesTurnsAndReadsTheNewGenerationFromTheHomeAfterASignInElsewhere()
+    {
+        var worker = await WorkerAsync();
+        worker.SetClaudeSignedIn();
+        var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid(), BrowserSessionId: Guid.NewGuid());
+        var provider = Provider(ProviderTypes.ClaudeCode, worker.Owner);
+        var snapshot = NativeProviderSnapshot.From(provider);
+        var configured = new NativeCall(provider.Type, provider.Id, snapshot.Revision, Guid.NewGuid());
+        var scopeBefore = await worker.Client.ReadContinuationScopeAsync(configured, snapshot, Token);
+
+        var fenced = await worker.Client.FenceExternalSignInAsync(call, Token);
+        Assert.Equal(new NativeAuthScope(0, false), fenced);
+        var pending = await worker.Client.ReadAuthScopeAsync(call, Token);
+        Assert.True(pending.Unresolved);
+        var launches = worker.ClaudeLaunchCount();
+        var adapter = NativeAdapters.Claude(new TwoOwners((worker.Owner, worker.Client)));
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ExecuteTurnAsync(provider, new([HarnessMessage.User("Hello")], provider.Model), Token));
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, new([HarnessMessage.User("Hello")], provider.Model), Token));
+        Assert.Equal(launches, worker.ClaudeLaunchCount());
+        // The worker's idle state is not pinned by a sign-in in another Pod: nothing runs here.
+        Assert.False((await worker.Client.GetStateAsync(Token)).HasLiveWork);
+
+        var signIn = await SignInPodBeside(worker);
+        var challenge = await signIn.Client.StartLoginAsync(call, Token);
+        Assert.True((await worker.Client.ReadAuthScopeAsync(call, Token)).Unresolved);
+        await signIn.Client.SubmitLoginCodeAsync(call, challenge.LoginId, "good-code#owned-state", Token);
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await signIn.Client.PollLoginAsync(call, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+
+        var after = await worker.Client.ReadAuthScopeAsync(call, Token);
+        Assert.Equal(new NativeAuthScope(1, false), after);
+        Assert.True((await worker.Client.ReadAuthenticationAsync(call, Token)).Authenticated);
+        Assert.NotEqual(scopeBefore, await worker.Client.ReadContinuationScopeAsync(configured with { OperationId = Guid.NewGuid() }, snapshot, Token));
+        var result = await adapter.ExecuteTurnAsync(provider, new([HarnessMessage.User("Hello")], provider.Model, Tools: [Tool("exec")],
+            OrderedToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("receipt", true))), Token);
+        Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
+    }
+
+    // The Pod dies with its login's outcome unknown: every worker on the home reads that, and only a new sign-in clears it.
+    [Fact]
+    public async Task ASignInPodLostMidLoginLeavesTheHomeUnresolved()
+    {
+        var worker = await WorkerAsync();
+        worker.SetClaudeSignedIn();
+        var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid());
+        await worker.Client.FenceExternalSignInAsync(call, Token);
+        var signIn = await SignInPodBeside(worker);
+        await signIn.Client.StartLoginAsync(call, Token);
+
+        await signIn.StopAsync();
+
+        Assert.True((await worker.Client.ReadAuthScopeAsync(call, Token)).Unresolved);
+        var again = await SignInPodBeside(worker);
+        var challenge = await again.Client.StartLoginAsync(call, Token);
+        await again.Client.SubmitLoginCodeAsync(call, challenge.LoginId, "good-code#owned-state", Token);
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await again.Client.PollLoginAsync(call, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+        Assert.Equal(new NativeAuthScope(1, false), await worker.Client.ReadAuthScopeAsync(call, Token));
+    }
+
+    // A sign-in that never launched changed nothing, so the account must not read as one that went wrong. Only the exact mark comes off.
+    [Fact]
+    public async Task AFenceComesOffOnlyOverItsOwnMark()
+    {
+        var worker = await WorkerAsync();
+        worker.SetClaudeSignedIn();
+        var call = new NativeCall(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid());
+        Assert.Equal(new NativeAuthScope(0, false), await worker.Client.FenceExternalSignInAsync(call, Token));
+        Assert.Equal(new NativeAuthScope(0, false), await worker.Client.ReleaseExternalSignInFenceAsync(call with { AuthGeneration = 0 }, Token));
+
+        // Already unresolved, there is nothing to undo.
+        await worker.Client.FenceExternalSignInAsync(call, Token);
+        Assert.Equal(new NativeAuthScope(null, true), await worker.Client.FenceExternalSignInAsync(call, Token));
+        // Another generation's mark is not this fence's.
+        Assert.True((await worker.Client.ReleaseExternalSignInFenceAsync(call with { AuthGeneration = 9 }, Token)).Unresolved);
+    }
+
+    // The server is what refuses an erase across Pods: an owner's worker cannot tell a pending sign-in elsewhere from an unresolved account, which erase must still clear.
+    [Fact]
+    public async Task APendingSignInInItsOwnPodRefusesTurnsChecksAndErasesAndThenLetsThemThrough()
+    {
+        var worker = await WorkerAsync();
+        worker.SetClaudeSignedIn();
+        var runtimes = Runtimes(worker);
+        var metadata = new InMemoryNativeMetadata();
+        var adapter = NativeAdapters.Claude(runtimes, metadata);
+        var provider = Provider(ProviderTypes.ClaudeCode, worker.Owner);
+        var actor = new ProviderAuthenticationActor(worker.Owner, Guid.NewGuid());
+        await adapter.RefreshOwnerAsync(worker.Owner, Token);
+        var acquired = runtimes.Acquisitions;
+
+        var challenge = await adapter.StartAuthenticationAsync(actor, Token);
+        var cli = Path.Combine(worker.Options.ClaudeHome, "stored-by-the-cli");
+        File.WriteAllText(cli, "kept");
+
+        var refused = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ExecuteTurnAsync(provider, new([HarnessMessage.User("Hello")], provider.Model), Token));
+        Assert.Contains("in progress", refused.Message, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.RefreshOwnerAsync(worker.Owner, Token));
+        await Assert.ThrowsAsync<ProviderAuthenticationCapacityException>(() => adapter.EraseAccountAsync(actor, Token));
+        // One per owner.
+        await Assert.ThrowsAsync<ProviderAuthenticationCapacityException>(() => adapter.StartAuthenticationAsync(actor, Token));
+        Assert.True(File.Exists(cli));
+        Assert.Equal(acquired, runtimes.Acquisitions);
+
+        await adapter.SubmitAuthenticationCodeAsync(actor, challenge.LoginId, "good-code#owned-state", Token);
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+
+        // Its Pod has gone, the result was read first, and the outcome stays readable without it.
+        Assert.False(runtimes.IsSignInActive(worker.Owner));
+        Assert.Null(runtimes.TryRunningClaudeSignIn(worker.Owner));
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.Zero, Token)).State);
+        var known = await metadata.ReadAsync(worker.Owner, ProviderTypes.ClaudeCode, Token);
+        Assert.True(known!.Authenticated);
+        Assert.Equal(1, known.AuthGeneration);
+        var status = await adapter.RefreshAuthenticationStatusAsync(actor, Token);
+        Assert.True(status.Authenticated);
+        Assert.Equal(acquired, runtimes.Acquisitions);
+        Assert.Equal(HarnessFinishReason.Completed, (await adapter.ExecuteTurnAsync(provider, new([HarnessMessage.User("Hello")], provider.Model, Tools: [Tool("exec")],
+            OrderedToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("receipt", true))), Token)).FinishReason);
     }
 
     [Fact]
@@ -1326,6 +1573,30 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         private int _acquisitions;
         internal int Acquisitions => Volatile.Read(ref _acquisitions);
         internal ConcurrentQueue<OwnerRuntimePurpose> Purposes { get; } = new();
+        // The coordinator's half of a sign-in, in the order it does it, over real workers. Its Pod lifecycle has its own tests with fake Pods.
+        internal Func<Guid, Task<INativeWorkerClient>>? SignInPod { get; set; }
+        private readonly ConcurrentDictionary<Guid, (Guid Id, INativeWorkerClient Worker)> _signIns = new();
+        internal ConcurrentQueue<INativeWorkerClient> SignInClients { get; } = new();
+        internal bool IsSignInActive(Guid owner) => _signIns.ContainsKey(owner);
+        public async Task<Guid> StartClaudeSignInAsync(Guid owner, Func<INativeWorkerClient, CancellationToken, Task> start, CancellationToken cancellationToken)
+        {
+            var id = Guid.NewGuid();
+            if (!_signIns.TryAdd(owner, (id, null!)))
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity, "A sign-in is already in progress for this account.");
+            await owners.Single(item => item.Owner == owner).Native.FenceExternalSignInAsync(new(ProviderTypes.ClaudeCode, OperationId: Guid.NewGuid()), cancellationToken);
+            var worker = await SignInPod!(owner);
+            _signIns[owner] = (id, worker);
+            SignInClients.Enqueue(worker);
+            await start(worker, cancellationToken);
+            return id;
+        }
+        public INativeWorkerClient? TryRunningClaudeSignIn(Guid owner) => _signIns.TryGetValue(owner, out var signIn) ? signIn.Worker : null;
+        public bool IsClaudeSignInPending(Guid owner) => _signIns.ContainsKey(owner);
+        public Task EndClaudeSignInAsync(Guid owner, Guid signIn, CancellationToken cancellationToken)
+        {
+            if (_signIns.TryGetValue(owner, out var current) && current.Id == signIn) _signIns.TryRemove(owner, out _);
+            return Task.CompletedTask;
+        }
         public IReadOnlyCollection<Guid> RunningOwners => owners.Select(item => item.Owner).ToArray();
         public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
         {
@@ -1377,7 +1648,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             {
                 var request = await JsonSerializer.DeserializeAsync<NativeHandshakeRequest>(context.Request.Body, NativeBridgeJson.Options, context.RequestAborted);
                 await context.Response.WriteAsync(JsonSerializer.Serialize(new NativeWorkerIdentity(request!.InstanceId, owner, generation, "pod", NativeWorkerClient.ProtocolVersion,
-                    RuntimeIdentity.Current, "codex", "claude"), NativeBridgeJson.Options), context.RequestAborted);
+                    RuntimeIdentity.Current, "codex", "claude", OwnerPodTemplate.RoleOwner), NativeBridgeJson.Options), context.RequestAborted);
             });
             app.MapPost("/v1/auth/scope", async (HttpContext context) =>
                 await context.Response.WriteAsync(JsonSerializer.Serialize(new NativeAuthScope(0, false), NativeBridgeJson.Options), context.RequestAborted));
