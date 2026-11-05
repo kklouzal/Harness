@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 mod icons;
+mod setup;
 mod shell;
 mod tray;
 mod windows;
 
 pub use icons::render_icon;
+pub use setup::{SetupEvent, SetupIntro, SetupOutcome, SetupSummary, run_setup_wizard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {

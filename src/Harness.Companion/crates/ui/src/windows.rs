@@ -49,7 +49,7 @@ impl Kind {
     }
 }
 
-fn window_icon() -> egui::IconData {
+pub(crate) fn window_icon() -> egui::IconData {
     egui::IconData { rgba: render_icon(TrayState::Idle, 64), width: 64, height: 64 }
 }
 
@@ -75,16 +75,34 @@ fn root_of(shell: &Shell) -> Option<Kind> {
 /// Opens the wanted windows and returns when the root closes or the UI should end.
 pub(crate) fn run_windows(shell: &mut Shell) -> Result<(), String> {
     let Some(root) = root_of(shell) else { return Ok(()) };
-    let run = |shell: &mut Shell, renderer: eframe::Renderer| {
-        let options = eframe::NativeOptions { viewport: root.builder(), run_and_return: true, centered: true, renderer, ..Default::default() };
-        eframe::run_native(root.title(), options, Box::new(|_| Ok(Box::new(WindowApp { shell, root }) as Box<dyn eframe::App + '_>))).map_err(|error| error.to_string())
+    run_root(root.title(), root.builder(), &mut WindowApp { shell, root })
+}
+
+/// One window until it closes, on OpenGL and then, where that is missing, on Direct3D.
+pub(crate) fn run_root(title: &str, viewport: egui::ViewportBuilder, app: &mut dyn eframe::App) -> Result<(), String> {
+    let mut run = |renderer: eframe::Renderer| {
+        let options = eframe::NativeOptions { viewport: viewport.clone(), run_and_return: true, centered: true, renderer, ..Default::default() };
+        eframe::run_native(title, options, Box::new(|_| Ok(Box::new(Borrowed(&mut *app)) as Box<dyn eframe::App + '_>))).map_err(|error| error.to_string())
     };
-    let opengl = run(shell, eframe::Renderer::Glow);
+    let opengl = run(eframe::Renderer::Glow);
     #[cfg(windows)]
     if let Err(unavailable) = opengl {
-        return run(shell, eframe::Renderer::Wgpu).map_err(|error| format!("{unavailable}; and Direct3D: {error}"));
+        return run(eframe::Renderer::Wgpu).map_err(|error| format!("{unavailable}; and Direct3D: {error}"));
     }
     opengl
+}
+
+/// eframe owns the app it runs, and the caller's must outlive a failed renderer to try the next.
+struct Borrowed<'a>(&'a mut dyn eframe::App);
+
+impl eframe::App for Borrowed<'_> {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.0.logic(ctx, frame);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.0.ui(ui, frame);
+    }
 }
 
 struct WindowApp<'a> {

@@ -91,6 +91,18 @@ pub fn notify_user(_title: &str, text: &str) {
     eprintln!("{text}");
 }
 
+/// Whether a window could be shown to the person running this.
+#[cfg(unix)]
+pub fn has_display() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// What the wizard says about the one elevated step.
+#[cfg(unix)]
+pub const ELEVATION_NOTE: &str = "Your system may ask for your password for that one step.";
+#[cfg(unix)]
+pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray or panel. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
+
 /// Asks a yes/no question. On Linux only a terminal can answer; no answer means no.
 #[cfg(unix)]
 pub fn confirm(_title: &str, text: &str) -> bool {
@@ -245,7 +257,7 @@ mod windows {
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "Harness Companion";
@@ -306,6 +318,15 @@ mod windows {
         Ok(true)
     }
 
+    /// Windows always has a desktop to draw on, and a window that cannot open falls back to the plain path.
+    pub fn has_display() -> bool {
+        true
+    }
+
+    /// What the wizard says about the one elevated step.
+    pub const ELEVATION_NOTE: &str = "Windows may ask for your permission for that one step, and the prompt will say the publisher is unknown, because this program is not code-signed.";
+    pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray, which may be under the arrow by the clock. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
+
     pub fn notify_user(title: &str, text: &str) {
         let (title, text) = (wide(title), wide(text));
         // SAFETY: both strings are NUL-terminated; a null owner is permitted.
@@ -328,6 +349,8 @@ mod windows {
             let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
             info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
             info.fMask = SEE_MASK_NOCLOSEPROCESS;
+            // Owned by what the person is looking at, so the prompt comes up in front instead of blinking in the taskbar.
+            info.hwnd = GetForegroundWindow();
             info.lpVerb = verb.as_ptr();
             info.lpFile = file.as_ptr();
             info.lpParameters = parameters.as_ptr();

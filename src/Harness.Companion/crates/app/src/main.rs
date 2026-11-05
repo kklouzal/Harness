@@ -8,6 +8,7 @@ use harness_companion::paths::Paths;
 use harness_companion::registration::read_trailer;
 use harness_companion::tls::TrustSource;
 use harness_companion::update::{self, LauncherOutcome};
+use harness_companion_ui::{SetupEvent, SetupIntro, SetupOutcome, SetupSummary};
 use harness_companion::{VERSION, keystore, platform};
 use harness_companion_trust::MachinePaths;
 use std::sync::Arc;
@@ -48,7 +49,48 @@ fn run_default() -> Result<(), Failure> {
         return run_launcher(&[]);
     }
     read_trailer(&executable)?;
-    run_setup(&[])
+    run_setup_with_wizard()
+}
+
+/// A person opened this file, so they get the wizard when there is a screen to show it on. Anything run
+/// with arguments, a terminal session with no display, or a machine whose window cannot open is the plain path.
+fn run_setup_with_wizard() -> Result<(), Failure> {
+    if !platform::has_display() {
+        return run_setup(&[]);
+    }
+    let plan = install::prepare_setup(&SetupOptions::default())?;
+    let intro = SetupIntro {
+        harness_url: plan.harness_url().to_owned(),
+        computer_name: platform::hostname(),
+        repair: plan.repair(),
+        permission_note: platform::ELEVATION_NOTE.to_owned(),
+        tray_note: platform::TRAY_NOTE.to_owned(),
+        steps: install::SetupStep::ALL.iter().map(|step| step.label().to_owned()).collect(),
+    };
+    let outcome = harness_companion_ui::run_setup_wizard(intro, move |events| {
+        let mut progress = |step: install::SetupStep| {
+            if let Some(index) = install::SetupStep::ALL.iter().position(|known| *known == step) {
+                let _ = events.send(SetupEvent::Step(index));
+            }
+        };
+        let event = match plan.run(&mut progress) {
+            Ok(report) => {
+                let (attention, notes) = if report.trust_blocked { (Some(report.trust_note), Vec::new()) } else { (None, vec![report.trust_note]) };
+                SetupEvent::Finished(SetupSummary { notes: notes.into_iter().chain(report.menu_note).collect(), attention })
+            }
+            Err(failure) => SetupEvent::Failed(format!("{} ({})", failure.message, failure.code)),
+        };
+        let _ = events.send(event);
+    });
+    match outcome {
+        Ok(SetupOutcome::Cancelled | SetupOutcome::Finished) => Ok(()),
+        // The window already said why.
+        Ok(SetupOutcome::Failed) => std::process::exit(1),
+        Err(unavailable) => {
+            eprintln!("harness-companion: the setup window could not open: {unavailable}");
+            run_setup(&[])
+        }
+    }
 }
 
 fn run_setup(args: &[String]) -> Result<(), Failure> {

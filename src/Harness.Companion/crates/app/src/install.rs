@@ -48,9 +48,81 @@ fn current_exe() -> Result<PathBuf, Failure> {
     std::env::current_exe().map_err(|e| Failure::io("this program's path", e))
 }
 
+/// What setup is doing, in order, for a person watching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupStep {
+    Prepare,
+    Files,
+    Trust,
+    Register,
+    Menu,
+    Start,
+}
+
+impl SetupStep {
+    pub const ALL: [Self; 6] = [Self::Prepare, Self::Files, Self::Trust, Self::Register, Self::Menu, Self::Start];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Prepare => "Getting ready",
+            Self::Files => "Copying the program files",
+            Self::Trust => "Adding the Harness root certificate",
+            Self::Register => "Registering this computer",
+            Self::Menu => "Adding the menu entry and start at sign-in",
+            Self::Start => "Starting Harness Companion",
+        }
+    }
+}
+
+/// How an install ended. The local install is done whichever way the trust step went.
+#[derive(Debug, Clone)]
+pub struct SetupReport {
+    pub repair: bool,
+    pub trust_note: String,
+    /// The root is not installed, so the connection stays blocked until a run that approves it.
+    pub trust_blocked: bool,
+    pub menu_note: Option<String>,
+}
+
+impl SetupReport {
+    pub fn message(&self) -> String {
+        let verb = if self.repair { "repaired" } else { "installed" };
+        let menu = self.menu_note.as_deref().map_or_else(String::new, |note| format!(" {note}"));
+        format!("Harness Companion {verb}. {}{menu}", self.trust_note)
+    }
+}
+
+/// A setup that has passed its checks and changed nothing yet, so a person can still decline.
+pub struct SetupPlan {
+    options: SetupOptions,
+    executable: PathBuf,
+    paths: Paths,
+    machine: MachinePaths,
+    registration: Registration,
+    registration_file: Option<PathBuf>,
+    replaces_identity: bool,
+    repair: bool,
+    now: i64,
+}
+
+impl SetupPlan {
+    pub fn harness_url(&self) -> &str {
+        &self.registration.harness_url
+    }
+
+    pub fn repair(&self) -> bool {
+        self.repair
+    }
+}
+
 /// Installs or repairs from this setup binary. Everything here runs as the desktop user, except the
 /// one prompted `trust-apply` of this same file.
 pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
+    Ok(prepare_setup(options)?.run(&mut |_| {})?.message())
+}
+
+/// Every check that can refuse this setup, before anything on the computer changes.
+pub fn prepare_setup(options: &SetupOptions) -> Result<SetupPlan, Failure> {
     let executable = current_exe()?;
     if is_installed_layout(&executable) {
         return Err(Failure::new(codes::TRUST_APPROVAL_REQUIRED, "An installed companion cannot run setup. Download a fresh setup file from the Add device page."));
@@ -58,10 +130,8 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
     let paths = Paths::for_user()?;
     let machine = MachinePaths::system();
     let (registration, registration_file) = load_registration(&executable, options)?;
-    let store = ConfigStore::load(&paths)?;
-    let existing = store.get();
+    let existing = ConfigStore::load(&paths)?.get();
     let now = harness_companion_trust::now_unix();
-    let keys = keystore::platform_store(&paths);
 
     let replaces_pending = existing.enrollment_unbound() && existing.instance_id == registration.instance_id;
     let repair = existing.state != RegistrationState::Unconfigured && existing.instance_id == registration.instance_id && !options.replace && !replaces_pending;
@@ -78,38 +148,53 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
     if repair {
         check_no_rollback(&machine, &registration)?;
     }
-    ensure_private_dir(&paths.install_root)?;
-    if !platform::executable_filesystem(&paths.install_root)? {
-        return Err(Failure::new(codes::SETUP_INVALID, format!("{} is on a filesystem that cannot run programs (noexec).", paths.install_root.display())));
-    }
+    let replaces_identity = options.replace && existing.state != RegistrationState::Unconfigured;
+    Ok(SetupPlan { options: options.clone(), executable, paths, machine, registration, registration_file, replaces_identity, repair, now })
+}
 
-    // Local files first: if installation is offline, enrollment resumes later (spec 3.2).
-    stop_running_instance(&paths);
-    // The instance may have written its state on the way out; decisions above do not depend on that.
-    let store = ConfigStore::load(&paths)?;
-    install_files(&paths, &executable)?;
-
-    let trust_note = ensure_trust(&executable, options, &registration, registration_file.as_deref(), repair, &machine)?;
-
-    if repair {
-        credentials::apply_repair(&store, &registration)?;
-    } else {
-        if options.replace && existing.state != RegistrationState::Unconfigured {
-            keys.delete()?;
+impl SetupPlan {
+    /// `progress` hears each step as it starts.
+    pub fn run(self, progress: &mut dyn FnMut(SetupStep)) -> Result<SetupReport, Failure> {
+        let Self { options, executable, paths, machine, registration, registration_file, replaces_identity, repair, now } = self;
+        progress(SetupStep::Prepare);
+        let keys = keystore::platform_store(&paths);
+        ensure_private_dir(&paths.install_root)?;
+        if !platform::executable_filesystem(&paths.install_root)? {
+            return Err(Failure::new(codes::SETUP_INVALID, format!("{} is on a filesystem that cannot run programs (noexec).", paths.install_root.display())));
         }
-        credentials::begin_enrollment(&store, &registration, keys.backend(), now)?;
+
+        // Local files first: if installation is offline, enrollment resumes later (spec 3.2).
+        stop_running_instance(&paths);
+        // The instance may have written its state on the way out; decisions already made do not depend on that.
+        let store = ConfigStore::load(&paths)?;
+        progress(SetupStep::Files);
+        install_files(&paths, &executable)?;
+
+        progress(SetupStep::Trust);
+        let (trust_note, trust_blocked) = ensure_trust(&executable, &options, &registration, registration_file.as_deref(), repair, &machine)?;
+
+        progress(SetupStep::Register);
+        if repair {
+            credentials::apply_repair(&store, &registration)?;
+        } else {
+            if replaces_identity {
+                keys.delete()?;
+            }
+            credentials::begin_enrollment(&store, &registration, keys.backend(), now)?;
+        }
+        progress(SetupStep::Menu);
+        if store.get().start_at_sign_in {
+            platform::startup_for(&paths).enable(&paths.launcher())?;
+        }
+        platform::register_uninstall(&paths.launcher(), crate::VERSION)?;
+        // The companion works without it, so a failure is said rather than stopping an install that is done.
+        let menu_note = platform::add_menu_entry(&paths).err().map(|failure| format!("The menu entry could not be added, so after Exit start it by running {}: {}.", paths.launcher().display(), failure.message));
+        progress(SetupStep::Start);
+        if !options.no_launch {
+            spawn_launcher(&paths)?;
+        }
+        Ok(SetupReport { repair, trust_note, trust_blocked, menu_note })
     }
-    if store.get().start_at_sign_in {
-        platform::startup_for(&paths).enable(&paths.launcher())?;
-    }
-    platform::register_uninstall(&paths.launcher(), crate::VERSION)?;
-    // The companion works without it, so a failure is said rather than stopping an install that is done.
-    let menu_note = platform::add_menu_entry(&paths).err().map_or_else(String::new, |failure| format!(" The menu entry could not be added, so after Exit start it by running {}: {}.", paths.launcher().display(), failure.message));
-    if !options.no_launch {
-        spawn_launcher(&paths)?;
-    }
-    let verb = if repair { "repaired" } else { "installed" };
-    Ok(format!("Harness Companion {verb}. {trust_note}{menu_note}"))
 }
 
 /// The registration, and the file it came from when this binary has no trailer.
@@ -201,7 +286,7 @@ fn write_payload(source: &Path, length: u64, target: &Path) -> Result<(), Failur
 
 /// Skips the prompt when the ledger already shows this root installed (spec 6.3). A declined prompt
 /// finishes the local install; the connection stays blocked with `trust_approval_required`.
-fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Registration, registration_file: Option<&Path>, repair: bool, machine: &MachinePaths) -> Result<String, Failure> {
+fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Registration, registration_file: Option<&Path>, repair: bool, machine: &MachinePaths) -> Result<(String, bool), Failure> {
     let roots = registration.roots()?;
     let ledger = Ledger::load(&machine.ledger).ok().flatten();
     let up_to_date = ledger.as_ref().is_some_and(|l| {
@@ -213,10 +298,10 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
         roots.iter().all(|r| store.contains(&r.der).unwrap_or(false))
     };
     if up_to_date && machine.helper.exists() && in_store() {
-        return Ok("The Harness root is already installed.".to_string());
+        return Ok(("The Harness root is already installed.".to_string(), false));
     }
     if options.no_trust_prompt {
-        return Ok(format!("The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.", codes::TRUST_APPROVAL_REQUIRED));
+        return Ok((format!("The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.", codes::TRUST_APPROVAL_REQUIRED), true));
     }
     let mut args: Vec<String> = vec!["trust-apply".to_string()];
     if let Some(file) = registration_file {
@@ -230,12 +315,12 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     match platform::run_elevated(executable, &refs) {
-        Ok(true) => Ok("The Harness root was installed. Restart your browsers so they pick it up.".to_string()),
-        Ok(false) => Ok(format!(
-            "The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.",
-            codes::TRUST_APPROVAL_REQUIRED
+        Ok(true) => Ok(("The Harness root was installed. Restart your browsers so they pick it up.".to_string(), false)),
+        Ok(false) => Ok((
+            format!("The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.", codes::TRUST_APPROVAL_REQUIRED),
+            true,
         )),
-        Err(failure) => Ok(format!("{} ({}) Run this setup file again to approve it.", failure.message, failure.code)),
+        Err(failure) => Ok((format!("{} ({}) Run this setup file again to approve it.", failure.message, failure.code), true)),
     }
 }
 
@@ -415,6 +500,14 @@ mod tests {
         let downloaded = root.join("Downloads").join("harness-companion-setup-1.0.0-x86_64");
         assert!(!is_installed_layout(&downloaded), "a downloaded setup file");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_setup_report_reads_as_it_did_before_the_wizard() {
+        let report = SetupReport { repair: false, trust_note: "The Harness root is already installed.".into(), trust_blocked: false, menu_note: None };
+        assert_eq!(report.message(), "Harness Companion installed. The Harness root is already installed.");
+        let repaired = SetupReport { repair: true, trust_note: "Root.".into(), trust_blocked: false, menu_note: Some("No menu.".into()) };
+        assert_eq!(repaired.message(), "Harness Companion repaired. Root. No menu.");
     }
 
     #[test]

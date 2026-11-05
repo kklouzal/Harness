@@ -173,7 +173,7 @@ Removal revokes the identity as specified in section 18. A simple confirmation m
 
 ### 3.2 Installation and manual setup
 
-Configured installation supplies endpoint, trust, and enrollment configuration automatically. Its normal flow is download, run as the desktop user, approve the OS elevation prompt for the root, then connect. Windows shows an unsigned-publisher warning on the first download only (sections 6.2 and 18.1).
+Configured installation supplies endpoint, trust, and enrollment configuration automatically. Its normal flow is download, run as the desktop user, follow a short wizard that says where this computer will connect and what that allows, approve the OS elevation prompt for the root, then connect. The wizard shows each real step for at least a moment, so an instant install is still readable. Run with arguments, or with no display, setup has no window. Windows shows an unsigned-publisher warning on the first download only (sections 6.2 and 18.1).
 
 A generic installer asks for a registration file. An installed companion accepts the same file from Settings. The file includes the Harness addresses, so ordinary users do not assemble hostname, port, keys, or PEM chains.
 

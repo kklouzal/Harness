@@ -564,7 +564,7 @@ mod platform {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         crate::write_atomic(&definition, &bytes, 0o644).map_err(|e| format!("{}: {e}", definition.display()))?;
-        let output = Command::new(system32("schtasks.exe"))
+        let output = schtasks()
             .args(["/Create", "/F", "/TN", TASK, "/XML"])
             .arg(&definition)
             .output()
@@ -576,8 +576,16 @@ mod platform {
         Ok(())
     }
 
+    /// With no console of its own: this program has none to share, so Windows would flash one on screen.
+    fn schtasks() -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new(system32("schtasks.exe"));
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command
+    }
+
     pub fn unregister_schedule() -> Result<(), String> {
-        let output = Command::new(system32("schtasks.exe")).args(["/Delete", "/F", "/TN", TASK]).output().map_err(|e| format!("schtasks: {e}"))?;
+        let output = schtasks().args(["/Delete", "/F", "/TN", TASK]).output().map_err(|e| format!("schtasks: {e}"))?;
         let _ = output;
         Ok(())
     }
