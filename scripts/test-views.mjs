@@ -64,7 +64,7 @@ function Channels() {
 const views = {
   wiki: () => h(Wiki),
   channels: () => h(Channels),
-  cron: () => h(CronJobsView, { agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }),
+  cron: () => h(CronJobsView, { administrator: fixture.administrator ?? true, agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }),
   'memory-index': () => h(MemoryIndexPanel, { agentId: fixture.agentId, request: api }),
   'skill-library': () => h(SkillLibraryView),
   'skill-mode': () => h(SkillModeSettings),
@@ -1382,6 +1382,19 @@ try {
     maxRunDurationSeconds: 600, isolated: false, oneShot: false, nextRunAt: stamp, pending: false, revision: 1, createdAt: stamp, updatedAt: stamp, providerId,
     providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null,
     lastRun: { id: 'run-1', status: 'running', createdAt: stamp, scheduledFor: stamp, startedAt: stamp, completedAt: null, error: null, cancellationRequestedAt: null, timedOutAt: null } }
+  await scenario('Cron jobs without a chat provider, for a User', 'cron', { administrator: false, agent: { id: agentId, name: 'Fixture agent' }, providers: [], providerPlugins: [providerPlugin] }, (request) => {
+    if (request.path === `/api/agents/${agentId}/cron-jobs`) return { json: [] }
+    return null
+  }, async ({ page, check }) => {
+    await check('a User is pointed at a personal native provider or an Administrator, never at Settings', async () => {
+      const add = page.getByRole('button', { name: /Add cron job/ })
+      assert.equal(await add.isDisabled(), true)
+      const reason = await add.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? '')
+      assert.match(reason, /own Codex or Claude Code in Account → Providers/)
+      assert.match(reason, /ask an Administrator/)
+      assert.doesNotMatch(reason, /Settings/)
+    })
+  })
   await scenario('Cron jobs without a chat provider', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === `/api/agents/${agentId}/cron-jobs`) return { json: [activeJob] }
     if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
@@ -1390,7 +1403,10 @@ try {
     await check('a disabled Add action says why it is unavailable', async () => {
       const add = page.getByRole('button', { name: /Add cron job/ })
       assert.equal(await add.isDisabled(), true)
-      assert.match(await add.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? ''), /chat-capable provider/)
+      // An Administrator has both routes (spec 17.1).
+      const reason = await add.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? '')
+      assert.match(reason, /own Codex or Claude Code in Account → Providers/)
+      assert.match(reason, /shared chat-capable provider in Settings/)
     })
     await check('a running job explains why it cannot be saved', async () => {
       await page.getByRole('button', { name: /Summarize the fixture inbox/ }).click()

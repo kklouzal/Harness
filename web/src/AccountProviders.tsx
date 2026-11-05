@@ -1,9 +1,10 @@
 // Spec 9.1, 9.2.4: a person's own Codex and Claude Code. Opening or returning to this panel reads what the last check
 // learned and starts nothing; only Check now or sign-in reaches the native client. Shared services live in Settings.
+// It stays mounted while hidden (AccountView), so a sign-in in progress survives a visit elsewhere.
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { accountProviderPaths, decodeAccountProviders, type AccountProviders, type NativeProviderKind } from './accountApi.ts'
 import { api, failureText, jsonRequest } from './appApi.ts'
-import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { ConfirmButton, formatLocalDateTime, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength } from './providerAuth.ts'
 import { decodeProviderPlugins, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { useProviderSignIn } from './useProviderSignIn.ts'
@@ -15,7 +16,7 @@ const stateLabel = (kind: NativeProviderKind): string => kind.status.state === '
   ? 'Signed in when last checked'
   : kind.status.state === 'signed_out' ? 'Sign-in required when last checked' : 'Not checked yet'
 
-export function ProvidersPanel() {
+export function ProvidersPanel({ active }: { active: boolean }) {
   const [providers, setProviders] = useState<AccountProviders | null>(null)
   const [plugins, setPlugins] = useState<ProviderPluginDescriptor[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -38,15 +39,16 @@ export function ProvidersPanel() {
     }
   }, [])
   useEffect(() => {
+    if (!active) return
     const abort = new AbortController()
     void load(abort.signal)
     return () => abort.abort()
-  }, [load])
+  }, [active, load])
   return <>
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
     {!providers && !error && <p className="muted" role="status">Loading providers…</p>}
     {providers && <DefaultChatCard providers={providers} reload={load} />}
-    {providers?.kinds.map((kind) => <NativeKindCard kind={kind} key={kind.kind} plugin={plugins.find((plugin) => plugin.type === kind.kind)} reload={load} />)}
+    {providers?.kinds.map((kind) => <NativeKindCard active={active} kind={kind} key={kind.kind} plugin={plugins.find((plugin) => plugin.type === kind.kind)} reload={load} />)}
   </>
 }
 
@@ -73,13 +75,18 @@ function DefaultChatCard({ providers, reload }: { providers: AccountProviders; r
   </section>
 }
 
-function NativeKindCard({ kind, plugin, reload }: { kind: NativeProviderKind; plugin: ProviderPluginDescriptor | undefined; reload: (signal?: AbortSignal) => Promise<void> }) {
+function NativeKindCard({ active, kind, plugin, reload }: {
+  active: boolean
+  kind: NativeProviderKind
+  plugin: ProviderPluginDescriptor | undefined
+  reload: (signal?: AbortSignal) => Promise<void>
+}) {
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [model, setModel] = useState('')
   const signIn = useProviderSignIn({
-    active: true,
+    active,
     authenticationPlugin: plugin,
     loadProviders: async () => {
       await api<unknown>(accountProviderPaths.refresh(kind.kind), { method: 'POST' }).catch(() => undefined)
@@ -121,7 +128,7 @@ function NativeKindCard({ kind, plugin, reload }: { kind: NativeProviderKind; pl
       title={kind.displayName}
       titleId={titleId}
     />
-    <p role="status"><strong>{stateLabel(kind)}</strong>{kind.status.verifiedAt && <small> · {new Date(kind.status.verifiedAt).toLocaleString()}</small>}</p>
+    <p role="status"><strong>{stateLabel(kind)}</strong>{kind.status.verifiedAt && <small> · {formatLocalDateTime(kind.status.verifiedAt)}</small>}</p>
     {kind.status.refreshFailed && <p className="muted">The last check could not reach {kind.displayName}, so this may be out of date.</p>}
     {kind.status.state === 'signed_in' && (kind.status.displayIdentifier || kind.status.planType) && <dl className="provider-detail-grid provider-auth-details">
       {kind.status.displayIdentifier && <div><dt>Account</dt><dd>{kind.status.displayIdentifier}</dd></div>}

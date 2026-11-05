@@ -13,31 +13,25 @@ import {
   type ProviderAuthenticationChallenge,
 } from './providerAuth.ts'
 import type { ProviderPluginDescriptor } from './providerRegistry.ts'
+import { ReauthenticationCancelledError, RequestTimeoutError } from './sessionTransport.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 
-// One native sign-in (spec 9.2.3): its challenge, polling, code submission and cancellation, shared by Account and
-// Settings. The server binds the flow to this browser session and to the signed-in owner.
+// One native sign-in (spec 9.2.3): its challenge, polling, code submission and cancellation, for one Account → Providers
+// card. The server binds the flow to this browser session and to the signed-in owner. The card stays mounted while the
+// person uses other views, so leaving pauses the flow (`active` false) and only Cancel or the plugin changing cancels it
+// here. The end of the session unmounts the card; the server settles that session's pending sign-in (spec 9.2.3).
 
 type WorkspaceProviderLogin = ProviderAuthenticationChallenge & { providerType: string; providerName: string }
 
 // A UI transport resource bound, not a promise about native login completion.
 // A lost start receipt is reconciled by account refresh and server-owned expiry;
 // a cancelled fetch does not establish that the native session has settled.
+// It bounds each network exchange; a password confirmation in between is not timed.
 const providerAuthenticationTransportTimeoutMilliseconds = 60_000
-class ProviderAuthenticationTransportTimeout extends Error { }
 
-async function requestProviderAuthentication(path: string, method: 'POST' | 'DELETE', onAcknowledged?: () => void, body?: unknown): Promise<unknown> {
-  const controller = new AbortController()
-  const timeout = window.setTimeout(() => controller.abort(), providerAuthenticationTransportTimeoutMilliseconds)
-  try {
-    const request = body === undefined ? { method } : jsonRequest(body, method)
-    return await api<unknown>(path, { ...request, signal: controller.signal, keepalive: method === 'DELETE' }, onAcknowledged)
-  } catch (error) {
-    if (controller.signal.aborted) throw new ProviderAuthenticationTransportTimeout()
-    throw error
-  } finally {
-    window.clearTimeout(timeout)
-  }
+function requestProviderAuthentication(path: string, method: 'POST' | 'DELETE', onAcknowledged?: () => void, body?: unknown): Promise<unknown> {
+  const request = body === undefined ? { method } : jsonRequest(body, method)
+  return api<unknown>(path, { ...request, keepalive: method === 'DELETE', timeoutMilliseconds: providerAuthenticationTransportTimeoutMilliseconds }, onAcknowledged)
 }
 
 export type ProviderSignInOptions = {
@@ -127,10 +121,8 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
   useEffect(() => {
     const generation = ++providerAccountGenerationRef.current
     if (!active) {
-      providerStartGenerationRef.current += 1
       providerPollAbortRef.current?.abort()
       providerPollAbortRef.current = null
-      setProviderLoginStarting(false)
       return
     }
     const controller = new AbortController()
@@ -251,9 +243,9 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
       const login = decodeProviderAuthenticationChallenge(await requestProviderAuthentication(
         `/api/provider-plugins/${encodeURIComponent(authenticationPlugin.type)}/authentication/login`, 'POST', () => { acknowledged = true }))
       const ownedLogin = { ...login, providerType: authenticationPlugin.type, providerName: authenticationPlugin.displayName }
-      // A changed view must still consume the POST receipt: aborting fetch can
-      // lose the public ID of an already-created native login session.
-      if (generation !== providerStartGenerationRef.current || !activeRef.current || !providerAuthenticationMountedRef.current) {
+      // A changed plugin or an unmounted card must still consume the POST receipt:
+      // aborting fetch can lose the public ID of an already-created native login session.
+      if (generation !== providerStartGenerationRef.current || !providerAuthenticationMountedRef.current) {
         await cancelPreviousProviderLogin(ownedLogin)
         return
       }
@@ -262,20 +254,24 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
       providerLoginRef.current = ownedLogin
       setProviderLogin(ownedLogin)
     } catch (error) {
-      const uncertainMessage = error instanceof ProviderAuthenticationTransportTimeout
+      // The server refuses a stale password before it starts anything, so a declined confirmation started nothing.
+      if (error instanceof ReauthenticationCancelledError) {
+        if (generation === providerStartGenerationRef.current && providerAuthenticationMountedRef.current) setProviderLoginError(
+          `${authenticationPlugin.displayName} sign-in was not started, because your password was not confirmed.`)
+        return
+      }
+      const uncertainMessage = error instanceof RequestTimeoutError
         ? `${authenticationPlugin.displayName} sign-in request timed out. It may still be active until its code expires. Refresh account status before trying again.`
         : acknowledged ? `${authenticationPlugin.displayName} sign-in returned an invalid receipt. It may still be active until its code expires. Refresh account status before trying again.`
           : !(error instanceof ApiError) ? `${authenticationPlugin.displayName} sign-in receipt could not be received. It may still be active until its code expires. Refresh account status before trying again.`
             : null
-      if (generation === providerStartGenerationRef.current && activeRef.current && providerAuthenticationMountedRef.current) {
+      if (generation === providerStartGenerationRef.current && providerAuthenticationMountedRef.current) {
         setProviderLoginError(uncertainMessage ?? providerAuthenticationFailureMessage(authenticationPlugin.displayName, error))
       } else if (uncertainMessage && providerAuthenticationMountedRef.current) {
         setProviderError(uncertainMessage)
       }
     } finally {
-      if (generation === providerStartGenerationRef.current) {
-        if (activeRef.current && providerAuthenticationMountedRef.current) setProviderLoginStarting(false)
-      }
+      if (generation === providerStartGenerationRef.current && providerAuthenticationMountedRef.current) setProviderLoginStarting(false)
     }
   }
 
@@ -400,5 +396,3 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
     pasteProviderAuthorizationCode, setProviderAuthorizationCode, startProviderLogin, submitProviderAuthorizationCode,
   }
 }
-
-export type ProviderSignIn = ReturnType<typeof useProviderSignIn>

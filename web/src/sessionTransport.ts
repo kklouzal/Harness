@@ -35,14 +35,28 @@ export type SessionBinding = SessionIdentity & Readonly<{ signal: AbortSignal }>
 export type SessionRefusal = 'authentication_required' | 'session_context_mismatch' | 'antiforgery_failed' | 'fresh_authentication_required'
 
 export type SessionRefusalListener = (refusal: SessionRefusal, binding: SessionBinding | null) => void
-/** Asks the person to confirm their password for an action the server refused as stale; true once it is confirmed. */
-export type Reauthenticator = () => Promise<boolean>
+/**
+ * Asks the person to confirm their password for an action the server refused as stale; true once it is confirmed. When
+ * `signal` aborts first, that request stops waiting (the promise rejects with its reason) and the others keep the dialog.
+ */
+export type Reauthenticator = (signal: AbortSignal | null) => Promise<boolean>
+
+/** A request option beyond fetch's own: bounds each network exchange, not the wait for a password confirmation between them. */
+export type SessionRequestInit = RequestInit & { timeoutMilliseconds?: number }
 
 /** The person cancelled the password confirmation an action needed. The server refused it before it did anything. */
 export class ReauthenticationCancelledError extends Error {
   constructor() {
     super('Cancelled. Nothing was changed.')
     this.name = 'ReauthenticationCancelledError'
+  }
+}
+
+/** A network exchange outlasted the request's `timeoutMilliseconds`. Whether the server acted on it is unknown. */
+export class RequestTimeoutError extends Error {
+  constructor() {
+    super('The request timed out.')
+    this.name = 'RequestTimeoutError'
   }
 }
 
@@ -144,10 +158,12 @@ export class SessionTransport {
    * One request and the reading of its reply: adds the session headers, classifies session refusals for the owner,
    * and discards a reply that outlives its session even when its HTTP request succeeded. `binding` pins a stream to
    * the session that opened it, so a reconnect is refused rather than silently adopting whoever is signed in now.
-   * The links between the signals last exactly as long as `read`.
+   * The links between the signals last exactly as long as `read`. `timeoutMilliseconds` bounds the request and the
+   * reading of its reply, and starts again for the request sent after a password confirmation.
    */
-  async exchange<T>(path: string, init: RequestInit, read: (response: Response) => Promise<T>, binding: SessionBinding | null = this.binding,
+  async exchange<T>(path: string, request: SessionRequestInit, read: (response: Response) => Promise<T>, binding: SessionBinding | null = this.binding,
     retried = false): Promise<T> {
+    const { timeoutMilliseconds, ...init } = request
     if (!path.startsWith('/api/')) return read(await this.fetcher()(path, init))
     const contextFree = contextFreeRoutes.has(routeOf(path))
     if (!contextFree) {
@@ -158,7 +174,9 @@ export class SessionTransport {
     if (isUnsafeMethod(init.method) && this.antiforgeryToken !== null) headers.set(ANTIFORGERY_HEADER, this.antiforgeryToken)
     if (!contextFree) headers.set(SESSION_CONTEXT_HEADER, binding!.sessionContext)
     const owner = contextFree ? null : binding
-    const cancellation = linkSignals(owner?.signal ?? null, init.signal ?? null)
+    const deadline = timeoutMilliseconds === undefined ? null : new AbortController()
+    const timer = deadline ? setTimeout(() => deadline.abort(), timeoutMilliseconds) : undefined
+    const cancellation = linkSignals([owner?.signal, init.signal, deadline?.signal])
     try {
       const response = await this.fetcher()(path, { ...init, headers, ...(cancellation.signal ? { signal: cancellation.signal } : {}) })
       if (owner && this.binding !== owner) {
@@ -169,15 +187,21 @@ export class SessionTransport {
         const refusal = await this.report(response, owner, replayable(init.body) && this.reauthenticator !== null && !retried)
         if (refusal === 'fresh_authentication_required') {
           // The server refuses before the action runs, so the same request is sent again once the password is confirmed.
+          // Typing the password is not part of either exchange's time.
           void response.body?.cancel().catch(() => undefined)
-          if (!(await this.reauthenticator!())) throw new ReauthenticationCancelledError()
-          return await this.exchange(path, init, read, binding, true)
+          clearTimeout(timer)
+          if (!(await this.reauthenticator!(init.signal ?? null))) throw new ReauthenticationCancelledError()
+          return await this.exchange(path, request, read, binding, true)
         }
       }
       const value = await read(response)
       if (owner && this.binding !== owner) throw new SessionEndedError()
       return value
+    } catch (error) {
+      if (deadline?.signal.aborted && !owner?.signal.aborted && !init.signal?.aborted) throw new RequestTimeoutError()
+      throw error
     } finally {
+      clearTimeout(timer)
       cancellation.release()
     }
   }
@@ -209,19 +233,16 @@ function replayable(body: BodyInit | null | undefined): boolean {
 }
 
 /** The declared browser targets predate AbortSignal.any, and a long-lived signal must not retain a listener per request. */
-function linkSignals(owner: AbortSignal | null, caller: AbortSignal | null): { signal: AbortSignal | null; release: () => void } {
-  if (!owner || !caller) return { signal: owner ?? caller, release: () => undefined }
+function linkSignals(candidates: readonly (AbortSignal | null | undefined)[]): { signal: AbortSignal | null; release: () => void } {
+  const signals = candidates.filter((signal): signal is AbortSignal => signal !== null && signal !== undefined)
+  if (signals.length < 2) return { signal: signals[0] ?? null, release: () => undefined }
   const linked = new AbortController()
   const abort = () => linked.abort()
-  if (owner.aborted || caller.aborted) abort()
-  owner.addEventListener('abort', abort, { once: true })
-  caller.addEventListener('abort', abort, { once: true })
+  if (signals.some((signal) => signal.aborted)) abort()
+  for (const signal of signals) signal.addEventListener('abort', abort, { once: true })
   return {
     signal: linked.signal,
-    release: () => {
-      owner.removeEventListener('abort', abort)
-      caller.removeEventListener('abort', abort)
-    },
+    release: () => { for (const signal of signals) signal.removeEventListener('abort', abort) },
   }
 }
 

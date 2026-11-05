@@ -42,6 +42,9 @@ function createServer() {
     bootstrapHttps: null,
     pendingAntiforgeryFailure: false,
     freshRequired: true,
+    // Codex sign-in for the step-up checks; otherwise no provider plugin exists.
+    nativeSignIn: false,
+    signInStarts: [],
     managed: [],
     allowlists: new Map(),
     signIn(account) {
@@ -126,7 +129,18 @@ async function handle(server, route, labels) {
     ],
     defaultChat: { personalProviderId: null, instanceDefault: null, options: [] },
   })
-  if (pathname === '/api/provider-plugins') return reply([])
+  if (pathname === '/api/provider-plugins') return reply(server.nativeSignIn
+    ? [{ type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: ['authentication', 'interactiveAuthentication'], supportedPurposes: ['chat'], configurationFields: [] }]
+    : [])
+  if (server.nativeSignIn && pathname === '/api/provider-plugins/codex/authentication/login' && method === 'POST') {
+    // Starting a native sign-in needs a recent password check (spec 9.2.3); the server refuses before starting anything.
+    server.signInStarts.push(server.fresh ? 'started' : 'refused')
+    if (!server.fresh) return reply({ error: 'Confirm your password to continue.', code: 'fresh_authentication_required' }, 403)
+    return reply({ loginId: 'login-1', flowKind: 'deviceCode', verificationUrl: 'https://verify.example.invalid/codex', userCode: 'CODEX-1234',
+      expiresAt: '2099-01-01T00:00:00Z', maxWaitSeconds: 0, pollIntervalSeconds: 1 }, 201)
+  }
+  if (server.nativeSignIn && pathname === '/api/provider-plugins/codex/authentication/login/login-1')
+    return reply(method === 'DELETE' ? { status: 'cancelled' } : { status: 'pending', expiresAt: '2099-01-01T00:00:00Z', error: null })
   if (pathname === '/api/client/bootstrap') return reply({
     instanceId, contextSettings: { revision: 7, goalLedgerMode: 'disabled' }, languagePacks: [{ id: 'rust', language: 'Rust' }],
     https: server.bootstrapHttps, devices: { registered: 2, onTransitionRoot: 1 },
@@ -178,7 +192,8 @@ async function handle(server, route, labels) {
   if (/\/network-allowlist$/.test(pathname)) {
     const { ranges } = request.postDataJSON()
     if (ranges.some((range) => range === '0.0.0.0/0')) return reply({ error: 'Use public or private CIDR ranges: not 0.0.0.0/0, ::/0, loopback, link-local or multicast.' }, 400)
-    server.managed = server.managed.map((row) => ({ ...row, networkAllowlist: ranges }))
+    // Stored canonically, as the server's network type prints it: host bits cleared.
+    server.managed = server.managed.map((row) => ({ ...row, networkAllowlist: ranges.map((range) => range.replace(/\.\d+\/24$/, '.0/24')) }))
     return empty()
   }
   if (pathname.endsWith('/invitation') && method === 'POST') return reply({ accountId: 'dddddddd-0000-4000-8000-000000000001', activationUrl: 'https://harness.example/#/activate/second-capability', expiresAt: '2099-01-01T00:00:00Z' })
@@ -464,10 +479,13 @@ try {
     await row.getByLabel('Network allowlist').fill('0.0.0.0/0')
     await row.getByRole('button', { name: 'Save allowlist' }).click()
     await row.getByRole('alert').filter({ hasText: 'not 0.0.0.0/0' }).waitFor()
-    await row.getByLabel('Network allowlist').fill('192.168.20.0/24\n')
+    await row.getByLabel('Network allowlist').fill('192.168.20.7/24\n')
     await row.getByRole('button', { name: 'Save allowlist' }).click()
     await row.getByText('Network allowlist saved.').waitFor()
-    assert.deepEqual(JSON.parse(server.log.filter((entry) => entry.pathname.endsWith('/network-allowlist')).at(-1).body), { ranges: ['192.168.20.0/24'] })
+    assert.deepEqual(JSON.parse(server.log.filter((entry) => entry.pathname.endsWith('/network-allowlist')).at(-1).body), { ranges: ['192.168.20.7/24'] })
+    // The form then shows what the server stored, and has nothing left to save.
+    await first.waitForFunction(() => [...document.querySelectorAll('.accounts-row textarea')].some((area) => area.value === '192.168.20.0/24'))
+    assert.equal(await row.getByRole('button', { name: 'Save allowlist' }).isDisabled(), true)
     await first.getByText('Email recovery (SMTP)').waitFor()
     await first.locator('.accounts-audit summary').click()
     await first.getByText('No audit events are recorded yet.').waitFor()
@@ -476,9 +494,12 @@ try {
   await check('invitations, roles, account state and SMTP each act through their route', async () => {
     const row = first.locator('.accounts-row', { hasText: 'carol' })
     const sent = (suffix) => server.log.filter((entry) => entry.pathname.endsWith(suffix) && entry.method !== 'GET')
+    // Another Administrator changes the allowlist meanwhile; the next list read shows it instead of the old draft.
+    server.managed = server.managed.map((item) => ({ ...item, networkAllowlist: ['10.0.0.0/8'] }))
     await row.getByRole('button', { name: 'Issue a new link' }).click()
     await first.getByRole('textbox', { name: 'Activation link for carol' }).waitFor()
     assert.equal(await first.getByRole('textbox', { name: 'Activation link for carol' }).inputValue(), 'https://harness.example/#/activate/second-capability')
+    await first.waitForFunction(() => [...document.querySelectorAll('.accounts-row textarea')].some((area) => area.value === '10.0.0.0/8'))
     await first.getByRole('button', { name: 'I have sent it' }).click()
     await row.getByRole('button', { name: 'Revoke invitation for carol' }).click()
     await row.getByRole('button', { name: 'Confirm revoke invitation' }).click()
@@ -610,6 +631,59 @@ try {
     assert.deepEqual(server.log.slice(start).filter((entry) => entry.pathname === '/api/auth/activate'), [])
     await link.close()
   })
+
+  // Its own browser and server, with a fake clock, so typing a password can outlast the sign-in request's timeout.
+  {
+    const isolated = createServer()
+    isolated.nativeSignIn = true
+    const stepUpContext = await browser.newContext({ viewport: { width: 1400, height: 900 }, locale: 'en-US' })
+    await stepUpContext.route('**/*', (route) => handle(isolated, route, labels))
+    const page = await tab(stepUpContext, 'step-up')
+    await page.clock.install()
+    await page.goto(origin)
+    await signInForm(page).waitFor()
+    await login(page, accounts.alice)
+    const card = page.locator('.provider-auth-card').filter({ hasText: 'Your own Codex' })
+    const prompt = page.getByRole('dialog', { name: 'Confirm your password' })
+
+    await check('a native sign-in refused for a stale password: Cancel says nothing started, and nothing is left uncertain', async () => {
+      await nav(page, 'Account').click()
+      await page.getByRole('button', { name: /^Providers/ }).click()
+      await card.getByRole('button', { name: 'Sign in to Codex', exact: true }).click()
+      await prompt.waitFor()
+      await prompt.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await prompt.waitFor({ state: 'detached' })
+      await card.getByRole('alert').filter({ hasText: 'Codex sign-in was not started, because your password was not confirmed.' }).waitFor()
+      assert.equal(await card.getByText('may still be active').count(), 0)
+      assert.deepEqual(isolated.signInStarts, ['refused'])
+      await card.getByRole('button', { name: 'Sign in to Codex', exact: true }).waitFor()
+    })
+
+    await check('typing the password for longer than the request timeout still starts the sign-in once confirmed', async () => {
+      await card.getByRole('button', { name: 'Sign in to Codex', exact: true }).click()
+      await prompt.waitFor()
+      await page.clock.runFor(90_000) // Longer than the 60-second transport bound.
+      await prompt.getByLabel('Password').fill(accounts.alice.password)
+      await prompt.getByRole('button', { name: 'Confirm', exact: true }).click()
+      await prompt.waitFor({ state: 'detached' })
+      await card.getByText('CODEX-1234', { exact: true }).waitFor()
+      assert.deepEqual(isolated.signInStarts, ['refused', 'refused', 'started'])
+      assert.equal(await card.getByText('timed out').count(), 0)
+      await card.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
+      await card.getByRole('button', { name: 'Start Codex sign-in again', exact: true }).waitFor()
+    })
+
+    await check('signing out after the server already ended the session signs out, without claiming otherwise', async () => {
+      await page.getByRole('button', { name: /^Profile/ }).click()
+      await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor()
+      isolated.signOut() // Expired or revoked elsewhere: the logout POST is refused, its token now belonging to no session.
+      await page.getByRole('button', { name: 'Sign out', exact: true }).click()
+      await signInForm(page).waitFor()
+      assert.equal(await page.getByText('You are still signed in').count(), 0)
+      assert.equal(isolated.log.filter((entry) => entry.pathname === '/api/auth/logout').at(-1).status, 400)
+    })
+    await stepUpContext.close()
+  }
 
   await check('no page error and no unsolicited activity report', async () => {
     assert.deepEqual(pageErrors, [])

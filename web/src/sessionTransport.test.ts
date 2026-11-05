@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ReauthenticationCancelledError, SessionEndedError, SessionTransport, type SessionRefusal } from './sessionTransport.ts'
+import { ReauthenticationCancelledError, RequestTimeoutError, SessionEndedError, SessionTransport, type SessionRefusal } from './sessionTransport.ts'
 
 const alice = { sessionContext: 'aaaaaaaa-0000-4000-8000-000000000001', userId: 'alice' }
 const bob = { sessionContext: 'bbbbbbbb-0000-4000-8000-000000000002', userId: 'bob' }
@@ -208,4 +208,42 @@ test('a second stale-password refusal is not confirmed again, and a body that ca
   assert.equal((await send(stream.transport, '/api/x', { method: 'POST', body, duplex: 'half' } as RequestInit)).status, 403)
   assert.equal(stream.requests.length, 1)
   assert.deepEqual(stream.refused, [{ refusal: 'fresh_authentication_required', context: alice.sessionContext }])
+})
+
+test('a timeout bounds each exchange, not the password confirmation between them', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const replies = [Response.json({ code: 'fresh_authentication_required' }, { status: 403 }), Response.json({ ok: true })]
+  const { transport, requests } = fixture(() => replies.shift()!)
+  let confirm: (confirmed: boolean) => void = () => undefined
+  const asked: (AbortSignal | null)[] = []
+  transport.setReauthenticator((signal) => { asked.push(signal); return new Promise((resolve) => { confirm = resolve }) })
+  transport.bind(alice)
+  const caller = new AbortController()
+  const sent = send(transport, '/api/provider-plugins/codex/authentication/login', { method: 'POST', signal: caller.signal, timeoutMilliseconds: 60_000 })
+  while (asked.length === 0) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(asked[0], caller.signal, 'the waiter watches the caller\'s own signal')
+  context.mock.timers.tick(120_000) // The person types for two minutes.
+  assert.equal(requests[0]!.init.signal!.aborted, false)
+  confirm(true)
+  assert.equal((await sent).status, 200)
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1]!.init.signal!.aborted, false, 'the replay has its own full timeout')
+  assert.equal('timeoutMilliseconds' in requests[1]!.init, false, 'fetch never sees the option')
+})
+
+test('an exchange that outlasts its timeout fails as a timeout, distinct from the caller cancelling', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const transport = new SessionTransport(() => ((_path: RequestInfo | URL, init: RequestInit = {}) => new Promise<Response>((_resolve, reject) => {
+    init.signal!.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+  })) as typeof fetch)
+  transport.bind(alice)
+  const timed = send(transport, '/api/x', { method: 'POST', timeoutMilliseconds: 60_000 })
+  await new Promise((resolve) => setImmediate(resolve))
+  context.mock.timers.tick(60_000)
+  await assert.rejects(timed, RequestTimeoutError)
+  const caller = new AbortController()
+  const cancelled = send(transport, '/api/x', { method: 'POST', signal: caller.signal, timeoutMilliseconds: 60_000 })
+  await new Promise((resolve) => setImmediate(resolve))
+  caller.abort()
+  await assert.rejects(cancelled, (error) => error instanceof DOMException && error.name === 'AbortError')
 })

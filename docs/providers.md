@@ -357,7 +357,10 @@ them one at a time in arrival order, the same order the Harness transcript recor
 
 Account → Providers offers sign-in even when Codex is already authenticated, and is the only place that offers it (spec 9.1). The native
 device-code flow can replace expired access or choose another account without deleting
-credentials. Removing a configured provider does not sign out the owner's account or
+credentials. Starting a sign-in asks for the account password again when it was not confirmed in the last five
+minutes; declining starts nothing, and the time spent typing it does not count against the request's timeout. A
+pending sign-in stays with the page while other views are open: its status checks pause until Providers is shown
+again, and only Cancel, its expiry or the end of the browser session (which the server settles) ends it. Removing a configured provider does not sign out the owner's account or
 remove its private persistent state. Managed sign-in and accepted native execution are
 mutually exclusive; ordinary conversations can still run concurrently.
 

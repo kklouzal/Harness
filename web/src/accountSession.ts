@@ -1,3 +1,4 @@
+import { ApiError } from './appApi.ts'
 import { isRecord } from './jsonValues.ts'
 import { removeOtherAccountsSessionState, removeSessionPrivateState, type StorageScope } from './accountStorage.ts'
 import type { CapabilityLink } from './capabilityFragment.ts'
@@ -133,7 +134,7 @@ export class AccountSessionController {
   /** Authenticate first: nothing private exists until this settles on a session. */
   start(): Promise<void> {
     this.environment.transport.setRefusalListener((refusal, binding) => this.onRefusal(refusal, binding))
-    this.environment.transport.setReauthenticator(() => this.requestReauthentication())
+    this.environment.transport.setReauthenticator((signal) => this.requestReauthentication(signal))
     this.environment.channel.subscribe((change) => this.onOtherTab(change))
     return this.revalidate()
   }
@@ -156,10 +157,29 @@ export class AccountSessionController {
     this.settleReauthentication(true)
   }
 
-  /** One dialog for every action waiting on a password confirmation at the same time. */
-  private requestReauthentication(): Promise<boolean> {
-    return new Promise((resolve) => {
-      this.reauthenticationWaiters.push(resolve)
+  /**
+   * One dialog for every action waiting on a password confirmation at the same time. An action whose own signal aborts
+   * stops waiting; the dialog closes once nothing waits on it.
+   */
+  private requestReauthentication(signal: AbortSignal | null): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(signal.reason)
+        return
+      }
+      const abandon = () => {
+        const index = this.reauthenticationWaiters.indexOf(waiter)
+        if (index < 0) return
+        this.reauthenticationWaiters.splice(index, 1)
+        if (this.reauthenticationWaiters.length === 0) this.publish({ reauthentication: false })
+        reject(signal!.reason)
+      }
+      const waiter = (confirmed: boolean) => {
+        signal?.removeEventListener('abort', abandon)
+        resolve(confirmed)
+      }
+      signal?.addEventListener('abort', abandon, { once: true })
+      this.reauthenticationWaiters.push(waiter)
       if (this.reauthenticationWaiters.length === 1) this.publish({ reauthentication: true })
     })
   }
@@ -273,8 +293,18 @@ export class AccountSessionController {
     if (!session) return
     await this.environment.retirePushDelivery(session.scope)
     await this.environment.closeNotifications()
-    await this.environment.postLogout()
-    // A 401 from that POST has already ended the session through the refusal path.
+    try {
+      await this.environment.postLogout()
+    } catch (failure) {
+      // A server that already ended this session (expiry, revocation elsewhere) refuses the POST: 401, or 400 because the
+      // token now belongs to no session. Neither says the session is alive, so ask who this page is for.
+      if (!(failure instanceof ApiError)) throw failure
+      await this.revalidate()
+      const current = this.session
+      if (current && sessionKey(current) === sessionKey(session)) throw failure
+      this.notifyOtherTabs('ended')
+      return
+    }
     if (this.session === session) {
       this.endSession()
       this.notifyOtherTabs('ended')

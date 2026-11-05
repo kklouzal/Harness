@@ -2,7 +2,7 @@ import { ApiError, failureText } from './appApi.ts'
 import { hasServerText, isRecord } from './jsonValues.ts'
 import { COMMAND_NAME_PATTERN } from './slashCommands.ts'
 
-// Owner-wide command templates (`/api/command-templates`): markdown with optional
+// Instance-wide (shared) command templates (`/api/command-templates`): markdown with optional
 // frontmatter, edited in Settings and listed as `global` slash commands.
 
 export type CommandTemplate = {

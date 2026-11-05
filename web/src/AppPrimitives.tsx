@@ -588,6 +588,17 @@ export function SegmentedControl<T extends string>({ label, options, value, onCh
  * Visible numeric badge whose spoken form is the complete label. A name on a
  * generic span is not read in document content, so the label is real text.
  */
+/** A form's outcome after a submission: a failure is an alert, a success a status. */
+export type FormStatusValue = { text: string; failed: boolean }
+
+export function FormStatus({ status }: { status: FormStatusValue | null }) {
+  if (!status) return null
+  return status.failed ? <p className="error" role="alert">{status.text}</p> : <p className="workspace-success" role="status">{status.text}</p>
+}
+
+/** A server timestamp in the reader's locale and time zone. */
+export const formatLocalDateTime = (value: string): string => new Date(value).toLocaleString()
+
 export function CountBadge({ count, label }: { count: number; label: string }) {
   return (
     <span className="count-badge">
