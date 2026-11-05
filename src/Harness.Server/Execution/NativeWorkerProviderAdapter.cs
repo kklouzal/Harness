@@ -399,10 +399,9 @@ internal abstract class NativeWorkerProviderAdapter(
 
     // ---- Explicit: wakes the Pod, validates, and leaves the result for the next passive read.
 
-    // Only ever follows a sign-in. The sign-in Pod's worker verified the result before it went, so the owner's Pod is not woken to repeat that.
-    public async Task<ProviderAuthenticationStatus> RefreshAuthenticationStatusAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken) =>
-        UsesSignInPod ? await LastKnownAsync(actor.OwnerUserId, cancellationToken)
-            : (await RefreshCoreAsync(actor.OwnerUserId, AccountSnapshot(kind), Guid.Empty, cancellationToken)).Authentication;
+    // Only ever follows a sign-in, whose worker verified the result as it settled (CompletionAsync), so nothing is woken to repeat that.
+    public Task<ProviderAuthenticationStatus> RefreshAuthenticationStatusAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken) =>
+        LastKnownAsync(actor.OwnerUserId, cancellationToken);
 
     public Task<ProviderLiveRefresh> RefreshAsync(ProviderConfig provider, CancellationToken cancellationToken)
     {
@@ -503,13 +502,14 @@ internal abstract class NativeWorkerProviderAdapter(
         (record.SignInPod is null ? runtimes.TryRunningNative(record.Owner) : runtimes.TryRunningClaudeSignIn(record.Owner))
             ?? throw new ProviderUnavailableException("The execution environment for this sign-in is no longer running.");
 
-    // An ended sign-in Pod leaves nothing behind but what is recorded here, so it is read while the worker is still there to ask. The owner's Pod stays as it was.
+    // The outcome is verified once, on the worker that settled it, and kept: later polls answer from the record and last-known, and wake nothing.
+    // An ended sign-in Pod leaves nothing behind but what is recorded here, so it is read while the worker is still there to ask.
     private async Task<ProviderAuthenticationCompletion> CompletionAsync(NativeLoginRegistry.Record record, INativeWorkerClient worker, NativeLoginCompletion completion, CancellationToken cancellationToken)
     {
         logins.Observe(record, completion.State);
         ProviderAuthenticationCompletion result = new(completion.State, completion.ExpiresAt);
         // Unavailable is the worker failing to say: the sign-in may still be going, so its Pod stays until a pass or the deadline ends it.
-        if (completion.State is ProviderAuthenticationCompletionState.Pending or ProviderAuthenticationCompletionState.Unavailable || record.SignInPod is not { } signIn) return result;
+        if (completion.State is ProviderAuthenticationCompletionState.Pending or ProviderAuthenticationCompletionState.Unavailable) return result;
         record.Final = result;
         try { await VerifyAsync(worker, record.Owner, AccountSnapshot(kind), Guid.Empty, cancellationToken); }
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
@@ -517,7 +517,7 @@ internal abstract class NativeWorkerProviderAdapter(
             // The worker's durable record stands, and the next check reads it. Last-known is older until then.
             await metadata.MarkRefreshFailedAsync(record.Owner, kind, cancellationToken);
         }
-        await runtimes.EndClaudeSignInAsync(record.Owner, signIn, cancellationToken);
+        if (record.SignInPod is { } signIn) await runtimes.EndClaudeSignInAsync(record.Owner, signIn, cancellationToken);
         return result;
     }
 
@@ -568,7 +568,7 @@ internal abstract class NativeWorkerProviderAdapter(
             new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, authorizationCode, cancellationToken), cancellationToken);
     }
 
-    /// <summary>The reconciler's catalog: what a just-finished refresh left, or a fresh read if the Pod is up and it left none.</summary>
+    /// <summary>The reconciler's catalog: what a just-finished refresh or sign-in left, or else a fresh read, an explicit one that may start the Pod.</summary>
     internal async Task<IReadOnlyList<ProviderModel>> ReadVerifiedModelsAsync(Guid owner, CancellationToken cancellationToken)
     {
         if (UsableCatalog(await metadata.ReadAsync(owner, kind, cancellationToken)) is { } models) return models;

@@ -366,7 +366,12 @@ internal sealed class NativeTurnPump
                 }
                 if (read.Frame.Seq != _sequence + 1) throw Violation("A native worker frame arrived out of order.");
                 _sequence = read.Frame.Seq;
-                if (read.Frame.Type == NativeFrameTypes.Heartbeat) continue;
+                if (read.Frame.Type == NativeFrameTypes.Heartbeat)
+                {
+                    // Uncounted, so it must carry nothing: a padded heartbeat would be stream the bound never sees.
+                    if (read.Frame != new NativeFrame(read.Frame.Seq, NativeFrameTypes.Heartbeat)) throw Violation("A native worker heartbeat carried a payload.");
+                    continue;
+                }
                 if (read.Frame.Type != NativeFrameTypes.Tool)
                 {
                     _streamBytes += read.Bytes;
@@ -608,6 +613,10 @@ internal sealed class NativeTurnPump
     private void DispatchTool(NativeFrame frame)
     {
         var wire = frame.Call ?? throw Violation("A tool frame named no call.");
+        // Tool frames are outside the stream bound and held until answered, so only the call and its preceding output may ride one.
+        if (frame with { Call = null, Output = null } != new NativeFrame(frame.Seq, NativeFrameTypes.Tool))
+            throw Violation("A native worker's tool frame carried fields a tool frame has no use for.");
+        var seq = frame.Seq;
         var call = wire.ToCall();
         // The server's own bounds apply to what a worker says the model asked for. The worker cannot name anything but a tool.
         try { ProviderResultContract.ValidateToolCall(call); }
@@ -620,10 +629,10 @@ internal sealed class NativeTurnPump
         // A stop was requested: nothing new is dispatched, whatever the worker says it observed before hearing.
         if (Volatile.Read(ref _cancelRequested) != 0)
         {
-            Dispatch(frame.Seq, _ => Task.FromResult(new NativeTurnReply(frame.Seq, NativeTurnReply.ErrorCancelled)));
+            Dispatch(seq, _ => Task.FromResult(new NativeTurnReply(seq, NativeTurnReply.ErrorCancelled)));
             return;
         }
-        Dispatch(frame.Seq, async token =>
+        Dispatch(seq, async token =>
         {
             var result = _request.OrderedToolCallback is { } ordered
                 ? await ordered(new(call, preceding), token)
@@ -632,7 +641,7 @@ internal sealed class NativeTurnPump
             // Neither native adapter accepts these. Failing here is what they would do on their side.
             if (result.Audio is not null) throw new ProviderProtocolException($"{_provider.Type} tool output does not support raw audio input.");
             if (result.Video is not null) throw new ProviderProtocolException($"{_provider.Type} tool output does not support native video input.");
-            return new NativeTurnReply(frame.Seq, Tool: new(result.Content, result.Success, result.ContextCheckpointRequested, result.Image?.DataUrl));
+            return new NativeTurnReply(seq, Tool: new(result.Content, result.Success, result.ContextCheckpointRequested, result.Image?.DataUrl));
         });
     }
 
