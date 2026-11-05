@@ -1282,7 +1282,7 @@ public sealed class ConversationWakePostgreSqlTests
         }
     }
 
-    private sealed class TestChatPlugin :
+    internal sealed class TestChatPlugin :
         IProviderPlugin,
         IProviderChatCapability,
         IProviderTurnExecutor,

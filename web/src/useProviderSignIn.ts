@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type FormEvent } from 'react'
-import { accountProviderPaths } from './accountApi.ts'
 import { ApiError, api, jsonRequest, providerAuthenticationFailureMessage } from './appApi.ts'
 import {
   decodeProviderAccount,
@@ -11,7 +10,6 @@ import {
   providerAuthenticationIsExpired,
   providerAuthenticationRequestIsCurrent,
   validateProviderAuthorizationCode,
-  type ProviderAccount,
   type ProviderAuthenticationChallenge,
 } from './providerAuth.ts'
 import type { ProviderPluginDescriptor } from './providerRegistry.ts'
@@ -45,15 +43,11 @@ async function requestProviderAuthentication(path: string, method: 'POST' | 'DEL
 export type ProviderSignInOptions = {
   active: boolean
   authenticationPlugin: ProviderPluginDescriptor | undefined
-  /** Whether activating reads live account status. Account passes false: only an explicit action may wake the native client (spec 9.2.4). */
-  readAccountOnActivate: boolean
   loadProviders: (signal?: AbortSignal) => Promise<boolean>
   setProviderError: (message: string | null) => void
 }
 
-export function useProviderSignIn({ active, authenticationPlugin, readAccountOnActivate, loadProviders, setProviderError }: ProviderSignInOptions) {
-  const [providerAccount, setProviderAccount] = useState<ProviderAccount | null>(null)
-  const [providerAccountLoading, setProviderAccountLoading] = useState(false)
+export function useProviderSignIn({ active, authenticationPlugin, loadProviders, setProviderError }: ProviderSignInOptions) {
   const [providerAccountError, setProviderAccountError] = useState<string | null>(null)
   const [providerAccountRevision, setProviderAccountRevision] = useState(0)
   const [providerLogin, setProviderLogin] = useState<WorkspaceProviderLogin | null>(null)
@@ -90,8 +84,6 @@ export function useProviderSignIn({ active, authenticationPlugin, readAccountOnA
     providerStartGenerationRef.current += 1
     providerCancelGenerationRef.current += 1
     providerLoginGenerationRef.current += 1
-    setProviderAccount(null)
-    setProviderAccountLoading(Boolean(authenticationPlugin) && readAccountOnActivate && activeRef.current)
     setProviderAccountError(null)
     setProviderLogin(null)
     setProviderLoginError(null)
@@ -135,16 +127,13 @@ export function useProviderSignIn({ active, authenticationPlugin, readAccountOnA
       providerStartGenerationRef.current += 1
       providerPollAbortRef.current?.abort()
       providerPollAbortRef.current = null
-      setProviderAccountLoading(false)
       setProviderLoginStarting(false)
       return
     }
     const controller = new AbortController()
-    setProviderAccountLoading(true)
     setProviderAccountError(null)
-    if (!authenticationPlugin || (!readAccountOnActivate && providerAccountRevision === 0)) {
-      setProviderAccountLoading(false)
-      setProviderAccount(null)
+    // Opening the page reads nothing: only an explicit action may wake the native client (spec 9.2.4).
+    if (!authenticationPlugin || providerAccountRevision === 0) {
       return
     }
     // A settled interaction can still have changed native credentials. Refresh
@@ -165,19 +154,12 @@ export function useProviderSignIn({ active, authenticationPlugin, readAccountOnA
       .then((response) => {
         if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
           const account = decodeProviderAccount(response)
-          setProviderAccount(account)
           if (account.authenticated && !refreshRegistry) void loadProviders(controller.signal)
         }
       })
       .catch(() => {
         if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
-          setProviderAccount(null)
           setProviderAccountError(`${authenticationPlugin.displayName} account status is temporarily unavailable. Please retry.`)
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
-          setProviderAccountLoading(false)
         }
       })
     return () => controller.abort()
@@ -406,18 +388,10 @@ export function useProviderSignIn({ active, authenticationPlugin, readAccountOnA
   }
 
   // The owner asked for a live check, which may start their environment. Reading the account afterward stays passive.
-  function verifyProviderAccount() {
-    if (!authenticationPlugin) return
-    setProviderAccountLoading(true)
-    void api<unknown>(accountProviderPaths.refresh(authenticationPlugin.type), { method: 'POST' })
-      .catch(() => undefined)
-      .finally(() => setProviderAccountRevision((revision) => revision + 1))
-  }
-
   return {
-    providerAccount, providerAccountError, providerAccountLoading, providerLogin, providerLoginCancelling, providerLoginError, providerLoginStarting,
+    providerAccountError, providerLogin, providerLoginCancelling, providerLoginError, providerLoginStarting,
     cancelProviderLogin, providerAuthorizationCode, providerAuthorizationCodeError, providerAuthorizationCodeInputRef, providerCodeSubmission,
-    pasteProviderAuthorizationCode, setProviderAuthorizationCode, verifyProviderAccount, startProviderLogin, submitProviderAuthorizationCode,
+    pasteProviderAuthorizationCode, setProviderAuthorizationCode, startProviderLogin, submitProviderAuthorizationCode,
   }
 }
 

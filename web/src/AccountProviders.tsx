@@ -1,6 +1,6 @@
 // Spec 9.1, 9.2.4: a person's own Codex and Claude Code. Opening or returning to this panel reads what the last check
 // learned and starts nothing; only Check now or sign-in reaches the native client. Shared services live in Settings.
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { accountProviderPaths, decodeAccountProviders, type AccountProviders, type NativeProviderKind } from './accountApi.ts'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -19,19 +19,22 @@ export function ProvidersPanel() {
   const [providers, setProviders] = useState<AccountProviders | null>(null)
   const [plugins, setPlugins] = useState<ProviderPluginDescriptor[]>([])
   const [error, setError] = useState<string | null>(null)
+  // A slow earlier read must not replace what a later one showed.
+  const latestLoad = useRef(0)
   const load = useCallback(async (signal?: AbortSignal) => {
+    const generation = ++latestLoad.current
     try {
       const init = signal ? { signal } : {}
       const [value, descriptors] = await Promise.all([
         api<unknown>(accountProviderPaths.list, init),
         api<unknown>('/api/provider-plugins', init),
       ])
-      if (signal?.aborted) return
+      if (signal?.aborted || generation !== latestLoad.current) return
       setProviders(decodeAccountProviders(value))
       setPlugins(decodeProviderPlugins(descriptors))
       setError(null)
     } catch (failure) {
-      if (!signal?.aborted) setError(failureText(failure, 'Your providers could not be read.'))
+      if (!signal?.aborted && generation === latestLoad.current) setError(failureText(failure, 'Your providers could not be read.'))
     }
   }, [])
   useEffect(() => {
@@ -78,7 +81,6 @@ function NativeKindCard({ kind, plugin, reload }: { kind: NativeProviderKind; pl
   const signIn = useProviderSignIn({
     active: true,
     authenticationPlugin: plugin,
-    readAccountOnActivate: false,
     loadProviders: async () => {
       await api<unknown>(accountProviderPaths.refresh(kind.kind), { method: 'POST' }).catch(() => undefined)
       await reload()
@@ -129,12 +131,19 @@ function NativeKindCard({ kind, plugin, reload }: { kind: NativeProviderKind; pl
     {!login && <ConfirmButton className="danger-button" confirmLabel={`Confirm erase ${kind.displayName} account`} disabled={busy} label={`Erase ${kind.displayName} account`}
       message={`This removes the ${kind.displayName} sign-in and session files Harness keeps for you, which may start your environment. Tokens already issued stay valid at the provider until they expire.`}
       onConfirm={() => void act(() => api<unknown>(accountProviderPaths.erase(kind.kind), { method: 'POST' }), 'That account could not be erased. Work may still be using it.')}>Erase account</ConfirmButton>}
+    {signIn.providerAccountError && <p className="provider-auth-login-error" role="alert">{signIn.providerAccountError}</p>}
     {signIn.providerLoginError && <p className="provider-auth-login-error" role="alert">{signIn.providerLoginError}</p>}
     {!login && plugin && <button className="provider-auth-connect-button" disabled={signIn.providerLoginStarting} onClick={() => void signIn.startProviderLogin()} type="button">{signIn.providerLoginStarting ? `Starting ${kind.displayName} sign-in…` : `${kind.status.state === 'signed_in' ? 'Reconnect' : 'Sign in to'} ${kind.displayName}`}</button>}
     {login && <div className="provider-auth-login-flow">
-      <p className="provider-auth-login-status" role="status"><strong>{signIn.providerLoginCancelling ? 'Cancelling sign-in' : 'Waiting for sign-in'}</strong><span>Complete sign-in before {formatProviderAuthenticationExpiry(login.expiresAt)}.</span></p>
+      <p className="provider-auth-login-status" role="status"><strong>{signIn.providerLoginCancelling ? 'Cancelling sign-in' : signIn.providerLoginError ? 'Sign-in needs attention' : 'Waiting for sign-in'}</strong><span>Complete sign-in before {formatProviderAuthenticationExpiry(login.expiresAt)}.</span></p>
       {login.flowKind === 'deviceCode' && <p aria-label={`${kind.displayName} sign-in code: ${login.userCode}`} className="provider-auth-user-code">{login.userCode}</p>}
       <a className="provider-auth-verification-link" href={login.verificationUrl} rel="noopener noreferrer" target="_blank">Open {kind.displayName} verification page</a>
+      {login.flowKind === 'deviceCode' && <ol>
+        <li>Open the verification page in a new tab.</li>
+        <li>Enter the code shown above.</li>
+        <li>Finish sign-in and keep this page open.</li>
+      </ol>}
+      {login.flowKind === 'browserAuthorizationCode' && <p>Sign in on the verification page, then paste the full authorization code it shows. Keep this page open while sign-in completes.</p>}
       {login.flowKind === 'browserAuthorizationCode' && (signIn.providerCodeSubmission === 'idle'
         ? <form onSubmit={(event) => void signIn.submitProviderAuthorizationCode(event)}>
           <label htmlFor={`${kind.kind}-authorization-code`}>Authorization code</label>
@@ -144,7 +153,9 @@ function NativeKindCard({ kind, plugin, reload }: { kind: NativeProviderKind; pl
           {signIn.providerAuthorizationCode && signIn.providerAuthorizationCodeError && <p className="field-error" role="alert">{signIn.providerAuthorizationCodeError}</p>}
           <button disabled={signIn.providerLoginCancelling || Boolean(signIn.providerAuthorizationCodeError)} type="submit">Submit authorization code</button>
         </form>
-        : <p role="status">{signIn.providerCodeSubmission === 'submitting' ? 'Submitting authorization code…' : 'Waiting for sign-in to finish.'}</p>)}
+        : <p role="status">{signIn.providerCodeSubmission === 'submitting' ? 'Submitting authorization code…'
+          : signIn.providerCodeSubmission === 'accepted' ? 'Authorization code submitted. Waiting for sign-in to finish.'
+            : 'Waiting for sign-in status. Your pasted code has been cleared.'}</p>)}
       <button className="secondary-button" disabled={signIn.providerLoginCancelling} onClick={() => void signIn.cancelProviderLogin()} type="button">{signIn.providerLoginCancelling ? 'Cancelling sign-in…' : 'Cancel sign-in'}</button>
     </div>}
     {kind.configurations.length > 0 && <ul className="provider-list">
