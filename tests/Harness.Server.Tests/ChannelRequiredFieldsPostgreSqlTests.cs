@@ -79,11 +79,11 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     body = new() { ["requestId"] = "owned rotation request" };
                 }
             }
-            var beforeAccounts = await client.GetStringAsync("/api/channel-accounts");
+            var beforeAccounts = await AccountJsonAsync(client, account);
             var beforeBindings = await client.GetStringAsync("/api/channel-bindings");
             using var response = post ? await client.PostAsJsonAsync(uri, body) : await client.PutAsJsonAsync(uri, body);
             Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-            Assert.Equal(beforeAccounts, await client.GetStringAsync("/api/channel-accounts"));
+            Assert.Equal(beforeAccounts, await AccountJsonAsync(client, account));
             Assert.Equal(beforeBindings, await client.GetStringAsync("/api/channel-bindings"));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }

@@ -3,8 +3,9 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>One voice moment (docs/channels.md, "Voice activity log"). Times are real-world (UTC).</summary>
+/// <summary>Null owner: an observation of the connection, attributed to the binding owner of its address.</summary>
 internal sealed record ChannelVoiceActivityEntry(
-    Guid OwnerUserId,
+    Guid? OwnerUserId,
     Guid AccountId,
     string Kind,
     DateTime OccurredAt,
@@ -63,7 +64,13 @@ internal sealed class ChannelVoiceActivityLog(IConfiguration configuration, Time
     {
         try
         {
-            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, entry.OwnerUserId, cancellationToken);
+            var attributed = entry.OwnerUserId;
+            if (attributed is null && entry.ConversationId is { } conversation)
+                attributed = (await ChannelRouteAdmission.ResolveAsync(_connectionString, entry.AccountId,
+                    new(entry.ScopeId, conversation, null), cancellationToken))?.OwnerUserId;
+            // No binding at this address, so no owner it can be private to: nothing is kept.
+            if (attributed is not { } owner) return;
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
             var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 INSERT INTO channel_voice_activity (id, owner_user_id, account_id, native_scope_id,
@@ -72,7 +79,7 @@ internal sealed class ChannelVoiceActivityLog(IConfiguration configuration, Time
                 VALUES (gen_random_uuid(), @owner, @account, @scope, @conversation, @kind, @user, @occurred,
                     @ended, @message, @run, @outbox, @detail::jsonb);
                 """, connection);
-            command.Parameters.AddWithValue("owner", entry.OwnerUserId);
+            command.Parameters.AddWithValue("owner", owner);
             command.Parameters.AddWithValue("account", entry.AccountId);
             command.Parameters.Add("scope", NpgsqlDbType.Text).Value = Bound(entry.ScopeId);
             command.Parameters.Add("conversation", NpgsqlDbType.Text).Value = Bound(entry.ConversationId);

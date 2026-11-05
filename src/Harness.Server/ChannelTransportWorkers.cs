@@ -33,7 +33,10 @@ internal sealed record ChannelInboundReceipt(
     long SourceMutationRevision = 0,
     bool AttachmentCleanupPending = false,
     string? CommandName = null,
-    string? NativeUserName = null);
+    string? NativeUserName = null,
+    Guid? BindingId = null,
+    long? RouteGeneration = null,
+    long? ConnectionGeneration = null);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -90,54 +93,64 @@ internal sealed class ChannelInboxStore(
                 native_reply_message_id, native_reply_user_id,
                 native_reply_occurred_at, native_reply_content, native_reply_user_display_name,
                 native_mentions, native_attachments, question_id, command_name, native_user_name,
-                native_reply_user_name)
+                native_reply_user_name, binding_id, route_generation, connection_generation, status, disposition)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
                 @user_id, @user_display_name, @message_id, @group_id, @content,
                 @occurred_at, @channel_mode, @reply_message_id, @reply_user_id,
                 @reply_occurred_at, @reply_content, @reply_user_display_name, @mentions, @attachments,
-                @question_id, @command_name, @user_name, @reply_user_name)
-            ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
+                @question_id, @command_name, @user_name, @reply_user_name,
+                @binding_id, @route_generation, @connection_generation, @status, @disposition);
             """;
-        int inserted;
-        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken))
-        {
-            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
-            command.Parameters.AddWithValue("id", Guid.NewGuid());
-            command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
-            command.Parameters.AddWithValue("account_id", account.Id);
-            command.Parameters.AddWithValue("event_key", input.EventKey);
-            command.Parameters.AddWithValue("kind", input.Kind);
-            AddNullableText(command, "command_name", input.CommandName);
-            command.Parameters.Add("question_id", NpgsqlDbType.Uuid).Value = (object?)input.QuestionId ?? DBNull.Value;
-            command.Parameters.AddWithValue("conversation_kind", input.ConversationKind);
-            AddNullableText(command, "scope_id", input.Address.ScopeId);
-            command.Parameters.AddWithValue("conversation_id", input.Address.ConversationId);
-            AddNullableText(command, "thread_id", input.Address.ThreadId);
-            command.Parameters.AddWithValue("user_id", input.NativeUserId);
-            AddNullableText(command, "user_display_name", input.NativeUserDisplayName);
-            AddNullableText(command, "user_name", input.NativeUserName);
-            command.Parameters.AddWithValue("message_id", input.NativeMessageId);
-            AddNullableText(command, "group_id", input.NativeGroupId);
-            AddNullableText(command, "content", input.Content);
-            command.Parameters.Add("occurred_at", NpgsqlDbType.TimestampTz).Value =
-                (object?)input.OccurredAt ?? DBNull.Value;
-            command.Parameters.AddWithValue("channel_mode", input.ChannelMode);
-            AddNullableText(command, "reply_message_id", input.RepliedTo?.NativeMessageId);
-            AddNullableText(command, "reply_user_id", input.RepliedTo?.NativeUserId);
-            command.Parameters.Add("reply_occurred_at", NpgsqlDbType.TimestampTz).Value =
-                (object?)input.RepliedTo?.OccurredAt ?? DBNull.Value;
-            AddNullableText(command, "reply_content", input.RepliedTo?.Content);
-            AddNullableText(command, "reply_user_display_name", input.RepliedTo?.NativeUserDisplayName);
-            AddNullableText(command, "reply_user_name", input.RepliedTo?.NativeUserName);
-            command.Parameters.Add("mentions", NpgsqlDbType.Jsonb).Value =
-                JsonSerializer.Serialize(input.Mentions);
-            command.Parameters.Add("attachments", NpgsqlDbType.Jsonb).Value =
-                JsonSerializer.Serialize(input.Attachments);
-            inserted = await command.ExecuteNonQueryAsync(cancellationToken);
-        }
-        if (inserted == 1) wakeSignal.Signal();
+        var admitted = await ChannelRouteAdmission.AdmitAsync(_connectionString,
+            new(account, input.EventKey, input.ConversationKind, input.Address, input.NativeUserId,
+                input.NativeMessageId, input.ChannelMode, input.OccurredAt),
+            async (connection, transaction, id, lineage, authorized) =>
+            {
+                // Refused now, so it never waits to be re-evaluated: only who spoke here stays, which names a voice
+                // speaker later (ChannelKnownNames). Nothing the speaker sent is kept for the route's owner.
+                var kept = authorized ? input : input with { Content = null, RepliedTo = null, Mentions = [], Attachments = [], QuestionId = null };
+                await using var command = new NpgsqlCommand(sql, connection, transaction);
+                command.Parameters.AddWithValue("status", authorized ? "received" : "ignored");
+                AddNullableText(command, "disposition", authorized ? null : "not_authorized");
+                command.Parameters.AddWithValue("id", id);
+                command.Parameters.AddWithValue("owner_user_id", lineage.OwnerUserId);
+                command.Parameters.AddWithValue("binding_id", lineage.BindingId);
+                command.Parameters.AddWithValue("route_generation", lineage.RouteGeneration);
+                command.Parameters.AddWithValue("connection_generation", lineage.ConnectionGeneration);
+                command.Parameters.AddWithValue("account_id", account.Id);
+                command.Parameters.AddWithValue("event_key", kept.EventKey);
+                command.Parameters.AddWithValue("kind", kept.Kind);
+                AddNullableText(command, "command_name", kept.CommandName);
+                command.Parameters.Add("question_id", NpgsqlDbType.Uuid).Value = (object?)kept.QuestionId ?? DBNull.Value;
+                command.Parameters.AddWithValue("conversation_kind", kept.ConversationKind);
+                AddNullableText(command, "scope_id", kept.Address.ScopeId);
+                command.Parameters.AddWithValue("conversation_id", kept.Address.ConversationId);
+                AddNullableText(command, "thread_id", kept.Address.ThreadId);
+                command.Parameters.AddWithValue("user_id", kept.NativeUserId);
+                AddNullableText(command, "user_display_name", kept.NativeUserDisplayName);
+                AddNullableText(command, "user_name", kept.NativeUserName);
+                command.Parameters.AddWithValue("message_id", kept.NativeMessageId);
+                AddNullableText(command, "group_id", kept.NativeGroupId);
+                AddNullableText(command, "content", kept.Content);
+                command.Parameters.Add("occurred_at", NpgsqlDbType.TimestampTz).Value =
+                    (object?)kept.OccurredAt ?? DBNull.Value;
+                command.Parameters.AddWithValue("channel_mode", kept.ChannelMode);
+                AddNullableText(command, "reply_message_id", kept.RepliedTo?.NativeMessageId);
+                AddNullableText(command, "reply_user_id", kept.RepliedTo?.NativeUserId);
+                command.Parameters.Add("reply_occurred_at", NpgsqlDbType.TimestampTz).Value =
+                    (object?)kept.RepliedTo?.OccurredAt ?? DBNull.Value;
+                AddNullableText(command, "reply_content", kept.RepliedTo?.Content);
+                AddNullableText(command, "reply_user_display_name", kept.RepliedTo?.NativeUserDisplayName);
+                AddNullableText(command, "reply_user_name", kept.RepliedTo?.NativeUserName);
+                command.Parameters.Add("mentions", NpgsqlDbType.Jsonb).Value =
+                    JsonSerializer.Serialize(kept.Mentions);
+                command.Parameters.Add("attachments", NpgsqlDbType.Jsonb).Value =
+                    JsonSerializer.Serialize(kept.Attachments);
+                await command.ExecuteNonQueryAsync(cancellationToken);
+            }, cancellationToken);
+        if (admitted is not null) wakeSignal.Signal();
     }
 
     // An earlier message of the same address as inbound event `current` still waits:
@@ -159,6 +172,21 @@ internal sealed class ChannelInboxStore(
 
     // An answer to an MCP request for input presented at the address is taken out of
     // that order (ChannelMcpElicitations.AnswerBypassesQueueSql).
+    private const string ClaimedColumnsSql = """
+            e.id, e.owner_user_id, e.account_id, e.event_key, e.kind,
+            e.conversation_kind, e.native_scope_id,
+            e.native_conversation_id, e.native_thread_id,
+            e.native_user_id, e.native_user_display_name,
+            e.native_message_id, e.native_group_id, e.content,
+            e.occurred_at, e.channel_mode,
+            e.native_reply_message_id, e.native_reply_user_id,
+            e.native_reply_occurred_at, e.native_reply_content,
+            e.native_mentions::text, e.native_attachments::text,
+            e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
+            e.command_name, e.native_reply_user_display_name, e.native_user_name,
+            e.native_reply_user_name, e.binding_id, e.route_generation, e.connection_generation
+            """;
+
     private const string ClaimSql = $"""
             WITH candidate AS (
                 SELECT current.id,COALESCE(current.disposition='attachment_cleanup_pending',FALSE) AS attachment_cleanup_pending
@@ -181,27 +209,60 @@ internal sealed class ChannelInboxStore(
                 updated_at = clock_timestamp()
             FROM candidate
             WHERE e.id = candidate.id
-            RETURNING e.id, e.owner_user_id, e.account_id, e.event_key, e.kind,
-                      e.conversation_kind, e.native_scope_id,
-                      e.native_conversation_id, e.native_thread_id,
-                      e.native_user_id, e.native_user_display_name,
-                      e.native_message_id, e.native_group_id, e.content,
-                      e.occurred_at, e.channel_mode,
-                      e.native_reply_message_id, e.native_reply_user_id,
-                      e.native_reply_occurred_at, e.native_reply_content,
-                      e.native_mentions::text, e.native_attachments::text,
-                      e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
-                      e.command_name, e.native_reply_user_display_name, e.native_user_name,
-                      e.native_reply_user_name;
+            RETURNING {ClaimedColumnsSql};
+            """;
+
+    // Input of an owner who can no longer start work, whose lineage has ended: the worker settles it and any
+    // files staged for it, and nothing else about that owner's work moves. No per-address order is needed.
+    private const string ClaimFencedSql = $"""
+            WITH candidate AS (
+                SELECT current.id,COALESCE(current.disposition='attachment_cleanup_pending',FALSE) AS attachment_cleanup_pending
+                FROM channel_inbound_events current
+                WHERE current.owner_user_id = @owner
+                  AND (current.status = 'received'
+                       OR current.status = 'processing' AND current.lease_until < clock_timestamp())
+                  AND NOT harness_channel_lineage_current(current.binding_id, current.route_generation, current.connection_generation)
+                ORDER BY current.available_at, current.created_at, current.id
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE channel_inbound_events e
+            SET status = 'processing',
+                attempt_count = attempt_count + 1,
+                lease_until = clock_timestamp() + interval '2 minutes',
+                updated_at = clock_timestamp()
+            FROM candidate
+            WHERE e.id = candidate.id
+            RETURNING {ClaimedColumnsSql};
             """;
 
     internal Task<ChannelInboundReceipt?> ClaimAsync(CancellationToken cancellationToken) =>
         _rotation.ClaimAsync(_connectionString, owner => ClaimAsync(owner, cancellationToken), cancellationToken);
 
-    private async Task<ChannelInboundReceipt?> ClaimAsync(Guid owner, CancellationToken cancellationToken)
+    /// <summary>The next fenced input of an owner who cannot start work, or null. Costs one read when there are none.</summary>
+    internal async Task<ChannelInboundReceipt?> ClaimFencedAsync(CancellationToken cancellationToken)
+    {
+        foreach (var owner in await ChannelOwners.IneligibleAsync(_connectionString, cancellationToken))
+            if (await ClaimAsync(owner, cancellationToken, ClaimFencedSql) is { } receipt)
+                return receipt;
+        return null;
+    }
+
+    /// <summary>Whether the route generation this event was admitted under is still the live one.</summary>
+    internal async Task<bool> IsLineageCurrentAsync(ChannelInboundReceipt receipt, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT harness_channel_lineage_current(@binding, @route, @connection)", connection);
+        command.Parameters.Add("binding", NpgsqlDbType.Uuid).Value = (object?)receipt.BindingId ?? DBNull.Value;
+        command.Parameters.Add("route", NpgsqlDbType.Bigint).Value = (object?)receipt.RouteGeneration ?? DBNull.Value;
+        command.Parameters.Add("connection", NpgsqlDbType.Bigint).Value = (object?)receipt.ConnectionGeneration ?? DBNull.Value;
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    private async Task<ChannelInboundReceipt?> ClaimAsync(Guid owner, CancellationToken cancellationToken, string sql = ClaimSql)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand(ClaimSql, ownerDb.Connection);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
@@ -224,7 +285,10 @@ internal sealed class ChannelInboxStore(
             DeserializeList<ChannelAttachmentReference>(reader.GetString(21)),
             reader.GetInt32(22), reader.GetInt32(23), reader.IsDBNull(24) ? null : reader.GetGuid(24),
             reader.GetInt64(25), reader.GetBoolean(26), reader.IsDBNull(27) ? null : reader.GetString(27),
-            reader.IsDBNull(29) ? null : reader.GetString(29));
+            reader.IsDBNull(29) ? null : reader.GetString(29),
+            reader.IsDBNull(31) ? null : reader.GetGuid(31),
+            reader.IsDBNull(32) ? null : reader.GetInt64(32),
+            reader.IsDBNull(33) ? null : reader.GetInt64(33));
     }
 
     internal async Task<bool> FinishAsync(
@@ -473,7 +537,7 @@ internal sealed class ChannelInboxWorker(
             while (!stoppingToken.IsCancellationRequested)
             {
                 ChannelInboundReceipt? receipt;
-                try { receipt = await store.ClaimAsync(stoppingToken); }
+                try { receipt = await store.ClaimAsync(stoppingToken) ?? await store.ClaimFencedAsync(stoppingToken); }
                 catch (Exception exception) when (
                     exception is NpgsqlException or TimeoutException)
                 {
@@ -622,6 +686,14 @@ internal sealed class ChannelInboxWorker(
         if (receipt.AttachmentCleanupPending && await store.HasPendingCurrentAttachmentCleanupAsync(receipt, cancellationToken))
             throw new ChannelInboxAttachmentCleanupException(new IOException(
                 "The current source still has a pending managed-copy retirement; only its independent bounded cleanup or explicit reconciliation can settle it."));
+        // Delayed input of a closed or replaced route, or of an owner or connection fenced since: it stays what it
+        // was, ignored. Nothing downloads, and it can never run under whoever holds the address now.
+        if (!await store.IsLineageCurrentAsync(receipt, cancellationToken))
+        {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
+            await IgnoreAsync(receipt, "route_fenced", null, cancellationToken);
+            return;
+        }
         var prepared = await subconversationRouter.EnsureAsync(receipt, cancellationToken);
         if (prepared.Status == ChannelRoutePreparationStatus.NativeVisibilityPending)
         {
@@ -835,7 +907,7 @@ internal sealed class ChannelInboxWorker(
                    b.voice_coalescing
             FROM channel_accounts a
             INNER JOIN channel_bindings b
-              ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
+              ON b.account_id = a.id
             INNER JOIN channel_allowed_users u
               ON u.binding_id = b.id AND u.owner_user_id = b.owner_user_id
             LEFT JOIN channel_allowed_users ru
@@ -848,7 +920,9 @@ internal sealed class ChannelInboxWorker(
             INNER JOIN conversations c
               ON c.id = COALESCE(sc.conversation_id, b.conversation_id)
              AND c.owner_user_id = b.owner_user_id
-            WHERE a.id = @account_id AND a.owner_user_id = @owner_user_id
+            WHERE a.id = @account_id AND b.owner_user_id = @owner_user_id
+              AND b.id = @binding_id AND b.route_generation = @route_generation
+              AND a.connection_generation = @connection_generation
               AND a.enabled AND a.authentication_state IN ('not_required', 'authenticated')
               AND b.enabled AND b.native_available AND b.channel_mode=@channel_mode
               AND b.conversation_kind = @conversation_kind
@@ -924,6 +998,9 @@ internal sealed class ChannelInboxWorker(
         {
             route.Parameters.AddWithValue("account_id", receipt.AccountId);
             route.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
+            route.Parameters.Add("binding_id", NpgsqlDbType.Uuid).Value = (object?)receipt.BindingId ?? DBNull.Value;
+            route.Parameters.Add("route_generation", NpgsqlDbType.Bigint).Value = (object?)receipt.RouteGeneration ?? DBNull.Value;
+            route.Parameters.Add("connection_generation", NpgsqlDbType.Bigint).Value = (object?)receipt.ConnectionGeneration ?? DBNull.Value;
             route.Parameters.AddWithValue("conversation_kind", receipt.ConversationKind);
             ChannelInboxStore.AddNullableText(route, "scope_id", receipt.Address.ScopeId);
             route.Parameters.AddWithValue("conversation_id", receipt.Address.ConversationId);
@@ -1375,7 +1452,7 @@ internal sealed class ChannelTypingWorker(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT e.id, a.id, a.owner_user_id, a.type, a.configuration::text,
+            SELECT e.id, a.id, a.state_namespace, a.type, a.configuration::text,
                    e.conversation_kind, e.native_scope_id,
                    e.native_conversation_id, e.native_thread_id, e.native_group_id,
                    e.native_user_id
@@ -1384,10 +1461,11 @@ internal sealed class ChannelTypingWorker(
               ON r.channel_origin_event_id=e.id
              AND r.owner_user_id=e.owner_user_id
             INNER JOIN channel_accounts a
-              ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
+              ON a.id=e.account_id
             WHERE e.owner_user_id=@owner
               AND e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
               AND r.status IN ('queued','running')
+              AND harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation)
               AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated')
             ORDER BY e.created_at, e.id;
@@ -1706,16 +1784,13 @@ internal sealed class ChannelOutboxStore(
             SELECT EXISTS (SELECT 1 FROM inserted), EXISTS (
                 SELECT 1
                 FROM channel_outbox o
-                INNER JOIN channel_accounts a
-                  ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
                 INNER JOIN channel_inbound_events e ON e.id=o.source_event_id
                 LEFT JOIN runs r
                   ON r.id=o.source_run_id AND r.owner_user_id=e.owner_user_id
                 WHERE o.owner_user_id=@owner
                   AND o.status='queued' AND o.presentation_pending
                   AND o.available_at <= clock_timestamp()
-                  AND a.enabled
-                  AND a.authentication_state IN ('not_required','authenticated')
+                  AND harness_channel_lineage_current(o.binding_id, o.route_generation, o.connection_generation)
                   -- A held final reply wakes nothing until it is released (no busy loop).
                   AND NOT {{HeldFinalReplySql(turnChanges)}}
             );
@@ -1753,8 +1828,6 @@ internal sealed class ChannelOutboxStore(
                    COALESCE(b.show_token_usage, TRUE), e.command_name,
                    COALESCE(b.attach_diff, FALSE), o.source_message_id
             FROM channel_outbox o
-            INNER JOIN channel_accounts a
-              ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
             INNER JOIN channel_inbound_events e ON e.id=o.source_event_id
             LEFT JOIN channel_bindings b
               ON b.id=e.binding_id AND b.owner_user_id=e.owner_user_id
@@ -1763,8 +1836,7 @@ internal sealed class ChannelOutboxStore(
             WHERE o.owner_user_id=@owner
               AND o.status='queued' AND o.presentation_pending
               AND o.available_at <= clock_timestamp()
-              AND a.enabled
-              AND a.authentication_state IN ('not_required', 'authenticated')
+              AND harness_channel_lineage_current(o.binding_id, o.route_generation, o.connection_generation)
               -- A run's final reply waits (bounded) until the run's changes are recorded,
               -- holding later replies of its route behind it.
               AND NOT {{HeldFinalReplySql(turnChanges)}}
@@ -2110,11 +2182,9 @@ internal sealed class ChannelOutboxStore(
                   AND d.outcome='sending'
             ), candidate AS (
                 SELECT o.id FROM channel_outbox o
-                INNER JOIN channel_accounts a
-                  ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
                 WHERE o.owner_user_id=@owner
-                  AND a.enabled
-                  AND a.authentication_state IN ('not_required', 'authenticated')
+                  -- The admitting route generation, never whoever holds this address now.
+                  AND harness_channel_lineage_current(o.binding_id, o.route_generation, o.connection_generation)
                   AND o.available_at <= clock_timestamp()
                   AND o.status='queued' AND NOT o.presentation_pending
                   AND NOT EXISTS (
@@ -2167,8 +2237,7 @@ internal sealed class ChannelOutboxStore(
                    claimed.generated_file_name, claimed.generated_file_media_type,
                    claimed.generated_file
             FROM claimed
-            INNER JOIN channel_accounts a
-              ON a.id=claimed.account_id AND a.owner_user_id=claimed.owner_user_id
+            INNER JOIN channel_accounts a ON a.id=claimed.account_id
             INNER JOIN channel_inbound_events e ON e.id=claimed.source_event_id;
             """;
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
@@ -2397,12 +2466,15 @@ internal sealed class ChannelOutboxStore(
             FROM changed c
             WHERE d.outbox_id=c.id AND d.attempt_number=c.attempt_count;
             """;
-        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken))
+        // The bridge names only the delivery; its owner is among those with a route on this connection,
+        // and the row is visible only to its own owner.
+        foreach (var owner in await ChannelOwners.OfConnectionAsync(_connectionString, account.Id, cancellationToken))
         {
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
             await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
             command.Parameters.AddWithValue("id", deliveryId);
             command.Parameters.AddWithValue("account_id", account.Id);
-            command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
+            command.Parameters.AddWithValue("owner_user_id", owner);
             command.Parameters.AddWithValue("error", ChannelInboxStore.Bound(error, 1_000));
             command.Parameters.AddWithValue("attribution", attribution);
             command.Parameters.Add("code", NpgsqlDbType.Integer).Value = (object?)code ?? DBNull.Value;

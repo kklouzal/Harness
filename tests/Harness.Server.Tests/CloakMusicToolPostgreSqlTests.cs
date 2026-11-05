@@ -40,6 +40,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             // The speaker of the voice turn behind the run is who asked.
             var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
             var context = new ChannelAccountContext(account, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+            await AddTestRouteAsync(cs, owner.Id, account, "elsewhere", "channel", allowedUser: "kyle");
             await inbox.ReceiveAsync(context, Envelope("asked", "kyle", "play something") with
             {
                 Address = new("elsewhere", "channel", null),

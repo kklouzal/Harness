@@ -5643,24 +5643,30 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand("""
                     INSERT INTO channel_accounts (
-                        id, owner_user_id, name, type, configuration,
+                        id, state_namespace, name, type, configuration,
                         authentication_state, authentication_display_name, enabled)
                     VALUES (@account, @owner, 'Attachment route', 'cloak', '{}'::jsonb,
                             'authenticated', 'test-bot', TRUE);
+                    INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id, display_name,
+                        conversation_kind, native_scope_id, native_conversation_id, enabled)
+                    SELECT @binding, owner_user_id, @account, agent_id, id, 'Attachment route', 'group', 'server', 'room', TRUE
+                    FROM conversations WHERE id=@conversation;
                     INSERT INTO channel_inbound_events (
                         id, owner_user_id, account_id, event_key, kind,
                         conversation_kind, native_scope_id, native_conversation_id,
                         native_user_id, native_message_id, native_group_id, content,
-                        occurred_at, status, disposition, conversation_id, run_id)
+                        occurred_at, status, disposition, conversation_id, run_id,
+                        binding_id, route_generation, connection_generation)
                     VALUES (@event, @owner, @account, @event_key, 'message',
                             'group', 'server', 'room', 'user', 'message', 'group',
                             'send a file', clock_timestamp(), 'admitted', 'admitted',
-                            @conversation, @run);
+                            @conversation, @run, @binding, 1, 1);
                     UPDATE runs SET channel_origin_event_id=@event WHERE id=@run;
                     """, connection);
                 command.Parameters.AddWithValue("account", accountId);
                 command.Parameters.AddWithValue("event", eventId);
                 command.Parameters.AddWithValue("event_key", $"message:{eventId:N}");
+                command.Parameters.AddWithValue("binding", Guid.NewGuid());
                 command.Parameters.AddWithValue("owner", fixture.UserId);
                 command.Parameters.AddWithValue("conversation", fixture.ConversationId);
                 command.Parameters.AddWithValue("run", fixture.RunId);

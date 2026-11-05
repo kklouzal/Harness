@@ -16,9 +16,9 @@ internal static class CompactionPublicationGuard
         const string sql = """
             SELECT id FROM users WHERE id=@owner FOR NO KEY UPDATE;
             SELECT account.id FROM channel_accounts account
-            WHERE account.owner_user_id=@owner AND account.type='cloak' AND EXISTS (
+            WHERE account.type='cloak' AND EXISTS (
                 SELECT 1 FROM channel_bindings binding
-                WHERE binding.owner_user_id=account.owner_user_id AND binding.account_id=account.id
+                WHERE binding.owner_user_id=@owner AND binding.account_id=account.id
                   AND (binding.conversation_id=@conversation OR EXISTS (
                     SELECT 1 FROM channel_binding_subconversations child
                     WHERE child.owner_user_id=binding.owner_user_id AND child.binding_id=binding.id
@@ -27,7 +27,7 @@ internal static class CompactionPublicationGuard
             SELECT binding.id FROM channel_bindings binding
             WHERE binding.owner_user_id=@owner
               AND EXISTS (SELECT 1 FROM channel_accounts account WHERE account.id=binding.account_id
-                AND account.owner_user_id=binding.owner_user_id AND account.type='cloak')
+                AND account.type='cloak')
               AND (binding.conversation_id=@conversation OR EXISTS (
                 SELECT 1 FROM channel_binding_subconversations child
                 WHERE child.owner_user_id=binding.owner_user_id AND child.binding_id=binding.id
@@ -36,7 +36,7 @@ internal static class CompactionPublicationGuard
             SELECT id FROM channel_binding_subconversations
             WHERE owner_user_id=@owner AND conversation_id=@conversation
               AND EXISTS (SELECT 1 FROM channel_bindings binding JOIN channel_accounts account
-                ON account.id=binding.account_id AND account.owner_user_id=binding.owner_user_id
+                ON account.id=binding.account_id
                 WHERE binding.id=channel_binding_subconversations.binding_id
                   AND binding.owner_user_id=@owner AND account.type='cloak')
             ORDER BY id FOR SHARE;

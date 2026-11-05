@@ -165,13 +165,22 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("Start", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
             Assert.Equal("received", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
 
-            // A disabled binding is not a route either; restored access delivers it.
+            // Restored access delivers it.
             await ExecuteAsync(cs, "UPDATE channel_allowed_users SET enabled=TRUE WHERE binding_id=@id", bindingId, owner.Id);
+            Assert.NotNull(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
+            Assert.Equal("admitted", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
+
+            // Closing a binding ends its route generation: input that waited through it is not delivered, even
+            // once the binding is open again (spec 10.3).
+            await inbox.ReceiveAsync(account, Envelope("fenced", "allowed", "Delayed"), token);
+            var fenced = Require(await inbox.ClaimAsync(token));
+            await worker.ProcessAsync(fenced, token);
+            Assert.Equal(run, await ScalarAsync<Guid>(cs, "SELECT steering_run_id FROM channel_inbound_events WHERE id=@id", fenced.Id));
             await ExecuteAsync(cs, "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", bindingId, owner.Id);
             Assert.Null(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
             await ExecuteAsync(cs, "UPDATE channel_bindings SET enabled=TRUE WHERE id=@id", bindingId, owner.Id);
-            Assert.NotNull(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
-            Assert.Equal("admitted", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
+            Assert.Null(await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
+            Assert.Equal("received", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", fenced.Id));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

@@ -137,6 +137,7 @@ internal sealed class RunActivityTracker(
 internal sealed record ChannelActivityProjection(
     Guid EventId,
     Guid? RunId,
+    Guid OwnerUserId,
     ChannelAccountContext Account,
     ChannelActivityTarget Target,
     string RunStatus,
@@ -291,7 +292,7 @@ internal sealed class ChannelActivityWorker(
     {
         const string sql = """
             SELECT e.id, projection.id,
-                   a.id, a.owner_user_id, a.type, a.configuration::text,
+                   a.id, a.state_namespace, a.type, a.configuration::text,
                    e.conversation_kind, e.native_scope_id,
                    e.native_conversation_id, e.native_thread_id,
                    e.native_user_id, e.native_message_id, e.native_group_id,
@@ -301,7 +302,7 @@ internal sealed class ChannelActivityWorker(
                    projection.delivery_status
             FROM channel_inbound_events e
             INNER JOIN channel_accounts a
-              ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
+              ON a.id=e.account_id
             LEFT JOIN LATERAL (
                 SELECT r.id, r.status,
                        EXISTS (
@@ -372,7 +373,7 @@ internal sealed class ChannelActivityWorker(
                     reader.GetString(10), reader.GetString(11),
                     reader.IsDBNull(12) ? null : reader.GetString(12),
                     reader.IsDBNull(13) ? null : reader.GetDateTime(13));
-                result.Add(new(eventId, reader.IsDBNull(1) ? null : reader.GetGuid(1), account, target,
+                result.Add(new(eventId, reader.IsDBNull(1) ? null : reader.GetGuid(1), owner, account, target,
                     reader.GetString(14), reader.GetBoolean(15), reader.GetBoolean(16),
                     reader.IsDBNull(17) ? null : reader.GetString(17)));
             }
@@ -398,7 +399,7 @@ internal sealed class ChannelActivityWorker(
             WHERE id=@id AND owner_user_id=@owner
               AND activity_reaction_cleanup_required IS DISTINCT FROM @required;
             """;
-        var owner = projection.Account.OwnerUserId;
+        var owner = projection.OwnerUserId;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", projection.EventId);

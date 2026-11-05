@@ -34,7 +34,7 @@ internal static partial class ChannelManagementEndpoints
         }
         // Match canonical management/native-fact writers: owner, account, binding.
         // No account readiness or discovery is required to configure its ACL.
-        if (await ReadAccountContextAsync(connection, transaction, identity.User.Id, accountId,
+        if (await ReadAccountContextAsync(connection, transaction, accountId,
                 true, cancellationToken) is null)
             return Results.NotFound();
 

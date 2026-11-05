@@ -7,9 +7,10 @@ Harness owns authorization, agents, canonical conversations, turn admission and 
 | Term | Meaning |
 |---|---|
 | Plugin | Installed compiled-in channel type; Cloak is the shipped external implementation. |
-| Account | One owner-scoped authenticated bot identity/connection. |
+| Account | One authenticated bot identity/connection: instance configuration that Administrators manage. Its creator is an audit attribute, not an owner. |
 | Native address | Opaque scope/conversation/thread tuple, interpreted by the adapter. |
-| Binding | Exact native address mapped to an agent and canonical conversation, with text/voice mode and supported routing. |
+| Binding | Exact native address mapped to an agent and canonical conversation, with text/voice mode and supported routing. Private to the Administrator who created it; never transferred. |
+| Route | The binding's entry in the small internal routing projection: connection, address, binding ID, owner, route generation, enabled. |
 | Allowed user | Exact native ID authorized on a binding; labels and display names do not authorize. |
 | Inbox/outbox | Durable normalized ingress and channel-originated delivery bookkeeping. |
 
@@ -54,6 +55,43 @@ new draft resets its address/editor. Write-only credential drafts are cleared
 when leaving account settings. All discovery and binding operations retain owned
 account checks, native visibility and revision guards.
 
+## Who owns what
+
+Connections are shared; bindings are not. Any Administrator can create, authenticate, disable or delete a connection, and none of that shows them another administrator's bindings: an account's binding count and its inbound and outbound counts are the caller's own. `GET /api/channel-accounts/{id}/routes` is the one view across owners, and it lists routes only by opaque binding ID, generation and status (`enabled`, `disabled`, `owner_ineligible`, `closed`). Every binding operation requires both Administrator and owning that binding, and a binding can select only its owner's agent, project, conversation and device. Each binding's **Restrict to this node only** is unchanged.
+
+One native address has one binding across the instance, whoever owns it: `(account, scope, conversation, thread)` with null-safe equality. A collision answers only "That native address is already occupied."
+
+An ordinary User has no channel management API and no `cloak_*` tools. A run of theirs never lists those tools, and dispatch refuses them regardless of the catalog, reading the role again before each effect. If that person speaks to a public bot, they are a native participant under the binding owner's authority; a matching name or email never connects them to their Harness account.
+
+## Routing and receipts
+
+An inbound event is routed before anything private is read:
+
+1. The adapter's authenticated connection delivers it, with its exact native address normalized.
+2. The unique route for that connection and address is resolved. A thread with no route of its own follows a parent route that creates sub-conversations.
+3. The route must be enabled and its owner an active Administrator.
+4. The binding's native allowlist and operation shape are checked under that owner.
+5. The receipt and the private event are written in one transaction, carrying the binding, owner, route generation, connection generation, native identity and event identity.
+6. All further reads and admission happen under that owner.
+
+**Receipts.** `channel_event_receipts` holds one compact row per connection and event key, whatever became of the event, in no owner's private data. A replay finds it and stops, even after the address is rebound to someone else or the original owner is gone. An event rejected before step 5 leaves only its receipt, with a disposition such as `no_route`, `route_disabled`, `owner_ineligible`, `not_authorized`, `connection_fenced`, `route_changed`, `provenance_too_old` or `provenance_ambiguous`. Its content is not stored, because no owner holds it, so binding that address later can never make it into work. Edits and deletions follow the receipt of their original message. Topology events describe the connection and hold only native IDs, so a topology row is its own global receipt; applying it visits each owner with a route there.
+
+**Provenance.** An event older than its route's current generation is refused, and so is one older than the 7-day adapter replay horizon, since its receipt may be gone (rejected receipts last 30 days, admitted ones as long as other channel history). An event with no timestamp is refused while a replay could still predate the generation. A native clock slightly behind the server's can refuse a message sent in the first moments of a new generation; that is the safe direction.
+
+## Lineage and fencing
+
+Forum children, voice batches, replies, edits, rotations, subagents, media and deliveries keep the original receipt's owner and route generation, enforced by the database: replies copy their lineage from their source event, and no update can change it. Work may act only while its exact route generation is the current enabled one, on the connection generation it was admitted under, for an active Administrator. A delivery retry therefore cannot adopt a new owner or destination because an address matches.
+
+A route's generation ends when its binding is disabled, re-enabled, re-addressed or changes mode. Deleting a binding closes its route. Delayed input is then ignored as `route_fenced`, unsent replies fail or are skipped, and a send already in flight records its own outcome or becomes `indeterminate`. Canonical conversations and receipts stay.
+
+**Demotion or disablement of an owner** suspends their bindings (`suspendedReason: owner_ineligible`), cancels their channel-originated runs and fences unsent delivery. Their private Chat and Cron continue, subject to their own account state. Promoting them again replays nothing and re-enables nothing; the owner re-enables each binding, and only new eligible events follow. Admission and dispatch read role and state live, so authority is gone even if settlement is interrupted; a sweep every 30 seconds resumes it.
+
+**Deleting an owner** transfers nothing. Their bindings and bot transcripts go with their private data, connections stay, and the closed route remains visible by opaque ID.
+
+**Connection lifecycle.** Disabling or deleting a connection, or replacing its credentials or configuration, ends the connection generation in the same commit. That fences new admission, dispatch and late callbacks from the old bridge for every owner at once. One resumable row per affected owner (`channel_connection_maintenance`) then settles that owner's work under bounded owner transactions, in any account state, serialized with owner purge through the owner row. Nothing is rerouted and no private history or receipt is erased. Deleting a connection keeps its row as a tombstone with its configuration and credentials removed; bindings on it stay disabled (`connection_deleted`) until their owners delete them.
+
+**Identity changes.** The connection records the identity it authenticated. When a later identity differs, or the configuration changes, native address strings no longer prove the same destinations, so every binding on it is suspended (`connection_identity_changed`) until its owner confirms and re-enables it. Replacing a credential that keeps the same identity leaves bindings enabled for new events.
+
 ## Plugin boundary
 
 Descriptors declare real capabilities, configuration and provider-specific binding labels. Core validates descriptor/interface agreement at startup. Secret fields cross only write-only/no-store authentication paths, not generic JSON configuration. Native address discovery, where supported, validates server-side topology rather than trusting a client to label a text channel as a voice room or thread parent.
@@ -66,7 +104,7 @@ No webhook/SDK implementation type leaks into generic inbox/outbox policy. Anoth
 
 The checked-in bridge uses official Cloak SDK **0.7.1** with the qualified injected LiveKit engine **rtc-node 1.2.1 / rtc-ffi-bindings 0.13.1**. That FFI version is the RTC package’s exact upstream dependency; independent newer FFI releases are not interchangeable. Create an account in Settings → Channels, authenticate the intended bot, then configure its exact address bindings and allowed native user IDs. Keep account identity stable: replacing its token with a different bot is not a safe way to reuse its encryption keys.
 
-Account state beneath `Channels:Cloak:StatePath` is isolated by owner/account UUID and contains `token`, `identity.json`, and the SDK’s `keys.json`. Directories are private. On supported Linux, Harness flushes credential/identity files and confirms their directory and ancestor persistence before acknowledging publication or retirement. Inspection confirms existing state before reporting stored authentication as ready; it creates no missing state. A failed sync may leave a visible partial change and reports unavailability, rather than rolling credentials back or replaying the operation. Trusted configured directory links remain supported; private generated owner/account directories cannot be links. Back up identity and keys together, privately. Never mount that state in the execution sidecar or copy one account’s keys into another.
+Account state beneath `Channels:Cloak:StatePath` is isolated per connection, under a namespace directory that names no owner (connections from before connections became global keep their original directory), and contains `token`, `identity.json`, and the SDK’s `keys.json`. Directories are private. On supported Linux, Harness flushes credential/identity files and confirms their directory and ancestor persistence before acknowledging publication or retirement. Inspection confirms existing state before reporting stored authentication as ready; it creates no missing state. A failed sync may leave a visible partial change and reports unavailability, rather than rolling credentials back or replaying the operation. Trusted configured directory links remain supported; private generated owner/account directories cannot be links. Back up identity and keys together, privately. Never mount that state in the execution sidecar or copy one account’s keys into another.
 
 Managed Cloak requires the Linux server itself to be **PID 1 in its supported container PID namespace**, as supplied by the checked-in Docker/Compose/Kubernetes entrypoint. Launch, SDK verification, authentication suspension, prepared keystore creation and destructive account cleanup fail before mutation outside that process lifetime; read-only authentication inspection remains available. Host-PID/shared-PID layouts, init wrappers that make the server non-PID1, and a standalone host restart are not managed-Cloak recovery contracts. Develop the complete managed integration in the server container; isolated low-level native fixtures explicitly own and join their children instead of bypassing the production guard.
 
@@ -80,7 +118,7 @@ One supervised official SDK process serves an enabled account. Initial readiness
 
 ## Inbound text, threads and controls
 
-The SDK receives a broad event stream. The adapter filters self-messages, unsupported/empty content and command duplicates, preserves exact address/sender/message identity, then stores bounded normalized input. Durable deduplication precedes policy evaluation; Core rechecks current authorization before downloads or model work. Native text cannot choose an owner, binding or provider credential.
+The SDK receives a broad event stream. The adapter filters self-messages, unsupported/empty content and command duplicates, preserves exact address/sender/message identity, then stores bounded normalized input. Durable deduplication and [routing](#routing-and-receipts) precede private storage; Core rechecks current authorization before downloads or model work. Native text cannot choose an owner, binding or provider credential.
 
 Per-address inbox order is FIFO even when the head waits for an active conversation. Allowed native edits/deletes update the corresponding canonical source under their actual state; a generic retry does not erase accepted effects. Provider-acknowledged steering and restart fallback retain their separate receipts. Late/replayed events cannot silently become a different human request.
 

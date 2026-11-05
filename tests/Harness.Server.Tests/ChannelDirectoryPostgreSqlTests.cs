@@ -67,7 +67,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal(ControlledDirectoryPlugin.ObservedAt, json.GetProperty("observedAt").GetDateTime());
             var call = Assert.Single(fixture.Plugin.Calls);
             Assert.Equal(fixture.AccountId, call.Account.Id);
-            Assert.Equal(fixture.OwnerId, call.Account.OwnerUserId);
+            Assert.NotEqual(fixture.OwnerId, call.Account.StateNamespace); // A connection's state names no owner.
             Assert.Equal("scope-one", call.ScopeId);
             Assert.Equal(members, call.Members);
             if (members)
@@ -130,10 +130,12 @@ public sealed partial class ChannelManagementPostgreSqlTests
             {
                 await using var factory = DirectoryEndpointFixture.Factory(connectionString, other, fixture.Plugin);
                 using var client = factory.CreateClient();
-                using var foreign = await client.GetAsync(fixture.Path(members));
-                Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
-                Assert.True(foreign.Headers.CacheControl?.NoStore);
-                Assert.Empty(fixture.Plugin.Calls);
+                // Directory discovery is connection management, for any Administrator (spec 10.1).
+                using var shared = await client.GetAsync(fixture.Path(members));
+                Assert.Equal(HttpStatusCode.OK, shared.StatusCode);
+                Assert.True(shared.Headers.CacheControl?.NoStore);
+                Assert.Single(fixture.Plugin.Calls);
+                fixture.Plugin.Calls.Clear();
             }
             catch (Exception failure) { primary = failure; throw; }
             finally
@@ -330,7 +332,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
         {
             await using var connection = new NpgsqlConnection(_connectionString);
             await connection.OpenAsync();
-            await using var command = new NpgsqlCommand("DELETE FROM channel_accounts WHERE id=@id", connection);
+            await using var command = new NpgsqlCommand("UPDATE channel_accounts SET retired_at=clock_timestamp(), enabled=FALSE WHERE id=@id", connection);
             command.Parameters.AddWithValue("id", AccountId);
             Assert.Equal(1, await command.ExecuteNonQueryAsync());
         }

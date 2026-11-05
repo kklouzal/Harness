@@ -186,6 +186,8 @@ builder.Services.AddSingleton<ChannelMcpElicitationCardWakeSignal>();
 builder.Services.AddSingleton<ChannelTopologyWakeSignal>();
 builder.Services.AddSingleton<RunActivityTracker>();
 builder.Services.AddSingleton<ChannelInboxStore>();
+builder.Services.AddSingleton<ChannelLifecycleWakeSignal>();
+builder.Services.AddSingleton<ChannelRouteLifecycle>();
 builder.Services.AddSingleton<ChannelMessageMutationService>();
 builder.Services.AddSingleton<ChannelAttachmentIngressService>();
 builder.Services.AddSingleton<ChannelOutboxStore>();
@@ -229,6 +231,7 @@ builder.Services.AddHostedService<ChannelActivityWorker>();
 builder.Services.AddHostedService<ChannelMcpElicitationCardWorker>();
 builder.Services.AddHostedService<ChannelOutboxWorker>();
 builder.Services.AddHostedService<ChannelTopologyWorker>();
+builder.Services.AddHostedService<ChannelLifecycleWorker>();
 builder.Services.AddHostedService<ChannelVoiceOutboxWorker>();
 builder.Services.AddHostedService<ChannelVoiceActivityWorker>();
 builder.Services.AddHostedService<ChannelVoiceIngressWorker>();
@@ -539,7 +542,7 @@ app.MapGet("/api/provider-plugins", (ProviderPluginDescriptorCatalog descriptors
     Results.Ok(descriptors.All));
 
 app.MapGet("/api/channel-plugins", (ChannelPluginDescriptorCatalog descriptors) =>
-    Results.Ok(descriptors.All));
+    Results.Ok(descriptors.All)).RequireAdministrator();
 
 app.MapGet("/api/settings", async (
     IRuntimeSettingsStore store,

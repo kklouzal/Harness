@@ -7,41 +7,43 @@ internal static partial class ChannelManagementEndpoints
     internal static IEndpointRouteBuilder MapChannelManagement(
         this IEndpointRouteBuilder endpoints)
     {
-        endpoints.MapGet("/api/channel-accounts", ListAccountsAsync);
-        endpoints.MapPost("/api/channel-accounts", CreateAccountAsync);
-        endpoints.MapPut("/api/channel-accounts/{accountId:guid}", UpdateAccountAsync);
+        endpoints.MapGet("/api/channel-accounts", ListAccountsAsync).RequireAdministrator();
+        endpoints.MapPost("/api/channel-accounts", CreateAccountAsync).RequireAdministrator();
+        endpoints.MapPut("/api/channel-accounts/{accountId:guid}", UpdateAccountAsync).RequireAdministrator();
         endpoints.MapPut(
             "/api/channel-accounts/{accountId:guid}/voice-follow-target",
-            UpdateVoiceFollowTargetAsync);
-        endpoints.MapDelete("/api/channel-accounts/{accountId:guid}", DeleteAccountAsync);
+            UpdateVoiceFollowTargetAsync).RequireAdministrator();
+        endpoints.MapDelete("/api/channel-accounts/{accountId:guid}", DeleteAccountAsync).RequireAdministrator();
         endpoints.MapGet(
-            "/api/channel-accounts/{accountId:guid}/authentication", ReadAuthenticationAsync);
+            "/api/channel-accounts/{accountId:guid}/authentication", ReadAuthenticationAsync).RequireAdministrator();
         endpoints.MapPut(
-            "/api/channel-accounts/{accountId:guid}/authentication", ConfigureAuthenticationAsync);
+            "/api/channel-accounts/{accountId:guid}/authentication", ConfigureAuthenticationAsync).RequireAdministrator();
         endpoints.MapDelete(
-            "/api/channel-accounts/{accountId:guid}/authentication", ClearAuthenticationAsync);
+            "/api/channel-accounts/{accountId:guid}/authentication", ClearAuthenticationAsync).RequireAdministrator();
         endpoints.MapGet(
-            "/api/channel-accounts/{accountId:guid}/runtime", ReadRuntimeAsync);
+            "/api/channel-accounts/{accountId:guid}/runtime", ReadRuntimeAsync).RequireAdministrator();
+        endpoints.MapGet(
+            "/api/channel-accounts/{accountId:guid}/routes", ReadRouteDiagnosticsAsync).RequireAdministrator();
 
-        endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory", ChannelDirectoryEndpoints.ReadAsync);
-        endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory/users", ChannelDirectoryEndpoints.SearchUsersAsync);
-        endpoints.MapGet("/api/channel-bindings", ListBindingsAsync);
-        endpoints.MapPut("/api/channel-bindings/{bindingId:guid}/allowed-users", UpdateBindingAllowedUsersAsync);
-        endpoints.MapGet("/api/channel-bindings/{bindingId:guid}/voice/participants", ReadVoiceParticipantsAsync);
-        endpoints.MapPost("/api/channel-bindings", CreateBindingAsync);
-        endpoints.MapPut("/api/channel-bindings/{bindingId:guid}", UpdateBindingAsync);
+        endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory", ChannelDirectoryEndpoints.ReadAsync).RequireAdministrator();
+        endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory/users", ChannelDirectoryEndpoints.SearchUsersAsync).RequireAdministrator();
+        endpoints.MapGet("/api/channel-bindings", ListBindingsAsync).RequireAdministrator();
+        endpoints.MapPut("/api/channel-bindings/{bindingId:guid}/allowed-users", UpdateBindingAllowedUsersAsync).RequireAdministrator();
+        endpoints.MapGet("/api/channel-bindings/{bindingId:guid}/voice/participants", ReadVoiceParticipantsAsync).RequireAdministrator();
+        endpoints.MapPost("/api/channel-bindings", CreateBindingAsync).RequireAdministrator();
+        endpoints.MapPut("/api/channel-bindings/{bindingId:guid}", UpdateBindingAsync).RequireAdministrator();
         endpoints.MapPost(
             "/api/channel-bindings/{bindingId:guid}/conversation",
-            StartFreshConversationAsync);
+            StartFreshConversationAsync).RequireAdministrator();
         endpoints.MapGet(
-            "/api/channel-bindings/{bindingId:guid}/voice", ReadVoiceSessionAsync);
+            "/api/channel-bindings/{bindingId:guid}/voice", ReadVoiceSessionAsync).RequireAdministrator();
         endpoints.MapGet(
-            "/api/channel-bindings/{bindingId:guid}/voice/context", ReadVoiceContextAsync);
+            "/api/channel-bindings/{bindingId:guid}/voice/context", ReadVoiceContextAsync).RequireAdministrator();
         endpoints.MapPost(
-            "/api/channel-bindings/{bindingId:guid}/voice/join", JoinVoiceSessionAsync);
+            "/api/channel-bindings/{bindingId:guid}/voice/join", JoinVoiceSessionAsync).RequireAdministrator();
         endpoints.MapPost(
-            "/api/channel-bindings/{bindingId:guid}/voice/leave", LeaveVoiceSessionAsync);
-        endpoints.MapDelete("/api/channel-bindings/{bindingId:guid}", DeleteBindingAsync);
+            "/api/channel-bindings/{bindingId:guid}/voice/leave", LeaveVoiceSessionAsync).RequireAdministrator();
+        endpoints.MapDelete("/api/channel-bindings/{bindingId:guid}", DeleteBindingAsync).RequireAdministrator();
         return endpoints;
     }
 
@@ -55,36 +57,36 @@ internal static partial class ChannelManagementEndpoints
         PreventCaching(httpContext);
         // Polled by the Channels page. Settled events and deliveries are kept, so every count
         // visits only its partial index's rows (the *_attention / *_failed / work indexes),
-        // never the account's history.
+        // never the account's history. Inbound and outbound counts are the caller's own: another
+        // administrator's work on this connection is not theirs to see.
         const string sql = """
             SELECT a.id,
                    COALESCE(r.status, 'stopped'), r.bot_id, r.bot_display_name,
                    r.last_error, r.connected_at, r.updated_at,
                    (SELECT count(*)::integer FROM channel_inbound_events i
-                    WHERE i.owner_user_id=a.owner_user_id AND i.account_id=a.id
+                    WHERE i.owner_user_id=@owner_user_id AND i.account_id=a.id
                       AND i.status IN ('received','processing')),
                    (SELECT count(*)::integer FROM channel_inbound_events i
-                    WHERE i.owner_user_id=a.owner_user_id AND i.account_id=a.id
+                    WHERE i.owner_user_id=@owner_user_id AND i.account_id=a.id
                       AND i.status='failed'),
                    (SELECT count(*)::integer FROM channel_outbox o
-                    WHERE o.account_id=a.id AND o.owner_user_id=a.owner_user_id
+                    WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
                       AND o.status IN ('queued','sending')),
                    (SELECT count(*)::integer FROM channel_outbox o
-                    WHERE o.account_id=a.id AND o.owner_user_id=a.owner_user_id
+                    WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
                       AND o.status IN ('rejected','failed')),
                    (SELECT count(*)::integer FROM channel_outbox o
-                    WHERE o.account_id=a.id AND o.owner_user_id=a.owner_user_id
+                    WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
                       AND o.status='indeterminate'),
                    (SELECT count(*)::integer FROM channel_topology_events t
-                    WHERE t.account_id=a.id AND t.owner_user_id=a.owner_user_id
+                    WHERE t.account_id=a.id
                       AND t.status IN ('received','processing')),
                    (SELECT count(*)::integer FROM channel_topology_events t
-                    WHERE t.account_id=a.id AND t.owner_user_id=a.owner_user_id
+                    WHERE t.account_id=a.id
                       AND t.status='failed')
             FROM channel_accounts a
-            LEFT JOIN channel_account_runtime r
-              ON r.account_id=a.id AND r.owner_user_id=a.owner_user_id
-            WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id;
+            LEFT JOIN channel_account_runtime r ON r.account_id=a.id
+            WHERE a.id=@account_id AND a.retired_at IS NULL;
             """;
         await using var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
@@ -111,6 +113,38 @@ internal static partial class ChannelManagementEndpoints
         });
     }
 
+    // Every route on a connection by opaque ID and status, including another administrator's and a closed one
+    // whose owner is gone (spec 10.3). No agent, owner, address, project or transcript: those stay private.
+    private static async Task<IResult> ReadRouteDiagnosticsAsync(
+        Guid accountId,
+        HttpContext httpContext,
+        IConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
+        PreventCaching(httpContext);
+        await using var connection = await SystemDb.OpenAsync(ConnectionString(configuration), cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT route.binding_id, route.generation,
+                   CASE WHEN NOT route.enabled THEN 'disabled'
+                        WHEN owner_account.state='active' AND owner_account.role='Administrator' THEN 'enabled'
+                        ELSE 'owner_ineligible' END
+            FROM channel_routes route
+            JOIN users owner_account ON owner_account.id=route.owner_user_id
+            WHERE route.account_id=@account
+            UNION ALL
+            SELECT tombstone.binding_id, tombstone.last_generation, 'closed'
+            FROM channel_route_tombstones tombstone
+            WHERE tombstone.account_id=@account
+            ORDER BY 1 LIMIT 1000;
+            """, connection);
+        command.Parameters.AddWithValue("account", accountId);
+        var routes = new List<object>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            routes.Add(new { bindingId = reader.GetGuid(0), generation = reader.GetInt64(1), status = reader.GetString(2) });
+        return Results.Ok(routes);
+    }
+
     private static async Task<IResult> ListAccountsAsync(
         IConfiguration configuration,
         CurrentIdentity identity,
@@ -123,8 +157,8 @@ internal static partial class ChannelManagementEndpoints
                    count(b.id)::integer, a.voice_follow_target_user_id
             FROM channel_accounts a
             LEFT JOIN channel_bindings b
-                ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
-            WHERE a.owner_user_id = @owner_user_id
+                ON b.account_id = a.id AND b.owner_user_id = @owner_user_id
+            WHERE a.retired_at IS NULL
             GROUP BY a.id
             ORDER BY a.name, a.id;
             """;
@@ -166,7 +200,7 @@ internal static partial class ChannelManagementEndpoints
             : ChannelAuthenticationState.NotRequired;
         const string sql = """
             INSERT INTO channel_accounts (
-                id, owner_user_id, name, type, configuration, authentication_state)
+                id, created_by_user_id, name, type, configuration, authentication_state)
             VALUES (
                 @id, @owner_user_id, @name, @type, @configuration::jsonb,
                 @authentication_state)
@@ -194,6 +228,7 @@ internal static partial class ChannelManagementEndpoints
         CurrentIdentity identity,
         ChannelAdapterCatalog adapters,
         ChannelRuntimeWakeSignal channelRuntime,
+        ChannelLifecycleWakeSignal lifecycle,
         CancellationToken cancellationToken)
     {
         if (request.ExpectedRevision < 0)
@@ -240,7 +275,7 @@ internal static partial class ChannelManagementEndpoints
                     var connection = ownerDb.Connection;
                     var transaction = ownerDb.Transaction;
                     var locked = await ReadAccountContextAsync(
-                    connection, transaction, identity.User.Id, accountId, true, cancellationToken);
+                    connection, transaction, accountId, true, cancellationToken);
                     if (locked is null) return Results.NotFound();
                     if (locked.Revision != request.ExpectedRevision)
                         return Conflict("Channel account changed since it was loaded. Refresh and try again.");
@@ -263,13 +298,13 @@ internal static partial class ChannelManagementEndpoints
                     END,
                     revision = revision + 1,
                     updated_at = clock_timestamp()
-                WHERE id = @id AND owner_user_id = @owner_user_id
+                WHERE id = @id AND retired_at IS NULL
                 RETURNING id, name, type, configuration::text, authentication_state,
                           authentication_display_name, enabled, revision,
                           created_at, updated_at,
                           (SELECT count(*)::integer FROM channel_bindings
                            WHERE account_id = channel_accounts.id
-                             AND owner_user_id = channel_accounts.owner_user_id),
+                             AND owner_user_id = @owner_user_id),
                           voice_follow_target_user_id;
                 """;
                     await using var command = new NpgsqlCommand(sql, connection, transaction);
@@ -302,6 +337,7 @@ internal static partial class ChannelManagementEndpoints
                     current.Context, cancellationToken);
                 }
                 channelRuntime.Signal();
+                lifecycle.Signal();
                 return Results.Ok(response);
             }, cancellationToken, required: configurationChanged
                 && descriptor.Supports(ChannelCapabilities.Authentication));
@@ -337,7 +373,7 @@ internal static partial class ChannelManagementEndpoints
         await using var ownerDb = await BeginOwnerAsync(configuration, identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var current = await ReadAccountContextAsync(
-            connection, ownerDb.Transaction, identity.User.Id, accountId, false, cancellationToken);
+            connection, ownerDb.Transaction, accountId, false, cancellationToken);
         if (current is null) return Results.NotFound();
         if (current.Type != CloakChannelAdapter.Type)
             return Invalid("Voice following is available only for Cloak accounts.");
@@ -347,14 +383,14 @@ internal static partial class ChannelManagementEndpoints
             SET voice_follow_target_user_id=@target_user_id,
                 revision=revision + 1,
                 updated_at=clock_timestamp()
-            WHERE id=@id AND owner_user_id=@owner_user_id
+            WHERE id=@id AND retired_at IS NULL
               AND revision=@expected_revision
             RETURNING id, name, type, configuration::text, authentication_state,
                       authentication_display_name, enabled, revision,
                       created_at, updated_at,
                       (SELECT count(*)::integer FROM channel_bindings
                        WHERE account_id=channel_accounts.id
-                         AND owner_user_id=channel_accounts.owner_user_id),
+                         AND owner_user_id=@owner_user_id),
                       voice_follow_target_user_id;
             """;
         await using var command = new NpgsqlCommand(sql, connection);
@@ -378,6 +414,7 @@ internal static partial class ChannelManagementEndpoints
         IConfiguration configuration,
         CurrentIdentity identity,
         ChannelAdapterCatalog adapters,
+        ChannelLifecycleWakeSignal lifecycle,
         CancellationToken cancellationToken)
     {
         var current = await ReadAccountContextAsync(
@@ -387,18 +424,21 @@ internal static partial class ChannelManagementEndpoints
         {
             return await WithAuthenticationSuspensionAsync(adapters, current.Context, async () =>
             {
-                await using (var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken))
+                // Fence first, for every owner, in one commit. The connection's generation ends here, so nothing
+                // of any owner can be admitted or sent while its native state is being removed (spec 9.4).
+                await using (var connection = await SystemDb.OpenAsync(ConnectionString(configuration), cancellationToken))
                 {
                     await using var disable = new NpgsqlCommand("""
                 UPDATE channel_accounts
                 SET enabled = FALSE, revision = revision + 1,
+                    connection_generation = connection_generation + 1,
                     updated_at = clock_timestamp()
-                WHERE id = @id AND owner_user_id = @owner_user_id;
-                """, ownerDb.Connection);
+                WHERE id = @id AND retired_at IS NULL;
+                """, connection);
                     disable.Parameters.AddWithValue("id", accountId);
-                    disable.Parameters.AddWithValue("owner_user_id", identity.User.Id);
                     await disable.ExecuteNonQueryAsync(cancellationToken);
                 }
+                lifecycle.Signal();
 
                 if (adapters.TryResolveCapability<IChannelAccountDeletionCapability>(
                     current.Type, out var accountDeletion))
@@ -416,16 +456,26 @@ internal static partial class ChannelManagementEndpoints
                     current.Context, cancellationToken);
                 }
 
-                await using (var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken))
+                // The row stays as a tombstone: receipts, private history and other administrators' closed
+                // bindings still refer to it, and none of that goes with the connection. Its credentials and
+                // configuration do. Affected owners settle from the maintenance rows this update queues.
+                await using (var connection = await SystemDb.OpenAsync(ConnectionString(configuration), cancellationToken))
                 await using (var command = new NpgsqlCommand("""
-            DELETE FROM channel_accounts
-            WHERE id = @id AND owner_user_id = @owner_user_id;
-            """, ownerDb.Connection))
+            UPDATE channel_accounts
+            SET retired_at = clock_timestamp(), enabled = FALSE, configuration = '{}'::jsonb,
+                authentication_state = 'unconfigured', authentication_display_name = NULL,
+                voice_follow_target_user_id = NULL, revision = revision + 1,
+                connection_generation = connection_generation + 1,
+                updated_at = clock_timestamp()
+            WHERE id = @id AND retired_at IS NULL;
+            DELETE FROM channel_native_scope_permissions WHERE account_id = @id;
+            DELETE FROM channel_account_runtime WHERE account_id = @id;
+            """, connection))
                 {
                     command.Parameters.AddWithValue("id", accountId);
-                    command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
                     await command.ExecuteNonQueryAsync(cancellationToken);
                 }
+                lifecycle.Signal();
                 return Results.NoContent();
             }, cancellationToken);
         }
@@ -479,6 +529,7 @@ internal static partial class ChannelManagementEndpoints
         IConfiguration configuration,
         CurrentIdentity identity,
         ChannelAdapterCatalog adapters,
+        ChannelLifecycleWakeSignal lifecycle,
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
@@ -511,6 +562,7 @@ internal static partial class ChannelManagementEndpoints
                 account = (await PersistAuthenticationStatusAsync(
                     configuration, identity.User.Id, account, status,
                     forceRevision: true, cancellationToken)).Account;
+                lifecycle.Signal();
                 if (!status.Authenticated)
                     return Invalid("The channel adapter did not accept those credentials.");
                 return Results.Ok(AuthenticationResponse(account, status));
@@ -529,6 +581,7 @@ internal static partial class ChannelManagementEndpoints
         IConfiguration configuration,
         CurrentIdentity identity,
         ChannelAdapterCatalog adapters,
+        ChannelLifecycleWakeSignal lifecycle,
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
@@ -551,18 +604,19 @@ internal static partial class ChannelManagementEndpoints
             SET authentication_state = 'unconfigured',
                 authentication_display_name = NULL,
                 enabled = FALSE,
+                connection_generation = connection_generation + 1,
                 revision = revision + 1,
                 updated_at = clock_timestamp()
-            WHERE id = @id AND owner_user_id = @owner_user_id;
+            WHERE id = @id AND retired_at IS NULL;
             """;
-                await using (var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken))
-                await using (var command = new NpgsqlCommand(sql, ownerDb.Connection))
+                await using (var connection = await SystemDb.OpenAsync(ConnectionString(configuration), cancellationToken))
+                await using (var command = new NpgsqlCommand(sql, connection))
                 {
                     command.Parameters.AddWithValue("id", accountId);
-                    command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
                     if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
                         return Results.NotFound();
                 }
+                lifecycle.Signal();
                 await authentication!.ClearAuthenticationAsync(account.Context, cancellationToken);
 
                 return Results.NoContent();
@@ -645,7 +699,7 @@ internal static partial class ChannelManagementEndpoints
         if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
             return Results.NotFound();
         var account = await ReadAccountContextAsync(
-            connection, transaction, identity.User.Id, request.AccountId, true,
+            connection, transaction, request.AccountId, true,
             cancellationToken);
         if (account is null) return Results.NotFound();
         if (account.Revision != observedAccount.Revision)
@@ -691,13 +745,16 @@ internal static partial class ChannelManagementEndpoints
         catch (PostgresException exception) when (
             exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
-            return Conflict("That external conversation is already bound for this channel account.");
+            return AddressOccupied();
         }
 
         var created = await ReadBindingsAsync(
             configuration, identity.User.Id, bindingId, cancellationToken);
         return Results.Json((await WithNodesAsync(identity.User.Id, created, nodes, cancellationToken)).Single(), statusCode: StatusCodes.Status201Created);
     }
+
+    // Whoever holds it: the holder's agent, owner, project and conversation are not this caller's to learn.
+    private static IResult AddressOccupied() => Conflict("That native address is already occupied.");
 
     private static async Task<IResult> UpdateBindingAsync(
         Guid bindingId,
@@ -709,6 +766,7 @@ internal static partial class ChannelManagementEndpoints
         ProviderAdapterCatalog providerAdapters,
         ProviderPluginDescriptorCatalog providerPlugins,
         NodeDirectory nodes,
+        ChannelRouteLifecycle lifecycle,
         CancellationToken cancellationToken)
     {
         if (request.ExpectedRevision is null or < 0)
@@ -757,6 +815,8 @@ internal static partial class ChannelManagementEndpoints
             if (refused is not null) return refused;
         }
 
+        // A route this changed has a new generation; what the earlier one left unsent never goes out.
+        await lifecycle.SettleOwnerAsync(identity.User.Id, cancellationToken);
         var updated = await ReadBindingsAsync(
             configuration, identity.User.Id, bindingId, cancellationToken);
         return Results.Ok((await WithNodesAsync(identity.User.Id, updated, nodes, cancellationToken)).Single());
@@ -816,10 +876,9 @@ internal static partial class ChannelManagementEndpoints
         if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
             return Results.NotFound();
         await using (var accountFence = new NpgsqlCommand(
-            "SELECT id FROM channel_accounts WHERE id=@account AND owner_user_id=@owner FOR UPDATE", connection, transaction))
+            "SELECT id FROM channel_accounts WHERE id=@account AND retired_at IS NULL FOR UPDATE", connection, transaction))
         {
             accountFence.Parameters.AddWithValue("account", request.AccountId);
-            accountFence.Parameters.AddWithValue("owner", identity.User.Id);
             if (await accountFence.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
         }
         const string lockSql = """
@@ -827,10 +886,10 @@ internal static partial class ChannelManagementEndpoints
                    a.type, a.enabled, a.authentication_state,
                    b.conversation_kind, b.native_scope_id,
                    b.native_conversation_id, b.native_thread_id, b.routing_mode,
-                   b.channel_mode, a.configuration::text, a.revision, b.project_id
+                   b.channel_mode, a.configuration::text, a.revision, b.project_id, a.state_namespace
             FROM channel_bindings b
             INNER JOIN channel_accounts a
-                ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
+                ON a.id = b.account_id
             WHERE b.id = @id AND b.owner_user_id = @owner_user_id
             FOR UPDATE OF b, a;
             """;
@@ -868,7 +927,7 @@ internal static partial class ChannelManagementEndpoints
             currentRoutingMode = reader.GetString(11);
             currentChannelMode = reader.GetString(12);
             currentAccount = new(
-                request.AccountId, identity.User.Id, accountType,
+                request.AccountId, reader.GetGuid(16), accountType,
                 ChannelConfiguration.Parse(reader.GetString(13)));
             if (reader.GetInt64(14) != observedAccount.Revision)
                 return Conflict("Channel account changed while the channel was being inspected. Refresh and try again.");
@@ -881,30 +940,10 @@ internal static partial class ChannelManagementEndpoints
             ? await LockBindingProjectAsync(connection, transaction, identity.User.Id, projectId, cancellationToken)
             : null;
         if (ProjectError(input, project) is { } projectError) return projectError;
-        await using (var duplicate = new NpgsqlCommand("""
-            SELECT 1
-            FROM channel_bindings
-            WHERE owner_user_id=@owner_user_id AND account_id=@account_id
-              AND id<>@binding_id
-              AND native_scope_id IS NOT DISTINCT FROM @scope_id
-              AND native_conversation_id=@conversation_id
-              AND native_thread_id IS NOT DISTINCT FROM @thread_id
-            LIMIT 1;
-            """, connection, transaction))
-        {
-            duplicate.Parameters.AddWithValue("owner_user_id", identity.User.Id);
-            duplicate.Parameters.AddWithValue("account_id", request.AccountId);
-            duplicate.Parameters.AddWithValue("binding_id", bindingId);
-            duplicate.Parameters.AddWithValue(
-                "scope_id", (object?)input.Address.ScopeId ?? DBNull.Value);
-            duplicate.Parameters.AddWithValue(
-                "conversation_id", input.Address.ConversationId);
-            duplicate.Parameters.AddWithValue(
-                "thread_id", (object?)input.Address.ThreadId ?? DBNull.Value);
-            if (await duplicate.ExecuteScalarAsync(cancellationToken) is not null)
-                return Conflict(
-                    "That external conversation is already bound for this channel account.");
-        }
+        // Every owner's bindings count, and this owner can see only its own, so the question goes to the
+        // routing projection. The unique indexes decide a race; both answers are the same words.
+        var occupant = await ChannelRouteAdmission.ReadExactOccupantAsync(connection, transaction, request.AccountId, input.Address, cancellationToken);
+        if (occupant is { } other && other != bindingId) return AddressOccupied();
 
         var nativeTargetChanged = currentConversationKind != input.ConversationKind
             || currentScopeId != input.Address.ScopeId
@@ -1026,6 +1065,8 @@ internal static partial class ChannelManagementEndpoints
                 project_id = @project_id,
                 attach_diff = @project_id IS NOT NULL AND COALESCE(@attach_diff, attach_diff),
                 enabled = @enabled,
+                -- The owner's explicit choice ends a suspension; nothing else may (spec 10.3).
+                suspended_reason = CASE WHEN @enabled THEN NULL ELSE suspended_reason END,
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE id = @id AND owner_user_id = @owner_user_id;
@@ -1076,7 +1117,7 @@ internal static partial class ChannelManagementEndpoints
         catch (PostgresException exception) when (
             exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
-            return Conflict("That external conversation is already bound for this channel account.");
+            return AddressOccupied();
         }
         return null;
     }
@@ -1236,13 +1277,13 @@ internal static partial class ChannelManagementEndpoints
     {
         await using var ownerDb = await OwnerScopeAsync(configuration, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT a.id, a.owner_user_id, a.type, a.configuration::text,
+            SELECT a.id, a.state_namespace, a.type, a.configuration::text,
                    a.enabled, a.authentication_state, b.enabled, b.native_available,
                    b.channel_mode,
                    b.native_scope_id, b.native_conversation_id
             FROM channel_bindings b
             INNER JOIN channel_accounts a
-              ON a.id=b.account_id AND a.owner_user_id=b.owner_user_id
+              ON a.id=b.account_id
             WHERE b.id=@binding_id AND b.owner_user_id=@owner_user_id;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("binding_id", bindingId);
@@ -1263,6 +1304,7 @@ internal static partial class ChannelManagementEndpoints
         IConfiguration configuration,
         CurrentIdentity identity,
         ChannelAdapterCatalog adapters,
+        ChannelRouteLifecycle lifecycle,
         CancellationToken cancellationToken)
     {
         // Claim, work, revalidate: the session is left with no locks held (spec 8.3), and the deletion
@@ -1283,7 +1325,7 @@ internal static partial class ChannelManagementEndpoints
             SELECT b.channel_mode, b.native_scope_id, b.native_conversation_id
             FROM channel_bindings b
             INNER JOIN channel_accounts a
-              ON a.id=b.account_id AND a.owner_user_id=b.owner_user_id
+              ON a.id=b.account_id
             WHERE b.id=@binding_id AND b.owner_user_id=@owner_user_id
             FOR UPDATE OF b, a;
             """, connection, transaction))
@@ -1306,6 +1348,7 @@ internal static partial class ChannelManagementEndpoints
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
             return Results.NotFound();
         await transaction.CommitAsync(cancellationToken);
+        await lifecycle.SettleOwnerAsync(identity.User.Id, cancellationToken);
         return Results.NoContent();
     }
 
@@ -2021,10 +2064,11 @@ internal static partial class ChannelManagementEndpoints
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    b.native_available, b.native_availability_reason,
                    b.native_observed_at, b.require_agent_name,
-                   b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id, b.node_restricted
+                   b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id, b.node_restricted,
+                   b.suspended_reason
             FROM channel_bindings b
             INNER JOIN channel_accounts a
-                ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
+                ON a.id = b.account_id
             INNER JOIN agents g
                 ON g.id = b.agent_id AND g.owner_user_id = b.owner_user_id
             INNER JOIN conversations c
@@ -2072,7 +2116,8 @@ internal static partial class ChannelManagementEndpoints
                 reader.IsDBNull(28) ? null : reader.GetGuid(28),
                 reader.IsDBNull(29) ? null : reader.GetString(29),
                 reader.GetBoolean(30), reader.GetBoolean(31), reader.GetBoolean(32),
-                reader.IsDBNull(33) ? null : reader.GetGuid(33), reader.GetBoolean(34)));
+                reader.IsDBNull(33) ? null : reader.GetGuid(33), reader.GetBoolean(34),
+                reader.IsDBNull(35) ? null : reader.GetString(35)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -2098,7 +2143,7 @@ internal static partial class ChannelManagementEndpoints
             row.ProjectId, row.ProjectName, row.AttachDiff, row.MultiUser, row.VoiceCoalescing,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
-                : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId, NodeRestricted: row.NodeRestricted)).ToArray();
+                : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId, NodeRestricted: row.NodeRestricted, SuspendedReason: row.SuspendedReason)).ToArray();
     }
 
     private static ChannelAccountResponse ReadAccount(NpgsqlDataReader reader)
@@ -2121,32 +2166,30 @@ internal static partial class ChannelManagementEndpoints
     {
         await using var ownerDb = await OwnerScopeAsync(configuration, ownerUserId, cancellationToken);
         return await ReadAccountContextAsync(
-            ownerDb.Connection, ownerDb.Transaction, ownerUserId, accountId, false, cancellationToken);
+            ownerDb.Connection, ownerDb.Transaction, accountId, false, cancellationToken);
     }
 
     private static async Task<ChannelAccountRecord?> ReadAccountContextAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
-        Guid ownerUserId,
         Guid accountId,
         bool forUpdate,
         CancellationToken cancellationToken)
     {
         var sql = """
-            SELECT id, owner_user_id, type, configuration::text,
+            SELECT id, state_namespace, type, configuration::text,
                    authentication_state, authentication_display_name,
-                   enabled, revision
+                   enabled, revision, connection_generation
             FROM channel_accounts
-            WHERE id = @id AND owner_user_id = @owner_user_id
+            WHERE id = @id AND retired_at IS NULL
             """ + (forUpdate ? " FOR UPDATE;" : ";");
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", accountId);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var context = new ChannelAccountContext(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
-            ChannelConfiguration.Parse(reader.GetString(3)));
+            ChannelConfiguration.Parse(reader.GetString(3)), reader.GetInt64(8));
         return new(
             context,
             ChannelAuthenticationStates.Parse(reader.GetString(4)),
@@ -2209,16 +2252,18 @@ internal static partial class ChannelManagementEndpoints
             SET authentication_state = @authentication_state,
                 authentication_display_name = @display_name,
                 enabled = CASE WHEN @authenticated THEN enabled ELSE FALSE END,
+                -- A replaced credential ends the generation even though the connection was already disabled.
+                connection_generation = connection_generation + CASE WHEN @credential_replaced THEN 1 ELSE 0 END,
                 revision = revision + 1,
                 updated_at = clock_timestamp()
-            WHERE id = @id AND owner_user_id = @owner_user_id
+            WHERE id = @id AND retired_at IS NULL
               AND revision = @expected_revision
             RETURNING enabled, revision;
             """;
         await using var ownerDb = await OwnerScopeAsync(configuration, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", account.Context.Id);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("credential_replaced", forceRevision);
         command.Parameters.AddWithValue("expected_revision", account.Revision);
         command.Parameters.AddWithValue("authentication_state", state.ToStorage());
         command.Parameters.AddWithValue(
@@ -2232,7 +2277,7 @@ internal static partial class ChannelManagementEndpoints
                 throw new ChannelAuthenticationUnavailableException(
                     "Channel account changed while authentication was being updated.");
             var current = await ReadAccountContextAsync(
-                ownerDb.Connection, ownerDb.Transaction, ownerUserId, account.Context.Id, false,
+                ownerDb.Connection, ownerDb.Transaction, account.Context.Id, false,
                 cancellationToken);
             return current is null
                 ? throw new ChannelAuthenticationUnavailableException(
@@ -2437,7 +2482,8 @@ internal static partial class ChannelManagementEndpoints
         IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers,
         Guid? NodeId = null,
         NodeSummary? Node = null,
-        bool NodeRestricted = true);
+        bool NodeRestricted = true,
+        string? SuspendedReason = null);
 
     private static object RotationResponse(
         ChannelConversationRotation rotation,
@@ -2495,7 +2541,8 @@ internal static partial class ChannelManagementEndpoints
         bool MultiUser,
         bool VoiceCoalescing,
         Guid? NodeId,
-        bool NodeRestricted);
+        bool NodeRestricted,
+        string? SuspendedReason);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,

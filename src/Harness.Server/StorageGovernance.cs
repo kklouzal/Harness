@@ -498,28 +498,52 @@ internal sealed class StorageGovernanceStore
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal Task<int> RemoveAppliedChannelTopologyEventsAsync(CancellationToken cancellationToken = default) =>
-        ForEachOwnerAsync(RemoveAppliedChannelTopologyEventsAsync, cancellationToken);
-
-    private async Task<int> RemoveAppliedChannelTopologyEventsAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    internal async Task<int> RemoveAppliedChannelTopologyEventsAsync(CancellationToken cancellationToken = default)
     {
         const string sql = """
             DELETE FROM channel_topology_events event
             WHERE event.id IN (
                 SELECT candidate.id
                 FROM channel_topology_events candidate
-                WHERE candidate.owner_user_id=@owner AND candidate.status='applied' AND candidate.created_at < @cutoff
+                WHERE candidate.status='applied' AND candidate.created_at < @cutoff
                 ORDER BY candidate.created_at, candidate.id
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit);
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("cutoff", Cutoff());
         command.Parameters.AddWithValue("limit", CleanupBatchSize);
         return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Global channel receipts past retention. Both ages exceed the adapter replay horizon, past which admission
+    /// refuses an event outright, so a receipt is never gone while its event could still be taken as new. An
+    /// admitted receipt lasts as long as other channel history; a rejected one needs only the shorter age.
+    /// Closed-route tombstones are diagnostics of the same age.
+    /// </summary>
+    internal async Task<int> RemoveExpiredChannelReceiptsAsync(CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            WITH removed AS (
+                DELETE FROM channel_event_receipts receipt
+                WHERE receipt.id IN (
+                    SELECT candidate.id FROM channel_event_receipts candidate
+                    WHERE candidate.created_at < @rejected_cutoff
+                      AND (candidate.disposition <> 'admitted' OR candidate.created_at < @cutoff)
+                    ORDER BY candidate.created_at, candidate.id
+                    FOR UPDATE SKIP LOCKED LIMIT @limit)
+                RETURNING 1
+            )
+            SELECT count(*) FROM removed;
+            """;
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("cutoff", Cutoff());
+        command.Parameters.AddWithValue("rejected_cutoff", _timeProvider.GetUtcNow().UtcDateTime - ChannelEventRetention.RejectedReceiptRetention);
+        command.Parameters.AddWithValue("limit", CleanupBatchSize);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken));
     }
 
     internal Task<int> RemoveTerminalChannelMessageMutationsAsync(CancellationToken cancellationToken = default) =>
@@ -670,13 +694,15 @@ internal sealed class StorageGovernanceWorker(
                 var mutations = await RunClassAsync(
                     "channel-message-mutations",
                     store.RemoveTerminalChannelMessageMutationsAsync);
+                var receipts = await RunClassAsync(
+                    "channel-receipts", store.RemoveExpiredChannelReceiptsAsync);
                 var maintenanceRuns = await RunClassAsync(
                     "memory-maintenance-runs", store.RemoveTerminalMaintenanceRunsAsync);
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0
-                    || mutations > 0 || maintenanceRuns > 0)
+                    || mutations > 0 || receipts > 0 || maintenanceRuns > 0)
                     if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, and removed {RemovedMaintenanceRuns} terminal memory maintenance runs",
-                        retired, staged, channel, topology, mutations, maintenanceRuns);
+                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, removed {RemovedChannelReceipts} expired channel receipts, and removed {RemovedMaintenanceRuns} terminal memory maintenance runs",
+                        retired, staged, channel, topology, mutations, receipts, maintenanceRuns);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

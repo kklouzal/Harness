@@ -212,6 +212,9 @@ test('voice coalescing is a strict boolean flag of voice bindings', () => {
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   assert.equal(decodeChannelBindings([base])[0]?.voiceCoalescing, true)
+  assert.equal(decodeChannelBindings([base])[0]?.suspendedReason, null)
+  assert.equal(decodeChannelBindings([{ ...base, enabled: false, suspendedReason: 'owner_ineligible' }])[0]?.suspendedReason, 'owner_ineligible')
+  assert.throws(() => decodeChannelBindings([{ ...base, suspendedReason: 'because' }]))
   assert.equal(decodeChannelBindings([{ ...base, voiceCoalescing: false }])[0]?.voiceCoalescing, false)
   assert.equal(decodeChannelBindings([{ ...base, channelMode: 'text', voiceCoalescing: false }])[0]?.voiceCoalescing, false)
   assert.throws(() => decodeChannelBindings([{ ...base, channelMode: 'text' }]), /bindings response is invalid/)

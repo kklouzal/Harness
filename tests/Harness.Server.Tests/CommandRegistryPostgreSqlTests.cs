@@ -491,9 +491,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             }
             var compact = await ProcessAsync(Command("compact", "compact"));
             Assert.Equal("command_compaction_unavailable", await Disposition(compact.Id));
-            var denied = await ProcessAsync(Envelope("denied-stop", "stranger", null) with { Kind = "command", CommandName = "stop" });
-            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
-                "SELECT status FROM channel_inbound_events WHERE id=@id", denied.Id));
+            await inbox.ReceiveAsync(account, Envelope("denied-stop", "stranger", null) with { Kind = "command", CommandName = "stop" }, CancellationToken.None);
+            await AssertRefusedAtIngressAsync(connectionString, accountId, "message:denied-stop");
+            Assert.Null(await inbox.ClaimAsync(CancellationToken.None));
 
             var aside = await ProcessAsync(Envelope("aside", "allowed", "/aside now"));
             Assert.Equal(("failed", "command_separate_conversation_unavailable"),
@@ -628,7 +628,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await using (var setup = new NpgsqlCommand("""
                     ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_kind_check;
                     ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_content_by_kind_check;
-                    INSERT INTO channel_accounts (id, owner_user_id, name, type, configuration, authentication_state, enabled)
+                    INSERT INTO channel_accounts (id, state_namespace, name, type, configuration, authentication_state, enabled)
                     VALUES (@account, @owner, 'Migration', 'cloak', '{}'::jsonb, 'authenticated', TRUE);
                     """, connection, transaction))
                 {

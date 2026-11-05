@@ -16,10 +16,10 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [PostgreSqlTheory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DeletedChannelAccountPreservesNativeProvenanceThroughManualOrAgedRetirement(bool aged)
+    public async Task RemovedChannelEventPreservesNativeProvenanceThroughManualOrAgedRetirement(bool aged)
     {
         await using var fixture = await Fixture.CreateAsync("channel");
-        await fixture.ExecuteAsync("DELETE FROM channel_accounts WHERE id=@account");
+        await fixture.ExecuteAsync("DELETE FROM channel_inbound_events WHERE account_id=@account");
         Assert.True(await fixture.ScalarAsync<bool>("SELECT source_channel_event_id IS NULL AND native_source_attachment_id='retirement-native-file' FROM message_attachments WHERE id=@id"));
         if (aged)
         {
@@ -796,7 +796,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
                         provider_result_content,exit_code,requested_at,started_at,completed_at)
                         VALUES(@tool,@owner,@agent,@conversation,@run,1,0,'retirement',@tool,'attach_file','{}','retirement',
                             'succeeded','Canonical fixture',0,now(),now(),now());
-                    INSERT INTO channel_accounts(id,owner_user_id,name,type,authentication_state)
+                    INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state)
                         VALUES(@account,@owner,'Retirement','fixture','not_required');
                     INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,
                         native_conversation_id,native_user_id,native_message_id,content,status)

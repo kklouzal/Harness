@@ -41,11 +41,17 @@ internal static class ChannelAuthenticationStates
         state is ChannelAuthenticationState.NotRequired or ChannelAuthenticationState.Authenticated;
 }
 
+/// <summary>
+/// A connection as a caller read it. <paramref name="StateNamespace"/> only locates adapter state on disk; it
+/// grants nothing and names no owner. <paramref name="ConnectionGeneration"/>, when read from the row, makes
+/// this context stale once the connection is fenced: its late callbacks reach no route.
+/// </summary>
 internal sealed record ChannelAccountContext(
     Guid Id,
-    Guid OwnerUserId,
+    Guid StateNamespace,
     string Type,
-    JsonElement Configuration);
+    JsonElement Configuration,
+    long? ConnectionGeneration = null);
 
 internal sealed record ChannelAuthenticationStatus(
     bool Authenticated,

@@ -83,7 +83,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
                     return;
                 }
                 var now = _clock.GetUtcNow().UtcDateTime;
-                var fresh = prior is null || prior.Account.OwnerUserId != account.OwnerUserId
+                var fresh = prior is null || prior.Account.StateNamespace != account.StateNamespace
                     || prior.Revision != revision || prior.SessionId != sessionId
                     || prior.Session.ScopeId != session.ScopeId || prior.Session.ConversationId != session.ConversationId;
                 var context = fresh ? new Context(account, revision, sessionId.Value, session, now) : prior!;
@@ -153,7 +153,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
     {
         lock (_gate)
             return _accounts.TryGetValue(account.Id, out var context)
-                && context.Account.OwnerUserId == account.OwnerUserId
+                && context.Account.StateNamespace == account.StateNamespace
                 && Matches(context, token);
     }
 
@@ -162,7 +162,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
     {
         lock (_gate)
             if (_accounts.TryGetValue(account.Id, out var context)
-                && context.Account.OwnerUserId == account.OwnerUserId && Matches(context, token))
+                && context.Account.StateNamespace == account.StateNamespace && Matches(context, token))
                 return context.Lifetime.Register(request);
         request.Cancel();
         return null;
@@ -174,7 +174,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         lock (_gate)
         {
             if (registration is null || !_accounts.TryGetValue(account.Id, out var context)
-                || context.Account.OwnerUserId != account.OwnerUserId || !Matches(context, token)
+                || context.Account.StateNamespace != account.StateNamespace || !Matches(context, token)
                 || !registration.BelongsTo(context.Lifetime)) return false;
             // This is the acceptance boundary for the original route. Future
             // room changes cannot cancel its already accepted durable input.
@@ -338,7 +338,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
 
     private bool TryFind(ChannelAccountContext account, string scopeId, string channelId, out Context context)
     {
-        if (_accounts.TryGetValue(account.Id, out context!) && context.Account.OwnerUserId == account.OwnerUserId
+        if (_accounts.TryGetValue(account.Id, out context!) && context.Account.StateNamespace == account.StateNamespace
             && context.Session.ScopeId == scopeId && context.Session.ConversationId == channelId) return true;
         context = null!;
         return false;

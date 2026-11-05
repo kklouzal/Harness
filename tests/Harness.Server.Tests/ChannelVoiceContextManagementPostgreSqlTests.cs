@@ -163,12 +163,12 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var authority = new ChannelVoiceContextAuthorization(configuration);
             var target = new ChannelVoiceTarget("voice-name-scope", "voice-context-authority");
 
-            Assert.Equal(new(true, false), await authority.ReadAsync(account, target, null, default));
-            Assert.Equal(new(true, false), await authority.ReadAsync(account, target, "context-only-speaker", default));
-            Assert.Equal(new(true, true), await authority.ReadAsync(account, target, "allowed-speaker", default));
-            Assert.Equal(new(true, false), await authority.ReadAsync(account, target, "Allowed-Speaker", default));
+            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, null, default));
+            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, "context-only-speaker", default));
+            Assert.Equal(new(true, true, account.StateNamespace), await authority.ReadAsync(account, target, "allowed-speaker", default));
+            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, "Allowed-Speaker", default));
             Assert.Equal(new(false, false), await authority.ReadAsync(
-                account with { OwnerUserId = Guid.NewGuid() }, target, "allowed-speaker", default));
+                account with { Id = Guid.NewGuid() }, target, "allowed-speaker", default));
             Assert.Equal(new(false, false), await authority.ReadAsync(
                 account, target with { ScopeId = "other-scope" }, "allowed-speaker", default));
             Assert.Equal(new(false, false), await authority.ReadAsync(
@@ -180,7 +180,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 disableUser.Parameters.AddWithValue("id", bindingId);
                 Assert.Equal(1, await disableUser.ExecuteNonQueryAsync());
             }
-            Assert.Equal(new(true, false), await authority.ReadAsync(account, target, "allowed-speaker", default));
+            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, "allowed-speaker", default));
             await using (var disableBinding = new NpgsqlCommand(
                 "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", connection))
             {
@@ -210,7 +210,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await ObserveContextBindingAvailabilityAsync(connection, account, "voice-context-authority", false);
             Assert.Equal(new(false, false), await authority.ReadAsync(account, target, "context-only-speaker", default));
             await ObserveContextBindingAvailabilityAsync(connection, account, "voice-context-authority", true);
-            Assert.Equal(new(true, false), await authority.ReadAsync(account, target, "context-only-speaker", default));
+            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, "context-only-speaker", default));
             await using (var unauthenticated = new NpgsqlCommand(
                 "UPDATE channel_accounts SET enabled=FALSE,authentication_state='unconfigured' WHERE id=@id", connection))
             {
@@ -233,8 +233,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
         NpgsqlConnection connection, Guid accountId)
     {
         await using var command = new NpgsqlCommand("""
-            UPDATE channel_accounts SET type='cloak' WHERE id=@id
-            RETURNING id,owner_user_id,type,configuration::text;
+            UPDATE channel_accounts SET type='cloak', state_namespace=COALESCE(created_by_user_id, state_namespace) WHERE id=@id
+            RETURNING id,state_namespace,type,configuration::text;
             """, connection);
         command.Parameters.AddWithValue("id", accountId);
         await using var reader = await command.ExecuteReaderAsync();
@@ -247,12 +247,12 @@ public sealed partial class ChannelManagementPostgreSqlTests
         NpgsqlConnection connection, ChannelAccountContext account, string conversation, bool available)
     {
         var floor = await ChannelNativeAvailability.ReadObservedAtFloorAsync(
-            PostgreSqlFactAttribute.ConnectionString!, account.OwnerUserId, account.Id, default);
+            PostgreSqlFactAttribute.ConnectionString!, account.Id, default);
         var now = DateTime.UtcNow;
         var observedAt = (floor is { } prior && prior > now ? prior : now).AddMilliseconds(1);
         await using var transaction = await connection.BeginTransactionAsync();
         await ChannelNativeAvailability.ApplyCompleteBindingObservationAsync(connection, transaction,
-            account.OwnerUserId, account.Id, "voice-name-scope", conversation, null,
+            account.StateNamespace, account.Id, "voice-name-scope", conversation, null,
             available, available ? null : "conversation_unavailable", observedAt, default);
         await transaction.CommitAsync();
     }

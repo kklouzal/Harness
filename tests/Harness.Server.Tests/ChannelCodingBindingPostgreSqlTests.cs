@@ -240,8 +240,9 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         Assert.NotEqual(postA.Conversation, postB.Conversation);
 
         // An unlisted sender is still refused before any conversation is created.
-        var stranger = await ProcessAsync(fixture, worker, Message("post-c-1", "stranger", "hello", new("server", "forum", "post-c")));
-        Assert.Equal("ignored", await ScalarAsync<string>("SELECT status FROM channel_inbound_events WHERE id=@id", stranger.Id));
+        await fixture.Inbox.ReceiveAsync(fixture.Account, Message("post-c-1", "stranger", "hello", new("server", "forum", "post-c")), Token);
+        Assert.Null(await fixture.Inbox.ClaimAsync(Token));
+        await ChannelTransportPostgreSqlTests.AssertRefusedAtIngressAsync(PostgreSqlFactAttribute.ConnectionString!, fixture.Account.Id, "message:post-c-1");
         Assert.Equal(3, (await ProjectConversationsAsync(fixture, project)).Length);
 
         foreach (var (conversation, run) in new[] { postA, postB, turn })
@@ -277,8 +278,8 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         var plan = await ProcessAsync(fixture, worker, Command("post-b-plan", "allowed", "plan", new("server", "forum", "post-b")));
         Assert.Equal("coding_mode_set", await ScalarAsync<string>("SELECT disposition FROM channel_inbound_events WHERE id=@id", plan.Id));
         Assert.Equal("plan", await ScalarAsync<string>("SELECT mode FROM coding_conversations WHERE conversation_id=@id", postB.Conversation));
-        var denied = await ProcessAsync(fixture, worker, Command("post-b-build", "stranger", "build", new("server", "forum", "post-b")));
-        Assert.Equal("ignored", await ScalarAsync<string>("SELECT status FROM channel_inbound_events WHERE id=@id", denied.Id));
+        await fixture.Inbox.ReceiveAsync(fixture.Account, Command("post-b-build", "stranger", "build", new("server", "forum", "post-b")), Token);
+        Assert.Null(await fixture.Inbox.ClaimAsync(Token));
         Assert.Equal("plan", await ScalarAsync<string>("SELECT mode FROM coding_conversations WHERE conversation_id=@id", postB.Conversation));
         var checkpoints = await ProcessAsync(fixture, worker, Command("text-checkpoints", "allowed", "checkpoints", new("server", "text", null)));
         Assert.Equal("coding_checkpoints", await ScalarAsync<string>("SELECT disposition FROM channel_inbound_events WHERE id=@id", checkpoints.Id));

@@ -98,7 +98,7 @@ public sealed class ProviderDeletionTests
                 interval_seconds, max_run_duration_seconds, schedule_offset_seconds, next_run_at, revision)
             VALUES (gen_random_uuid(), @owner, @scheduled_agent, @scheduled, 'Scheduled work',
                 3600, 600, 0, clock_timestamp() + interval '1 day', 7);
-            INSERT INTO channel_accounts (id, owner_user_id, name, type, authentication_state)
+            INSERT INTO channel_accounts (id, state_namespace, name, type, authentication_state)
             VALUES (@account, @owner, 'Account', 'test', 'not_required');
             INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_conversation_id, revision)
