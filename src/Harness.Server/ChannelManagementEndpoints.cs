@@ -1261,9 +1261,11 @@ internal static partial class ChannelManagementEndpoints
                 case "join":
                     var joined = ChannelVoiceContract.Validate(await capability.JoinVoiceAsync(
                         binding.Account, new(binding.ScopeId!, binding.ConversationId), cancellationToken));
-                    return Results.Ok(BindingVoiceSession.For(joined,
-                            await LocateVoiceRoomAsync(configuration, identity.User.Id, binding, joined, cancellationToken))
-                        with { MovedFromAnotherAdministrator = room == VoiceRoom.OtherAdministrator });
+                    var joinedRoom = await LocateVoiceRoomAsync(configuration, identity.User.Id, binding, joined, cancellationToken);
+                    return Results.Ok(BindingVoiceSession.For(joined, joinedRoom) with
+                    {
+                        MovedFromAnotherAdministrator = room == VoiceRoom.OtherAdministrator
+                    });
                 case "leave":
                     if (room == VoiceRoom.OtherAdministrator) return Conflict(OtherAdministratorVoiceRoom);
                     if (room != VoiceRoom.Own) return Results.Ok(BindingVoiceSession.NotInThisRoom);
