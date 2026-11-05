@@ -32,9 +32,7 @@ The images use .NET 10 LTS (runtime/ASP.NET 10.0.14, SDK 10.0.403); the
 
 Each owner's native accounts and sessions live beneath `/srv/harness/native/<owner>` (`codex/`, `claude/`), mounted
 only in that owner's native-worker container ([Native worker](../../docs/execution.md#owner-pods)). The earlier
-`harness-codex-home` and `harness-claude-home` volumes are gone from these manifests. Their Retain PVs and the
-data at `/srv/harness/codex` and `/srv/harness/claude` are not read by anything and are not migrated: every owner signs in
-again. Removing them is an operator step, after the cutover has been accepted.
+`harness-codex-home` and `harness-claude-home` volumes are gone from these manifests. At cutover the original owner's homes move into that owner's leaf, unread: `/srv/harness/codex` to `/srv/harness/native/<owner>/codex`, and `/srv/harness/claude` to `/srv/harness/native/<owner>/claude` (spec 19.3); every other owner signs in. Everything must be owned by `1654:1654`, and `<owner>`, `codex`, `claude`, `claude/config`, `claude/tmp` and, where they exist, `codex/work`, `claude/work` and either home's `.harness` must be exactly mode `0700`: otherwise the worker exits at start, failing the start of the owner's Pod, or Claude refuses to run, until it is corrected (rehearsed in `review/multi-user-20261105/staging/evidence/08-native-home-*.txt`). Old session files stay. Resuming one natively is unproved (they were recorded under another working directory); a conversation that cannot resume rebuilds from settled history. The old volumes stay until the owner deletes them.
 
 When the native runtime reports its generic permanent refresh failure, that owner's Codex account needs a fresh sign-in:
 open Harness provider authentication and use Codex **Connect/Reconnect**. Removing a saved provider does not reset the

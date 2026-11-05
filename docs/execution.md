@@ -59,7 +59,7 @@ A sign-in is bound to its owner, kind and browser session before dispatch. A fol
 
 **Erasing and purging.** Erasing a native account removes everything in that kind's home except Harness's own record and the empty managed directory, behind the same fence as a sign-in: a pending sign-in or running turn refuses it. It moves the generation, so nothing earlier can attach to whatever is signed in next. An erase that cannot finish leaves the unresolved marker. It does not revoke tokens at the vendor. Account purge reaches native storage through `IOwnerNativeStateRetirement`, which removes the owner's whole native home and refuses until their Pod is proved stopped.
 
-Sign-in always starts from the owner's own empty or existing home. Nothing reads `/srv/harness/codex`, `/srv/harness/claude` or any other account's credentials; owners sign in again at cutover.
+Sign-in always starts from the owner's own empty or existing home. Nothing reads another account's credentials. At cutover the original owner's homes move into their leaf, and everyone else signs in ([layout](../deploy/kubernetes/README.md#native-provider-state)).
 
 **Memory limit.** One command past the execution container's 3 GiB ends that whole container, not only the command: the kernel kills the container's cgroup as a group (Kubernetes' default on cgroup v2, measured). The owner's generation then ends and the next work starts a new one; that owner's other work in the Pod is lost, the run reports its foreground settlement as uncertain, and its conversation continues once the old generation is proved stopped. Other owners are unaffected.
 
