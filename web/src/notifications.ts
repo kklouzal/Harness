@@ -285,34 +285,52 @@ async function saveSubscription(
 }
 
 /**
- * Reconciles this browser with the signed-in account. A subscription this account did not record belongs to
- * whoever enabled it here before, so it is retired rather than adopted (spec 17.3).
+ * This browser's delivery state for the signed-in account. A subscription this account did not record belongs to
+ * whoever enabled it here before, so it is retired rather than adopted (spec 17.3); `subscription` is set only when the
+ * account keeps it.
  */
-export async function inspectPushState(
+async function classifyPushState(
   configuration: PushConfiguration,
-  preferences: PushPreferences,
   storage: ScopedStorage,
-): Promise<PushUiState> {
+): Promise<{ state: PushUiState; subscription: PushSubscription | null }> {
   if (!configuration.available || !configuration.publicKey || !window.isSecureContext ||
       !('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window))
-    return 'unavailable'
+    return { state: 'unavailable', subscription: null }
   if (Notification.permission === 'denied') {
     const registration = await navigator.serviceWorker.getRegistration('/')
     const subscription = await registration?.pushManager.getSubscription()
     await removeSavedSubscription(subscription, storage)
-    return 'denied'
+    return { state: 'denied', subscription: null }
   }
   const registration = await registerHarnessServiceWorker()
   const subscription = await registration?.pushManager.getSubscription()
-  if (!subscription) return 'disabled'
+  if (!subscription) return { state: 'disabled', subscription: null }
   let recorded: string | null = null
   try { recorded = storage.getItem(subscriptionIdKey) } catch { /* Unknowable, so not this account's. */ }
   if (recorded === null || !subscriptionUsesKey(subscription, configuration.publicKey)) {
     await removeSavedSubscription(subscription, storage)
-    return 'disabled'
+    return { state: 'disabled', subscription: null }
   }
-  await saveSubscription(subscription, preferences, storage)
-  return 'enabled'
+  return { state: 'enabled', subscription }
+}
+
+/** What the Notifications panel shows. It saves nothing: the sign-in reconciliation already did. */
+export async function inspectPushState(configuration: PushConfiguration, storage: ScopedStorage): Promise<PushUiState> {
+  return (await classifyPushState(configuration, storage)).state
+}
+
+/**
+ * Once per signed-in page: the subscription this account keeps is saved again, which records an endpoint the worker
+ * renewed (MW7) and returns the endpoint's delivery claim to this account; any other subscription is retired.
+ */
+export async function reconcilePushSubscription(
+  configuration: PushConfiguration,
+  preferences: PushPreferences,
+  storage: ScopedStorage,
+): Promise<PushUiState> {
+  const { state, subscription } = await classifyPushState(configuration, storage)
+  if (subscription) await saveSubscription(subscription, preferences, storage)
+  return state
 }
 
 export async function enablePush(

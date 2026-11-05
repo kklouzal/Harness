@@ -12,6 +12,7 @@ import {
   updatePushPreferences,
   disablePush,
   inspectPushState,
+  reconcilePushSubscription,
   defaultPushPreferences,
   enablePush,
 } from './notifications.ts'
@@ -282,14 +283,25 @@ test('a browser subscription this account did not record is retired, never adopt
   const existing = { ...browser.subscription, async unsubscribe() { unsubscribed += 1; return true } }
   context.mock.method(browser.pushManager, 'getSubscription', async () => existing)
   // Another account enabled notifications here: this account's scoped storage names no subscription.
-  assert.equal(await inspectPushState(pushConfiguration, defaultPushPreferences, memoryStorage()), 'disabled')
+  assert.equal(await reconcilePushSubscription(pushConfiguration, defaultPushPreferences, memoryStorage()), 'disabled')
   assert.equal(unsubscribed, 1)
   assert.equal(browser.calls.includes('save'), false)
+  assert.equal(await inspectPushState(pushConfiguration, memoryStorage()), 'disabled', 'the panel retires it too')
+  assert.equal(unsubscribed, 2)
   // The account that recorded it keeps it, and saves any endpoint the worker renewed.
   const own = memoryStorage({ 'harness-push-subscription-id-v1': '12345678-1234-1234-1234-123456789abc' })
-  assert.equal(await inspectPushState(pushConfiguration, defaultPushPreferences, own), 'enabled')
-  assert.equal(unsubscribed, 1)
-  assert.equal(browser.calls.includes('save'), true)
+  assert.equal(await reconcilePushSubscription(pushConfiguration, defaultPushPreferences, own), 'enabled')
+  assert.equal(unsubscribed, 2)
+  assert.equal(browser.calls.filter((call) => call === 'save').length, 1)
+})
+
+test('opening the Notifications panel inspects without saving the subscription again', async (context) => {
+  const browser = pushBrowser(context)
+  context.mock.method(browser.pushManager, 'getSubscription', async () => ({ ...browser.subscription, async unsubscribe() { throw new Error('must stay') } }))
+  const own = memoryStorage({ 'harness-push-subscription-id-v1': '12345678-1234-1234-1234-123456789abc' })
+  assert.equal(await inspectPushState(pushConfiguration, own), 'enabled')
+  assert.equal(await inspectPushState(pushConfiguration, own), 'enabled')
+  assert.deepEqual(browser.calls.filter((call) => call === 'save'), [])
 })
 
 test('push configuration follows the server contract: available exactly when a key is configured', () => {
