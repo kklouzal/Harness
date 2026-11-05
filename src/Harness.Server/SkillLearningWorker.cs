@@ -182,20 +182,10 @@ internal sealed class SkillLearningWorker(
         if (job is null) return selection.MadeProgress;
         // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
         OwnerWorkFence.Scope? fenced = null;
-        if (ownerWork is not null)
-        {
-            try { fenced = await ownerWork.EnterActiveAsync(job.Owner, token); }
-            catch (OwnerWorkRefusedException) when (!token.IsCancellationRequested)
-            {
-                // It lost that authority after it was chosen, and nothing has run: it waits, as for a busy provider.
-                await store.DeferAsync(job, token);
-                return true;
-            }
-        }
-        using var authorityScope = fenced;
-        var authority = fenced?.Token ?? token;
         try
         {
+            if (ownerWork is not null) fenced = await ownerWork.EnterActiveAsync(job.Owner, token);
+            var authority = fenced?.Token ?? token;
             if (job.Stage == "publish")
             {
                 await store.PublishAsync(job, token);
@@ -330,6 +320,14 @@ internal sealed class SkillLearningWorker(
             return true;
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (OperationCanceledException exception) when (exception is OwnerWorkRefusedException
+            || fenced?.Token.IsCancellationRequested == true)
+        {
+            // The account lost its authority after this job was chosen, before it began or while a call ran: not the job's
+            // failure, so it waits, as for a busy provider, and this run is not charged (an interrupted call keeps its receipt).
+            await store.DeferAsync(job, token);
+            return true;
+        }
         catch (SkillLearningStaleException) { return true; }
         catch (SkillLearningDeferredException) { return true; }
         catch (NpgsqlException) { throw; }
@@ -343,6 +341,10 @@ internal sealed class SkillLearningWorker(
                     job.Id, job.Stage, retry ? "failed (retryable while attempts remain)" : "held", category, exception.GetType().Name,
                     exception.InnerException?.GetType().Name ?? "none", ProjectDiagnostic(exception));
             return true;
+        }
+        finally
+        {
+            fenced?.Dispose();
         }
     }
 

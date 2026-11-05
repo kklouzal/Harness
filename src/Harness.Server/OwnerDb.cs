@@ -74,9 +74,10 @@ internal sealed class OwnerTransaction : IAsyncDisposable
         }
         catch (ObjectDisposedException)
         {
-            // The connection broke, which ended the transaction before this commit was sent. The
-            // failure that broke it is the one propagating; replacing it here would hide it from
-            // every caller that filters on NpgsqlException.
+            // A broken connection reports Closed and returned above, so this is only a connection that broke between that
+            // check and this commit. Nothing else uses it meanwhile, so only another thread can break it: Npgsql's keepalive
+            // timer, when the connection string sets Keepalive (the shipped ones do not). The break ended the transaction,
+            // and a failure already propagating stays the one callers see, filtered on NpgsqlException.
         }
         finally
         {

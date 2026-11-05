@@ -1326,6 +1326,56 @@ public sealed class MemoryWikiStorePostgreSqlTests
         }
     }
 
+    // A disablement while the curator's provider call is in flight cancels it through the fence. That is the account's state,
+    // as a refusal before the start is, not a provider timeout: the batch waits with no attempt charged and no error, so a
+    // disable during the curation window cannot push an explicit edit towards terminal failure.
+    [PostgreSqlFact]
+    public async Task ABatchCancelledByItsFenceWhileCuratingIsDeferredWithoutAnAttempt()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-fenced-{Guid.NewGuid():N}", "Memory Worker Fenced"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "fenced");
+            var store = new MemoryWikiStore(connectionString);
+            var queue = new MemoryEditQueue(connectionString);
+            await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "A durable fact.");
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handler = new DelegateHandler(async (_, token) =>
+            {
+                held.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                throw new InvalidOperationException("The held provider request must end by cancellation.");
+            });
+            var fence = new OwnerWorkFence(new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build());
+
+            var sweep = CreateWorker(queue, store, owner.Id, handler, ownerWork: fence).ProcessAvailableAsync();
+            await held.Task.WaitAsync(TestContext.Current.CancellationToken);
+            fence.Cancel(owner.Id);
+            Assert.Equal(0, await sweep);
+
+            await using var check = new NpgsqlConnection(connectionString);
+            await check.OpenAsync();
+            await using var read = new NpgsqlCommand("""
+                SELECT count(*) FILTER (WHERE status='pending' AND attempts=0 AND lease_id IS NULL AND last_error IS NULL
+                    AND available_at > clock_timestamp()), count(*)
+                FROM memory_write_candidates WHERE owner_user_id=@owner;
+                """, check);
+            read.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await read.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(1L, reader.GetInt64(0));
+            Assert.Equal(1L, reader.GetInt64(1));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     // The gate admits a claimed batch once (here at its deferral bound); the
     // admission-size retry of its smaller part is that same work, not a new check.
     [PostgreSqlTheory]

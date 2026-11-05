@@ -218,7 +218,8 @@ internal sealed class WebSearchSettingsStore
     /// a read. Before anything is served, so nothing it moves can race a save. A failure does not stop the server: Web Search
     /// reports it in place of being unconfigured until a restart after the operator's fix adopts them.
     /// </summary>
-    /// <summary>Returns why a legacy file could not be adopted, for the caller to log; reads then answer unavailable.</summary>
+    /// <returns>Why a legacy file could not be adopted, for the caller to log (reads then answer unavailable); null when one was
+    /// adopted or there was none.</returns>
     internal Exception? AdoptLegacyState()
     {
         gate.Wait();

@@ -82,7 +82,11 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
         await MigrateAsync();
         var (alice, _, agent) = await TwoOwnersAsync();
         var token = TestContext.Current.CancellationToken;
-        var first = commitOnDispose ? await OwnerDb.ScopeAsync(Runtime, alice, token) : await OwnerDb.BeginAsync(Runtime, alice, token);
+        // A pool of its own with one connection: the next request gets the very connector the first released, whatever else
+        // runs in this process.
+        var runtime = new NpgsqlConnectionStringBuilder(Runtime)
+        { ApplicationName = $"harness-recycled-{Guid.NewGuid():N}", MaxPoolSize = 1 }.ConnectionString;
+        var first = commitOnDispose ? await OwnerDb.ScopeAsync(runtime, alice, token) : await OwnerDb.BeginAsync(runtime, alice, token);
         var pid = (int)(await new NpgsqlCommand("SELECT pg_backend_pid()", first.Connection, first.Transaction).ExecuteScalarAsync(token))!;
         if (byParts)
         {
@@ -95,7 +99,7 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
             await first.CommitAsync(token);
             await first.DisposeAsync();
         }
-        await using var next = await OwnerDb.BeginAsync(Runtime, alice, token);
+        await using var next = await OwnerDb.BeginAsync(runtime, alice, token);
         // The pool hands the same physical connection to the next request, which is the case that matters.
         Assert.Equal(pid, (int)(await new NpgsqlCommand("SELECT pg_backend_pid()", next.Connection, next.Transaction).ExecuteScalarAsync(token))!);
         await using (var rename = new NpgsqlCommand("UPDATE agents SET name='Renamed' WHERE id=@id", next.Connection, next.Transaction))

@@ -808,12 +808,18 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await transaction.CommitAsync(token);
     }
 
+    // Not the job's failure (a busy provider, or the account's authority ended while it ran): it waits, and the calls this
+    // run started are not charged to it, so its attempts return to what they were when it was selected (never higher).
     internal async Task DeferAsync(SkillLearningJob job, CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, job.Owner, token);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp()+interval '30 seconds' WHERE id=@id AND stage=@stage", connection);
+        await using var command = new NpgsqlCommand("""
+            UPDATE skill_learning_jobs SET attempts=LEAST(attempts,@attempts),available_at=clock_timestamp()+interval '30 seconds'
+            WHERE id=@id AND stage=@stage
+            """, connection);
         command.Parameters.AddWithValue("id", job.Id); command.Parameters.AddWithValue("stage", job.Stage);
+        command.Parameters.AddWithValue("attempts", job.Attempts);
         await command.ExecuteNonQueryAsync(token);
     }
 

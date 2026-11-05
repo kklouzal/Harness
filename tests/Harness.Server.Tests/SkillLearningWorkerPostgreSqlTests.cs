@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
@@ -90,6 +91,38 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(category, status.LastFailure);
             Assert.Equal(0, context.Plugin.Calls);
         });
+
+    // A disablement while the learner's call is in flight is the account's state, as a refusal before the job starts: the
+    // job waits with no attempt charged and no failure, not a provider timeout. The interrupted call keeps its receipt.
+    [PostgreSqlFact]
+    public Task AFenceCancellationDuringACallDefersTheJobWithoutChargingAnAttempt()
+    {
+        var fence = new OwnerWorkFence(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build());
+        return RunScriptedAsync(
+            ["The archive member validation and extraction passed an independent readback."],
+            (_, _) => Discovery(),
+            async (context, ct) =>
+            {
+                var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                context.Plugin.Hold = async token =>
+                {
+                    held.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, token);
+                };
+                var run = context.Worker.ProcessOneAsync(ct);
+                await held.Task.WaitAsync(ct);
+                fence.Cancel(context.Owner);
+                Assert.True(await run);
+
+                Assert.Equal(("discovery", 0, (string?)null, true), await context.JobAsync(ct));
+                Assert.Equal(1, context.Plugin.Calls);
+                var status = await context.Store.GetStatusAsync(context.Owner, context.Agent, ct);
+                Assert.Equal((0L, 0L, 1L, 1L, 1L), (status.Completed, status.Failed, status.Pending, status.Calls, status.UnknownUsageCalls));
+                Assert.Null(status.LastFailure);
+            },
+            fence);
+    }
 
     [PostgreSqlFact]
     public Task ExhaustedReadAllowanceIsCorrectedInsteadOfHeld() => RunScriptedAsync(
@@ -334,7 +367,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     // in scripted output is replaced with the Nth seeded message ID before validation, and
     // "{miscopyN}" with that ID after a one-character copy error in its first digit.
     private static async Task RunScriptedAsync(string[] messages, Func<int, IReadOnlyList<HarnessMessage>, string> respond,
-        Func<ScriptedContext, CancellationToken, Task> scenario)
+        Func<ScriptedContext, CancellationToken, Task> scenario, OwnerWorkFence? ownerWork = null)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-scripted-{Guid.NewGuid():N}", "Skill scripted test");
@@ -380,7 +413,8 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             var plugin = new ScriptedPlugin(provider.Type, (call, sent) => Bind(respond(call, sent)));
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
-                new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
+                new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance,
+                ownerWork: ownerWork);
             // Freeze the packet without generation, exactly as foreground pressure would defer it.
             using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
             var context = new ScriptedContext(connection, store, worker, plugin, owner.Id, agent, conversation);
@@ -396,6 +430,8 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         public ProviderPluginDescriptor Descriptor { get; } = new(providerType, "Scripted learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         public int Calls { get; private set; }
         public Exception? MetadataFailure { get; set; }
+        // Holds the generation request (as a slow provider does) until it returns.
+        public Func<CancellationToken, Task>? Hold { get; set; }
         public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) => GetOrchestrationMetadataAsync(provider, cancellationToken);
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) => MetadataFailure is { } failure
             ? Task.FromException<ProviderMetadata>(failure)
@@ -405,11 +441,12 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             => throw new InvalidOperationException("Private function parameters must be counted.");
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, HarnessTextCompletionOptions options, CancellationToken cancellationToken) => Task.FromResult(100);
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken) => throw new InvalidOperationException("Private function submission is required.");
-        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
             var text = respond(++Calls, messages);
-            return Task.FromResult(new HarnessTextCompletion(text, HarnessFinishReason.Completed, new(100, 30, 130),
-                FunctionCall: new HarnessToolCall($"scripted-call-{Calls}", options.Function!.Name, text)));
+            if (Hold is { } hold) await hold(cancellationToken);
+            return new HarnessTextCompletion(text, HarnessFinishReason.Completed, new(100, 30, 130),
+                FunctionCall: new HarnessToolCall($"scripted-call-{Calls}", options.Function!.Name, text));
         }
     }
 

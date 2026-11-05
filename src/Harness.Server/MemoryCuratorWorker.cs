@@ -161,13 +161,14 @@ internal sealed class MemoryCuratorWorker(
         }
         catch (OwnerWorkRefusedException)
         {
-            // The account lost its authority after this batch was chosen, and nothing ran: no attempt is charged, and the batch
-            // waits for the account to be active again (or for its purge), since only active owners are swept.
+            // The account lost its authority after this batch was chosen, before curation began or while it ran (CurateAsync), and
+            // nothing was applied: no attempt is charged, and the batch waits for the account to be active again (or for its
+            // purge), since only active owners are swept. That owner is no longer claimed, so the sweep goes on with the others.
             if (!await queue.DeferBatchAsync(requests, BackgroundProviderLoadGate.RecheckDelay, cancellationToken)
                 && logger.IsEnabled(LogLevel.Information))
                 logger.LogInformation("Memory curator account deferral was stale for lease {LeaseId} and requests {RequestIds}",
                     leaseId, requests.Select(request => request.Id).ToArray());
-            return (0, true);
+            return (0, false);
         }
         catch (ProviderLoadDeferredException)
         {
@@ -224,10 +225,24 @@ internal sealed class MemoryCuratorWorker(
         bool checkLoad,
         CancellationToken cancellationToken)
     {
-        var first = requests[0];
         // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
-        using var fenced = ownerWork is null ? null : await ownerWork.EnterActiveAsync(first.OwnerUserId, cancellationToken);
-        var authority = fenced?.Token ?? cancellationToken;
+        using var fenced = ownerWork is null ? null : await ownerWork.EnterActiveAsync(requests[0].OwnerUserId, cancellationToken);
+        try { return await CurateWithAuthorityAsync(requests, checkLoad, fenced?.Token ?? cancellationToken); }
+        catch (OperationCanceledException exception) when (exception is not OwnerWorkRefusedException
+            && fenced?.Token.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
+        {
+            // The fence cancelled it while it ran: the account's state, as when it is refused before it starts, not a provider
+            // timeout. Nothing has been applied yet (ProcessBatchAsync applies the decision).
+            throw new OwnerWorkRefusedException();
+        }
+    }
+
+    private async Task<CuratorDecision> CurateWithAuthorityAsync(
+        IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
+        bool checkLoad,
+        CancellationToken authority)
+    {
+        var first = requests[0];
         var admittedRequestIds = requests.Select(request => request.Id).ToArray();
         var allowReplacement = requests.Any(request => request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget);
         var provider = await providerRegistry.GetDefaultMemoryCuratorAsync(
