@@ -398,6 +398,7 @@ internal static class ChannelRouteSchema
                                     'harness_record_native_scope_permission')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
+                EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);
             END LOOP;
         END
         $channel_route_definers$;

@@ -19,8 +19,8 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
     private readonly MediaMemoryGate _memory = memory ?? new();
 
     internal static readonly TimeSpan JobDeadline = TimeSpan.FromSeconds(120);
-    // One job at a time per owner, whose Pod runs them. The memory gate above stays instance-wide: it guards this server.
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> _oneJob = new();
+    // One compression at a time across the instance (spec 11.3): a guard inside each Pod could not bound them all.
+    private readonly SemaphoreSlim _oneJob = new(1, 1);
     private string Root(Guid owner) => Path.Combine(workspaces.OwnerRoot(owner), MediaStorage.RootDirectory);
 
     /// <summary>A turn to hold a file of this size in memory, before reading it, or a retryable refusal.</summary>
@@ -166,14 +166,14 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         deadline.CancelAfter(JobDeadline);
         try
         {
+            // Compression needs the owner's execution container, so it may start the Pod, and this lease pins it through publication.
+            // Before the instance's turn: one owner's cold start must not hold up everyone else's compression.
+            await using var lease = await owners.AcquireAsync(request.OwnerUserId, OwnerRuntimePurpose.Media, deadline.Token);
             // The wait counts against the deadline.
-            var oneJob = _oneJob.GetOrAdd(request.OwnerUserId, static _ => new SemaphoreSlim(1, 1));
-            await oneJob.WaitAsync(deadline.Token);
+            await _oneJob.WaitAsync(deadline.Token);
             try
             {
                 if (await UseDerivedAsync(request, source, mediaType, derivedPath, limit, deadline.Token) is { } raced) return raced;
-                // Compression needs the owner's execution container, so it may start the Pod, and this lease pins it through publication.
-                await using var lease = await owners.AcquireAsync(request.OwnerUserId, OwnerRuntimePurpose.Media, deadline.Token);
                 workspaces.EnsureOwner(request.OwnerUserId);
                 var jobId = Guid.NewGuid();
                 var jobDirectory = Path.Combine(root, MediaStorage.JobsDirectory, jobId.ToString("D"));
@@ -215,7 +215,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { /* The retention service removes abandoned jobs. */ }
                 }
             }
-            finally { oneJob.Release(); }
+            finally { _oneJob.Release(); }
         }
         catch (OwnerRuntimeUnavailableException unavailable)
         {
