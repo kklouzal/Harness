@@ -50,6 +50,13 @@ internal sealed class OwnerTransaction : IAsyncDisposable
 
 internal static class OwnerDb
 {
+    // Test suites log in as the schema owner to seed fixtures, so application code assumes the restricted
+    // role the way production logs in as it. Unset in production, where the login role is already restricted.
+    internal static string? TestAssumedRole { get; set; }
+
+    internal static string Resolve(string connectionString) =>
+        TestAssumedRole is null ? connectionString : $"{connectionString};Options=-c role={TestAssumedRole}";
+
     /// <summary>
     /// A transaction for <paramref name="ownerUserId"/> that rolls back unless committed. Use this for
     /// any operation with its own atomicity.
@@ -84,7 +91,7 @@ internal static class OwnerDb
     {
         if (ownerUserId == Guid.Empty)
             throw new InvalidOperationException("A private database operation requires an owner.");
-        var connection = new NpgsqlConnection(connectionString);
+        var connection = new NpgsqlConnection(Resolve(connectionString));
         try
         {
             await connection.OpenAsync(cancellationToken);
@@ -109,7 +116,7 @@ internal static class SystemDb
 {
     internal static async Task<NpgsqlConnection> OpenAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var connection = new NpgsqlConnection(connectionString);
+        var connection = new NpgsqlConnection(OwnerDb.Resolve(connectionString));
         try
         {
             await connection.OpenAsync(cancellationToken);

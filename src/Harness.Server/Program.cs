@@ -455,8 +455,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
 
     try
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("SELECT 1", connection);
         await command.ExecuteScalarAsync(cancellationToken);
 
