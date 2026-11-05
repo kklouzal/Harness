@@ -38,7 +38,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 """, ("account", account), ("creator", creator.Id));
             return new()
             {
-                Cs = cs, Creator = creator, Other = other, Account = account,
+                Cs = cs,
+                Creator = creator,
+                Other = other,
+                Account = account,
                 // Account lifecycle resolves the owner roots; these tests only need a location for them.
                 Factory = new DatabaseApplicationFactory(cs, creator, configureServices: services =>
                     services.AddSingleton(new WorkspaceSettings(Path.Combine(Path.GetTempPath(), "harness-channel-tests-unused"))))

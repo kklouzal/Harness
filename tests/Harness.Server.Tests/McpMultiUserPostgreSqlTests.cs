@@ -77,7 +77,13 @@ public sealed class McpMultiUserPostgreSqlTests
     {
         var created = await JsonAsync(await admin.PostAsJsonAsync("/api/mcp/servers", new
         {
-            name, url = url.AbsoluteUri, authKind, allowPrivateNetwork = true, connectTimeoutSeconds = 10, defaultEnabled, credential
+            name,
+            url = url.AbsoluteUri,
+            authKind,
+            allowPrivateNetwork = true,
+            connectTimeoutSeconds = 10,
+            defaultEnabled,
+            credential
         }), HttpStatusCode.Created);
         McpWireContract.Server(created);
         return created.GetProperty("id").GetGuid();
@@ -212,7 +218,11 @@ public sealed class McpMultiUserPostgreSqlTests
         Assert.Equal("read in " + bobSession, read.Single().Text);
         var completed = await JsonAsync(await bobClient.PostAsJsonAsync($"/api/conversations/{bobConversation.Id}/mcp/complete", new
         {
-            serverId = id, @ref = new { type = "resource_template", uri = "x://{a}" }, argument = "a", value = "v", context = (object?)null
+            serverId = id,
+            @ref = new { type = "resource_template", uri = "x://{a}" },
+            argument = "a",
+            value = "v",
+            context = (object?)null
         }), HttpStatusCode.OK);
         Assert.Equal("completed in " + bobSession, completed.GetProperty("values").EnumerateArray().Single().GetString());
 
@@ -472,7 +482,8 @@ public sealed class McpMultiUserPostgreSqlTests
 
         await JsonAsync(await adminClient.PutAsJsonAsync($"/api/mcp/servers/{id}", new
         {
-            expectedRevision = before.Revision, credential = new { action = "replace", token = "second-token" }
+            expectedRevision = before.Revision,
+            credential = new { action = "replace", token = "second-token" }
         }), HttpStatusCode.OK);
         var after = (await store.GetConfigAsync(id, Token))!;
         Assert.Equal(2, after.CredentialGeneration);
@@ -494,7 +505,9 @@ public sealed class McpMultiUserPostgreSqlTests
         // A change that leaves the credential alone keeps its generation.
         await JsonAsync(await adminClient.PutAsJsonAsync($"/api/mcp/servers/{id}", new
         {
-            expectedRevision = after.Revision, callTimeoutSeconds = 60, credential = new { action = "keep" }
+            expectedRevision = after.Revision,
+            callTimeoutSeconds = 60,
+            credential = new { action = "keep" }
         }), HttpStatusCode.OK);
         Assert.Equal(2, (await store.GetConfigAsync(id, Token))!.CredentialGeneration);
     }
@@ -659,14 +672,18 @@ public sealed class McpMultiUserPostgreSqlTests
         var current = (await store.GetConfigAsync(id, Token))!;
         await JsonAsync(await otherClient.PutAsJsonAsync($"/api/mcp/servers/{id}", new
         {
-            expectedRevision = current.Revision, url = new Uri(fixture.Server.BaseAddress, "mcp?moved=1").AbsoluteUri, credential = new { action = "keep" }
+            expectedRevision = current.Revision,
+            url = new Uri(fixture.Server.BaseAddress, "mcp?moved=1").AbsoluteUri,
+            credential = new { action = "keep" }
         }), HttpStatusCode.OK);
         Assert.Equal("sign_in_stale", (await RefusedAsync(initiator, stale)).Code);
         Assert.Null((await store.ReadOAuthAsync(id, Token))?.Credential.Tokens);
         current = (await store.GetConfigAsync(id, Token))!;
         await JsonAsync(await otherClient.PutAsJsonAsync($"/api/mcp/servers/{id}", new
         {
-            expectedRevision = current.Revision, url = fixture.Server.Url.AbsoluteUri, credential = new { action = "keep" }
+            expectedRevision = current.Revision,
+            url = fixture.Server.Url.AbsoluteUri,
+            credential = new { action = "keep" }
         }), HttpStatusCode.OK);
 
         // A demotion during the flow: the exchange may finish, but its tokens are not stored and the generation stays.

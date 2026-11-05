@@ -1619,7 +1619,10 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
             await AssertRefusedAsync(enroll, HttpStatusCode.Forbidden, "enrollment_revoked");
         using (var challenge = await fixture.Devices.PostAsJsonAsync("/api/companion/certificate-challenges", new
         {
-            instance_id = fixture.InstanceId, device_id = mine.DeviceId, operation_id = Guid.NewGuid(), csr_sha256 = CompanionCertificates.Hex(SHA256.HashData("csr"u8))
+            instance_id = fixture.InstanceId,
+            device_id = mine.DeviceId,
+            operation_id = Guid.NewGuid(),
+            csr_sha256 = CompanionCertificates.Hex(SHA256.HashData("csr"u8))
         }, Token))
             await AssertRefusedAsync(challenge, HttpStatusCode.Forbidden, "registration_removed");
 

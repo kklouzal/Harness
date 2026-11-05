@@ -52,7 +52,14 @@ public sealed class ProviderScopePostgreSqlTests
 
     private static object ProviderBody(string name, string type, string? baseUrl = null, string model = "model", object? configuration = null) => new
     {
-        name, type, baseUrl, model, requestTimeoutSeconds = 60, enabled = true, displayOrder = 0, configuration
+        name,
+        type,
+        baseUrl,
+        model,
+        requestTimeoutSeconds = 60,
+        enabled = true,
+        displayOrder = 0,
+        configuration
     };
 
     private static async Task<Guid> CreateProviderAsync(HttpClient client, object body)

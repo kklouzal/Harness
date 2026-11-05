@@ -305,7 +305,9 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         // The same operation twice would be a replay: it never starts.
         Assert.Equal(HttpStatusCode.Conflict, await PostAsync("v1/turns", MinimalStart(provider), envelope with
         {
-            ProviderId = provider.Id, ConfigurationRevision = NativeProviderSnapshot.From(provider).Revision, AuthGeneration = 0
+            ProviderId = provider.Id,
+            ConfigurationRevision = NativeProviderSnapshot.From(provider).Revision,
+            AuthGeneration = 0
         }));
         // A provider snapshot that is not the configuration the envelope names fails the turn before any launch.
         var launches = worker.ClaudeLaunchCount();
@@ -314,7 +316,10 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         {
             request.Headers.TryAddWithoutValidation(NativeBridgeLimits.EnvelopeHeader, (envelope with
             {
-                OperationId = other, ProviderId = provider.Id, ConfigurationRevision = "not-this-revision", AuthGeneration = 0
+                OperationId = other,
+                ProviderId = provider.Id,
+                ConfigurationRevision = "not-this-revision",
+                AuthGeneration = 0
             }).Encode());
             using var response = await raw.SendAsync(request, Token);
             var text = await response.Content.ReadAsStringAsync(Token);
