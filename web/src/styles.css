@@ -1903,6 +1903,11 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .primary-navigation button { padding-inline: 0.5rem; }
 }
 
+/* Every section keeps its name in the bar as long as the names alone fit. */
+@media (min-width: 1280px) and (max-width: 1359px) {
+  .primary-navigation button .icon { display: none; }
+}
+
 @media (max-width: 1279px) {
   .primary-navigation button:not([aria-current="page"]) { padding-inline: 0.55rem; }
   .primary-navigation button:not([aria-current="page"]) .nav-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

@@ -34,7 +34,7 @@ function fixture(initial: unknown = signedOut(), overrides: Partial<SessionContr
     readState: async () => { log.push('state'); if (state.current instanceof Error) throw state.current; return state.current },
     readBootstrap: async () => { log.push(`bootstrap:${transport.current()?.sessionContext}`); return bootstrap },
     postLogout: async () => { log.push('logout') },
-    channel: { post: (change) => posted.push(change), subscribe: (listener) => { receive = listener; return () => { receive = () => undefined } } },
+    channel: { post: (change) => posted.push(change), subscribe: (listener) => { receive = listener } },
     privateStorage: () => storage,
     clearApplicationRoute: () => { log.push('route-cleared') },
     commitNow: (update) => { update(); log.push('committed') },
@@ -51,6 +51,7 @@ const contextOf = (controller: AccountSessionController) => {
   return shown.phase === 'signed-in' ? shown.session.sessionContext : null
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve))
+const suspended = (transport: SessionTransport) => (transport as unknown as { suspended: unknown }).suspended !== null
 
 test('nothing private exists until the server names a session, and the state read comes first', async () => {
   const { controller, log, transport } = fixture(signedIn('alice', 'c1'))
@@ -286,7 +287,7 @@ test('pagehide hides private UI at once and holds traffic; a restore reveals onl
   await controller.start()
   controller.suspend()
   assert.deepEqual((view(controller) as { suspended: boolean }).suspended, true)
-  assert.equal(transport.isSuspended(), true)
+  assert.equal(suspended(transport), true)
   assert.ok(log.includes('committed'))
   log.length = 0
   let answer: (value: unknown) => void = () => undefined
@@ -295,11 +296,11 @@ test('pagehide hides private UI at once and holds traffic; a restore reveals onl
   controller.resume()
   await settle()
   assert.equal((view(controller) as { suspended: boolean }).suspended, true, 'Still hidden until the server answers')
-  assert.equal(transport.isSuspended(), true)
+  assert.equal(suspended(transport), true)
   answer(signedIn('alice', 'c1'))
   await settle()
   assert.equal((view(controller) as { suspended: boolean }).suspended, false)
-  assert.equal(transport.isSuspended(), false)
+  assert.equal(suspended(transport), false)
 })
 
 test('a page restored after someone else signed in never reveals the old account', async () => {
@@ -329,7 +330,7 @@ test('a restore that cannot reach the server shows no private content, and a ret
   state.current = signedIn('alice', 'c1')
   await controller.revalidate()
   assert.equal(contextOf(controller), 'c1')
-  assert.equal(transport.isSuspended(), false)
+  assert.equal(suspended(transport), false)
 })
 
 test('an older revalidation that lost to a newer one changes nothing', async () => {

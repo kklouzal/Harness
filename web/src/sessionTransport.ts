@@ -119,10 +119,6 @@ export class SessionTransport {
     return () => { this.suspendListeners.delete(listener) }
   }
 
-  isSuspended(): boolean {
-    return this.suspended !== null
-  }
-
   /** Resolves when no suspension holds the page, and throws if the binding did not survive it. */
   async whenResumed(binding: SessionBinding): Promise<void> {
     while (this.suspended) await this.suspended.settled

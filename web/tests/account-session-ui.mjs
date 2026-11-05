@@ -171,6 +171,17 @@ async function handle(server, route, labels) {
     server.managed = server.managed.map((row) => ({ ...row, networkAllowlist: ranges }))
     return empty()
   }
+  if (pathname.endsWith('/invitation') && method === 'POST') return reply({ accountId: 'dddddddd-0000-4000-8000-000000000001', activationUrl: 'https://harness.example/#/activate/second-capability', expiresAt: '2099-01-01T00:00:00Z' })
+  if (pathname.endsWith('/invitation') && method === 'DELETE') return empty()
+  if (pathname.endsWith('/role')) {
+    server.managed = server.managed.map((row) => ({ ...row, role: request.postDataJSON().role }))
+    return empty()
+  }
+  if (pathname.endsWith('/sessions/revoke')) return reply({ revoked: 2 })
+  if (pathname.endsWith('/disable') || pathname.endsWith('/reactivate')) {
+    server.managed = server.managed.map((row) => ({ ...row, state: pathname.endsWith('/disable') ? 'disabled' : 'active' }))
+    return empty()
+  }
   if (pathname === '/api/admin/audit') return reply([])
   if (pathname === '/api/admin/mail-settings') return reply({ configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null })
   if (pathname === '/api/settings') return reply({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
@@ -213,6 +224,10 @@ async function signOutFromAccount(page) {
 const assertNoLeak = async (page, ...secrets) => {
   const text = await page.evaluate(() => `${document.body.innerText} ${document.title} ${JSON.stringify({ ...sessionStorage })}`)
   for (const secret of secrets) assert.equal(text.includes(secret), false, `The page still shows ${secret}`)
+}
+const waitFor = async (count) => {
+  for (let attempt = 0; attempt < 100 && count() === 0; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 50))
+  return count()
 }
 const sessionKeys = (page) => page.evaluate(() => Object.keys(sessionStorage))
 
@@ -436,6 +451,40 @@ try {
     await first.getByText('Email recovery (SMTP)').waitFor()
     await first.locator('.accounts-audit summary').click()
     await first.getByText('No audit events are recorded yet.').waitFor()
+  })
+
+  await check('invitations, roles, account state and SMTP each act through their route', async () => {
+    const row = first.locator('.accounts-row', { hasText: 'carol' })
+    const sent = (suffix) => server.log.filter((entry) => entry.pathname.endsWith(suffix) && entry.method !== 'GET')
+    await row.getByRole('button', { name: 'Issue a new link' }).click()
+    await first.getByRole('textbox', { name: 'Activation link for carol' }).waitFor()
+    assert.equal(await first.getByRole('textbox', { name: 'Activation link for carol' }).inputValue(), 'https://harness.example/#/activate/second-capability')
+    await first.getByRole('button', { name: 'I have sent it' }).click()
+    await row.getByRole('button', { name: 'Revoke invitation for carol' }).click()
+    await row.getByRole('button', { name: 'Confirm revoke invitation' }).click()
+    assert.equal((await waitFor(() => sent('/invitation').filter((entry) => entry.method === 'DELETE').length)), 1)
+    await row.getByRole('button', { name: 'Change role of carol' }).click()
+    await row.getByRole('button', { name: 'Confirm make Administrator' }).click()
+    await row.getByText('Administrator', { exact: false }).first().waitFor()
+    assert.deepEqual(JSON.parse(sent('/role').at(-1).body), { role: 'Administrator' })
+    server.managed = server.managed.map((item) => ({ ...item, state: 'active', activatedAt: stamp }))
+    await first.reload()
+    await first.getByRole('button', { name: /^Accounts/ }).click()
+    await first.locator('.accounts-row', { hasText: 'carol' }).locator('summary').click()
+    const active = first.locator('.accounts-row', { hasText: 'carol' })
+    await active.getByRole('button', { name: 'Disable carol' }).click()
+    await active.getByRole('button', { name: 'Confirm disable' }).click()
+    await active.getByRole('button', { name: 'Reactivate' }).click()
+    await active.getByRole('button', { name: 'Disable carol' }).waitFor()
+    await active.getByRole('button', { name: 'End all sessions of carol' }).click()
+    await active.getByRole('button', { name: 'Confirm end sessions' }).click()
+    assert.equal(await waitFor(() => sent('/sessions/revoke').length), 1)
+    const mail = first.getByRole('region', { name: 'Email recovery (SMTP)' })
+    await mail.getByLabel('SMTP host').fill('mail.example')
+    await mail.getByLabel('Sender address').fill('harness@example.test')
+    await mail.getByRole('button', { name: 'Save mail settings' }).click()
+    await mail.getByText('Mail settings saved.').waitFor()
+    assert.deepEqual(JSON.parse(sent('/api/admin/mail-settings').at(-1).body), { host: 'mail.example', port: 587, username: null, password: null, fromAddress: 'harness@example.test' })
   })
 
   await check('an antiforgery refusal refreshes the token, tells the person, and retries nothing', async () => {

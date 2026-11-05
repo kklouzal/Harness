@@ -75,7 +75,7 @@ export const isSessionChange = (value: unknown): value is SessionChange =>
 
 type SessionChannel = {
   post(change: SessionChange): void
-  subscribe(listener: (change: SessionChange) => void): () => void
+  subscribe(listener: (change: SessionChange) => void): void
 }
 
 type EnumerableStorage = Parameters<typeof removeSessionPrivateState>[0]
@@ -111,7 +111,6 @@ export class AccountSessionController {
   /** The account last shown here, until the next state says whether its notifications should go too. */
   private endedAccount: string | null = null
   private tokenRefresh: Promise<void> | null = null
-  private stopChannel: (() => void) | null = null
 
   constructor(environment: SessionControllerEnvironment, capability: CapabilityLink | null) {
     this.environment = environment
@@ -133,14 +132,8 @@ export class AccountSessionController {
   /** Authenticate first: nothing private exists until this settles on a session. */
   start(): Promise<void> {
     this.environment.transport.setRefusalListener((refusal, binding) => this.onRefusal(refusal, binding))
-    this.stopChannel = this.environment.channel.subscribe((change) => this.onOtherTab(change))
+    this.environment.channel.subscribe((change) => this.onOtherTab(change))
     return this.revalidate()
-  }
-
-  stop(): void {
-    this.stopChannel?.()
-    this.stopChannel = null
-    this.environment.transport.setRefusalListener(null)
   }
 
   /** A link opened in a tab that is already running. */

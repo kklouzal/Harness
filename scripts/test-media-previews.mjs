@@ -103,7 +103,7 @@ try {
   await page.waitForFunction(()=>document.querySelector('img')?.naturalWidth===64)
   await cancelPending('slow-switch', () => page.locator('#image').click())
   await page.waitForFunction(()=>document.querySelector('img')?.naturalWidth===64)
-  assert.equal(await page.locator('img').getAttribute('src'), '/api/tool-executions/image/media/content')
+  assert.equal(await page.locator('img').getAttribute('src'), '/api/tool-executions/image/media/content?sessionContext=fixture-context')
   assert.deepEqual(errors,[])
   console.log('Chromium preview smoke passed: collapsed lazy loading; exact image; playable WebM video and captured WAV without autoplay; old snapshot state; decode fallback; cancellation on collapse and keyed switch.')
 } catch (error) {

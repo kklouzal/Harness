@@ -47,9 +47,7 @@ export function createBrowserSessionController(capability: CapabilityLink | null
     channel: {
       post: (change: SessionChange) => channel.postMessage(change),
       subscribe: (listener) => {
-        const receive = (event: MessageEvent) => { if (isSessionChange(event.data)) listener(event.data) }
-        channel.addEventListener('message', receive)
-        return () => channel.removeEventListener('message', receive)
+        channel.addEventListener('message', (event: MessageEvent) => { if (isSessionChange(event.data)) listener(event.data) })
       },
     },
     privateStorage: () => window.sessionStorage,
