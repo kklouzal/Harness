@@ -3,6 +3,7 @@ import test from 'node:test'
 import { AccountSessionController, createActivityReporter, decodeAuthState, isSessionChange, sessionKey, type SessionChange, type SessionControllerEnvironment } from './accountSession.ts'
 import { scopedStorageKey } from './accountStorage.ts'
 import { COMPOSER_SESSION_KEY } from './composerSession.ts'
+import { ApiError } from './appApi.ts'
 import { SessionTransport } from './sessionTransport.ts'
 import { administrativeViewIds, visibleWorkspaceViewIds, workspaceViewIds } from './viewArchitecture.ts'
 
@@ -212,6 +213,48 @@ test('actions waiting on a password share one prompt, and confirming, cancelling
   const third = ask()
   await controller.signOut()
   assert.equal(await third, false)
+})
+
+test('an action whose own signal aborts stops waiting on the password, and the prompt closes when nothing waits', async () => {
+  const { controller, transport } = fixture(signedIn('alice', 'c1'))
+  await controller.start()
+  const ask = (signal: AbortSignal | null) => (transport as unknown as { reauthenticator: (signal: AbortSignal | null) => Promise<boolean> }).reauthenticator(signal)
+  const first = new AbortController(), second = new AbortController()
+  const waiting = [ask(first.signal), ask(second.signal)]
+  assert.equal(controller.getSnapshot().reauthentication, true)
+  first.abort()
+  await assert.rejects(waiting[0]!, (error) => error instanceof DOMException && error.name === 'AbortError')
+  assert.equal(controller.getSnapshot().reauthentication, true, 'another action still waits')
+  second.abort()
+  await assert.rejects(waiting[1]!, (error) => error instanceof DOMException && error.name === 'AbortError')
+  assert.equal(controller.getSnapshot().reauthentication, false)
+  const aborted = new AbortController()
+  aborted.abort()
+  await assert.rejects(ask(aborted.signal))
+  assert.equal(controller.getSnapshot().reauthentication, false, 'an already-aborted action never opens the prompt')
+  const confirmed = ask(new AbortController().signal)
+  controller.completeReauthentication()
+  assert.equal(await confirmed, true)
+})
+
+test('signing out after the server already ended the session completes the sign-out', async () => {
+  for (const refusal of [new ApiError('Sign in to continue.', 401, 'authentication_required'),
+    new ApiError('This page\'s security token is out of date. Reload and try again.', 400, 'antiforgery_failed')]) {
+    const { controller, transport, state, posted } = fixture(signedIn('alice', 'c1'), { postLogout: async () => { throw refusal } })
+    await controller.start()
+    const binding = transport.current()!
+    state.current = signedOut()
+    await controller.signOut()
+    assert.equal(binding.signal.aborted, true, refusal.code!)
+    assert.equal(view(controller).phase, 'signed-out')
+    assert.deepEqual(posted, [{ type: 'harness-session-change', event: 'ended', sessionContext: null }])
+  }
+  // A refusal while the server still holds the session leaves it up, and says so by rejecting.
+  const refused = fixture(signedIn('alice', 'c1'), { postLogout: async () => { throw new ApiError('Busy', 503) } })
+  await refused.controller.start()
+  await assert.rejects(refused.controller.signOut(), ApiError)
+  assert.equal(contextOf(refused.controller), 'c1')
+  assert.deepEqual(refused.posted, [])
 })
 
 test('sign-out retires delivery while authenticated, then ends everything and tells other tabs', async () => {

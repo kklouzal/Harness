@@ -4,7 +4,7 @@ import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { readWebSearchSettings, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
 
-/** Owner-wide tool service; independent of model selection and runtime form saves. */
+/** Instance-wide tool service; independent of model selection and runtime form saves. */
 export function WebSearchSettings({ request = api }: { request?: typeof api }) {
   const [data, setData] = useState<WebSearchSettingsData | null>(null)
   const [enabled, setEnabled] = useState(false)
@@ -83,7 +83,7 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
   const dirty = data !== null && (apiKey.length > 0 || enabled !== data.settings.enabled ||
     safeSearch !== data.settings.safeSearch || country !== data.settings.country || language !== data.settings.language)
   return <section aria-labelledby="web-search-title" className={`${workspaceClasses.surface} settings-group`} aria-busy={busy}>
-    <WorkspaceSurfaceHeader description="Owner-wide tool service, independent of model selection." meta="Tool service" title="Brave Web Search" titleId="web-search-title" />
+    <WorkspaceSurfaceHeader description="Instance-wide tool service, independent of model selection." meta="Tool service" title="Brave Web Search" titleId="web-search-title" />
     <p>One search service shared by all your agents. Searches return links and excerpts; they do not automatically browse pages or generate answers.</p>
     <p className="muted">Queries are sent to Brave. Keep secrets and private records out of queries. Harness retains tool results: confirm that your Brave agreement permits storage and the intended downstream use before enabling searches.</p>
     {error && <p className="error" role="alert">{error}</p>}

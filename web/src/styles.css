@@ -149,7 +149,7 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-.configuration-workspaces { display: contents; }
+.configuration-workspaces, .retained-workspace, .retained-panel { display: contents; }
 html, body, #root { height: 100%; min-height: 0; overflow: hidden; }
 body { min-width: 320px; margin: 0; font-size: var(--text-md); }
 button, input, textarea, select { font: inherit; letter-spacing: inherit; }

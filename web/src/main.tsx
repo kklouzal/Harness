@@ -4,12 +4,13 @@ import '@fontsource-variable/inter'
 import '@fontsource-variable/jetbrains-mono'
 import { AccountSessionBoundary } from './AccountSessionBoundary'
 import { createBrowserSessionController, retireLegacyBrowserState } from './accountSessionBrowser.ts'
-import { captureCapabilityFragment, restoreCapabilityFragment } from './capabilityFragment.ts'
-import { retireWithClearSiteData } from './clientUpgrade.ts'
+import { captureCapabilityFragment } from './capabilityFragment.ts'
+import { retireWithClearSiteData, takeUpgradeReloadFlag, upgradeReloadAddress } from './clientUpgrade.ts'
 import './styles.css'
 
 // Before anything else can observe the address or storage.
 const arrivedHash = window.location.hash
+const upgradeReloaded = takeUpgradeReloadFlag(window)
 const capability = captureCapabilityFragment(window)
 retireLegacyBrowserState()
 
@@ -17,10 +18,10 @@ retireLegacyBrowserState()
 void retireWithClearSiteData({
   storage: () => window.localStorage,
   fetch: (path, init) => window.fetch(path, init),
-  reload: () => {
-    if (capability) restoreCapabilityFragment(window, arrivedHash)
-    window.location.reload()
-  },
+  reloaded: upgradeReloaded,
+  // A capability link read before this goes back in the address for that one reload, or a person's first link in this
+  // browser would land on the sign-in page with nothing said.
+  reload: () => window.location.replace(upgradeReloadAddress(window.location, capability ? arrivedHash : window.location.hash)),
 }).then((replaced) => {
   if (replaced) return
   const controller = createBrowserSessionController(capability)

@@ -1,4 +1,4 @@
-import { sessionTransport } from './sessionTransport.ts'
+import { sessionTransport, type SessionRequestInit } from './sessionTransport.ts'
 import { sortByTimestampThenId } from './timestampOrder.ts'
 
 export class ApiError extends Error {
@@ -36,7 +36,7 @@ export class AcknowledgedResponseError extends Error {
   }
 }
 
-export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void): Promise<T> {
+export async function api<T>(path: string, init?: SessionRequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void): Promise<T> {
   return sessionTransport.exchange<T>(path, init ?? {}, async (response) => {
     if (!response.ok) {
       let detail = `${response.status} ${response.statusText}`

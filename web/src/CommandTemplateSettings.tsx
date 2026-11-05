@@ -25,7 +25,7 @@ Review the uncommitted changes. Focus on: $ARGUMENTS`
 /** `null` while closed; `template` is null when creating. */
 type Editor = { template: CommandTemplate | null; name: string; content: string } | null
 
-/** Owner-wide templates, listed as `global` slash commands in every conversation. */
+/** Shared templates, listed as `global` slash commands in every account's conversations. */
 export function CommandTemplateSettings({ request = api }: { request?: typeof api }) {
   const id = useId()
   const [templates, setTemplates] = useState<CommandTemplate[] | null>(null)
@@ -85,7 +85,7 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
   }, 'The template could not be deleted.')
 
   return <section aria-busy={busy} aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} settings-group`}>
-    <WorkspaceSurfaceHeader description="Owner-wide templates, available as slash commands in every conversation." meta="Slash commands"
+    <WorkspaceSurfaceHeader description="Shared templates, available as slash commands in every account's conversations." meta="Slash commands"
       title="Command templates" titleId={`${id}-title`} />
     <p>Type <code>/name</code> at the start of a message to run a template; its arguments replace <code>$ARGUMENTS</code> (or <code>$1</code>, <code>$2</code>, …). These take precedence over a repository’s <code>.harness/commands/</code> files of the same name.</p>
     {error && <p className="error" role="alert">{error}</p>}

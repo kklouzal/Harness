@@ -10,6 +10,7 @@ import {
   enablePush,
   inspectPushState,
   readPushPreferences,
+  reconcilePushSubscription,
   updatePushPreferences,
   writePushPreferences,
   type PushConfiguration,
@@ -25,7 +26,7 @@ const pushStorage = (scope: StorageScope): ScopedStorage => scopedStorage(() => 
 export async function reconcilePushDelivery(scope: StorageScope): Promise<void> {
   const configuration = decodePushConfiguration(await api<unknown>('/api/push/configuration'))
   const storage = pushStorage(scope)
-  await inspectPushState(configuration, readPushPreferences(storage), storage)
+  await reconcilePushSubscription(configuration, readPushPreferences(storage), storage)
 }
 
 export function DesktopNotificationsCard() {
@@ -54,7 +55,7 @@ export function DesktopNotificationsCard() {
         }
         setConfiguration(decoded)
         try {
-          const inspected = await inspectPushState(decoded, preferences, storage)
+          const inspected = await inspectPushState(decoded, storage)
           if (!stopped) setState(inspected)
         } catch {
           if (!stopped) setState('error')

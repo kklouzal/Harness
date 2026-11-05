@@ -1,11 +1,16 @@
 // Spec 17.1: one's own account. The execution-environment status panel joins `accountPanels` when its route exists.
+// Once shown, the view stays mounted for the session, hidden while another view is open, because Providers owns a native
+// sign-in that must outlive a visit to Chat (spec 9.2.3). The other panels mount only while shown, so each visit reads afresh.
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { accountPaths, decodeOwnProfile, decodeOwnSessions, type OwnProfile, type OwnSession } from './accountApi.ts'
 import { ProvidersPanel } from './AccountProviders.tsx'
-import { AcknowledgedResponseError, api, failureText, jsonRequest } from './appApi.ts'
+import { api, failureText, jsonRequest } from './appApi.ts'
 import type { StorageGovernanceStatus } from './appTypes.ts'
-import { ConfirmButton, CountBadge, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import {
+  ConfirmButton, CountBadge, FormStatus, formatLocalDateTime, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
+  WorkspaceSurfaceHeader, type FormStatusValue,
+} from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
@@ -21,17 +26,22 @@ const accountPanels = [
 
 type AccountPanelId = typeof accountPanels[number]['id']
 
-const when = (value: string): string => new Date(value).toLocaleString()
-
-export function AccountView() {
+export function AccountView({ active }: { active: boolean }) {
   const { session } = useAccountSession()
   const [panel, setPanel] = useState<AccountPanelId>('profile')
+  // Providers mounts at its first opening and then stays, hidden like the view, until the session ends.
+  const [providersMounted, setProvidersMounted] = useState(false)
   const shown = accountPanels.find((item) => item.id === panel)!
+  const select = (id: AccountPanelId) => {
+    setPanel(id)
+    if (id === 'providers') setProvidersMounted(true)
+  }
+  const showing = (id: AccountPanelId) => active && panel === id
   return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />
       <div className={workspaceClasses.list}>
-        {accountPanels.map((item) => <button aria-current={panel === item.id ? 'true' : undefined} className={workspaceClasses.row} key={item.id} onClick={() => setPanel(item.id)} type="button">
+        {accountPanels.map((item) => <button aria-current={panel === item.id ? 'true' : undefined} className={workspaceClasses.row} key={item.id} onClick={() => select(item.id)} type="button">
           <span><strong>{item.label}</strong><small>{item.detail}</small></span>
         </button>)}
       </div>
@@ -39,11 +49,11 @@ export function AccountView() {
     <WorkspaceContent labelledBy="account-content-title">
       <WorkspaceHeader eyebrow="Account" title={shown.label} titleId="account-content-title" />
       <WorkspaceBody className="settings-body">
-        {panel === 'profile' && <ProfilePanel />}
-        {panel === 'sessions' && <SessionsPanel />}
-        {panel === 'providers' && <ProvidersPanel />}
-        {panel === 'notifications' && <DesktopNotificationsCard />}
-        {panel === 'usage' && <UsagePanel />}
+        {showing('profile') && <ProfilePanel />}
+        {showing('sessions') && <SessionsPanel />}
+        {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} /></div>}
+        {showing('notifications') && <DesktopNotificationsCard />}
+        {showing('usage') && <UsagePanel />}
       </WorkspaceBody>
     </WorkspaceContent>
   </WorkspaceFrame>
@@ -95,7 +105,7 @@ function DisplayNameForm({ current, username, role }: { current: string; usernam
   const { controller } = useAccountSession()
   const [name, setName] = useState(current)
   const [busy, setBusy] = useState(false)
-  const [status, setStatus] = useState<{ text: string; failed: boolean } | null>(null)
+  const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
     setBusy(true)
@@ -118,11 +128,6 @@ function DisplayNameForm({ current, username, role }: { current: string; usernam
       <div className="form-actions"><button disabled={busy || name.trim().length === 0 || name === current} type="submit">{busy ? 'Saving…' : 'Save name'}</button></div>
     </form>
   </section>
-}
-
-function FormStatus({ status }: { status: { text: string; failed: boolean } | null }) {
-  if (!status) return null
-  return status.failed ? <p className="error" role="alert">{status.text}</p> : <p className="workspace-success" role="status">{status.text}</p>
 }
 
 function ChangePasswordForm({ username }: { username: string }) {
@@ -166,19 +171,16 @@ function ChangePasswordForm({ username }: { username: string }) {
 function RecoveryEmailForm({ confirmed }: { confirmed: boolean }) {
   const [email, setEmail] = useState('')
   const [busy, setBusy] = useState(false)
-  const [status, setStatus] = useState<{ text: string; failed: boolean } | null>(null)
+  const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
     setBusy(true)
     setStatus(null)
-    const sent = { text: 'Check that address for a confirmation link. The change applies once you open it.', failed: false }
     try {
       await api<void>('/api/account/recovery-email', jsonRequest({ email }, 'PUT'))
-      setStatus(sent)
+      setStatus({ text: 'Check that address for a confirmation link. The change applies once you open it.', failed: false })
     } catch (failure) {
-      // 202 has no body to read, and is the route's success.
-      if (failure instanceof AcknowledgedResponseError && failure.status === 202) setStatus(sent)
-      else setStatus({ text: failureText(failure, 'That address could not be saved.'), failed: true })
+      setStatus({ text: failureText(failure, 'That address could not be saved.'), failed: true })
     } finally {
       setBusy(false)
     }
@@ -235,13 +237,13 @@ function SessionsPanel() {
       <thead><tr><th scope="col">Session</th><th scope="col">Started</th><th scope="col">Last active</th><th scope="col">Ends by</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
       <tbody>{sessions.map((session) => <tr key={session.id}>
         <td data-label="Session">{session.clientLabel ?? 'Browser session'}{session.current && <span className="status-chip reachable"> This browser</span>}</td>
-        <td data-label="Started">{when(session.createdAt)}</td>
-        <td data-label="Last active">{when(session.lastInteractiveAt)}</td>
-        <td data-label="Ends by">{when(session.absoluteExpiresAt)}</td>
+        <td data-label="Started">{formatLocalDateTime(session.createdAt)}</td>
+        <td data-label="Last active">{formatLocalDateTime(session.lastInteractiveAt)}</td>
+        <td data-label="Ends by">{formatLocalDateTime(session.absoluteExpiresAt)}</td>
         <td data-label="Actions" className="devices-actions">
           {session.current
             ? <button disabled={busy} onClick={() => void act(() => controller.signOut(), 'You could not be signed out.')} type="button">Sign out</button>
-            : <ConfirmButton className="danger-button" confirmLabel="Confirm end session" disabled={busy} label={`End session from ${when(session.createdAt)}`} message="End this session? That browser is signed out at its next request."
+            : <ConfirmButton className="danger-button" confirmLabel="Confirm end session" disabled={busy} label={`End session from ${formatLocalDateTime(session.createdAt)}`} message="End this session? That browser is signed out at its next request."
               onConfirm={() => void act(() => api<void>(accountPaths.session(session.id), { method: 'DELETE' }), 'That session could not be ended.')}>End</ConfirmButton>}
         </td>
       </tr>)}</tbody>

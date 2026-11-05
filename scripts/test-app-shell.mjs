@@ -1347,19 +1347,23 @@ try {
       assert.equal(requested(/^\/api\/provider-plugins\/plain\/authentication/).length, 0)
     })
 
-    await check('leaving Providers consumes and cancels a late login receipt without displaying it', async () => {
+    // Leaving the panel is not cancelling: the person may be finishing the device code elsewhere (spec 9.2.3).
+    await check('leaving Providers keeps a late login receipt and shows it on return, without cancelling it', async () => {
       const release = gate(/^\/api\/provider-plugins\/claude-code\/authentication\/login$/)
       try {
         const started = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/provider-plugins/claude-code/authentication/login')
         await otherCard.getByRole('button', { name: 'Sign in to Other', exact: true }).click()
         await started
         await page.getByRole('button', { name: /^Sessions/ }).click()
-        const cancelled = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/provider-plugins/claude-code/authentication/login/login-1')
+        const received = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/provider-plugins/claude-code/authentication/login')
         release()
-        await cancelled
+        await (await received).finished()
         await page.getByRole('button', { name: /^Providers/ }).click()
-        await otherCard.getByRole('button', { name: 'Sign in to Other', exact: true }).waitFor()
-        assert.equal(await otherCard.getByText('OTHER-2222', { exact: true }).count(), 0)
+        await otherCard.getByText('OTHER-2222', { exact: true }).waitFor()
+        assert.equal(signIns['claude-code'].cancellations ?? 0, 0, 'navigation cancels nothing')
+        await otherCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
+        await otherCard.getByRole('button', { name: startAgain('Other'), exact: true }).waitFor()
+        assert.equal(signIns['claude-code'].cancellations, 1)
       } finally { release() }
     })
 
@@ -1393,24 +1397,41 @@ try {
       await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
     })
 
-    await check('leaving Providers cancels a known login and ignores its stale successful poll', async () => {
+    await check('leaving Providers pauses a known login without cancelling it, and returning resumes it to completion', async () => {
       const release = gate(/^\/api\/provider-plugins\/codex\/authentication\/login\/login-1$/)
-      signIns.codex.complete = true
       try {
         const polled = page.waitForRequest((request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/provider-plugins/codex/authentication/login/login-1')
         await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).click()
         await polled
-        const reads = signIns.codex.accountReads ?? 0
-        const cancelled = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/provider-plugins/codex/authentication/login/login-1')
+        const cancellations = signIns.codex.cancellations
+        // The poll held when leaving completes, but only after the person left: it must not settle a hidden card.
+        signIns.codex.complete = true
         await page.getByRole('button', { name: /^Sessions/ }).click()
-        await cancelled
         const settled = once(state.authenticationEvents, 'GET /api/provider-plugins/codex/authentication/login/login-1', { signal: AbortSignal.timeout(15_000) })
         release()
         await settled
+        const polls = signIns.codex.polls
+        await page.waitForTimeout(1_500) // More than one poll interval: nothing polls while the panel is hidden.
+        assert.equal(signIns.codex.polls, polls, 'no polling while hidden')
+        assert.equal(signIns.codex.cancellations, cancellations, 'leaving cancels nothing')
         await page.getByRole('button', { name: /^Providers/ }).click()
         await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).waitFor()
         assert.equal(await authCard.getByText('DEVICE-1111', { exact: true }).count(), 0)
-        assert.equal(signIns.codex.accountReads, reads, 'a stale poll refreshes nothing')
+        assert.equal(signIns.codex.cancellations, cancellations)
+        assert.equal(await authCard.getByRole('status').filter({ hasText: cancelledNotice('Device') }).count(), 0)
+      } finally { release() }
+    })
+    await check('Settings shows its shared catalog\'s own loading state, never the visible list\'s', async () => {
+      const release = gate(/^\/api\/providers$/)
+      try {
+        const visible = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/providers')
+        const shared = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/admin/providers')
+        await page.getByRole('button', { name: 'Settings', exact: true }).click()
+        await visible
+        await (await shared).finished()
+        await page.locator('.provider-card-select').filter({ hasText: 'Device subscription' }).waitFor()
+        await page.waitForFunction(() => !document.querySelector('.settings-registry-list[aria-busy="true"]'))
+        assert.equal(await page.getByText('Loading providers…', { exact: true }).count(), 0)
       } finally { release() }
     })
     await check('provider authentication changes produce no page errors or provider mutations', async () => {
@@ -1541,7 +1562,16 @@ try {
     const authCard = page.locator('.provider-auth-card')
     await page.goto(origin)
     await openProviders(page)
-    await check('a received challenge owns cancellation before its delayed React commit and a coalesced departure', async () => {
+    // Only the end of the session takes a sign-in away from its card (spec 9.2.3). The server settles that session's
+    // pending sign-in itself; the page, already unbound, sends nothing more. Another tab's sign-out ends it here at once.
+    // Resolves once the ended application is gone and the same account bootstraps again.
+    const endSessionFromAnotherTab = async () => {
+      const remounted = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/client/bootstrap')
+      await page.evaluate(() => new BroadcastChannel('harness-account-session')
+        .postMessage({ type: 'harness-session-change', event: 'ended', sessionContext: null }))
+      await remounted
+    }
+    await check('the session ending discards a received challenge, even before its delayed React commit', async () => {
       const release = gate(/^\/api\/provider-plugins\/codex\/authentication\/login$/)
       try {
         await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).click()
@@ -1555,11 +1585,10 @@ try {
         await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)))
         assert.equal(await authCard.getByText('ABCD-1234', { exact: true }).count(), 0, 'challenge has not committed')
         assert.ok(await page.evaluate(() => window.__heldReactScheduler.length > 0), 'actual React work was delayed')
-        const cancelled = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/provider-plugins/codex/authentication/login/login-1')
-        await page.getByRole('button', { name: /^Sessions/ }).click()
+        await endSessionFromAnotherTab()
         await page.evaluate(() => window.__releaseReactScheduler())
-        await cancelled
-        await page.getByRole('button', { name: /^Providers/ }).click()
+        // The same account remounts afresh, with nothing of the ended session's sign-in.
+        await openProviders(page)
         await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
         assert.equal(await authCard.getByText('ABCD-1234', { exact: true }).count(), 0)
         assert.deepEqual(state.errors, [])
@@ -1567,6 +1596,23 @@ try {
         release()
         await page.evaluate(() => window.__releaseReactScheduler())
       }
+    })
+    await check('a sign-in left waiting while another view is open survives until the session ends', async () => {
+      const cancellations = signIns.codex.cancellations
+      await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).click()
+      await authCard.getByText('ABCD-1234', { exact: true }).waitFor()
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.locator('[data-view="chat"]').waitFor()
+      await openProviders(page)
+      await authCard.getByText('ABCD-1234', { exact: true }).waitFor()
+      assert.equal(signIns.codex.cancellations, cancellations, 'leaving cancels nothing')
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.locator('[data-view="chat"]').waitFor()
+      await endSessionFromAnotherTab()
+      await openProviders(page)
+      await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
+      assert.equal(await authCard.getByText('ABCD-1234', { exact: true }).count(), 0)
+      assert.deepEqual(state.errors, [])
     })
     await context.close()
   }
@@ -1692,10 +1738,14 @@ try {
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       await page.locator('[data-view="chat"]').waitFor()
       await openProviders(page)
-      // Account is not a retained workspace: leaving ends the sign-in, and the code goes with it.
+      // Leaving keeps the sign-in for the return, but never the pasted code.
+      const cancellations = signIns['claude-code'].cancellations
+      await codeInput.waitFor()
+      assert.equal(await codeInput.inputValue(), '')
+      assert.equal(signIns['claude-code'].cancellations, cancellations, 'leaving cancels nothing')
+      signIns['claude-code'].cancelResult = 'succeeded'
+      await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
       await authCard.getByRole('button', { name: 'Reconnect Claude Code', exact: true }).waitFor()
-      assert.equal(await codeInput.count(), 0)
-      assert.equal(signIns['claude-code'].cancellations >= 1, true)
     })
 
     await check('a late code-submission success stays on its card and cannot touch another kind\'s challenge', async () => {
@@ -1930,7 +1980,7 @@ try {
     const authCard = page.locator('.provider-auth-card').filter({ hasText: 'Your own Device' })
     const otherCard = page.locator('.provider-auth-card').filter({ hasText: 'Your own Other' })
     await page.goto(origin)
-    await check('a stale cancellation receipt cannot refresh a card it left or the other kind', async () => {
+    await check('a cancellation settling while Providers is hidden settles only its own card, and is not sent twice', async () => {
       await openProviders(page)
       await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).click()
       await authCard.getByText('ABCD-1234', { exact: true }).waitFor()
@@ -1940,20 +1990,20 @@ try {
         const first = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === cancelPath)
         await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
         const firstRequest = await first
-        const second = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === cancelPath)
         await page.getByRole('button', { name: /^Sessions/ }).click()
-        const secondRequest = await second
         await page.getByRole('button', { name: /^Providers/ }).click()
         await otherCard.getByRole('button', { name: 'Sign in to Other', exact: true }).click()
         await otherCard.getByText('OTHER-CURRENT', { exact: true }).waitFor()
-        const deviceReads = signIns.codex.accountReads, registryReads = requested(/^\/api\/account\/providers$/).length
-        const responses = [firstRequest, secondRequest].map((request) => page.waitForResponse((response) => response.request() === request))
+        await page.getByRole('button', { name: /^Sessions/ }).click()
+        const response = page.waitForResponse((candidate) => candidate.request() === firstRequest)
         release()
-        await Promise.all((await Promise.all(responses)).map((response) => response.finished()))
-        await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)))
-        assert.equal(signIns.codex.accountReads, deviceReads)
-        assert.equal(requested(/^\/api\/account\/providers$/).length, registryReads)
+        await (await response).finished()
+        await page.getByRole('button', { name: /^Providers/ }).click()
+        await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
+        await authCard.getByRole('status').filter({ hasText: cancelledNotice('Device') }).waitFor()
         await otherCard.getByText('OTHER-CURRENT', { exact: true }).waitFor()
+        assert.equal(requested(new RegExp(`^${cancelPath}$`)).filter((request) => request.method === 'DELETE').length, 1)
+        assert.equal(signIns['claude-code'].cancellations ?? 0, 0)
         assert.deepEqual(state.errors, [])
       } finally { release() }
     })

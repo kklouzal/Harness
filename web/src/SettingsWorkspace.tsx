@@ -69,11 +69,11 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
   },
   'web-search': {
     title: 'Web Search',
-    description: 'Owner-wide Brave search, protected credentials, and access defaults.',
+    description: 'Instance-wide Brave search, protected credentials, and access defaults.',
   },
   commands: {
     title: 'Commands',
-    description: 'Owner-wide slash-command templates for every conversation.',
+    description: 'Shared slash-command templates for every account\'s conversations.',
   },
   'language-packs': {
     title: 'Language packs',
@@ -100,7 +100,7 @@ export type RulesProjectFilter = { id: string; name: string }
 
 type SettingsWorkspaceProps = {
   /** Whether the Settings view is shown. Hidden, the owner keeps provider drafts
-   * and sign-in state while its live status requests and polling stop. */
+   * while its live status requests and polling stop. */
   active: boolean
   channelBindingsActive: boolean
   controls: WorkspaceControls
@@ -125,8 +125,8 @@ type SettingsWorkspaceProps = {
   ref?: Ref<SettingsWorkspaceHandle>
 }
 
-/** Owner of settings drafts, provider registry edits, sign-in, HTTPS, storage and
- * notification state. The view itself is a lazily loaded SettingsPanel. */
+/** Owner of settings drafts, shared provider registry edits, HTTPS and storage
+ * state. The view itself is a lazily loaded SettingsPanel. */
 export const SettingsWorkspace = memo(function SettingsWorkspace(props: SettingsWorkspaceProps) {
   const settings = useSettingsController(props)
   const visible = props.active || props.channelBindingsActive

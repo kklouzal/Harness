@@ -158,6 +158,8 @@ export function App({ session }: { session: AccountSession }) {
     ? 'chat'
     : viewFromRouteHash(window.location.hash) ?? initialWorkspaceNavigationRef.current?.view ?? 'chat')
   const viewRouteSyncedRef = useRef(false)
+  const [accountVisited, setAccountVisited] = useState(false)
+  if (activeView === 'account' && !accountVisited) setAccountVisited(true)
   const [wikiAgentId, setWikiAgentId] = useState<string | null>(() => initialWorkspaceNavigationRef.current?.wikiAgentId ?? null)
   const [agentPlaces, setAgentPlaces] = useState<AgentPlaces>(() => initialWorkspaceNavigationRef.current?.agentPlaces ?? {})
   const agentPlacesRef = useRef(agentPlaces)
@@ -177,8 +179,9 @@ export function App({ session }: { session: AccountSession }) {
   // Settings manages the shared catalog in full; every section consumes the visible union above.
   const [sharedProviders, setSharedProviders] = useState<ProviderRecord[]>([])
   const [providerPlugins, setProviderPlugins] = useState<ProviderPluginDescriptor[]>([])
-  const [providersLoading, setProvidersLoading] = useState(false)
+  // Each list has its own read generation; only Settings shows a loading state, for the shared catalog it manages.
   const providerLoadGenerationRef = useRef(0)
+  const [sharedProvidersLoading, setSharedProvidersLoading] = useState(false)
   const sharedProviderLoadGenerationRef = useRef(0)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
@@ -369,12 +372,12 @@ export function App({ session }: { session: AccountSession }) {
 
   const loadVisibleProviders = createProviderListLoader({
     providerPlugins, providerLoadGenerationRef, providerListPath: '/api/providers', decodeProviderList: decodeVisibleProviders,
-    setProviders, setProvidersLoading, setProviderError, setSelectedSettingsProviderId: () => undefined, api,
+    setProviders, setProvidersLoading: () => undefined, setProviderError, setSelectedSettingsProviderId: () => undefined, api,
   })
   const loadSharedProviders = createProviderListLoader({
     providerPlugins, providerLoadGenerationRef: sharedProviderLoadGenerationRef, providerListPath: '/api/admin/providers',
     decodeProviderList: (value, plugins) => decodeSharedProviderCatalog(value, plugins).providers,
-    setProviders: setSharedProviders, setProvidersLoading, setProviderError, setSelectedSettingsProviderId, api,
+    setProviders: setSharedProviders, setProvidersLoading: setSharedProvidersLoading, setProviderError, setSelectedSettingsProviderId, api,
   })
   const loadProviders = async (signal?: AbortSignal, plugins?: ProviderPluginDescriptor[]): Promise<boolean> => {
     const [visible, shared] = await Promise.all([
@@ -863,6 +866,7 @@ export function App({ session }: { session: AccountSession }) {
         cron: () => (
           <LazyView label="Cron">
             <CronJobsView
+              administrator={administrator}
               agent={selectedAgent}
               onOpenAgents={openAgents}
               providerPlugins={providerPlugins}
@@ -873,9 +877,9 @@ export function App({ session }: { session: AccountSession }) {
         ),
         help: () => <LazyView label="Help"><HelpView /></LazyView>,
         devices: () => <LazyView label="Devices"><DevicesView openHttpsSettings={administrator ? stableOpenHttpsSettings : null} /></LazyView>,
-        account: () => <LazyView label="Account"><AccountView /></LazyView>,
         // Rendered by their always-mounted owners below.
         chat: () => null,
+        account: () => null,
         agents: () => null,
         'memory-wiki': () => null,
         'channel-bindings': () => administrator ? null : <RoleDeniedView view="channel-bindings" />,
@@ -925,6 +929,10 @@ export function App({ session }: { session: AccountSession }) {
         setWikiAgentId={setWikiAgentId}
         wikiAgentId={wikiAgentId}
       />
+      {/* Mounted at its first visit, then kept for the session so a native sign-in survives other views. */}
+      {accountVisited && <div className="retained-workspace" hidden={activeView !== 'account'}>
+        <LazyView label="Account"><AccountView active={activeView === 'account'} /></LazyView>
+      </div>}
       {administrator && (
         <SettingsWorkspace
           active={activeView === 'settings'}
@@ -933,17 +941,17 @@ export function App({ session }: { session: AccountSession }) {
           controls={controls}
           loadProviders={stableLoadProviders}
           providerError={providerError}
-          providerLoadGenerationRef={providerLoadGenerationRef}
+          providerLoadGenerationRef={sharedProviderLoadGenerationRef}
           providerPlugins={providerPlugins}
           providerStatus={providerStatus}
           providers={sharedProviders}
-          providersLoading={providersLoading}
+          providersLoading={sharedProvidersLoading}
           ref={settingsRef}
           runtimeSettings={runtimeSettings}
           selectedSettingsProviderId={selectedSettingsProviderId}
           selectedSettingsProviderIdRef={selectedSettingsProviderIdRef}
           setProviderError={setProviderError}
-          setProvidersLoading={setProvidersLoading}
+          setProvidersLoading={setSharedProvidersLoading}
           setSelectedSettingsProviderId={setSelectedSettingsProviderId}
           setSettingsRegistry={setSettingsRegistry}
           setSettingsSection={setSettingsSection}

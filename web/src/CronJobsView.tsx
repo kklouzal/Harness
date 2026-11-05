@@ -69,6 +69,8 @@ type ApiRequest = <T,>(path: string, init?: RequestInit, onAcknowledged?: (recei
 type AgentSummary = { id: string; name: string }
 
 type Props = {
+  /** Where a missing chat provider can come from depends on the role (spec 17.1). */
+  administrator: boolean
   agent: AgentSummary | null
   providers: ProviderRecord[]
   providerPlugins: ProviderPluginDescriptor[]
@@ -101,6 +103,7 @@ function DurationFields({
 }
 
 export function CronJobsView({
+  administrator,
   agent,
   providers,
   providerPlugins,
@@ -628,7 +631,9 @@ export function CronJobsView({
           <span><strong>Add cron job</strong><small>Schedule an agent prompt</small></span>
           <span className="row-arrow" aria-hidden="true">›</span>
         </button>
-        {agent && eligibleProviders.length === 0 && <p className="muted" id="cron-provider-required">Enable a chat-capable provider in Settings before scheduling jobs.</p>}
+        {agent && eligibleProviders.length === 0 && <p className="muted" id="cron-provider-required">{administrator
+          ? 'Connect your own Codex or Claude Code in Account → Providers, or enable a shared chat-capable provider in Settings, before scheduling jobs.'
+          : 'Connect your own Codex or Claude Code in Account → Providers, or ask an Administrator to set up a shared chat service, before scheduling jobs.'}</p>}
         <div className={workspaceClasses.list} aria-busy={loading}>
           {!agent && <WorkspaceEmptyState description="Create an agent to manage its cron jobs." headingLevel="h3" title="No agent selected"><button onClick={onOpenAgents} type="button">Go to Agents</button></WorkspaceEmptyState>}
           {agent && loading && jobs.length === 0 && <p className="muted" role="status">Loading cron jobs…</p>}

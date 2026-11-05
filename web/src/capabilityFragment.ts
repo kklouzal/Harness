@@ -28,11 +28,3 @@ export function captureCapabilityFragment({ location, history }: LocationAndHist
   if (link) history.replaceState(history.state, '', location.pathname + location.search)
   return link
 }
-
-/**
- * The upgrade entry replaces the first document a browser runs (clientUpgrade.ts). A link read before that goes back in the
- * address for that one reload, or a person's first link in that browser would land on the sign-in page with nothing said.
- */
-export function restoreCapabilityFragment({ location, history }: LocationAndHistory, hash: string): void {
-  history.replaceState(history.state, '', location.pathname + location.search + hash)
-}
