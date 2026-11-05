@@ -88,9 +88,9 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
         var id = Guid.NewGuid();
         var hash = SHA256.HashData(bytes);
         var executionRoots = ExecutionRoots;
-        var resolved = await executionRoots.ResolveAsync(agentId, conversationId, cancellationToken);
+        var resolved = await executionRoots.ResolveAsync(owner, agentId, conversationId, cancellationToken);
         if (resolved.Kind == ExecutionRootKind.Worktree)
-            await services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(resolved, cancellationToken);
+            await services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(owner, resolved, cancellationToken);
         var root = executionRoots.Prepare(resolved);
         var relative = Path.Combine(root.ManagedAreaDirectory("inbox"), id.ToString("D"), fileName)
             .Replace(Path.DirectorySeparatorChar, '/');

@@ -297,31 +297,31 @@ internal sealed partial class MemoryEditQueue
             DO UPDATE SET id = memory_write_candidates.id
             RETURNING id, action, content, status;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue("agent_id", agentId);
-        command.Parameters.AddWithValue("action", action.ToContractValue());
-        command.Parameters.AddWithValue("content", content);
-        command.Parameters.AddWithValue(
-            "content_hash", NpgsqlDbType.Bytea,
-            SHA256.HashData(Encoding.UTF8.GetBytes(content)));
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
-            throw new InvalidOperationException("Memory edits are unavailable for this agent.");
-        if (!string.Equals(reader.GetString(1), action.ToContractValue(), StringComparison.Ordinal)
-            || !string.Equals(reader.GetString(2), content, StringComparison.Ordinal))
-            throw new InvalidOperationException("Memory edit identity conflicted.");
-        var receipt = new QueuedMemoryEdit(reader.GetGuid(0), reader.GetString(3));
-        // ExecuteReader may not have consumed the command's completion message.
-        // Publish the hint only after the durable autocommit command is drained.
-        await reader.DisposeAsync();
+        QueuedMemoryEdit receipt;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+        {
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("action", action.ToContractValue());
+            command.Parameters.AddWithValue("content", content);
+            command.Parameters.AddWithValue(
+                "content_hash", NpgsqlDbType.Bytea,
+                SHA256.HashData(Encoding.UTF8.GetBytes(content)));
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new InvalidOperationException("Memory edits are unavailable for this agent.");
+            if (!string.Equals(reader.GetString(1), action.ToContractValue(), StringComparison.Ordinal)
+                || !string.Equals(reader.GetString(2), content, StringComparison.Ordinal))
+                throw new InvalidOperationException("Memory edit identity conflicted.");
+            receipt = new QueuedMemoryEdit(reader.GetGuid(0), reader.GetString(3));
+        }
+        // Publish the hint only after the durable statement has committed.
         _wake?.Signal();
         return receipt;
     }
 
-    private readonly OwnerRotation _claimRotation = new();
+    private readonly OwnerVisitRotation _claimRotation = new();
 
     internal async Task<IReadOnlyList<MemoryEditRequest>> ClaimBatchAsync(
         int limit,

@@ -183,10 +183,10 @@ internal static class CodingOverlay
     private const int MaximumForkTitleLength = 200;
 
     /// <summary>The fork note of a forked coding conversation that has not been delivered yet, or null.</summary>
-    internal static async Task<ForkNote?> PendingForkNoteAsync(string connectionString, Guid codingConversationId,
+    internal static async Task<ForkNote?> PendingForkNoteAsync(string connectionString, Guid ownerUserId, Guid codingConversationId,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT source.title, k.sequence, k.kind, k.label, k.commit_sha
@@ -194,9 +194,10 @@ internal static class CodingOverlay
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
             JOIN coding_checkpoints k ON k.id = b.forked_from_checkpoint_id
             LEFT JOIN conversations source ON source.id = k.conversation_id AND source.owner_user_id = b.owner_user_id
-            WHERE cc.conversation_id = @conversation AND cc.fork_noted_at IS NULL;
+            WHERE cc.conversation_id = @conversation AND cc.owner_user_id = @owner AND cc.fork_noted_at IS NULL;
             """, connection);
         command.Parameters.AddWithValue("conversation", codingConversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new(reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetInt32(1), reader.GetString(2),
@@ -204,10 +205,10 @@ internal static class CodingOverlay
             : null;
     }
 
-    internal static async Task<IReadOnlyList<FileRewindNote>> PendingRewindNotesAsync(string connectionString,
+    internal static async Task<IReadOnlyList<FileRewindNote>> PendingRewindNotesAsync(string connectionString, Guid ownerUserId,
         Guid codingConversationId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT w.id, k.sequence, k.kind, w.created_at, w.restored_paths

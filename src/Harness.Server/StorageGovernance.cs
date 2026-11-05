@@ -194,7 +194,7 @@ internal sealed class StorageGovernanceStore
             reader.GetInt64(18), false, reader.GetInt64(19), reader.GetInt64(20));
     }
 
-    private readonly OwnerRotation _rotation = new();
+    private readonly OwnerVisitRotation _rotation = new();
 
     // Retention visits every account in any state (spec 8.3), one owner's bounded work at a time. The
     // rotation passes over an owner whose cleanup failed, so a retry reaches the others first.

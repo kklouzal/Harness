@@ -160,13 +160,13 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
     /// analysed is queued for its first analysis here when an installed pack applies to its project
     /// (the same read returns the project's selection); nothing is read or queued without packs.
     /// </summary>
-    internal async Task<FrameDue?> FrameAsync(Guid worktree, string? lastNoticedKey, CancellationToken cancellationToken)
+    internal async Task<FrameDue?> FrameAsync(Guid ownerUserId, Guid worktree, string? lastNoticedKey, CancellationToken cancellationToken)
     {
         if (languageTools.Installed.Count == 0) return null;
         var started = Stopwatch.GetTimestamp();
-        var (exists, state, selected) = await store.LoadFrameStateAsync(worktree, cancellationToken);
+        var (exists, state, selected) = await store.LoadFrameStateAsync(ownerUserId, worktree, cancellationToken);
         if (exists && state is null && languageTools.Applicable(new ProjectLanguageSettings(selected, null)).Count > 0)
-            scheduler.Request(worktree, ProjectAnalysisTrigger.Initial);
+            scheduler.Request(ownerUserId, worktree, ProjectAnalysisTrigger.Initial);
         var content = ProjectDiagnosticsFrames.Content(state, lastNoticedKey);
         if (logger.IsEnabled(LogLevel.Debug))
             logger.LogDebug("Project-diagnostics frame for worktree {Worktree}: {Outcome} in {Elapsed} ms", worktree,
@@ -175,7 +175,7 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
     }
 
     /// <summary>The <c>diagnostics</c> tool with <c>scope: "project"</c>: the cached results, never blocking on an analysis.</summary>
-    internal async Task<(string Content, bool Success)> ToolAsync(ExecRootDescriptor root, string workspace,
+    internal async Task<(string Content, bool Success)> ToolAsync(Guid ownerUserId, ExecRootDescriptor root, string workspace,
         LanguageTools.DiagnosticsArguments arguments, CancellationToken cancellationToken)
     {
         if (root.Kind != ExecRootDescriptor.WorktreeKind || root.ConversationId is not { } worktree)
@@ -200,14 +200,14 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
         ProjectDiagnosticsPage? page;
         try
         {
-            page = await store.PageAsync(worktree, new(path, MaximumSeverity(arguments.Severity), arguments.Limit, cursor), cancellationToken);
+            page = await store.PageAsync(ownerUserId, worktree, new(path, MaximumSeverity(arguments.Severity), arguments.Limit, cursor), cancellationToken);
         }
         catch (ArgumentException exception) { return Receipt(LanguageStatus.Failed, exception.Message); }
         // The agent asking is a trigger: a missing cache, files changed since it, or refresh queue an
         // analysis at once (a check that keeps failing at an unchanged tree is retried only on refresh).
         var outdated = page is null || page.Summary.FilesChangedSince;
         var stale = page is null || page.Stale;
-        ProjectAnalysisActivity? started = outdated || arguments.Refresh ? scheduler.Request(worktree, ProjectAnalysisTrigger.Requested) : null;
+        ProjectAnalysisActivity? started = outdated || arguments.Refresh ? scheduler.Request(ownerUserId, worktree, ProjectAnalysisTrigger.Requested) : null;
         var activity = started ?? scheduler.Activity(worktree);
         var result = new JsonObject { ["status"] = LanguageStatus.Ok, ["scope"] = "project" };
         if (page is null)

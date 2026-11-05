@@ -178,9 +178,8 @@ internal sealed class LanguagePackStore(string connectionString)
     internal static async Task<bool> AnyInstalledAsync(string connectionString, CancellationToken cancellationToken,
         NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null)
     {
-        await using var owned = existing is null ? new NpgsqlConnection(connectionString) : null;
+        await using var owned = existing is null ? await SystemDb.OpenAsync(connectionString, cancellationToken) : null;
         var connection = existing ?? owned!;
-        if (owned is not null) await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(AvailableSql, connection, transaction);
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
@@ -255,9 +254,8 @@ internal sealed class LanguagePackStore(string connectionString)
     internal async Task ReconcileAsync(IReadOnlyList<InstalledLanguagePack> published, IReadOnlyList<string> problems,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var command = new NpgsqlCommand("""
             UPDATE language_pack_installations SET last_error='The operation was interrupted by a server restart; nothing beyond the published version was kept.',
                 last_error_at=clock_timestamp(),operation=NULL,operation_id=NULL,operation_version=NULL,operation_started_at=NULL,
@@ -305,8 +303,7 @@ internal sealed class LanguagePackStore(string connectionString)
 
     private async Task ExecuteAsync(string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
         await command.ExecuteNonQueryAsync(cancellationToken);

@@ -105,7 +105,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             using var rig = await CodingRigAsync(fixture);
             await RunCodingTurnAsync(fixture, rig, null,
                 FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }));
-            var source = Assert.Single(await rig.Store.ListCheckpointsAsync(fixture.ConversationId, 10, null, token),
+            var source = Assert.Single(await rig.Store.ListCheckpointsAsync(fixture.UserId, fixture.ConversationId, 10, null, token),
                 checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
             var project = (await rig.Store.GetProjectAsync(fixture.UserId, rig.ProjectId, token))!;
             var fork = (await rig.Service.CreateConversationAsync(fixture.UserId, project, fixture.AgentId, "Forked work", source.Id,
@@ -179,13 +179,13 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(CodingSchema.BranchName("Conversation", fixture.ConversationId), status.GetProperty("branch").GetString());
             Assert.Contains(status.GetProperty("changed").EnumerateArray(), entry => entry.GetProperty("path").GetString() == "notes.md");
 
-            var checkpoints = await rig.Store.ListCheckpointsAsync(fixture.ConversationId, 10, null, token);
+            var checkpoints = await rig.Store.ListCheckpointsAsync(fixture.UserId, fixture.ConversationId, 10, null, token);
             var snapshot = Assert.Single(checkpoints, checkpoint => checkpoint.Kind == CodingCheckpointKind.Snapshot);
             Assert.Equal(fixture.RunId, snapshot.RunId);
             Assert.Equal(2, snapshot.RunSequence); // The group's last tool result.
             var turn = Assert.Single(checkpoints, checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
             Assert.Equal(snapshot.TreeSha, turn.TreeSha);
-            var branch = (await rig.Store.GetBranchAsync(fixture.ConversationId, token))!;
+            var branch = (await rig.Store.GetBranchAsync(fixture.UserId, fixture.ConversationId, token))!;
             var subject = await rig.Service.Engine.RunAsync(branch.BuildRoot, ["log", "-1", "--format=%s"], token: token);
             Assert.Equal("Worker: Second user", System.Text.Encoding.UTF8.GetString(subject.Stdout).Trim());
 

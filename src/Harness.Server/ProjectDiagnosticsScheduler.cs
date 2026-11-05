@@ -25,7 +25,7 @@ internal interface IProjectAnalysisExecutor
     /// Analyses the worktree unless its source identity was already attempted (automatic triggers) or
     /// already analysed completely (<paramref name="requested"/>). Returns whether anything ran.
     /// </summary>
-    Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid conversationId, bool requested, CancellationToken cancellationToken);
+    Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken);
 }
 
 internal enum ProjectAnalysisOutcome { Analyzed, Skipped, NotApplicable }
@@ -64,12 +64,13 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
     private readonly Lock _lock = new();
     private readonly Dictionary<Guid, Entry> _entries = [];
-    private readonly Dictionary<Guid, Guid> _activeRuns = [];
+    private readonly Dictionary<Guid, (Guid Owner, Guid Worktree)> _activeRuns = [];
     private readonly Dictionary<Guid, int> _busy = [];
     private readonly SemaphoreSlim _signal = new(0, 1);
 
-    private sealed class Entry
+    private sealed class Entry(Guid ownerUserId)
     {
+        internal Guid OwnerUserId { get; } = ownerUserId;
         internal bool Pending;
         internal bool Requested;
         internal bool Urgent;
@@ -82,11 +83,11 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
     private long _sequence;
 
     /// <summary>A run (the coding conversation's own or a subagent child's) started working in a worktree.</summary>
-    internal void TurnStarted(Guid runId, Guid worktree)
+    internal void TurnStarted(Guid ownerUserId, Guid runId, Guid worktree)
     {
         lock (_lock)
         {
-            if (!_activeRuns.TryAdd(runId, worktree)) return;
+            if (!_activeRuns.TryAdd(runId, (ownerUserId, worktree))) return;
             _busy[worktree] = _busy.GetValueOrDefault(worktree) + 1;
         }
     }
@@ -97,18 +98,19 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
     /// </summary>
     internal void TurnEnded(Guid runId, bool changedFiles)
     {
-        Guid worktree;
+        Guid owner, worktree;
         lock (_lock)
         {
-            if (!_activeRuns.Remove(runId, out worktree)) return;
+            if (!_activeRuns.Remove(runId, out var active)) return;
+            (owner, worktree) = active;
             if (_busy[worktree] <= 1) _busy.Remove(worktree);
             else _busy[worktree]--;
         }
-        if (changedFiles) Request(worktree, ProjectAnalysisTrigger.Changed);
+        if (changedFiles) Request(owner, worktree, ProjectAnalysisTrigger.Changed);
         else Signal();
     }
 
-    internal ProjectAnalysisActivity Request(Guid worktree, ProjectAnalysisTrigger trigger)
+    internal ProjectAnalysisActivity Request(Guid ownerUserId, Guid worktree, ProjectAnalysisTrigger trigger)
     {
         ProjectAnalysisActivity activity;
         lock (_lock)
@@ -116,7 +118,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
             if (!_entries.TryGetValue(worktree, out var entry))
             {
                 if (_entries.Count >= _options.MaximumQueued && !DropOldestAutomatic()) return ProjectAnalysisActivity.Idle;
-                _entries[worktree] = entry = new Entry();
+                _entries[worktree] = entry = new Entry(ownerUserId);
             }
             var now = _time.GetUtcNow();
             var due = trigger == ProjectAnalysisTrigger.Changed ? now + _options.ChangeDebounce : now;
@@ -243,7 +245,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         var cancellation = entry.Running!;
         try
         {
-            await executor.AnalyzeAsync(worktree, requested, cancellation.Token);
+            await executor.AnalyzeAsync(entry.OwnerUserId, worktree, requested, cancellation.Token);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -283,18 +285,18 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
     internal static readonly TimeSpan ListingBudget = TimeSpan.FromSeconds(10);
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
-    public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid conversationId, bool requested, CancellationToken cancellationToken)
+    public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken)
     {
-        var branch = await coding.Store.GetBranchAsync(conversationId, cancellationToken);
+        var branch = await coding.Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
         if (branch is not { ConversationExists: true, WorktreeState: "present" }) return ProjectAnalysisOutcome.NotApplicable;
         var packs = languageTools.Applicable(await languageTools.SettingsAsync(branch.BuildRoot, cancellationToken));
         if (packs.Count == 0)
         {
-            await store.DeleteAsync(conversationId, cancellationToken);
+            await store.DeleteAsync(ownerUserId, conversationId, cancellationToken);
             return ProjectAnalysisOutcome.NotApplicable;
         }
         var packsKey = PacksKey(packs);
-        var state = await store.LoadStateAsync(conversationId, cancellationToken);
+        var state = await store.LoadStateAsync(ownerUserId, conversationId, cancellationToken);
         // The cheap check, without git: an automatic request for the tree Harness last recorded,
         // already attempted with these packs, does nothing.
         if (!requested && state.Attempted is { } attempted && attempted.Tree == state.LatestCheckpointTree && state.PacksKey == packsKey)
@@ -361,7 +363,7 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
             outcomes.AddRange(Unavailable(state, packs, "unavailable", "Project checks are unavailable: " + TextBounds.BoundDiagnostic(exception.Message, 300)));
         }
         var complete = answered && outcomes.All(outcome => outcome.Status is "ok" or "skipped");
-        var persisted = await store.PersistAsync(conversationId, identity, packsKey, packIds, reportedAll, complete, state.Attempted?.Tree,
+        var persisted = await store.PersistAsync(ownerUserId, conversationId, identity, packsKey, packIds, reportedAll, complete, state.Attempted?.Tree,
             outcomes, _time.GetUtcNow().UtcDateTime, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, state.LatestCheckpointSequence,
             cancellationToken);
         if (persisted) coding.NotifyChanged(branch.OwnerUserId, conversationId);

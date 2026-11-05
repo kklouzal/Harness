@@ -30,7 +30,7 @@ internal static class ProjectDiagnosticsEndpoints
             var activity = Activity(diagnostics.Scheduler.Activity(conversationId));
             if (!await diagnostics.AppliesAsync(branch, cancellationToken))
                 return Results.Ok(new { applies = false, activity, analysis = (object?)null, checks = Array.Empty<object>(), files = Array.Empty<object>(), nextCursor = (string?)null });
-            var page = await diagnostics.Store.PageAsync(conversationId,
+            var page = await diagnostics.Store.PageAsync(identity.User.Id, conversationId,
                 new(path, ProjectDiagnosticsService.MaximumSeverity(severity ?? "all"), bound, after), cancellationToken);
             if (page is null)
                 return Results.Ok(new { applies = true, activity, analysis = (object?)null, checks = Array.Empty<object>(), files = Array.Empty<object>(), nextCursor = (string?)null });
@@ -90,7 +90,7 @@ internal static class ProjectDiagnosticsEndpoints
     {
         var branch = await coding.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
         if (branch is null || !branch.ConversationExists) return Results.NotFound();
-        if (branch.WorktreeState == "removed")
+        if (branch.WorktreeState is "removed" or "removing")
             return Results.Conflict(new
             {
                 error = CodingWorktreeUnavailableException.RemovedMessage,
@@ -100,7 +100,7 @@ internal static class ProjectDiagnosticsEndpoints
             return Results.Conflict(new { error = "The conversation's worktree is not ready yet; it is created at its next turn." });
         if (!await diagnostics.AppliesAsync(branch, cancellationToken))
             return Results.Conflict(new { error = "No installed language pack applies to this project.", code = "no_language_pack" });
-        var activity = diagnostics.Scheduler.Request(conversationId, ProjectAnalysisTrigger.Requested);
+        var activity = diagnostics.Scheduler.Request(identity.User.Id, conversationId, ProjectAnalysisTrigger.Requested);
         return Results.Accepted(value: new { activity = Activity(activity) });
     });
 

@@ -373,22 +373,22 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
             : (await settings.GetAsync(cancellationToken)).DeviceCaptureRetentionDays;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
-        var due = new List<(Guid Execution, Guid Agent, Guid Conversation)>();
+        var due = new List<(Guid Execution, Guid Agent, Guid Conversation, Guid Owner)>();
         await using (var read = new NpgsqlCommand("""
-            SELECT tool_execution_id, agent_id, conversation_id FROM companion_device_outputs
+            SELECT tool_execution_id, agent_id, conversation_id, owner_user_id FROM companion_device_outputs
             WHERE expired_at IS NULL AND created_at < @cutoff ORDER BY created_at LIMIT 500;
             """, connection))
         {
             read.Parameters.AddWithValue("cutoff", now.AddDays(-days).UtcDateTime);
             await using var reader = await read.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) due.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
+            while (await reader.ReadAsync(cancellationToken)) due.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3)));
         }
-        foreach (var (execution, agent, conversation) in due)
+        foreach (var (execution, agent, conversation, owner) in due)
         {
             // A missing root or directory has nothing left to expire. Anything else retries next sweep.
             try
             {
-                var root = await roots.ResolveAsync(agent, conversation, cancellationToken);
+                var root = await roots.ResolveAsync(owner, agent, conversation, cancellationToken);
                 WorkspaceFileSystem.DeleteTreeIfExists(root.ServerPath, MediaStorage.DeviceOutputDirectory(execution));
             }
             catch (ProjectStorageOfflineException) { continue; }

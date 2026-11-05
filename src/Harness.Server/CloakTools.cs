@@ -383,7 +383,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
         var scope = CloakToolService.Scope(
             await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken));
         return WithMcp(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None,
-            await CodingStore.IsCodingConversationAsync(connectionString, conversationId, cancellationToken),
+            await CodingStore.IsCodingConversationAsync(connectionString, ownerUserId, conversationId, cancellationToken),
             await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice, nodes), mcp);
     }
 }

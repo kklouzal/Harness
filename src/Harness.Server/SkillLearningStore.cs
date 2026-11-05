@@ -234,7 +234,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<SkillLearningJob?> NextAsync(CancellationToken token) => (await SelectAsync(token)).Job;
 
-    private readonly OwnerRotation _rotation = new();
+    private readonly OwnerVisitRotation _rotation = new();
 
     // Selection starts model work, so it visits active owners only, and returns the first job any yields.
     internal async Task<SkillLearningSelection> SelectAsync(CancellationToken token)

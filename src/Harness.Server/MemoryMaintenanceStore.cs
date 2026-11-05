@@ -64,8 +64,8 @@ internal sealed partial class MemoryMaintenanceStore
 
     internal MemoryMaintenanceStore(string connectionString) => _connectionString = connectionString;
 
-    private readonly OwnerRotation _claimRotation = new();
-    private readonly OwnerRotation _scheduleRotation = new();
+    private readonly OwnerVisitRotation _claimRotation = new();
+    private readonly OwnerVisitRotation _scheduleRotation = new();
 
     // Schedule scans run once a minute at most. Only active owners get new runs: these start model work.
     internal async Task EnsureDueRunsAsync(CancellationToken cancellationToken = default)

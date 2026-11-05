@@ -122,7 +122,7 @@ internal static class DeviceTerminals
     internal static async Task StreamAsync(HttpContext context, IHostApplicationLifetime lifetime, ExecutionRootResolver roots, ILogger logger,
         string? connectionString, Guid ownerId, Guid agentId, Guid conversationId, Guid runId, Guid sessionId, long offset)
     {
-        var workspace = (await roots.ResolveAsync(agentId, conversationId, context.RequestAborted)).ServerPath;
+        var workspace = (await roots.ResolveAsync(ownerId, agentId, conversationId, context.RequestAborted)).ServerPath;
         var first = await GetAsync(connectionString, ownerId, conversationId, runId, sessionId, context.RequestAborted);
         if (first is null)
         {

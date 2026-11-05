@@ -103,10 +103,10 @@ public sealed class ExecJobEvidenceTests
     {
         internal Guid Project { get; } = Guid.NewGuid();
 
-        public Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken) =>
+        public Task<CodingRootBinding?> FindCodingConversationAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
             Task.FromResult(conversationId == conversation ? new CodingRootBinding(Project, conversation, CodingMode.Build) : null);
 
-        public Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken) =>
+        public Task<Guid?> FindSubagentParentAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
             Task.FromResult<Guid?>(null);
     }
 

@@ -3,7 +3,7 @@
 /// so neither a busy owner nor one whose work keeps failing can hold the others back. The list comes
 /// from <see cref="AccountDirectory"/> ordered by id; an owner who has since left it restarts the order.
 /// </summary>
-internal sealed class OwnerRotation
+internal sealed class OwnerVisitRotation
 {
     private readonly Lock _gate = new();
     private Guid? _last;

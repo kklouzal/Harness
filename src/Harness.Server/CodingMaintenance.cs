@@ -47,41 +47,22 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
 
     private CodingStore Store => service.Store;
     private GitEngine Engine => service.Engine;
+    private readonly OwnerVisitRotation _rotation = new();
+
+    private sealed record TaskClaim(Guid Owner, Guid Project, string Task);
 
     /// <summary>
     /// Runs one due task; false when none is due. <paramref name="project"/> limits the claim to one
-    /// project (tests on a shared database); the worker claims across all projects.
+    /// project (tests on a shared database); the worker claims across active owners in rotation.
     /// </summary>
     internal async Task<bool> RunOneAsync(CancellationToken cancellationToken, Guid? project = null)
     {
         var now = timeProvider.GetUtcNow().UtcDateTime;
         var lease = Guid.NewGuid();
-        Guid projectId;
-        string task;
-        await using (var connection = await Store.OpenAsync(cancellationToken))
-        await using (var claim = new NpgsqlCommand("""
-            UPDATE coding_maintenance m SET lease_id = @lease, lease_expires_at = @expires, last_started_at = @now,
-                attempts = m.attempts + 1
-            WHERE (m.project_id, m.task) = (
-                SELECT due.project_id, due.task FROM coding_maintenance due JOIN projects p ON p.id = due.project_id
-                WHERE p.state = 'ready' AND (due.lease_expires_at IS NULL OR due.lease_expires_at < @now)
-                  AND (@project::uuid IS NULL OR due.project_id = @project)
-                  AND (due.due_at <= @now OR due.task = 'pack' AND p.snapshots_since_pack >= @pack_after)
-                ORDER BY due.due_at, due.project_id, due.task
-                LIMIT 1 FOR UPDATE OF due SKIP LOCKED)
-            RETURNING m.project_id, m.task;
-            """, connection))
-        {
-            claim.Parameters.AddWithValue("lease", lease);
-            claim.Parameters.AddWithValue("now", now);
-            claim.Parameters.AddWithValue("expires", now + LeaseDuration);
-            claim.Parameters.AddWithValue("pack_after", PackAfterSnapshots);
-            claim.Parameters.Add(new NpgsqlParameter("project", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = project ?? (object)DBNull.Value });
-            await using var reader = await claim.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return false;
-            projectId = reader.GetGuid(0);
-            task = reader.GetString(1);
-        }
+        if (await _rotation.ClaimFirstAsync<TaskClaim>(Store.ConnectionString,
+                (owner, token) => ClaimTaskAsync(owner, lease, now, project, token), cancellationToken) is not { } claim)
+            return false;
+        var (ownerUserId, projectId, task) = claim;
         object? result = null;
         string? error = null;
         try
@@ -91,12 +72,12 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         }
         catch (ProjectStorageOfflineException)
         {
-            await DeferAsync(projectId, task, lease, now + FailureRetry, cancellationToken);
+            await DeferAsync(ownerUserId, projectId, task, lease, now + FailureRetry, cancellationToken);
             return true;
         }
         try
         {
-            result = await RunTaskAsync(projectId, task, now, cancellationToken);
+            result = await RunTaskAsync(ownerUserId, projectId, task, now, cancellationToken);
         }
         catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -104,17 +85,44 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(failure, "Coding maintenance {Task} failed for project {ProjectId}; it will be retried", task, projectId);
         }
-        await CompleteAsync(projectId, task, lease, now, result, error, cancellationToken);
+        await CompleteAsync(ownerUserId, projectId, task, lease, now, result, error, cancellationToken);
         return true;
     }
 
-    private async Task DeferAsync(Guid projectId, string task, Guid lease, DateTime due, CancellationToken cancellationToken)
+    private async Task<TaskClaim?> ClaimTaskAsync(Guid ownerUserId, Guid lease, DateTime now, Guid? project, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
+        await using var claim = new NpgsqlCommand("""
+            UPDATE coding_maintenance m SET lease_id = @lease, lease_expires_at = @expires, last_started_at = @now,
+                attempts = m.attempts + 1
+            WHERE (m.project_id, m.task) = (
+                SELECT due.project_id, due.task FROM coding_maintenance due JOIN projects p ON p.id = due.project_id
+                WHERE p.owner_user_id = @owner AND p.state = 'ready' AND p.deletion_claimed_at IS NULL
+                  AND p.renaming_default_branch IS NULL
+                  AND (due.lease_expires_at IS NULL OR due.lease_expires_at < @now)
+                  AND (@project::uuid IS NULL OR due.project_id = @project)
+                  AND (due.due_at <= @now OR due.task = 'pack' AND p.snapshots_since_pack >= @pack_after)
+                ORDER BY due.due_at, due.project_id, due.task
+                LIMIT 1 FOR UPDATE OF due SKIP LOCKED)
+            RETURNING m.project_id, m.task;
+            """, ownerDb.Connection);
+        claim.Parameters.AddWithValue("owner", ownerUserId);
+        claim.Parameters.AddWithValue("lease", lease);
+        claim.Parameters.AddWithValue("now", now);
+        claim.Parameters.AddWithValue("expires", now + LeaseDuration);
+        claim.Parameters.AddWithValue("pack_after", PackAfterSnapshots);
+        claim.Parameters.Add(new NpgsqlParameter("project", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = project ?? (object)DBNull.Value });
+        await using var reader = await claim.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? new(ownerUserId, reader.GetGuid(0), reader.GetString(1)) : null;
+    }
+
+    private async Task DeferAsync(Guid ownerUserId, Guid projectId, string task, Guid lease, DateTime due, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
             UPDATE coding_maintenance SET lease_id = NULL, lease_expires_at = NULL, due_at = @due
             WHERE project_id = @project AND task = @task AND lease_id = @lease;
-            """, connection);
+            """, ownerDb.Connection);
         command.Parameters.AddWithValue("project", projectId);
         command.Parameters.AddWithValue("task", task);
         command.Parameters.AddWithValue("lease", lease);
@@ -122,105 +130,109 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private async Task CompleteAsync(Guid projectId, string task, Guid lease, DateTime now, object? result, string? error,
+    private async Task CompleteAsync(Guid ownerUserId, Guid projectId, string task, Guid lease, DateTime now, object? result, string? error,
         CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        bool completed;
+        await using (var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken))
+        await using (var command = new NpgsqlCommand("""
             UPDATE coding_maintenance SET lease_id = NULL, lease_expires_at = NULL, due_at = @due,
                 last_completed_at = CASE WHEN @error IS NULL THEN @now ELSE last_completed_at END,
                 last_error = @error, attempts = CASE WHEN @error IS NULL THEN 0 ELSE attempts END,
                 result = COALESCE(@result::jsonb, result)
-            WHERE project_id = @project AND task = @task AND lease_id = @lease
-            RETURNING (SELECT owner_user_id FROM projects WHERE id = @project);
-            """, connection);
-        command.Parameters.AddWithValue("project", projectId);
-        command.Parameters.AddWithValue("task", task);
-        command.Parameters.AddWithValue("lease", lease);
-        command.Parameters.AddWithValue("now", now);
-        command.Parameters.AddWithValue("due", now + (error is null ? Interval(task) : FailureRetry));
-        command.Parameters.Add(new NpgsqlParameter("error", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)error ?? DBNull.Value });
-        command.Parameters.Add(new NpgsqlParameter("result", NpgsqlTypes.NpgsqlDbType.Text)
+            WHERE project_id = @project AND task = @task AND lease_id = @lease;
+            """, ownerDb.Connection))
         {
-            Value = result is null ? DBNull.Value : JsonSerializer.Serialize(result, JsonOptions)
-        });
-        if (await command.ExecuteScalarAsync(cancellationToken) is not Guid owner) return;
+            command.Parameters.AddWithValue("project", projectId);
+            command.Parameters.AddWithValue("task", task);
+            command.Parameters.AddWithValue("lease", lease);
+            command.Parameters.AddWithValue("now", now);
+            command.Parameters.AddWithValue("due", now + (error is null ? Interval(task) : FailureRetry));
+            command.Parameters.Add(new NpgsqlParameter("error", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)error ?? DBNull.Value });
+            command.Parameters.Add(new NpgsqlParameter("result", NpgsqlTypes.NpgsqlDbType.Text)
+            {
+                Value = result is null ? DBNull.Value : JsonSerializer.Serialize(result, JsonOptions)
+            });
+            completed = await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+        }
+        if (!completed) return;
         if (error is not null)
-            await Store.RecordDiagnosticAsync(owner, projectId, null, null, "maintenance_failed", task,
+            await Store.RecordDiagnosticAsync(ownerUserId, projectId, null, null, "maintenance_failed", task,
                 $"Project maintenance ({task}) failed and will be retried: {error}", cancellationToken);
         else
-            await Store.ResolveDiagnosticsAsync(projectId, null, ["maintenance_failed"],
+            await Store.ResolveDiagnosticsAsync(ownerUserId, projectId, null, ["maintenance_failed"],
                 new[] { "pack", "retention", "reconcile", "reclaim", "measure" }.Where(code => code != task).ToArray(), cancellationToken);
     }
 
     internal static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    private async Task<object?> RunTaskAsync(Guid projectId, string task, DateTime now, CancellationToken cancellationToken)
+    private async Task<object?> RunTaskAsync(Guid ownerUserId, Guid projectId, string task, DateTime now, CancellationToken cancellationToken)
     {
-        var agent = await MaintenanceAgentAsync(projectId, cancellationToken);
+        var agent = await MaintenanceAgentAsync(ownerUserId, projectId, cancellationToken);
         var project = ExecRootDescriptor.Project(agent, projectId);
         switch (task)
         {
             case "pack":
                 await Engine.PackAsync(project, cancellationToken);
-                await ExecuteAsync("UPDATE projects SET snapshots_since_pack = 0 WHERE id = @project;", projectId, cancellationToken);
+                await ExecuteAsync(ownerUserId, "UPDATE projects SET snapshots_since_pack = 0 WHERE id = @project AND owner_user_id = @owner;", projectId, cancellationToken);
                 return null;
             case "reconcile":
-                return new { abandoned = await ReconcileAsync(projectId, project, now, cancellationToken) };
+                return new { abandoned = await ReconcileAsync(ownerUserId, projectId, project, now, cancellationToken) };
             case "retention":
-                return new { retired = await RetainAsync(projectId, project, now, cancellationToken) };
+                return new { retired = await RetainAsync(ownerUserId, projectId, project, now, cancellationToken) };
             case "reclaim":
-                return new { reclaimed = await ReclaimAsync(projectId, now, cancellationToken) };
+                return new { reclaimed = await ReclaimAsync(ownerUserId, projectId, now, cancellationToken) };
             default:
-                return await MeasureAsync(projectId, now, cancellationToken);
+                return await MeasureAsync(ownerUserId, projectId, now, cancellationToken);
         }
     }
 
-    internal async Task<int> ReconcileAsync(Guid projectId, ExecRootDescriptor project, DateTime now, CancellationToken cancellationToken)
+    internal async Task<int> ReconcileAsync(Guid ownerUserId, Guid projectId, ExecRootDescriptor project, DateTime now, CancellationToken cancellationToken)
     {
-        await ExecuteAsync("""
+        await ExecuteAsync(ownerUserId, """
             UPDATE project_branches b SET status = 'abandoned', status_changed_at = @now
-            WHERE b.project_id = @project AND b.status = 'active'
+            WHERE b.project_id = @project AND b.owner_user_id = @owner AND b.status = 'active'
               AND NOT EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id = b.conversation_id);
             """, projectId, cancellationToken, now);
         var removed = 0;
-        foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
+        foreach (var branch in await Store.ListBranchesAsync(ownerUserId, projectId, includeRetired: false, cancellationToken))
         {
             if (branch.Status is not ("abandoned" or "merged") || branch.WorktreeState == "removed") continue;
             // A merged conversation still exists and can still take turns until its worktree is
             // gone. Under the conversation row lock that turn and terminal admission take, the
-            // worktree is removed only while nothing works in it (turn, background command,
-            // subagent, terminal, or a run whose settlement and turn commit are still pending), so
-            // no uncommitted work is deleted under a running turn; a later turn is refused cleanly.
-            await using var connection = await Store.OpenAsync(cancellationToken);
-            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-            await using (var idle = new NpgsqlCommand($"""
-                SELECT 1 FROM conversations WHERE id = @conversation FOR UPDATE;
-                SELECT {CodingStore.ActiveWorkSql("@conversation")};
-                """, connection, transaction))
+            // worktree is claimed for removal only while nothing works in it (turn, background
+            // command, subagent, terminal, or a run whose settlement and turn commit are still
+            // pending). A later turn is refused cleanly by the claim, so no uncommitted work is
+            // deleted under a running turn; the git work below holds no database lock.
+            if (!await Store.ClaimWorktreeAsync(ownerUserId, branch.ConversationId, "removing", "TRUE", _ => { },
+                    () => service.IsSettling(branch.ConversationId), cancellationToken))
+                continue;
+            var destructive = false;
+            try
             {
-                idle.Parameters.AddWithValue("conversation", branch.ConversationId);
-                await using var reader = await idle.ExecuteReaderAsync(cancellationToken);
-                await reader.NextResultAsync(cancellationToken);
-                await reader.ReadAsync(cancellationToken);
-                if (reader.GetBoolean(0) || service.IsSettling(branch.ConversationId)) continue;
+                var tip = await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken);
+                // The archive ref is written before anything is removed: a failed write leaves the
+                // worktree and branch as they were (the task fails and is retried), so the branch's
+                // commits never lose their last ref. A retry after a failed branch deletion finds the
+                // worktree already gone (idempotent) and archives the same tip again.
+                if (tip is not null)
+                    Require(await Engine.RunAsync(project, ["update-ref", GitEngine.ArchiveRef(branch.ConversationId), tip],
+                        token: cancellationToken), "archive the branch");
+                destructive = true;
+                // Its analyses stop before the worktree and their scratch go.
+                diagnostics?.Forget(branch.ConversationId);
+                await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
+                if (tip is not null)
+                    Require(await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip],
+                        token: cancellationToken), "delete the archived branch");
             }
-            var tip = await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken);
-            // The archive ref is written before anything is removed: a failed write leaves the
-            // worktree and branch as they were (the task fails and is retried), so the branch's
-            // commits never lose their last ref. A retry after a failed branch deletion finds the
-            // worktree already gone (idempotent) and archives the same tip again.
-            if (tip is not null)
-                Require(await Engine.RunAsync(project, ["update-ref", GitEngine.ArchiveRef(branch.ConversationId), tip],
-                    token: cancellationToken), "archive the branch");
-            // Its analyses stop before the worktree and their scratch go.
-            diagnostics?.Forget(branch.ConversationId);
-            await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
-            if (tip is not null)
-                Require(await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip],
-                    token: cancellationToken), "delete the archived branch");
+            catch when (!destructive && branch.WorktreeState != "removing")
+            {
+                // Nothing was removed, so the conversation keeps its worktree until the retry.
+                await service.SetWorktreeStateAsync(branch, branch.WorktreeState, branch.WorktreeError, CancellationToken.None);
+                throw;
+            }
             await service.SetWorktreeStateAsync(branch, "removed", null, cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
             RemoveProjectCheckCaches(projectId, branch.ConversationId);
             removed++;
         }
@@ -232,7 +244,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         if (Directory.Exists(worktrees))
         {
             var entries = Directory.EnumerateDirectories(worktrees).Select(Path.GetFileName).ToArray();
-            var owned = (await Store.ListBranchesAsync(projectId, includeRetired: true, cancellationToken))
+            var owned = (await Store.ListBranchesAsync(ownerUserId, projectId, includeRetired: true, cancellationToken))
                 .Where(branch => branch.WorktreeState != "removed").Select(branch => branch.ConversationId).ToHashSet();
             foreach (var entry in entries)
             {
@@ -277,42 +289,43 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         }
     }
 
-    internal async Task<int> RetainAsync(Guid projectId, ExecRootDescriptor project, DateTime now, CancellationToken cancellationToken)
+    internal async Task<int> RetainAsync(Guid ownerUserId, Guid projectId, ExecRootDescriptor project, DateTime now, CancellationToken cancellationToken)
     {
         var retired = 0;
-        foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
+        foreach (var branch in await Store.ListBranchesAsync(ownerUserId, projectId, includeRetired: false, cancellationToken))
         {
             if (branch.Status is not ("abandoned" or "merged") || branch.WorktreeState != "removed") continue;
-            if (await StatusChangedAtAsync(branch.ConversationId, cancellationToken) > now - RetentionAfterAbandon) continue;
+            if (await StatusChangedAtAsync(ownerUserId, branch.ConversationId, cancellationToken) > now - RetentionAfterAbandon) continue;
             var refs = new List<string>();
             foreach (var prefix in new[] { "snapshots", "checkpoints", "safety" })
                 refs.AddRange(await Engine.ListRefsAsync(project, $"refs/harness/{prefix}/{branch.ConversationId:D}/", cancellationToken));
             refs.Add(GitEngine.ArchiveRef(branch.ConversationId));
             await Engine.DeleteRefsAsync(project, refs, cancellationToken);
-            await ExecuteAsync("""
+            await ExecuteAsync(ownerUserId, """
                 UPDATE coding_checkpoints SET ref_deleted_at = @now WHERE conversation_id = @conversation AND ref_deleted_at IS NULL;
-                UPDATE project_branches SET retired_at = @now WHERE conversation_id = @conversation;
+                UPDATE project_branches SET retired_at = @now WHERE conversation_id = @conversation AND owner_user_id = @owner;
                 """, projectId, cancellationToken, now, branch.ConversationId);
             retired++;
         }
         return retired;
     }
 
-    internal async Task<int> ReclaimAsync(Guid projectId, DateTime now, CancellationToken cancellationToken)
+    internal async Task<int> ReclaimAsync(Guid ownerUserId, Guid projectId, DateTime now, CancellationToken cancellationToken)
     {
         var reclaimed = 0;
-        await using var connection = await Store.OpenAsync(cancellationToken);
         var candidates = new List<Guid>();
+        await using (var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken))
         await using (var command = new NpgsqlCommand($"""
             SELECT b.conversation_id FROM project_branches b
-            WHERE b.project_id = @project AND b.status = 'active' AND b.worktree_state = 'present'
+            WHERE b.project_id = @project AND b.owner_user_id = @owner AND b.status = 'active' AND b.worktree_state = 'present'
               AND b.last_activity_at < @cutoff
               AND (b.dependencies_reclaimed_at IS NULL OR b.dependencies_reclaimed_at < b.last_activity_at)
               AND NOT ({CodingStore.ActiveWorkSql("b.conversation_id")})
             ORDER BY b.last_activity_at LIMIT 50;
-            """, connection))
+            """, ownerDb.Connection))
         {
             command.Parameters.AddWithValue("project", projectId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("cutoff", now - IdleBeforeReclaim);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) candidates.Add(reader.GetGuid(0));
@@ -320,45 +333,37 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         foreach (var conversationId in candidates)
         {
             // As for worktree removal (ReconcileAsync): under the conversation row lock that turn
-            // and terminal admission take, the branch is re-checked idle and the ignored
-            // directories are cleaned before the lock is released, so a turn admitted after the
-            // candidate scan cannot lose node_modules mid-build; it waits for the clean instead.
-            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-            await using (var idle = new NpgsqlCommand($"""
-                SELECT 1 FROM conversations WHERE id = @conversation FOR UPDATE;
-                SELECT EXISTS(SELECT 1 FROM project_branches b
-                    WHERE b.conversation_id = @conversation AND b.status = 'active' AND b.worktree_state = 'present'
-                      AND b.last_activity_at < @cutoff
-                      AND (b.dependencies_reclaimed_at IS NULL OR b.dependencies_reclaimed_at < b.last_activity_at))
-                  AND NOT ({CodingStore.ActiveWorkSql("@conversation")});
-                """, connection, transaction))
+            // and terminal admission take, the branch is re-checked idle and claimed. A turn admitted
+            // after the claim waits on this conversation's git lane in EnsureWorktreeAsync until the
+            // clean settles, so it cannot lose node_modules mid-build; no database lock is held.
+            using var lane = await service.EnterGitLaneAsync(conversationId, cancellationToken);
+            if (!await Store.ClaimWorktreeAsync(ownerUserId, conversationId, "reclaiming", """
+                    EXISTS(SELECT 1 FROM project_branches b
+                        WHERE b.conversation_id = @conversation AND b.status = 'active' AND b.worktree_state = 'present'
+                          AND b.last_activity_at < @cutoff
+                          AND (b.dependencies_reclaimed_at IS NULL OR b.dependencies_reclaimed_at < b.last_activity_at))
+                    """, idle => idle.Parameters.AddWithValue("cutoff", now - IdleBeforeReclaim),
+                    () => service.IsSettling(conversationId), cancellationToken))
+                continue;
+            DateTime? settled = null;
+            try
             {
-                idle.Parameters.AddWithValue("conversation", conversationId);
-                idle.Parameters.AddWithValue("cutoff", now - IdleBeforeReclaim);
-                await using var reader = await idle.ExecuteReaderAsync(cancellationToken);
-                await reader.NextResultAsync(cancellationToken);
-                await reader.ReadAsync(cancellationToken);
-                if (!reader.GetBoolean(0) || service.IsSettling(conversationId)) continue;
+                var branch = await Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
+                if (branch is null) continue;
+                var directories = await Engine.IgnoredDirectoriesAsync(branch.BuildRoot, RebuildableDirectories, cancellationToken);
+                await Engine.CleanIgnoredAsync(branch.BuildRoot, directories, cancellationToken);
+                settled = now;
+                reclaimed++;
             }
-            var branch = await Store.GetBranchAsync(conversationId, cancellationToken);
-            if (branch is null) continue;
-            var directories = await Engine.IgnoredDirectoriesAsync(branch.BuildRoot, RebuildableDirectories, cancellationToken);
-            await Engine.CleanIgnoredAsync(branch.BuildRoot, directories, cancellationToken);
-            await using (var record = new NpgsqlCommand(
-                "UPDATE project_branches SET dependencies_reclaimed_at = @now WHERE conversation_id = @conversation;",
-                connection, transaction))
+            finally
             {
-                record.Parameters.AddWithValue("now", now);
-                record.Parameters.AddWithValue("conversation", conversationId);
-                await record.ExecuteNonQueryAsync(cancellationToken);
+                await Store.SettleReclaimAsync(ownerUserId, conversationId, settled, CancellationToken.None);
             }
-            await transaction.CommitAsync(cancellationToken);
-            reclaimed++;
         }
         return reclaimed;
     }
 
-    internal async Task<CodingStorageMeasurement> MeasureAsync(Guid projectId, DateTime now, CancellationToken cancellationToken)
+    internal async Task<CodingStorageMeasurement> MeasureAsync(Guid ownerUserId, Guid projectId, DateTime now, CancellationToken cancellationToken)
     {
         long history = 0, worktreeBytes = 0, dependencies = 0, caches = 0;
         var truncated = false;
@@ -376,7 +381,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
                 truncated |= cache.Truncated;
             }
         }
-        foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
+        foreach (var branch in await Store.ListBranchesAsync(ownerUserId, projectId, includeRetired: false, cancellationToken))
         {
             if (branch.WorktreeState != "present") continue;
             count++;
@@ -406,7 +411,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             }
         }
         var measurement = new CodingStorageMeasurement(history, worktreeBytes, dependencies, caches, count, truncated, now);
-        await WarnAsync(projectId, measurement, cancellationToken);
+        await WarnAsync(ownerUserId, projectId, measurement, cancellationToken);
         return measurement;
     }
 
@@ -423,21 +428,21 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         }
     }
 
-    private async Task WarnAsync(Guid projectId, CodingStorageMeasurement measurement, CancellationToken cancellationToken)
+    private async Task WarnAsync(Guid owner, Guid projectId, CodingStorageMeasurement measurement, CancellationToken cancellationToken)
     {
-        var (owner, quota) = await ProjectQuotaAsync(projectId, cancellationToken);
+        var quota = await ProjectQuotaAsync(owner, projectId, cancellationToken);
         var total = measurement.HistoryBytes + measurement.WorktreeBytes + measurement.CacheBytes;
         if (total > quota)
             await Store.RecordDiagnosticAsync(owner, projectId, null, null, "storage_warning", "project_quota",
                 $"The project uses {Format(total)}, above its soft quota of {Format(quota)}. Remove finished conversations or raise the quota.",
                 cancellationToken);
         else
-            await Store.ResolveDiagnosticsAsync(projectId, null, ["storage_warning"], ["disk_low"], cancellationToken);
+            await Store.ResolveDiagnosticsAsync(owner, projectId, null, ["storage_warning"], ["disk_low"], cancellationToken);
         if (Disk(workspaces.RootPath) is { } disk && disk.Total > 0 && disk.Free < disk.Total * LowDiskFraction)
             await Store.RecordDiagnosticAsync(owner, projectId, null, null, "storage_warning", "disk_low",
                 $"The workspace disk has {Format(disk.Free)} free of {Format(disk.Total)}.", cancellationToken);
         else
-            await Store.ResolveDiagnosticsAsync(projectId, null, ["storage_warning"], ["project_quota"], cancellationToken);
+            await Store.ResolveDiagnosticsAsync(owner, projectId, null, ["storage_warning"], ["project_quota"], cancellationToken);
     }
 
     internal static string Format(long bytes) => bytes >= 1L << 30
@@ -454,67 +459,81 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
     /// </summary>
     internal async Task<int> DiscardStaleCreationsAsync(CancellationToken cancellationToken)
     {
-        var stale = new List<(Guid Project, Guid Owner)>();
-        await using (var connection = await Store.OpenAsync(cancellationToken))
-        await using (var command = new NpgsqlCommand(
-                         "SELECT id, owner_user_id FROM projects WHERE state = 'creating' AND created_at < @cutoff LIMIT 20;", connection))
-        {
-            command.Parameters.AddWithValue("cutoff", timeProvider.GetUtcNow().UtcDateTime - StaleCreation);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) stale.Add((reader.GetGuid(0), reader.GetGuid(1)));
-        }
         var discarded = 0;
-        foreach (var (project, owner) in stale)
-            try
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(Store.ConnectionString, cancellationToken))
+        {
+            var stale = new List<(Guid Project, string? Renaming, bool Deleting)>();
+            var cutoff = timeProvider.GetUtcNow().UtcDateTime - StaleCreation;
+            await using (var ownerDb = await Store.ScopeAsync(owner, cancellationToken))
+            await using (var command = new NpgsqlCommand("""
+                SELECT id, renaming_default_branch, deletion_claimed_at IS NOT NULL FROM projects WHERE owner_user_id = @owner
+                  AND ((state = 'creating' AND created_at < @cutoff) OR deletion_claimed_at < @cutoff
+                       OR renaming_default_branch IS NOT NULL) LIMIT 20;
+                """, ownerDb.Connection))
             {
-                if (await service.DiscardUnfinishedCreationAsync(owner, project, cancellationToken)) discarded++;
+                command.Parameters.AddWithValue("owner", owner);
+                command.Parameters.AddWithValue("cutoff", cutoff);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                    stale.Add((reader.GetGuid(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetBoolean(2)));
             }
-            catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-            {
-                if (logger.IsEnabled(LogLevel.Warning))
-                    logger.LogWarning(failure, "Project {ProjectId}, whose creation never finished, could not be removed; it will be retried",
-                        project);
-            }
+            foreach (var (project, renaming, deleting) in stale)
+                try
+                {
+                    if (renaming is not null) await service.FinishInterruptedRenameAsync(owner, project, cancellationToken);
+                    else if (deleting ? await service.DeleteProjectAsync(owner, project, cancellationToken)
+                             : await service.DiscardUnfinishedCreationAsync(owner, project, cancellationToken)) discarded++;
+                }
+                catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(failure, "Project {ProjectId}, whose creation, deletion or rename never finished, could not be settled; it will be retried",
+                            project);
+                }
+        }
         return discarded;
     }
 
-    private async Task<Guid> MaintenanceAgentAsync(Guid projectId, CancellationToken cancellationToken)
+    private async Task<Guid> MaintenanceAgentAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT COALESCE(p.default_agent_id,
                 (SELECT b.agent_id FROM project_branches b WHERE b.project_id = p.id ORDER BY b.created_at DESC LIMIT 1), p.id)
-            FROM projects p WHERE p.id = @project;
-            """, connection);
+            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner;
+            """, ownerDb.Connection);
         command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) as Guid?
                ?? throw new KeyNotFoundException("Project was not found.");
     }
 
-    private async Task<DateTime> StatusChangedAtAsync(Guid conversationId, CancellationToken cancellationToken)
+    private async Task<DateTime> StatusChangedAtAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(
-            "SELECT status_changed_at FROM project_branches WHERE conversation_id = @conversation;", connection);
+            "SELECT status_changed_at FROM project_branches WHERE conversation_id = @conversation AND owner_user_id = @owner;", ownerDb.Connection);
         command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return (DateTime)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    private async Task<(Guid Owner, long Quota)> ProjectQuotaAsync(Guid projectId, CancellationToken cancellationToken)
+    private async Task<long> ProjectQuotaAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT owner_user_id, soft_quota_bytes FROM projects WHERE id = @project;", connection);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT soft_quota_bytes FROM projects WHERE id = @project AND owner_user_id = @owner;", ownerDb.Connection);
         command.Parameters.AddWithValue("project", projectId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) throw new KeyNotFoundException("Project was not found.");
-        return (reader.GetGuid(0), reader.GetInt64(1));
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) as long?
+               ?? throw new KeyNotFoundException("Project was not found.");
     }
 
-    private async Task ExecuteAsync(string sql, Guid projectId, CancellationToken cancellationToken, DateTime? now = null,
+    private async Task ExecuteAsync(Guid ownerUserId, string sql, Guid projectId, CancellationToken cancellationToken, DateTime? now = null,
         Guid? conversationId = null)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("project", projectId);
         if (now is { } value) command.Parameters.AddWithValue("now", value);
         if (conversationId is { } conversation) command.Parameters.AddWithValue("conversation", conversation);
@@ -532,12 +551,17 @@ internal sealed class CodingMaintenanceWorker(CodingMaintenance maintenance, Cod
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await readiness.WaitAsync(stoppingToken);
-        // Once per start: credential files whose project row is gone.
-        try { await coding.RemoveOrphanedStorageCredentialsAsync(stoppingToken); }
+        // Once per start: credential files whose project row is gone, and the marks a crash left.
+        try
+        {
+            await coding.RemoveOrphanedStorageCredentialsAsync(stoppingToken);
+            foreach (var owner in await AccountDirectory.AllOwnersAsync(coding.Store.ConnectionString, stoppingToken))
+                await coding.Store.ReleaseInterruptedClaimsAsync(owner, stoppingToken);
+        }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
         catch (Exception exception)
         {
-            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Orphaned project storage credentials could not be removed");
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Orphaned project storage credentials or interrupted coding claims could not be settled");
         }
         while (!stoppingToken.IsCancellationRequested)
         {

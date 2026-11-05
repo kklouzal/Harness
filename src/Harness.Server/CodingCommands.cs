@@ -42,8 +42,9 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
     private static async Task<CommandRoute?> CurrentRouteAsync(CommandInvocation invocation, CodingStore store,
         CancellationToken cancellationToken)
     {
-        await using var connection = await store.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await store.BeginAsync(invocation.RequiredRoute.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var route = await invocation.Authority.ReadAsync(connection, transaction, lockRows: true, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         var planned = invocation.RequiredRoute;
@@ -116,7 +117,7 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
     internal Task<CommandResult> CheckpointsAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
         RunAsync(invocation, cancellationToken, async route =>
         {
-            var checkpoints = await Service.Store.ListCheckpointsAsync(route.ConversationId, 10, null, cancellationToken);
+            var checkpoints = await Service.Store.ListCheckpointsAsync(route.OwnerUserId, route.ConversationId, 10, null, cancellationToken);
             var text = new StringBuilder("Recent checkpoints (newest first):\n");
             foreach (var checkpoint in checkpoints)
                 text.Append($"{checkpoint.Sequence}. {CodingCheckpoint.KindName(checkpoint.Kind)} {checkpoint.CommitSha[..10]} ")

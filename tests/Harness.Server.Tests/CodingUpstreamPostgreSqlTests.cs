@@ -110,7 +110,7 @@ public sealed class CodingUpstreamPostgreSqlTests
             Assert.Equal(second, await PendingCommitAsync(conversation));
 
             // A rewind moved the branch back: handed over as a rewrite at the next settlement.
-            var turns = (await service.Store.ListCheckpointsAsync(conversation, 10, null, Token))
+            var turns = (await service.Store.ListCheckpointsAsync(owner.Id, conversation, 10, null, Token))
                 .Where(checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn).ToArray();
             await service.RewindAsync(owner.Id, conversation, turns[^1].Id, "files", Token);
             await hooks.CommitTurnAsync(Claim(Guid.NewGuid()), Token);
@@ -129,7 +129,7 @@ public sealed class CodingUpstreamPostgreSqlTests
             await directory.MarkBranchMergedAsync(owner.Id, projectId, conversation, seed, Token);
             Assert.Equal("merged", (await service.Store.GetBranchAsync(owner.Id, conversation, Token))!.Status);
             var maintenance = factory.Services.GetRequiredService<CodingMaintenance>();
-            Assert.Equal(1, await maintenance.ReconcileAsync(projectId, projectRoot, DateTime.UtcNow, Token));
+            Assert.Equal(1, await maintenance.ReconcileAsync(owner.Id, projectId, projectRoot, DateTime.UtcNow, Token));
             Assert.False(Directory.Exists(worktree.ServerPath));
             Assert.NotNull(await service.Engine.ResolveAsync(projectRoot, GitEngine.ArchiveRef(conversation), Token));
             Assert.Null(await directory.FindConversationBranchAsync(owner.Id, conversation, Token));

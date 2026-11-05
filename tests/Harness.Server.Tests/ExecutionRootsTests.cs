@@ -21,7 +21,7 @@ public sealed class ExecutionRootsTests : IDisposable
     public async Task DefaultSourceResolvesEveryConversationToItsAgentWorkspaceWithoutEffects()
     {
         var resolver = new WorkspaceSettings(_root).AgentRoots();
-        var root = await resolver.ResolveAsync(_agent, _conversation, TestContext.Current.CancellationToken);
+        var root = await resolver.ResolveAsync(Guid.NewGuid(), _agent, _conversation, TestContext.Current.CancellationToken);
 
         Assert.Equal(ExecutionRootKind.Agent, root.Kind);
         Assert.Equal(Path.Combine(_root, _agent.ToString("D")), root.ServerPath);
@@ -35,9 +35,9 @@ public sealed class ExecutionRootsTests : IDisposable
         Assert.True(Directory.Exists(Path.Combine(root.ServerPath, ".home")));
         Assert.True(File.Exists(Path.Combine(root.ServerPath, ".gitignore")));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            resolver.ResolveAsync(Guid.Empty, _conversation, TestContext.Current.CancellationToken));
+            resolver.ResolveAsync(Guid.NewGuid(), Guid.Empty, _conversation, TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<ArgumentException>(() =>
-            resolver.ResolveAsync(_agent, Guid.Empty, TestContext.Current.CancellationToken));
+            resolver.ResolveAsync(Guid.NewGuid(), _agent, Guid.Empty, TestContext.Current.CancellationToken));
     }
 
     [Theory]
@@ -50,7 +50,7 @@ public sealed class ExecutionRootsTests : IDisposable
         source.Bindings[_conversation] = new(_project, _conversation, mode);
         var resolver = new ExecutionRootResolver(new WorkspaceSettings(_root), source);
 
-        var root = await resolver.ResolveAsync(_agent, _conversation, TestContext.Current.CancellationToken);
+        var root = await resolver.ResolveAsync(Guid.NewGuid(), _agent, _conversation, TestContext.Current.CancellationToken);
 
         Assert.Equal(ExecutionRootKind.Worktree, root.Kind);
         Assert.Equal(_project, root.ProjectId);
@@ -74,7 +74,7 @@ public sealed class ExecutionRootsTests : IDisposable
         source.Parents[child] = _conversation;
         var resolver = new ExecutionRootResolver(new WorkspaceSettings(_root), source);
 
-        var root = await resolver.ResolveAsync(_agent, child, TestContext.Current.CancellationToken);
+        var root = await resolver.ResolveAsync(Guid.NewGuid(), _agent, child, TestContext.Current.CancellationToken);
         Assert.Equal(ExecutionRootKind.Worktree, root.Kind);
         Assert.Equal(_conversation, root.CodingConversationId);
         Assert.Equal(CodingMode.Plan, root.Mode);
@@ -82,24 +82,24 @@ public sealed class ExecutionRootsTests : IDisposable
         var ordinaryChild = Guid.NewGuid();
         source.Parents[ordinaryChild] = Guid.NewGuid();
         Assert.Equal(ExecutionRootKind.Agent,
-            (await resolver.ResolveAsync(_agent, ordinaryChild, TestContext.Current.CancellationToken)).Kind);
+            (await resolver.ResolveAsync(Guid.NewGuid(), _agent, ordinaryChild, TestContext.Current.CancellationToken)).Kind);
 
         var looping = Guid.NewGuid();
         source.Parents[looping] = looping;
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            resolver.ResolveAsync(_agent, looping, TestContext.Current.CancellationToken));
+            resolver.ResolveAsync(Guid.NewGuid(), _agent, looping, TestContext.Current.CancellationToken));
 
         var first = Guid.NewGuid();
         var second = Guid.NewGuid();
         source.Parents[first] = second;
         source.Parents[second] = first;
         Assert.Contains("depth", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            resolver.ResolveAsync(_agent, first, TestContext.Current.CancellationToken))).Message);
+            resolver.ResolveAsync(Guid.NewGuid(), _agent, first, TestContext.Current.CancellationToken))).Message);
 
         var invalid = Guid.NewGuid();
         source.Bindings[invalid] = new(Guid.Empty, invalid, CodingMode.Build);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            resolver.ResolveAsync(_agent, invalid, TestContext.Current.CancellationToken));
+            resolver.ResolveAsync(Guid.NewGuid(), _agent, invalid, TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -108,7 +108,7 @@ public sealed class ExecutionRootsTests : IDisposable
         var source = new TestCodingRoots();
         source.Bindings[_conversation] = new(_project, _conversation, CodingMode.Build);
         var resolver = new ExecutionRootResolver(new WorkspaceSettings(_root), source);
-        var root = await resolver.ResolveAsync(_agent, _conversation, TestContext.Current.CancellationToken);
+        var root = await resolver.ResolveAsync(Guid.NewGuid(), _agent, _conversation, TestContext.Current.CancellationToken);
 
         Assert.Contains("unavailable", Assert.Throws<InvalidOperationException>(() => resolver.Prepare(root)).Message);
         Assert.False(Directory.Exists(root.ServerPath));

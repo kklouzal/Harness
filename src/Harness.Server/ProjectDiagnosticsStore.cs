@@ -187,16 +187,9 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
 
     internal string ConnectionString => connectionString;
 
-    private async Task<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken)
+    internal async Task<ProjectAnalysisState> LoadStateAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        return connection;
-    }
-
-    internal async Task<ProjectAnalysisState> LoadStateAsync(Guid conversationId, CancellationToken cancellationToken)
-    {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT a.commit_sha, a.tree_sha, a.dirty, a.packs_key, a.complete, a.revision, k.tree_sha, coalesce(k.sequence, 0)
@@ -224,14 +217,14 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     }
 
     /// <summary>The stored summary and the newest recorded worktree tree, in one round trip; null before any analysis.</summary>
-    internal async Task<ProjectSummaryState?> LoadSummaryAsync(Guid conversationId, CancellationToken cancellationToken)
+    internal async Task<ProjectSummaryState?> LoadSummaryAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
-        return await LoadSummaryAsync(connection, null, conversationId, cancellationToken);
+        return await LoadSummaryAsync(connection, ownerDb.Transaction, conversationId, cancellationToken);
     }
 
-    private static async Task<ProjectSummaryState?> LoadSummaryAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+    private static async Task<ProjectSummaryState?> LoadSummaryAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
@@ -253,9 +246,9 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     /// without a branch record.
     /// </summary>
     internal async Task<(bool Exists, ProjectSummaryState? Summary, IReadOnlyList<string>? SelectedPacks)> LoadFrameStateAsync(
-        Guid conversationId, CancellationToken cancellationToken)
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT a.summary::text, a.summary_key, a.revision, a.checkpoint_sequence, coalesce(k.sequence, 0), k.tree_sha,
@@ -281,9 +274,9 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
             reader.IsDBNull(5) ? null : reader.GetString(5));
     }
 
-    internal async Task DeleteAsync(Guid conversationId, CancellationToken cancellationToken)
+    internal async Task DeleteAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(DeleteSql, connection);
         command.Parameters.AddWithValue("id", conversationId);
@@ -298,19 +291,20 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     /// every check answered ok or skipped (an explicit request retries an incomplete identity). False
     /// when the worktree is no longer present (nothing is written).
     /// </summary>
-    internal async Task<bool> PersistAsync(Guid conversationId, ProjectSourceIdentity identity, string packsKey,
+    internal async Task<bool> PersistAsync(Guid ownerUserId, Guid conversationId, ProjectSourceIdentity identity, string packsKey,
         IReadOnlyList<string> applicablePacks, bool reportedAllChecks, bool complete, string? previousTree, IReadOnlyList<CheckOutcome> outcomes,
         DateTime attemptedAt, long durationMs, int checkpointSequence, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var guard = new NpgsqlCommand("""
             SELECT 1 FROM project_branches b JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
-            WHERE b.conversation_id = @c AND b.worktree_state = 'present' FOR SHARE OF b;
+            WHERE b.conversation_id = @c AND b.owner_user_id = @owner AND b.worktree_state = 'present' FOR SHARE OF b;
             """, connection, transaction))
         {
             guard.Parameters.AddWithValue("c", conversationId);
+            guard.Parameters.AddWithValue("owner", ownerUserId);
             if (await guard.ExecuteScalarAsync(cancellationToken) is null) return false;
         }
         await using (var analysis = new NpgsqlCommand("""
@@ -555,10 +549,10 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     }
 
     /// <summary>A page of the cached problems (path, line, column order) with every check's state.</summary>
-    internal async Task<ProjectDiagnosticsPage?> PageAsync(Guid conversationId, ProjectDiagnosticsPageFilter filter,
+    internal async Task<ProjectDiagnosticsPage?> PageAsync(Guid ownerUserId, Guid conversationId, ProjectDiagnosticsPageFilter filter,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (await LoadSummaryAsync(connection, transaction, conversationId, cancellationToken) is not { } summary) return null;

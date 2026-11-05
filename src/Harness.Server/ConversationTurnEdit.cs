@@ -75,11 +75,13 @@ internal sealed class ConversationTurnEditService(
         {
             if (codingConversation)
             {
-                var (restore, codingAdmission) = await coding.EditTurnAsync(connection, transaction, ownerUserId, conversationId,
-                    runId, () => AdmitAsync(null), cancellationToken);
+                // The claim keeps the conversation as these checks found it; git runs after this commit.
+                var claim = await coding.ClaimEditTurnAsync(connection, transaction, ownerUserId, conversationId, runId, cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                var (restore, codingAdmission) = await coding.EditTurnAsync(ownerUserId, conversationId, runId, claim,
+                    (admitting, within) => AdmitWithinAsync(admitting, within, null), cancellationToken);
                 if (codingAdmission.Status != ConversationTurnAdmissionStatus.Admitted)
                     return new(ConversationTurnEditStatus.AdmissionRefused, codingAdmission);
-                await transaction.CommitAsync(cancellationToken);
                 admission.NotifyAdmitted(ownerUserId, conversationId);
                 return new(ConversationTurnEditStatus.Admitted, codingAdmission, Restore: restore);
             }
@@ -113,7 +115,10 @@ internal sealed class ConversationTurnEditService(
         }
 
         Task<ConversationTurnAdmissionOutcome> AdmitAsync(PendingConversationRewind? rewind) =>
-            admission.AdmitInTransactionAsync(connection, transaction, ownerUserId, conversationId, content, requestId, [],
+            AdmitWithinAsync(connection, transaction, rewind);
+
+        Task<ConversationTurnAdmissionOutcome> AdmitWithinAsync(NpgsqlConnection admitting, NpgsqlTransaction within, PendingConversationRewind? rewind) =>
+            admission.AdmitInTransactionAsync(admitting, within, ownerUserId, conversationId, content, requestId, [],
                 cancellationToken, editRewind: rewind);
 
         async Task<T> ScalarAsync<T>(string sql, Action<NpgsqlCommand> bind)

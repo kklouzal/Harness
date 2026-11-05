@@ -39,9 +39,9 @@ internal sealed record CodingRootBinding(Guid ProjectId, Guid CodingConversation
 /// </summary>
 internal interface ICodingRootSource
 {
-    Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken);
+    Task<CodingRootBinding?> FindCodingConversationAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken);
 
-    Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken);
+    Task<Guid?> FindSubagentParentAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken);
 }
 
 /// <summary>No coding conversations exist: every conversation executes in its agent workspace.</summary>
@@ -49,10 +49,10 @@ internal sealed class NoCodingRootSource : ICodingRootSource
 {
     internal static readonly NoCodingRootSource Instance = new();
 
-    public Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken) =>
+    public Task<CodingRootBinding?> FindCodingConversationAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         Task.FromResult<CodingRootBinding?>(null);
 
-    public Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken) =>
+    public Task<Guid?> FindSubagentParentAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         Task.FromResult<Guid?>(null);
 }
 
@@ -72,14 +72,14 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
     /// project whose remote share is offline is refused here (<see cref="ProjectStorageOfflineException"/>),
     /// before anything touches the tree; there is no fallback to the agent workspace.
     /// </summary>
-    internal async Task<ExecutionRoot> ResolveAsync(Guid agentId, Guid conversationId, CancellationToken cancellationToken)
+    internal async Task<ExecutionRoot> ResolveAsync(Guid ownerUserId, Guid agentId, Guid conversationId, CancellationToken cancellationToken)
     {
         if (agentId == Guid.Empty || conversationId == Guid.Empty)
             throw new ArgumentException("Execution root resolution requires agent and conversation IDs.");
         var current = conversationId;
         for (var depth = 0; ; depth++)
         {
-            if (await codingRoots.FindCodingConversationAsync(current, cancellationToken) is { } binding)
+            if (await codingRoots.FindCodingConversationAsync(ownerUserId, current, cancellationToken) is { } binding)
             {
                 if (projectTrees is not null) await projectTrees.RequireTreeAvailableAsync(binding.ProjectId, cancellationToken);
                 return Worktree(agentId, binding);
@@ -87,7 +87,7 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
             if (depth == MaximumSubagentDepth)
                 throw new InvalidOperationException(
                     "Subagent parent chain exceeds its supported depth; no execution root was resolved.");
-            if (await codingRoots.FindSubagentParentAsync(current, cancellationToken) is not { } parent)
+            if (await codingRoots.FindSubagentParentAsync(ownerUserId, current, cancellationToken) is not { } parent)
                 return Agent(agentId);
             if (parent == Guid.Empty || parent == current)
                 throw new InvalidOperationException("Subagent parent mapping is invalid; no execution root was resolved.");

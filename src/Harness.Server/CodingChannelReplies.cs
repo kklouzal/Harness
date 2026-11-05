@@ -34,7 +34,7 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
         CancellationToken cancellationToken)
     {
         TurnCommit? turn = null;
-        await using (var connection = await store.OpenAsync(cancellationToken))
+        await using (var ownerDb = await store.ScopeAsync(ownerUserId, cancellationToken))
         await using (var command = new NpgsqlCommand("""
             SELECT k.commit_sha, k.files_changed, k.insertions, k.deletions,
                    b.conversation_id, b.project_id, b.agent_id, b.branch_name
@@ -42,7 +42,7 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
             JOIN project_branches b ON b.conversation_id = k.conversation_id
             WHERE k.run_id = @run AND k.kind = 'turn' AND b.owner_user_id = @owner
             ORDER BY k.sequence DESC LIMIT 1;
-            """, connection))
+            """, ownerDb.Connection))
         {
             command.Parameters.AddWithValue("run", runId);
             command.Parameters.AddWithValue("owner", ownerUserId);

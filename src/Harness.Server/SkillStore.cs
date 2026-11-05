@@ -626,7 +626,7 @@ internal sealed class SkillStore
         return removed;
     }
 
-    private readonly OwnerRotation _retentionRotation = new();
+    private readonly OwnerVisitRotation _retentionRotation = new();
 
     private async Task<int> RetireInactiveAsync(Guid owner, DateTime cutoff, CancellationToken cancellationToken)
     {

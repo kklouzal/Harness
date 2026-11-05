@@ -37,31 +37,26 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             ON c.server_id=s.id AND c.kind=CASE WHEN s.auth_kind='oauth' THEN 'oauth' ELSE 'static' END
         """;
 
-    /// <summary>An open connection to the Harness database (the MCP services' own statements use it too).</summary>
-    internal async Task<NpgsqlConnection> OpenAsync(CancellationToken token)
-    {
-        var connection = new NpgsqlConnection(connectionString);
-        try
-        {
-            await connection.OpenAsync(token);
-            return connection;
-        }
-        catch
-        {
-            await connection.DisposeAsync();
-            throw;
-        }
-    }
+    internal string ConnectionString => connectionString;
+
+    /// <summary>The owner's scope for reads and independent statements (the MCP services' own statements use it too).</summary>
+    internal Task<OwnerTransaction> ScopeAsync(Guid owner, CancellationToken token) =>
+        OwnerDb.ScopeAsync(connectionString, owner, token);
+
+    /// <summary>The owner's transaction for atomic work; it rolls back unless committed.</summary>
+    internal Task<OwnerTransaction> BeginAsync(Guid owner, CancellationToken token) =>
+        OwnerDb.BeginAsync(connectionString, owner, token);
 
     // --- Servers -------------------------------------------------------------------------
 
     internal async Task<IReadOnlyList<McpServerRow>> ListServersAsync(Guid owner, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        return await ListServersAsync(connection, null, owner, token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
+        return await ListServersAsync(connection, ownerDb.Transaction, owner, token);
     }
 
-    internal static async Task<IReadOnlyList<McpServerRow>> ListServersAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+    internal static async Task<IReadOnlyList<McpServerRow>> ListServersAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, CancellationToken token)
     {
         await using var command = new NpgsqlCommand($"SELECT {ServerColumns} {ServerFrom} WHERE s.owner_user_id=@owner ORDER BY s.name",
@@ -75,11 +70,12 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
 
     internal async Task<McpServerRow?> GetServerAsync(Guid owner, Guid id, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        return await GetServerAsync(connection, null, owner, id, token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
+        return await GetServerAsync(connection, ownerDb.Transaction, owner, id, token);
     }
 
-    private static async Task<McpServerRow?> GetServerAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+    private static async Task<McpServerRow?> GetServerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid id, CancellationToken token)
     {
         await using var command = new NpgsqlCommand($"SELECT {ServerColumns} {ServerFrom} WHERE s.owner_user_id=@owner AND s.id=@id",
@@ -95,11 +91,12 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
 
     internal async Task<McpServerConfig?> FindConfigByNameAsync(Guid owner, string name, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("SELECT id FROM mcp_servers WHERE owner_user_id=@owner AND name=@name", connection);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("name", name);
-        return await command.ExecuteScalarAsync(token) is Guid id ? (await GetServerAsync(connection, null, owner, id, token))?.Config : null;
+        return await command.ExecuteScalarAsync(token) is Guid id ? (await GetServerAsync(connection, ownerDb.Transaction, owner, id, token))?.Config : null;
     }
 
     private static McpServerRow ReadServer(NpgsqlDataReader reader)
@@ -125,8 +122,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         if (input.Name is null || input.Url is null) throw Invalid(input.Name is null ? "name" : "url", "name and url are required.");
         var settings = Validate(input, null);
         var id = Guid.NewGuid();
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await BeginAsync(owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockOwnerAsync(connection, transaction, owner, token);
         await using (var count = new NpgsqlCommand("SELECT count(*) FROM mcp_servers WHERE owner_user_id=@owner", connection, transaction))
         {
@@ -157,8 +155,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     internal async Task<McpServerRow?> UpdateServerAsync(Guid owner, Guid id, long expectedRevision, McpServerInput input,
         CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await BeginAsync(owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var lockRow = new NpgsqlCommand("SELECT revision FROM mcp_servers WHERE id=@id AND owner_user_id=@owner FOR UPDATE",
             connection, transaction))
         {
@@ -200,7 +199,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <returns>True when deleted, false on a revision conflict, null when absent.</returns>
     internal async Task<bool?> DeleteServerAsync(Guid owner, Guid id, long? expectedRevision, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             WITH target AS (SELECT id, revision FROM mcp_servers WHERE id=@id AND owner_user_id=@owner FOR UPDATE),
             deleted AS (DELETE FROM mcp_servers s USING target WHERE s.id=target.id
@@ -420,7 +420,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
 
     public async Task<OAuthSnapshot?> ReadOAuthAsync(Guid owner, Guid serverId, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT ciphertext FROM mcp_credentials WHERE server_id=@server AND owner_user_id=@owner AND kind='oauth'", connection);
         command.Parameters.AddWithValue("server", serverId);
@@ -475,8 +476,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     public async Task<bool> ReplaceOAuthTokensAsync(Guid owner, Guid serverId, byte[]? expected, McpOAuthTokens? tokens,
         CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await BeginAsync(owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var server = new NpgsqlCommand(
             "SELECT 1 FROM mcp_servers WHERE id=@server AND owner_user_id=@owner AND auth_kind='oauth' FOR SHARE", connection, transaction))
         {
@@ -512,7 +514,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <summary>The decrypted static credential, or null when none is stored.</summary>
     internal async Task<McpStaticCredential?> ReadCredentialAsync(Guid owner, Guid serverId, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT ciphertext FROM mcp_credentials WHERE server_id=@server AND owner_user_id=@owner AND kind='static'", connection);
         command.Parameters.AddWithValue("server", serverId);
@@ -533,7 +536,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         string? protocolEra, JsonElement? serverInfo, string? instructions, bool discovery, CancellationToken token,
         McpServerFeatures? capabilities = null)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             UPDATE mcp_servers SET last_status=@status, last_error=@error, last_checked_at=clock_timestamp()
                 {(discovery ? ", protocol_era=@era, server_info=@info, instructions=@instructions, capabilities=@capabilities" : "")}
@@ -580,8 +584,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     internal async Task<ReconcileOutcome> ReconcileToolsAsync(Guid owner, Guid serverId, long revision,
         IReadOnlyList<McpAdvertisedTool> tools, CancellationToken token, McpServerFeatures? features = null)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await BeginAsync(owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         string serverName;
         bool trust;
         await using (var lockServer = new NpgsqlCommand(
@@ -830,7 +835,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <returns>The server's tools (present first, then removed), or null when the server does not exist.</returns>
     internal async Task<IReadOnlyList<ToolRow>?> ListToolsAsync(Guid owner, Guid serverId, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using (var exists = new NpgsqlCommand("SELECT 1 FROM mcp_servers WHERE id=@server AND owner_user_id=@owner", connection))
         {
             exists.Parameters.AddWithValue("server", serverId);
@@ -852,7 +858,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     {
         if (readOnly is not null && McpResourceTools.IsReserved(toolName))
             throw McpException.InvalidField("readOnly", "Harness's resource tools only read; they are always read-only.");
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             UPDATE mcp_server_tools SET default_enabled=COALESCE(@default, default_enabled), read_only=COALESCE(@read_only, read_only)
             WHERE server_id=@server AND owner_user_id=@owner AND tool_name=@tool
@@ -871,8 +878,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     internal async Task<ToolRow?> ApproveToolAsync(Guid owner, Guid serverId, string toolName, string expectedPendingSha256,
         CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await BeginAsync(owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         string serverName;
         string? pending;
         string? pendingSha;
@@ -944,8 +952,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     internal async Task<IReadOnlyList<string>> ReconcilePromptsAsync(Guid owner, Guid serverId, long revision,
         IReadOnlyList<McpAdvertisedPrompt>? prompts, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await BeginAsync(owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         string serverName;
         await using (var lockServer = new NpgsqlCommand(
             "SELECT name FROM mcp_servers WHERE id=@server AND owner_user_id=@owner AND revision=@revision FOR UPDATE",
@@ -1032,7 +1041,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <returns>The server's prompts (present first, then removed), or null when the server does not exist.</returns>
     internal async Task<IReadOnlyList<PromptRow>?> ListPromptsAsync(Guid owner, Guid serverId, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {PromptColumns} FROM mcp_servers s LEFT JOIN mcp_server_prompts p ON p.server_id=s.id
             WHERE s.id=@server AND s.owner_user_id=@owner
@@ -1058,7 +1068,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     internal async Task<IReadOnlyList<(PromptRow Prompt, bool Completions)>> ListConversationPromptsAsync(Guid owner,
         Guid conversationId, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {PromptColumns}, COALESCE((s.capabilities->>'completions')::boolean, false)
             FROM mcp_conversation_servers cs
@@ -1079,7 +1090,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     internal async Task RecordResourceCountsAsync(Guid owner, Guid serverId, long revision, McpResourceCounts? counts,
         CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE mcp_servers SET resource_count=@resources, resource_template_count=@templates, resource_counts_complete=@complete
             WHERE id=@server AND owner_user_id=@owner AND revision=@revision
@@ -1100,7 +1112,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     internal async Task<(bool Found, McpServerRow? Server)> GetEnabledServerAsync(Guid owner, Guid conversationId, Guid serverId,
         CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using (var command = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM mcp_conversation_servers cs
                 WHERE cs.conversation_id=harness_mcp_selection_conversation(c.id) AND cs.owner_user_id=c.owner_user_id
@@ -1117,7 +1130,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
                 case false: return (true, null);
             }
         }
-        return (true, await GetServerAsync(connection, null, owner, serverId, token));
+        return (true, await GetServerAsync(connection, ownerDb.Transaction, owner, serverId, token));
     }
 
     // --- Execution ---------------------------------------------------------------------------
@@ -1127,8 +1140,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
 
     internal async Task<CallTarget?> GetCallTargetAsync(Guid owner, Guid serverId, string toolName, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        var server = await GetServerAsync(connection, null, owner, serverId, token);
+        await using var ownerDb = await ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
+        var server = await GetServerAsync(connection, ownerDb.Transaction, owner, serverId, token);
         if (server is null) return null;
         await using var command = new NpgsqlCommand(
             "SELECT read_only, removed_at IS NULL, kind FROM mcp_server_tools WHERE server_id=@server AND tool_name=@tool", connection);

@@ -194,8 +194,8 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         poll_error, merge_settled_at, created_at, updated_at, checks::text
         """;
 
-    private readonly OwnerRotation _pullRequestRotation = new();
-    private readonly OwnerRotation _fetchRotation = new();
+    private readonly OwnerVisitRotation _pullRequestRotation = new();
+    private readonly OwnerVisitRotation _fetchRotation = new();
 
     internal async Task<UpstreamSettings?> GetAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {

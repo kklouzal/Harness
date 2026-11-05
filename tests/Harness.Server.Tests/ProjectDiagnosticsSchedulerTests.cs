@@ -11,6 +11,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class ProjectDiagnosticsSchedulerTests
 {
+    private static readonly Guid Owner = Guid.NewGuid();
+
     private static CancellationToken Token => TestContext.Current.CancellationToken;
     private static readonly TimeSpan Settle = TimeSpan.FromMilliseconds(300);
 
@@ -24,7 +26,7 @@ public sealed class ProjectDiagnosticsSchedulerTests
         internal readonly SemaphoreSlim Started = new(0);
         internal readonly SemaphoreSlim Finished = new(0);
 
-        public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid conversationId, bool requested, CancellationToken cancellationToken)
+        public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken)
         {
             Calls.Enqueue((conversationId, requested));
             var running = Interlocked.Increment(ref _running);
@@ -84,7 +86,7 @@ public sealed class ProjectDiagnosticsSchedulerTests
         {
             var worktree = Guid.NewGuid();
             for (var index = 0; index < 5; index++)
-                Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Request(worktree, ProjectAnalysisTrigger.Changed));
+                Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Changed));
             Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Activity(worktree));
             await Task.Delay(TimeSpan.FromMilliseconds(100), Token);
             Assert.Empty(executor.Calls); // still inside the debounce window
@@ -103,8 +105,8 @@ public sealed class ProjectDiagnosticsSchedulerTests
         using (scheduler)
         {
             var worktree = Guid.NewGuid();
-            scheduler.Request(worktree, ProjectAnalysisTrigger.Changed);
-            scheduler.Request(worktree, ProjectAnalysisTrigger.Requested); // pulls the ten-minute debounce in
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Changed);
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Requested); // pulls the ten-minute debounce in
             await WaitAsync(executor.Finished);
             Assert.Equal([(worktree, true)], executor.Calls);
             await scheduler.StopAsync(Token);
@@ -119,11 +121,11 @@ public sealed class ProjectDiagnosticsSchedulerTests
         {
             var worktree = Guid.NewGuid();
             executor.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            scheduler.Request(worktree, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Requested);
             await WaitAsync(executor.Started);
             // Requests while running neither start a second analysis nor cancel the first.
-            Assert.Equal(ProjectAnalysisActivity.Running, scheduler.Request(worktree, ProjectAnalysisTrigger.Requested));
-            Assert.Equal(ProjectAnalysisActivity.Running, scheduler.Request(worktree, ProjectAnalysisTrigger.Initial));
+            Assert.Equal(ProjectAnalysisActivity.Running, scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Requested));
+            Assert.Equal(ProjectAnalysisActivity.Running, scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Initial));
             await Task.Delay(Settle, Token);
             Assert.Single(executor.Calls);
             executor.Gate.SetResult();
@@ -144,7 +146,7 @@ public sealed class ProjectDiagnosticsSchedulerTests
         {
             executor.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             var worktrees = Enumerable.Range(0, 4).Select(_ => Guid.NewGuid()).ToArray();
-            foreach (var worktree in worktrees) scheduler.Request(worktree, ProjectAnalysisTrigger.Requested);
+            foreach (var worktree in worktrees) scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Requested);
             await WaitAsync(executor.Started);
             await Task.Delay(Settle, Token);
             Assert.Single(executor.Calls);
@@ -165,10 +167,10 @@ public sealed class ProjectDiagnosticsSchedulerTests
             var worktree = Guid.NewGuid();
             var parent = Guid.NewGuid();
             var child = Guid.NewGuid();
-            scheduler.TurnStarted(parent, worktree);
-            scheduler.TurnStarted(child, worktree);
-            scheduler.TurnStarted(child, worktree); // idempotent per run
-            scheduler.Request(worktree, ProjectAnalysisTrigger.Changed);
+            scheduler.TurnStarted(Owner, parent, worktree);
+            scheduler.TurnStarted(Owner, child, worktree);
+            scheduler.TurnStarted(Owner, child, worktree); // idempotent per run
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Changed);
             await Task.Delay(Settle, Token);
             Assert.Empty(executor.Calls);
             scheduler.TurnEnded(child, changedFiles: false);
@@ -179,10 +181,10 @@ public sealed class ProjectDiagnosticsSchedulerTests
             Assert.Equal([(worktree, false)], executor.Calls);
 
             var other = Guid.NewGuid();
-            scheduler.TurnStarted(parent, other);
-            scheduler.Request(other, ProjectAnalysisTrigger.Initial);
+            scheduler.TurnStarted(Owner, parent, other);
+            scheduler.Request(Owner, other, ProjectAnalysisTrigger.Initial);
             await WaitAsync(executor.Finished);
-            scheduler.Request(other, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(Owner, other, ProjectAnalysisTrigger.Requested);
             await WaitAsync(executor.Finished);
             Assert.Equal([(worktree, false), (other, false), (other, true)], executor.Calls);
             scheduler.TurnEnded(Guid.NewGuid(), changedFiles: true); // an unknown run changes nothing
@@ -201,16 +203,16 @@ public sealed class ProjectDiagnosticsSchedulerTests
             var worktree = Guid.NewGuid();
             var run = Guid.NewGuid();
             executor.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            scheduler.Request(worktree, ProjectAnalysisTrigger.Initial);
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Initial);
             await WaitAsync(executor.Started);
-            scheduler.TurnStarted(run, worktree);
+            scheduler.TurnStarted(Owner, run, worktree);
             scheduler.TurnEnded(run, changedFiles: true);
             await WaitAsync(executor.Finished);
             Assert.Equal([worktree], executor.Cancelled);
             executor.Gate.SetResult();
             await WaitAsync(executor.Finished);
             Assert.Equal(2, executor.Calls.Count);
-            scheduler.TurnStarted(run, worktree);
+            scheduler.TurnStarted(Owner, run, worktree);
             scheduler.TurnEnded(run, changedFiles: false); // no change: nothing queued
             await Task.Delay(Settle, Token);
             Assert.Equal(2, executor.Calls.Count);
@@ -226,13 +228,13 @@ public sealed class ProjectDiagnosticsSchedulerTests
         {
             var worktree = Guid.NewGuid();
             executor.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            scheduler.Request(worktree, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Requested);
             await WaitAsync(executor.Started);
             scheduler.Forget(worktree);
             await WaitAsync(executor.Finished);
             Assert.Equal([worktree], executor.Cancelled);
             var queued = Guid.NewGuid();
-            scheduler.Request(queued, ProjectAnalysisTrigger.Changed);
+            scheduler.Request(Owner, queued, ProjectAnalysisTrigger.Changed);
             scheduler.Forget(queued);
             await Task.Delay(TimeSpan.FromMilliseconds(500), Token);
             Assert.Single(executor.Calls);
@@ -249,14 +251,14 @@ public sealed class ProjectDiagnosticsSchedulerTests
         {
             var worktree = Guid.NewGuid();
             executor.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            scheduler.Request(worktree, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Requested);
             await WaitAsync(executor.Started);
             await scheduler.StopAsync(Token);
             Assert.Equal([worktree], executor.Cancelled);
             // Runs that settle after shutdown still report their turns; that must never throw.
             scheduler.Dispose();
             var late = Guid.NewGuid();
-            scheduler.TurnStarted(late, worktree);
+            scheduler.TurnStarted(Owner, late, worktree);
             scheduler.TurnEnded(late, changedFiles: true);
             Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Activity(worktree));
         }
@@ -270,16 +272,16 @@ public sealed class ProjectDiagnosticsSchedulerTests
         {
             executor.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
             var busy = Guid.NewGuid();
-            scheduler.Request(busy, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(Owner, busy, ProjectAnalysisTrigger.Requested);
             await WaitAsync(executor.Started);
             var watch = System.Diagnostics.Stopwatch.StartNew();
             for (var index = 0; index < 1_000; index++)
             {
                 var worktree = Guid.NewGuid();
                 var run = Guid.NewGuid();
-                scheduler.TurnStarted(run, worktree);
+                scheduler.TurnStarted(Owner, run, worktree);
                 scheduler.TurnEnded(run, changedFiles: true);
-                scheduler.Request(busy, ProjectAnalysisTrigger.Changed);
+                scheduler.Request(Owner, busy, ProjectAnalysisTrigger.Changed);
             }
             // Synchronous, in-memory bookkeeping only: far below any turn's own latency.
             Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"1,000 request rounds took {watch.Elapsed}.");
@@ -297,9 +299,9 @@ public sealed class ProjectDiagnosticsSchedulerTests
             var first = Guid.NewGuid();
             var second = Guid.NewGuid();
             var third = Guid.NewGuid();
-            scheduler.Request(first, ProjectAnalysisTrigger.Changed);
-            scheduler.Request(second, ProjectAnalysisTrigger.Changed);
-            Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Request(third, ProjectAnalysisTrigger.Changed));
+            scheduler.Request(Owner, first, ProjectAnalysisTrigger.Changed);
+            scheduler.Request(Owner, second, ProjectAnalysisTrigger.Changed);
+            Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Request(Owner, third, ProjectAnalysisTrigger.Changed));
             Assert.Equal(ProjectAnalysisActivity.Idle, scheduler.Activity(first));
             Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Activity(second));
             Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Activity(third));

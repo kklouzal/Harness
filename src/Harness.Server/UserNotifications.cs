@@ -509,12 +509,12 @@ internal static class UserNotificationEndpoints
         UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(
-            configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
-        if (!await PendingUserQuestionStore.ClearAsync(
-                ownerDb.Connection, ownerDb.Transaction, currentIdentity.User.Id, conversationId,
-                executionId, cancellationToken))
-            return Results.NotFound();
+        await using (var ownerDb = await OwnerDb.ScopeAsync(
+            configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken))
+            if (!await PendingUserQuestionStore.ClearAsync(
+                    ownerDb.Connection, ownerDb.Transaction, currentIdentity.User.Id, conversationId,
+                    executionId, cancellationToken))
+                return Results.NotFound();
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
@@ -782,7 +782,7 @@ internal sealed class UserNotificationWorker(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
     private readonly WebPushTransport? _push = settings.Enabled ? new(settings) : null;
-    private readonly OwnerRotation _rotation = new();
+    private readonly OwnerVisitRotation _rotation = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

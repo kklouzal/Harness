@@ -19,20 +19,22 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
     /// abandoned branch) refuses the turn or command with <see cref="CodingWorktreeUnavailableException.Removed"/>
     /// instead of reaching <see cref="ExecutionRootResolver.Prepare"/> as a missing directory.
     /// </summary>
-    internal async Task EnsureWorktreeAsync(ExecutionRoot root, CancellationToken cancellationToken)
+    internal async Task EnsureWorktreeAsync(Guid ownerUserId, ExecutionRoot root, CancellationToken cancellationToken)
     {
         if (root.Kind != ExecutionRootKind.Worktree) return;
-        var branch = await Service.Store.GetBranchAsync(root.CodingConversationId!.Value, cancellationToken);
-        if (branch is { WorktreeState: "pending" or "removed" }) await Service.EnsureWorktreeAsync(branch, cancellationToken);
+        var branch = await Service.Store.GetBranchAsync(ownerUserId, root.CodingConversationId!.Value, cancellationToken);
+        if (branch is null) return;
+        await Service.EnsureNotRenamingAsync(branch, cancellationToken);
+        if (branch.WorktreeState != "present") await Service.EnsureWorktreeAsync(branch, cancellationToken);
     }
 
     internal async Task<CodingRunSession?> OpenAsync(RunWorker.RunClaim claim, ExecutionRoot root, CancellationToken cancellationToken)
     {
         if (root.Kind != ExecutionRootKind.Worktree) return null;
-        var branch = await Service.Store.GetBranchAsync(root.CodingConversationId!.Value, cancellationToken)
+        var branch = await Service.Store.GetBranchAsync(claim.OwnerUserId, root.CodingConversationId!.Value, cancellationToken)
                      ?? throw new InvalidOperationException("The coding conversation's branch record is missing; nothing was run.");
         // In-memory and O(1): automatic analyses of this worktree wait while the run works.
-        Diagnostics?.Scheduler.TurnStarted(claim.Id, branch.ConversationId);
+        Diagnostics?.Scheduler.TurnStarted(claim.OwnerUserId, claim.Id, branch.ConversationId);
         return new(Service, Service.Worktree(branch), claim, root, logger, Diagnostics);
     }
 
@@ -53,7 +55,7 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
         CodingCheckpoint? committed = null;
         try
         {
-            branch = await Service.Store.GetBranchAsync(claim.ConversationId, cancellationToken);
+            branch = await Service.Store.GetBranchAsync(claim.OwnerUserId, claim.ConversationId, cancellationToken);
             if (branch is { ConversationExists: true, WorktreeState: "present" })
             {
                 committed = await Service.CommitTurnAsync(Service.Worktree(branch), claim.OwnerUserId, claim.Id, cancellationToken);
@@ -63,7 +65,7 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
                 {
                     await upstream.UpdateAfterTurnCommitAsync(claim.OwnerUserId, branch.ProjectId, branch.ConversationId,
                         moved.Tip, moved.Rewritten, cancellationToken);
-                    await Service.Store.SetNotifiedTipAsync(branch.ConversationId, moved.Tip, cancellationToken);
+                    await Service.Store.SetNotifiedTipAsync(claim.OwnerUserId, branch.ConversationId, moved.Tip, cancellationToken);
                 }
             }
         }
@@ -77,7 +79,7 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
         if (branch is null) return;
         try
         {
-            await Service.Store.RecordTurnSettledAsync(claim.Id, cancellationToken);
+            await Service.Store.RecordTurnSettledAsync(claim.OwnerUserId, claim.Id, cancellationToken);
         }
         catch (Exception failure)
         {
@@ -141,11 +143,11 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
     internal async Task<(string Content, IReadOnlyList<Guid> Rewinds, bool ForkNoted)?> FrameAsync(string? lastNoticedMode,
         CancellationToken cancellationToken)
     {
-        var rewinds = await CodingOverlay.PendingRewindNotesAsync(service.Store.ConnectionString, Worktree.ConversationId,
+        var rewinds = await CodingOverlay.PendingRewindNotesAsync(service.Store.ConnectionString, claim.OwnerUserId, Worktree.ConversationId,
             cancellationToken);
         var fork = claim.IsSubagent || claim.ConversationId != Worktree.ConversationId
             ? null
-            : await CodingOverlay.PendingForkNoteAsync(service.Store.ConnectionString, Worktree.ConversationId, cancellationToken);
+            : await CodingOverlay.PendingForkNoteAsync(service.Store.ConnectionString, claim.OwnerUserId, Worktree.ConversationId, cancellationToken);
         var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds, fork);
         return content is null ? null : (content, rewinds.Select(rewind => rewind.Id).ToArray(), fork is not null);
     }
@@ -157,7 +159,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
     internal Task<ProjectDiagnosticsService.FrameDue?> DiagnosticsFrameAsync(string? lastNoticedKey, CancellationToken cancellationToken) =>
         diagnostics is null || claim.IsSubagent || claim.ConversationId != Worktree.ConversationId
             ? Task.FromResult<ProjectDiagnosticsService.FrameDue?>(null)
-            : diagnostics.FrameAsync(Worktree.ConversationId, lastNoticedKey, cancellationToken);
+            : diagnostics.FrameAsync(claim.OwnerUserId, Worktree.ConversationId, lastNoticedKey, cancellationToken);
 
     /// <summary>The <c>diagnostics</c> tool with project scope (subagent children read their parent's worktree cache).</summary>
     internal Task<(string Content, bool Success)> ProjectDiagnosticsToolAsync(LanguageTools.DiagnosticsArguments arguments,
@@ -169,10 +171,10 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                 scope = "project",
                 error = "Project diagnostics are unavailable in this runtime."
             }), false))
-            : diagnostics.ToolAsync(root.Descriptor, root.ServerPath, arguments, cancellationToken);
+            : diagnostics.ToolAsync(claim.OwnerUserId, root.Descriptor, root.ServerPath, arguments, cancellationToken);
 
     private async Task<string> AgentNameAsync(CancellationToken cancellationToken) =>
-        _agentName ??= await service.AgentNameAsync(Worktree.Branch.AgentId, cancellationToken);
+        _agentName ??= await service.AgentNameAsync(claim.OwnerUserId, Worktree.Branch.AgentId, cancellationToken);
 
     /// <summary>Runs one git tool call; returns the model-facing JSON result and success.</summary>
     internal async Task<(string Content, bool Success)> ExecuteToolAsync(GitTools.Arguments arguments, Guid executionId,
@@ -180,7 +182,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
     {
         try
         {
-            var runSequence = arguments.Mutating ? await service.Store.ToolRunSequenceAsync(executionId, cancellationToken) : null;
+            var runSequence = arguments.Mutating ? await service.Store.ToolRunSequenceAsync(claim.OwnerUserId, executionId, cancellationToken) : null;
             var content = arguments.Tool switch
             {
                 GitTools.InspectName => await InspectAsync(arguments, cancellationToken),
@@ -201,7 +203,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
     {
         var engine = service.Engine;
         var root = Worktree.Root;
-        var branch = await service.Store.GetBranchAsync(Worktree.ConversationId, cancellationToken) ?? Worktree.Branch;
+        var branch = await service.Store.GetBranchAsync(claim.OwnerUserId, Worktree.ConversationId, cancellationToken) ?? Worktree.Branch;
         switch (arguments.Action)
         {
             case "status":
@@ -211,7 +213,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                     var (entries, truncated) = await engine.StatusAsync(root, 200, cancellationToken);
                     var conflicts = branch.SyncOperation is null ? [] : await engine.ConflictedPathsAsync(root, cancellationToken);
                     var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
-                    var latest = await service.Store.LatestCheckpointAsync(branch.ConversationId, cancellationToken);
+                    var latest = await service.Store.LatestCheckpointAsync(claim.OwnerUserId, branch.ConversationId, cancellationToken);
                     return ModelInputJson.Serialize(new
                     {
                         action = "status",
@@ -233,7 +235,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                     var from = arguments.Against switch
                     {
                         "head" => await engine.HeadAsync(root, cancellationToken),
-                        "checkpoint" => (await service.Store.GetCheckpointAsync(branch.ConversationId, arguments.CheckpointId!.Value,
+                        "checkpoint" => (await service.Store.GetCheckpointAsync(claim.OwnerUserId, branch.ConversationId, arguments.CheckpointId!.Value,
                                              cancellationToken) ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation."))
                             .CommitSha,
                         _ => await service.MergeBaseAsync(Worktree, cancellationToken)
@@ -255,7 +257,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                 }
             case "history":
                 {
-                    var page = await service.Store.ListCheckpointsAsync(branch.ConversationId, arguments.Limit + 1, null, cancellationToken);
+                    var page = await service.Store.ListCheckpointsAsync(claim.OwnerUserId, branch.ConversationId, arguments.Limit + 1, null, cancellationToken);
                     return ModelInputJson.Serialize(new
                     {
                         action = "history",
@@ -269,7 +271,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                     Guid? checkpointId = null;
                     if (arguments.CheckpointId is { } id)
                     {
-                        var checkpoint = await service.Store.GetCheckpointAsync(branch.ConversationId, id, cancellationToken)
+                        var checkpoint = await service.Store.GetCheckpointAsync(claim.OwnerUserId, branch.ConversationId, id, cancellationToken)
                                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
                         commit = checkpoint.CommitSha;
                         checkpointId = id;
@@ -295,7 +297,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
         }
         CodingCheckpoint? checkpoint = null;
         if (arguments.CheckpointId is { } id)
-            checkpoint = await service.Store.GetCheckpointAsync(Worktree.ConversationId, id, cancellationToken)
+            checkpoint = await service.Store.GetCheckpointAsync(claim.OwnerUserId, Worktree.ConversationId, id, cancellationToken)
                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
         var outcome = await service.RestoreAsync(Worktree, checkpoint, arguments.Paths, "files", "agent", cancellationToken);
         return ModelInputJson.Serialize(new

@@ -373,7 +373,8 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
 
     private async Task<Consumed?> ConsumeAsync(Guid owner, string state, CancellationToken token)
     {
-        await using var connection = await store.OpenAsync(token);
+        await using var ownerDb = await store.ScopeAsync(owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE mcp_oauth_flows SET consumed_at=clock_timestamp()
             WHERE state_sha256=@state AND owner_user_id=@owner AND consumed_at IS NULL
@@ -387,7 +388,8 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
 
     private async Task RecordAsync(Flow flow, string state, CancellationToken token)
     {
-        await using var connection = await store.OpenAsync(token);
+        await using var ownerDb = await store.ScopeAsync(flow.Owner, token);
+        var connection = ownerDb.Connection;
         // Each server keeps only its unexpired flows.
         await using var command = new NpgsqlCommand("""
             DELETE FROM mcp_oauth_flows WHERE server_id=@server AND (expires_at < clock_timestamp() OR consumed_at IS NOT NULL);

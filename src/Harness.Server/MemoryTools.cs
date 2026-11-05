@@ -917,8 +917,8 @@ internal sealed partial class MemoryStore
     }
 
     private readonly Dictionary<Guid, BackfillSweep> _backfill = [];
-    private readonly OwnerRotation _backfillRotation = new();
-    private readonly OwnerRotation _indexClaimRotation = new();
+    private readonly OwnerVisitRotation _backfillRotation = new();
+    private readonly OwnerVisitRotation _indexClaimRotation = new();
 
     private const string EmbeddingProfilesSql = """
         embedding_profiles AS MATERIALIZED (
