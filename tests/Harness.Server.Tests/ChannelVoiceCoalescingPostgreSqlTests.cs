@@ -284,6 +284,35 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ARouteFencedWhileTheReplyIsSynthesizedIsNeverPlayed()
+    {
+        await WithVoiceFixtureAsync("fenced-synthesis", async voice =>
+        {
+            foreach (var (key, fence) in new[] {
+                ("closed", "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id"),
+                ("demoted", "UPDATE users SET role='User' WHERE id=@id") })
+            {
+                var spoken = await voice.SayAsync(key, "ann", "Ann", "what time is it?");
+                await voice.CompleteAsync(await voice.RunOfAsync(spoken), "It is noon.");
+                await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+                // Claimed while current; the fence lands while the reply is being synthesized.
+                var delivery = Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
+                Assert.True(delivery.BindingActive);
+                await ExecuteAsync(voice.Cs, fence, key == "closed" ? voice.BindingId : voice.Owner);
+
+                Assert.False(await voice.Outbox.MarkFirstAudioAsync(delivery, CancellationToken.None));
+                Assert.Equal("skipped:none", await ScalarAsync<string>(voice.Cs, """
+                    SELECT status || ':' || COALESCE(first_audio_at::text, 'none') FROM channel_voice_outbox WHERE id=@id
+                    """, delivery.Id));
+                await ExecuteAsync(voice.Cs, """
+                    UPDATE channel_bindings SET enabled=TRUE WHERE id=@id;
+                    UPDATE users SET role='Administrator' WHERE id=(SELECT owner_user_id FROM channel_bindings WHERE id=@id);
+                    """, voice.BindingId);
+            }
+        });
+    }
+
+    [PostgreSqlFact]
     public async Task ATurnThatMayHaveHadSideEffectsFinishesAndTheWaitingUtterancesBatch()
     {
         await WithVoiceFixtureAsync("ineligible", async voice =>

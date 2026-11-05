@@ -131,7 +131,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     if (scenario is "empty" or "empty_context_only") Assert.Null(warning);
                     else Assert.Contains("could not complete transcription", warning);
                 }
-                var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(contexts.Read(account, target));
+                var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(contexts.Read(account, target, await VoiceContextRouteAsync(account, target)));
                 var retainsHistory = scenario is "context_only" or "allowed" or "allowlist_revoked";
                 if (retainsHistory)
                 {

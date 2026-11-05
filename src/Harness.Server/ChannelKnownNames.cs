@@ -7,7 +7,9 @@ using NpgsqlTypes;
 /// bridge's cache starts empty after a restart (the member list it could fill it from is not served
 /// by the current Cloak backend), so without this a multi-user voice binding labels everyone
 /// "unknown user" until each person sends a text message. Names from the same server are preferred.
-/// Answers are cached briefly; a miss is cached too, so an unknown user costs one query per window.
+/// Answers are cached briefly; a miss is cached too, so an unknown user costs one query per window. The
+/// names are read from the room owner's private rows, so the cache is the owner's too (spec 11.2): another
+/// owner's room on the same connection and server never reuses them.
 /// </summary>
 internal sealed class ChannelKnownNames(IConfiguration configuration, TimeProvider timeProvider)
 {
@@ -15,7 +17,7 @@ internal sealed class ChannelKnownNames(IConfiguration configuration, TimeProvid
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(10);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-    private readonly Dictionary<(Guid Account, string? Scope, string User), (long At, string? Display, string? UserName)> _cache = [];
+    private readonly Dictionary<(Guid Owner, Guid Account, string? Scope, string User), (long At, string? Display, string? UserName)> _cache = [];
     private readonly Lock _gate = new();
 
     internal static string SchemaSql => """
@@ -27,7 +29,7 @@ internal sealed class ChannelKnownNames(IConfiguration configuration, TimeProvid
     internal async Task<(string? DisplayName, string? UserName)> ReadAsync(Guid ownerUserId, Guid accountId,
         string? scopeId, string nativeUserId, CancellationToken cancellationToken)
     {
-        var key = (accountId, scopeId, nativeUserId);
+        var key = (ownerUserId, accountId, scopeId, nativeUserId);
         lock (_gate)
             if (_cache.TryGetValue(key, out var cached) && timeProvider.GetElapsedTime(cached.At) < Lifetime)
                 return (cached.Display, cached.UserName);

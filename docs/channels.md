@@ -90,7 +90,7 @@ A route's generation ends when its binding is disabled, re-enabled, re-addressed
 
 **Connection lifecycle.** Disabling or deleting a connection, or replacing its credentials or configuration, ends the connection generation in the same commit. That fences new admission, dispatch and late callbacks from the old bridge for every owner at once. One resumable row per affected owner (`channel_connection_maintenance`) then settles that owner's work under bounded owner transactions, in any account state, serialized with owner purge through the owner row. Nothing is rerouted and no private history or receipt is erased. Deleting a connection keeps its row as a tombstone with its configuration and credentials removed; bindings on it stay disabled (`connection_deleted`) until their owners delete them.
 
-**Identity changes.** The connection records the identity it authenticated. When a later identity differs, or the configuration changes, native address strings no longer prove the same destinations, so every binding on it is suspended (`connection_identity_changed`) until its owner confirms and re-enables it. Replacing a credential that keeps the same identity leaves bindings enabled for new events.
+**Identity changes.** The connection records the identity it authenticated. When a later identity differs, or the configuration changes, native address strings no longer prove the same destinations, so every binding on it is suspended (`connection_identity_changed`) until its owner confirms and re-enables it. Until the lifecycle worker (woken by the report) has applied that suspension, the pending maintenance row already refuses new events on those routes (`connection_fenced`) and fences their delivery. Replacing a credential that keeps the same identity leaves bindings enabled for new events.
 
 ## Plugin boundary
 
@@ -417,7 +417,8 @@ The Cloak bot plays YouTube audio in the voice channel it is in. Anyone who can 
   - `volume` takes a `level` from 1 to 10, or a relative `change`.
   - `remove` takes the track `number` from `status`. `status` returns the current track, the volume, the numbered upcoming tracks and the last few tracks that could not play.
   - Every result has a one-sentence `message` and the music's state.
-  - Tracks the agent queued are named "requested by" the speaker of the voice turn. They post no notices in a text channel; a later failure shows in `status`.
+  - Every action except `search`, `status` included, needs the bot in a voice channel this conversation is bound to. The connection and its one voice session are shared by every administrator's bindings, so the tool never reads or changes the music while the bot is in someone else's room (or none), even in the same server.
+  - Tracks the agent queued are named "requested by" the speaker of the voice turn. `status` names that requester only to agents of the owner whose agent queued it (and names native `/play` requesters, who are the server's own); another owner's tracks show their titles without a requester. They post no notices in a text channel; a later failure shows in `status`.
   - The text commands and the tool act on the same queue.
 - **Spoken replies.** A reply that comes while a track is playing is mixed into it, so the music never stops. The music ducks 12 dB under the voice: it fades down over 150 ms before the voice starts and back up over 400 ms once the voice has been quiet for 1.5 seconds, so it stays down between the sentences of one reply. The voice is never scaled by the music volume, and the sum is clipped to the sample range. The reply starts behind the music already queued for the voice connection (up to about a second), and it is recorded as finished once its last sample has played out. If the track ends, or is skipped or stopped, during the reply, the reply finishes over silence. A reply when no track is playing plays on its own, and a track due to start waits until 2.5 seconds after the reply's last chunk. A media detach or reattach pauses the track, which resumes from where listeners left off.
 
@@ -440,7 +441,12 @@ responses remains a separate policy.
 current snapshot as `{ context: ... }`, or `{ context: null }` when that room has
 no active context. The endpoint uses `Cache-Control: no-store`, requires
 an enabled, available Cloak voice binding and authenticated enabled account, and
-cannot expose a different room on the account. Context is ephemeral: room/session
+cannot expose a different room on the account. Speech is kept for the binding
+route it was transcribed for (binding and route generation): after the binding is
+deleted and the room bound again, possibly by another administrator, or after it
+is closed and reopened, the room's roster stays but the earlier transcripts and
+the speaker names they supplied are not shown, and the next transcript starts the
+history again. Context is ephemeral: room/session
 changes, loss of listening authority, account shutdown and server restart retire
 it. Late transcription results from a retired session cannot populate its
 replacement. This is recent speech context, not retained raw audio or a permanent

@@ -1831,12 +1831,13 @@ internal sealed partial class CloakBridgeProcess(
 
     // One cloak_music action (voice-music.mjs via bridge handleMusicTool). The bridge answers once
     // the action took effect; a search and a playlist read are bounded there (60 s and 2 minutes).
-    internal async Task<JsonElement> MusicAsync(string scopeId, CloakToolArguments arguments, string? requester,
-        CancellationToken cancellationToken)
+    internal async Task<JsonElement> MusicAsync(string scopeId, IReadOnlyList<string> conversationIds, string requesterTag,
+        CloakToolArguments arguments, string? requester, CancellationToken cancellationToken)
     {
         using var operation = EnterOperation(cancellationToken);
         cancellationToken = operation.Token;
-        if (string.IsNullOrWhiteSpace(scopeId) || arguments.MusicAction is null)
+        if (string.IsNullOrWhiteSpace(scopeId) || arguments.MusicAction is null || conversationIds.Count == 0
+            || conversationIds.Any(string.IsNullOrWhiteSpace) || string.IsNullOrWhiteSpace(requesterTag))
             throw new ChannelProtocolException("Cloak music request is invalid.");
         var completion = new TaskCompletionSource<(bool Succeeded, JsonElement Result, string? Error)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1849,6 +1850,8 @@ internal sealed partial class CloakBridgeProcess(
                 ["type"] = "music",
                 ["operationId"] = operationId,
                 ["scopeId"] = scopeId,
+                ["conversationIds"] = conversationIds,
+                ["requesterTag"] = requesterTag,
                 ["action"] = arguments.MusicAction,
             };
             if (arguments.Query is not null) command["query"] = arguments.Query;

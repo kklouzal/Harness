@@ -293,7 +293,12 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var utterance = new CloakVoiceUtterance("roster-label", "roster-label", "voice-name-scope", "participant-room",
                 "alice", "Actual known Alice", "/unused.wav", "audio/wav", now, session, now, now);
             Assert.True(contexts.TryCapture(account, utterance, out var token));
-            Assert.True(contexts.Append(account, token!, utterance, "private transcript text must never be in this roster response"));
+            await using (var read = new NpgsqlCommand("SELECT route_generation FROM channel_bindings WHERE id=@id", connection))
+            {
+                read.Parameters.AddWithValue("id", id);
+                Assert.True(contexts.Append(account, token!, utterance, "private transcript text must never be in this roster response",
+                    new(id, (long)(await read.ExecuteScalarAsync())!)));
+            }
             contexts.Observe(account, 1, session, new("connected", "voice-name-scope", "participant-room", now,
                 [alice, bob], true, "duplexReady", true, true));
             using var response = await fixture.Client.GetAsync($"/api/channel-bindings/{id}/voice/participants");

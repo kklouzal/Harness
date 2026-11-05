@@ -51,7 +51,7 @@ internal static class ChannelRouteAdmission
             return null;
         }
         var route = await ResolveAsync(system, null, request.Account.Id, request.Address, cancellationToken);
-        var refusal = route is null ? "no_route" : await RefusalAsync(system, null, route, request.OccurredAt, DateTime.UtcNow, cancellationToken);
+        var refusal = route is null ? "no_route" : await RefusalAsync(system, null, route, request.Account.Id, request.OccurredAt, DateTime.UtcNow, cancellationToken);
         if (refusal is not null)
         {
             await RejectAsync(system, null, request.Account.Id, Stream, request.EventKey, request.NativeMessageId,
@@ -71,7 +71,7 @@ internal static class ChannelRouteAdmission
         var lockedGeneration = await ReadUsableGenerationAsync(connection, transaction, request.Account, cancellationToken, lockRow: true);
         refusal = lockedGeneration != connectionGeneration ? "connection_fenced"
             : !await LockCurrentBindingAsync(connection, transaction, route, cancellationToken) ? "route_changed"
-            : await RefusalAsync(connection, transaction, route, request.OccurredAt, DateTime.UtcNow, cancellationToken)
+            : await RefusalAsync(connection, transaction, route, request.Account.Id, request.OccurredAt, DateTime.UtcNow, cancellationToken)
               ?? await AuthorizationRefusalAsync(connection, transaction, route, request, cancellationToken);
         if (refusal is not null and not "not_authorized")
         {
@@ -160,17 +160,28 @@ internal static class ChannelRouteAdmission
         return current is { } generation && account.ConnectionGeneration is { } captured && captured != generation ? null : current;
     }
 
-    // Step 3 and the event's provenance. Reads no private row.
+    // Step 3 and the event's provenance. Reads no private row. A suspension of this owner's bindings that the
+    // connection's identity change queued and no worker has applied yet fences the route already (spec 10.3).
     private static async Task<string?> RefusalAsync(
-        NpgsqlConnection connection, NpgsqlTransaction? transaction, ChannelRoute route, DateTime? occurredAt, DateTime now,
-        CancellationToken cancellationToken)
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, ChannelRoute route, Guid account, DateTime? occurredAt,
+        DateTime now, CancellationToken cancellationToken)
     {
         if (!route.Enabled) return "route_disabled";
-        await using (var command = new NpgsqlCommand(
-            "SELECT state='active' AND role='Administrator' FROM users WHERE id=@owner", connection, transaction))
+        await using (var command = new NpgsqlCommand("""
+            SELECT CASE WHEN NOT (state='active' AND role='Administrator') THEN 'owner_ineligible'
+                        WHEN EXISTS (SELECT 1 FROM channel_connection_maintenance pending
+                            WHERE pending.account_id=@account AND pending.owner_user_id=@owner
+                              AND pending.suspend_reason IS NOT NULL) THEN 'connection_fenced' END
+            FROM users WHERE id=@owner
+            """, connection, transaction))
         {
             command.Parameters.AddWithValue("owner", route.OwnerUserId);
-            if (await command.ExecuteScalarAsync(cancellationToken) is not true) return "owner_ineligible";
+            command.Parameters.AddWithValue("account", account);
+            switch (await command.ExecuteScalarAsync(cancellationToken))
+            {
+                case null: return "owner_ineligible";
+                case string refusal: return refusal;
+            }
         }
         return ProvenanceRefusal(route, occurredAt, now);
     }
@@ -250,13 +261,6 @@ internal static class ChannelRouteAdmission
         command.Parameters.Add("generation", NpgsqlDbType.Bigint).Value = (object?)route?.Generation ?? DBNull.Value;
         command.Parameters.Add("connection_generation", NpgsqlDbType.Bigint).Value = (object?)connectionGeneration ?? DBNull.Value;
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
-    }
-
-    /// <summary>The current route of an address in one owner-free read, for work with no event yet (voice).</summary>
-    internal static async Task<ChannelRoute?> ResolveAsync(string connectionString, Guid account, ChannelNativeAddress address, CancellationToken cancellationToken)
-    {
-        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
-        return await ResolveAsync(connection, null, account, address, cancellationToken);
     }
 
     /// <summary>The owners of an edit's or deletion's original message, from its admitted receipts (at most two read).</summary>

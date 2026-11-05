@@ -8,6 +8,7 @@ public sealed class ChannelVoiceContextTests
 {
     private static readonly DateTime Epoch = new(2026, 10, 24, 12, 0, 0, DateTimeKind.Utc);
     private static readonly ChannelVoiceTarget Room = new("scope", "room");
+    private static readonly ChannelVoiceContextRoute Route = new(Guid.Parse("6f1c3a52-6d0e-4c1a-9b39-2f4a7d3e1b01"), 1);
     private static ChannelAccountContext Account() => new(Guid.NewGuid(), Guid.NewGuid(), "cloak", JsonSerializer.SerializeToElement(new { }));
     private static ChannelVoiceParticipant Speaker(string id) => new(id, false, false, false, false, false);
     private static ChannelVoiceSession Session(params string[] ids) => new("connected", Room.ScopeId, Room.ConversationId,
@@ -33,16 +34,49 @@ public sealed class ChannelVoiceContextTests
         Assert.True(store.TryCapture(account, first, out var one));
         Assert.True(store.TryCapture(account, second, out var two));
         Assert.True(store.TryCapture(account, tied, out var three));
-        Assert.True(store.Append(account, three!, tied, "Tie"));
-        Assert.True(store.Append(account, two!, second, "Other speaker"));
-        Assert.True(store.Append(account, one!, first, "First"));
-        Assert.False(store.Append(account, one!, first, "Duplicate"));
-        var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(store.Read(account, Room));
+        Assert.True(store.Append(account, three!, tied, "Tie", Route));
+        Assert.True(store.Append(account, two!, second, "Other speaker", Route));
+        Assert.True(store.Append(account, one!, first, "First", Route));
+        Assert.False(store.Append(account, one!, first, "Duplicate", Route));
+        var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(store.Read(account, Room, Route));
         Assert.Equal(new[] { "second", "first", "tied" }, snapshot.Transcripts.Select(t => t.EventKey));
         Assert.Equal(new[] { "first", "tied" }, snapshot.Participants.Single(p => p.NativeUserId == "alice").Transcripts.Select(t => t.EventKey));
         Assert.Equal("alice label", snapshot.Participants.Single(p => p.NativeUserId == "alice").DisplayName);
         Assert.Equal(snapshot.Transcripts, snapshot.Participants.SelectMany(p => p.Transcripts)
             .OrderBy(t => t.StartedAt).ThenBy(t => t.Sequence));
+    }
+
+    [Fact]
+    public void SpeechIsReadOnlyThroughTheRouteItWasCapturedForAndAnotherRouteStartsEmpty()
+    {
+        var clock = new ManualClock(Epoch.AddMinutes(1));
+        using var store = new ChannelVoiceContextStore(Settings(), clock);
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice"));
+        var first = Utterance(session, "alice", "first owner's");
+        Assert.True(store.TryCapture(account, first, out var one));
+        Assert.True(store.Append(account, one!, first, "First owner's speech", Route));
+
+        // The room's binding was deleted and another owner bound it (or the same binding was reopened): the live
+        // roster is the room's, the speech and the names transcription attached are not.
+        var next = new ChannelVoiceContextRoute(Guid.NewGuid(), 1);
+        var foreign = store.Read(account, Room, next)!;
+        Assert.Empty(foreign.Transcripts);
+        Assert.Equal(0, foreign.EvictedTranscripts);
+        var participant = Assert.Single(foreign.Participants);
+        Assert.Null(participant.DisplayName);
+        Assert.Empty(participant.Transcripts);
+        Assert.Null(Assert.Single(store.ReadParticipants(account, Room, next)!.Participants).DisplayName);
+        Assert.Null(Assert.Single(store.ReadParticipants(account, Room, Route with { Generation = 2 })!.Participants).DisplayName);
+        Assert.Single(store.Read(account, Room, Route)!.Transcripts);
+
+        // The first capture for the new route drops what was captured before it.
+        var second = Utterance(session, "alice", "second owner's", 2);
+        Assert.True(store.TryCapture(account, second, out var two));
+        Assert.True(store.Append(account, two!, second, "Second owner's speech", next));
+        Assert.Equal("second owner's", Assert.Single(store.Read(account, Room, next)!.Transcripts).EventKey);
+        Assert.Empty(store.Read(account, Room, Route)!.Transcripts);
     }
 
     [Fact]
@@ -55,23 +89,23 @@ public sealed class ChannelVoiceContextTests
         store.Observe(account, 1, session, Session("alice", "bob"));
         var utterance = Utterance(session, "alice", "one");
         Assert.True(store.TryCapture(account, utterance, out var token));
-        Assert.True(store.Append(account, token!, utterance, "Recent speech"));
+        Assert.True(store.Append(account, token!, utterance, "Recent speech", Route));
         store.Observe(account, 1, session, Session("bob"));
-        var left = store.Read(account, Room)!.Participants.Single(p => p.NativeUserId == "alice");
+        var left = store.Read(account, Room, Route)!.Participants.Single(p => p.NativeUserId == "alice");
         Assert.False(left.Connected);
         Assert.Equal(clock.GetUtcNow().UtcDateTime, left.LeftAt);
         clock.Advance(TimeSpan.FromMinutes(1));
         store.Observe(account, 1, session, Session("alice", "bob"));
-        var rejoined = store.Read(account, Room)!.Participants.Single(p => p.NativeUserId == "alice");
+        var rejoined = store.Read(account, Room, Route)!.Participants.Single(p => p.NativeUserId == "alice");
         Assert.True(rejoined.Connected);
         Assert.Null(rejoined.LeftAt);
         Assert.Single(rejoined.Transcripts);
         store.Observe(account, 1, session, Session("bob"));
         clock.Advance(TimeSpan.FromMinutes(2));
-        var expired = store.Read(account, Room)!;
+        var expired = store.Read(account, Room, Route)!;
         Assert.DoesNotContain(expired.Participants, p => p.NativeUserId == "alice");
         Assert.Empty(expired.Transcripts);
-        Assert.False(store.Append(account, token!, utterance, "Late STT"));
+        Assert.False(store.Append(account, token!, utterance, "Late STT", Route));
     }
 
     [Fact]
@@ -85,12 +119,12 @@ public sealed class ChannelVoiceContextTests
         store.Observe(account, 1, session, Session("alice", "bob"));
         var utterance = Utterance(session, "alice", "one");
         Assert.True(store.TryCapture(account, utterance, out var token));
-        Assert.True(store.Append(account, token!, utterance, "One"));
+        Assert.True(store.Append(account, token!, utterance, "One", Route));
         clock.Advance(TimeSpan.FromSeconds(31));
-        Assert.Empty(store.Read(account, Room)!.Transcripts);
-        Assert.Equal(2, store.Read(account, Room)!.Participants.Count);
+        Assert.Empty(store.Read(account, Room, Route)!.Transcripts);
+        Assert.Equal(2, store.Read(account, Room, Route)!.Participants.Count);
         store.Observe(account, 1, session, Session("bob"));
-        Assert.Single(store.Read(account, Room)!.Participants);
+        Assert.Single(store.Read(account, Room, Route)!.Participants);
     }
 
     [Fact]
@@ -102,23 +136,23 @@ public sealed class ChannelVoiceContextTests
         store.Observe(account, 1, session, Session("alice"));
         var utterance = Utterance(session, "alice", "one");
         Assert.True(store.TryCapture(account, utterance, out var token));
-        Assert.Null(store.Read(account with { StateNamespace = Guid.NewGuid() }, Room));
-        Assert.Null(store.Read(account, Room with { ScopeId = "foreign" }));
-        Assert.Null(store.Read(account, Room with { ConversationId = "foreign" }));
+        Assert.Null(store.Read(account with { StateNamespace = Guid.NewGuid() }, Room, Route));
+        Assert.Null(store.Read(account, Room with { ScopeId = "foreign" }, Route));
+        Assert.Null(store.Read(account, Room with { ConversationId = "foreign" }, Route));
         Assert.False(store.TryCapture(account, utterance with { NativeUserId = "unknown" }, out _));
         store.Observe(account, 1, Guid.NewGuid(), Session("alice"));
         Assert.False(store.IsSessionCurrent(account, token!));
-        Assert.False(store.Append(account, token!, utterance, "Stale"));
+        Assert.False(store.Append(account, token!, utterance, "Stale", Route));
         store.Observe(account, 2, session, Session("alice"));
-        Assert.False(store.Append(account, token!, utterance, "Old runtime"));
+        Assert.False(store.Append(account, token!, utterance, "Old runtime", Route));
         store.RemoveAccount(account.Id, 1);
         store.RemoveScope(account.Id, Room.ScopeId, 1);
-        Assert.NotNull(store.Read(account, Room));
+        Assert.NotNull(store.Read(account, Room, Route));
         store.Observe(account, 1, null, new("disconnected"));
-        Assert.NotNull(store.Read(account, Room));
+        Assert.NotNull(store.Read(account, Room, Route));
         store.Observe(account, 2, null, new("disconnected"));
-        Assert.Null(store.Read(account, Room));
-        Assert.False(store.Append(account, token!, utterance, "After leave"));
+        Assert.Null(store.Read(account, Room, Route));
+        Assert.False(store.Append(account, token!, utterance, "After leave", Route));
     }
 
     [Fact]
@@ -134,17 +168,17 @@ public sealed class ChannelVoiceContextTests
         {
             var utterance = Utterance(session, "alice", "event" + second, second);
             Assert.True(store.TryCapture(account, utterance, out var token));
-            Assert.True(store.Append(account, token!, utterance, "abc"));
-            earlier ??= store.Read(account, Room);
+            Assert.True(store.Append(account, token!, utterance, "abc", Route));
+            earlier ??= store.Read(account, Room, Route);
         }
-        var snapshot = store.Read(account, Room)!;
+        var snapshot = store.Read(account, Room, Route)!;
         Assert.Equal(new[] { "event2", "event3" }, snapshot.Transcripts.Select(t => t.EventKey));
         Assert.Equal(1, snapshot.EvictedTranscripts);
         Assert.Single(earlier!.Transcripts);
         var oversized = Utterance(session, "alice", "oversize");
         Assert.True(store.TryCapture(account, oversized, out var oversizedToken));
-        Assert.False(store.Append(account, oversizedToken!, oversized, "1234567"));
-        var afterRejection = store.Read(account, Room)!;
+        Assert.False(store.Append(account, oversizedToken!, oversized, "1234567", Route));
+        var afterRejection = store.Read(account, Room, Route)!;
         Assert.Equal(snapshot.Transcripts, afterRejection.Transcripts);
         Assert.Equal(1, afterRejection.EvictedTranscripts);
         Assert.Equal(1, afterRejection.RejectedTranscripts);
@@ -160,19 +194,19 @@ public sealed class ChannelVoiceContextTests
         store.Observe(one, 1, Guid.NewGuid(), Session("alice"));
         store.Observe(two, 1, Guid.NewGuid(), Session("bob"));
         store.RemoveScope(one.Id, "another-scope");
-        Assert.NotNull(store.Read(one, Room));
+        Assert.NotNull(store.Read(one, Room, Route));
         store.RemoveScope(one.Id, Room.ScopeId);
-        Assert.Null(store.Read(one, Room));
-        Assert.NotNull(store.Read(two, Room));
+        Assert.Null(store.Read(one, Room, Route));
+        Assert.NotNull(store.Read(two, Room, Route));
         store.Observe(one, 1, Guid.NewGuid(), Session("alice"));
         store.RetainTargets(one.Id, []);
-        Assert.Null(store.Read(one, Room));
-        Assert.NotNull(store.Read(two, Room));
+        Assert.Null(store.Read(one, Room, Route));
+        Assert.NotNull(store.Read(two, Room, Route));
         store.Observe(two, 1, Guid.NewGuid(), Session("bob") with { CanListen = false, MediaState = "publishReady" });
-        Assert.Null(store.Read(two, Room));
+        Assert.Null(store.Read(two, Room, Route));
         store.Observe(one, 1, Guid.NewGuid(), Session("alice"));
         store.RemoveAccount(one.Id);
-        Assert.Null(store.Read(one, Room));
+        Assert.Null(store.Read(one, Room, Route));
     }
 
     [Theory]
@@ -190,7 +224,7 @@ public sealed class ChannelVoiceContextTests
         using var store = new ChannelVoiceContextStore(Settings(("MaxRetainedParticipants", "1")), new ManualClock(Epoch));
         var account = Account();
         Assert.Throws<ChannelProtocolException>(() => store.Observe(account, 1, Guid.NewGuid(), Session("alice", "bob")));
-        Assert.Null(store.Read(account, Room));
+        Assert.Null(store.Read(account, Room, Route));
     }
 
     [Fact]
@@ -203,15 +237,15 @@ public sealed class ChannelVoiceContextTests
         store.Observe(account, 1, session, Session("alice"));
         var utterance = Utterance(session, "alice", "one");
         Assert.True(store.TryCapture(account, utterance, out var token));
-        Assert.True(store.Append(account, token!, utterance, "Recent speech"));
+        Assert.True(store.Append(account, token!, utterance, "Recent speech", Route));
 
         store.Observe(account, 1, session, Session("bob"));
 
-        var snapshot = store.Read(account, Room)!;
+        var snapshot = store.Read(account, Room, Route)!;
         Assert.Equal("bob", Assert.Single(snapshot.Participants).NativeUserId);
         Assert.Empty(snapshot.Transcripts);
         Assert.Equal(1, snapshot.EvictedTranscripts);
-        Assert.False(store.Append(account, token!, utterance, "After immediate departure"));
+        Assert.False(store.Append(account, token!, utterance, "After immediate departure", Route));
     }
 
     [Theory]
@@ -230,18 +264,18 @@ public sealed class ChannelVoiceContextTests
         store.Observe(account, 1, session, Session("bob"));
         clock.Advance(TimeSpan.FromMinutes(retentionMinutes));
         Assert.True(store.IsSessionCurrent(account, oldToken!));
-        Assert.False(store.Append(account, oldToken!, utterance, "Expired before rejoin"));
+        Assert.False(store.Append(account, oldToken!, utterance, "Expired before rejoin", Route));
 
         store.Observe(account, 1, session, Session("alice", "bob"));
 
         Assert.True(store.IsSessionCurrent(account, oldToken!));
-        Assert.False(store.Append(account, oldToken!, utterance, "Expired capture"));
-        Assert.Empty(store.Read(account, Room)!.Transcripts);
+        Assert.False(store.Append(account, oldToken!, utterance, "Expired capture", Route));
+        Assert.Empty(store.Read(account, Room, Route)!.Transcripts);
         var fresh = Utterance(session, "alice", "fresh");
         Assert.True(store.TryCapture(account, fresh, out var freshToken));
         Assert.True(store.IsSessionCurrent(account, freshToken!));
-        Assert.True(store.Append(account, freshToken!, fresh, "Current capture"));
-        Assert.Equal("fresh", Assert.Single(store.Read(account, Room)!.Transcripts).EventKey);
+        Assert.True(store.Append(account, freshToken!, fresh, "Current capture", Route));
+        Assert.Equal("fresh", Assert.Single(store.Read(account, Room, Route)!.Transcripts).EventKey);
     }
 
     [Fact]
@@ -261,17 +295,17 @@ public sealed class ChannelVoiceContextTests
                 OccurredAt = Epoch.AddSeconds(end)
             };
             Assert.True(store.TryCapture(account, utterance, out var token));
-            Assert.True(store.Append(account, token!, utterance, key));
+            Assert.True(store.Append(account, token!, utterance, key, Route));
         }
-        Assert.Equal(new[] { "first", "middle", "last" }, store.Read(account, Room)!.Transcripts.Select(t => t.EventKey));
+        Assert.Equal(new[] { "first", "middle", "last" }, store.Read(account, Room, Route)!.Transcripts.Select(t => t.EventKey));
         clock.Advance(TimeSpan.FromSeconds(32) - TimeSpan.FromTicks(1));
-        Assert.Equal(3, store.Read(account, Room)!.Transcripts.Count);
+        Assert.Equal(3, store.Read(account, Room, Route)!.Transcripts.Count);
         clock.Advance(TimeSpan.FromTicks(1));
-        Assert.Equal(new[] { "first", "last" }, store.Read(account, Room)!.Transcripts.Select(t => t.EventKey));
+        Assert.Equal(new[] { "first", "last" }, store.Read(account, Room, Route)!.Transcripts.Select(t => t.EventKey));
         clock.Advance(TimeSpan.FromSeconds(13));
-        Assert.Equal("first", Assert.Single(store.Read(account, Room)!.Transcripts).EventKey);
+        Assert.Equal("first", Assert.Single(store.Read(account, Room, Route)!.Transcripts).EventKey);
         clock.Advance(TimeSpan.FromSeconds(10));
-        var expired = store.Read(account, Room)!;
+        var expired = store.Read(account, Room, Route)!;
         Assert.Empty(expired.Transcripts);
         Assert.Equal(3, expired.EvictedTranscripts);
     }
@@ -289,16 +323,16 @@ public sealed class ChannelVoiceContextTests
         {
             var utterance = Utterance(session, "alice", "event" + i, i * 2);
             Assert.True(store.TryCapture(account, utterance, out var token));
-            Assert.True(store.Append(account, token!, utterance, i == 5 ? "123456" : "x"));
+            Assert.True(store.Append(account, token!, utterance, i == 5 ? "123456" : "x", Route));
         }
-        var snapshot = store.Read(account, Room)!;
+        var snapshot = store.Read(account, Room, Route)!;
         Assert.Equal("event5", Assert.Single(snapshot.Transcripts).EventKey);
         Assert.Equal(5, snapshot.EvictedTranscripts);
         clock.Advance(TimeSpan.FromSeconds(41)); // An evicted entry's expiry must not remove its successor.
-        Assert.Single(store.Read(account, Room)!.Transcripts);
+        Assert.Single(store.Read(account, Room, Route)!.Transcripts);
         clock.Advance(TimeSpan.FromSeconds(10));
-        Assert.Empty(store.Read(account, Room)!.Transcripts);
-        Assert.Equal(6, store.Read(account, Room)!.EvictedTranscripts);
+        Assert.Empty(store.Read(account, Room, Route)!.Transcripts);
+        Assert.Equal(6, store.Read(account, Room, Route)!.EvictedTranscripts);
     }
 
     [Fact]
@@ -315,13 +349,13 @@ public sealed class ChannelVoiceContextTests
         {
             var utterance = Utterance(session, speakers[i % 3], "event" + i, i);
             Assert.True(store.TryCapture(account, utterance, out var token));
-            Assert.True(store.Append(account, token!, utterance, "x"));
+            Assert.True(store.Append(account, token!, utterance, "x", Route));
         }
         store.Observe(account, 1, session, Session("bob"));
         var survivor = Utterance(session, "bob", "later", 10);
         Assert.True(store.TryCapture(account, survivor, out var captured));
-        Assert.True(store.Append(account, captured!, survivor, "1234567"));
-        var snapshot = store.Read(account, Room)!;
+        Assert.True(store.Append(account, captured!, survivor, "1234567", Route));
+        var snapshot = store.Read(account, Room, Route)!;
         Assert.Equal(new[] { "event1", "event4", "later" }, snapshot.Transcripts.Select(t => t.EventKey));
         Assert.Equal(4, snapshot.EvictedTranscripts);
         Assert.Equal("bob", Assert.Single(snapshot.Participants).NativeUserId);
@@ -338,18 +372,18 @@ public sealed class ChannelVoiceContextTests
         store.Observe(account, 1, session, Session("alice"));
         var later = Utterance(session, "alice", "later", 14);
         Assert.True(store.TryCapture(account, later, out var laterToken));
-        Assert.True(store.Append(account, laterToken!, later, "Later"));
+        Assert.True(store.Append(account, laterToken!, later, "Later", Route));
         store.Observe(account, 1, session, Session());
         clock.Advance(TimeSpan.FromSeconds(-10));
         store.Observe(account, 1, session, Session("alice"));
         var earlier = Utterance(session, "alice", "earlier", 1);
         Assert.True(store.TryCapture(account, earlier, out var earlierToken));
-        Assert.True(store.Append(account, earlierToken!, earlier, "Earlier"));
+        Assert.True(store.Append(account, earlierToken!, earlier, "Earlier", Route));
         clock.Advance(TimeSpan.FromSeconds(52));
-        Assert.Equal("later", Assert.Single(store.Read(account, Room)!.Transcripts).EventKey);
+        Assert.Equal("later", Assert.Single(store.Read(account, Room, Route)!.Transcripts).EventKey);
         clock.Advance(TimeSpan.FromSeconds(13));
-        Assert.Empty(store.Read(account, Room)!.Transcripts);
-        Assert.True(Assert.Single(store.Read(account, Room)!.Participants).Connected);
+        Assert.Empty(store.Read(account, Room, Route)!.Transcripts);
+        Assert.True(Assert.Single(store.Read(account, Room, Route)!.Participants).Connected);
     }
 
     [Theory]
@@ -370,10 +404,10 @@ public sealed class ChannelVoiceContextTests
             OccurredAt = instant
         };
         Assert.True(store.TryCapture(account, utterance, out var token));
-        Assert.True(store.Append(account, token!, utterance, "Speech"));
-        Assert.Single(store.Read(account, Room)!.Transcripts);
+        Assert.True(store.Append(account, token!, utterance, "Speech", Route));
+        Assert.Single(store.Read(account, Room, Route)!.Transcripts);
         store.Observe(account, 1, session, Session() with { JoinedAt = instant });
-        var departed = store.Read(account, Room)!;
+        var departed = store.Read(account, Room, Route)!;
         Assert.Empty(departed.Participants);
         Assert.Empty(departed.Transcripts);
         Assert.Equal(1, departed.EvictedTranscripts);

@@ -10,6 +10,23 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
+    // The route a room's live speech is read back through (ChannelVoiceContextStore): the room's current binding.
+    private static async Task<ChannelVoiceContextRoute> VoiceContextRouteAsync(ChannelAccountContext account, ChannelVoiceTarget target)
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT binding_id, generation FROM channel_routes
+            WHERE account_id=@account AND native_scope_id=@scope AND native_conversation_id=@conversation AND native_thread_id IS NULL
+            """, connection);
+        command.Parameters.AddWithValue("account", account.Id);
+        command.Parameters.AddWithValue("scope", target.ScopeId);
+        command.Parameters.AddWithValue("conversation", target.ConversationId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return new(reader.GetGuid(0), reader.GetInt64(1));
+    }
+
     [PostgreSqlFact]
     public async Task VoiceContextReadRequiresOwnedEnabledAvailableCloakVoiceBinding()
     {
@@ -62,7 +79,13 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 "voice-context", "context-only-speaker", "Context speaker", "/unused.wav", "audio/wav", now,
                 sessionId, now.AddSeconds(-1), now);
             Assert.True(contexts.TryCapture(account, utterance, out var token));
-            Assert.True(contexts.Append(account, token!, utterance, "Speech retained without an agent turn."));
+            async Task<ChannelVoiceContextRoute> RouteAsync()
+            {
+                await using var read = new NpgsqlCommand("SELECT route_generation FROM channel_bindings WHERE id=@id", connection);
+                read.Parameters.AddWithValue("id", voiceId);
+                return new(voiceId, (long)(await read.ExecuteScalarAsync())!);
+            }
+            Assert.True(contexts.Append(account, token!, utterance, "Speech retained without an agent turn.", await RouteAsync()));
             using var populated = await fixture.Client.GetAsync(path);
             Assert.Equal(HttpStatusCode.OK, populated.StatusCode);
             var snapshot = (await Json(populated)).GetProperty("context");
@@ -95,6 +118,15 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     "UPDATE channel_bindings SET enabled=TRUE WHERE id=@id", connection);
                 restore.Parameters.AddWithValue("id", voiceId);
                 Assert.Equal(1, await restore.ExecuteNonQueryAsync());
+            }
+            // Closed and reopened, the binding is a new route generation: the speech captured for the old one is not
+            // read back through it, and the roster stays.
+            using (var reopened = await fixture.Client.GetAsync(path))
+            {
+                var context = (await Json(reopened)).GetProperty("context");
+                Assert.Empty(context.GetProperty("transcripts").EnumerateArray());
+                Assert.Equal(JsonValueKind.Null, context.GetProperty("participants")[0].GetProperty("displayName").ValueKind);
+                Assert.DoesNotContain("Speech retained", context.GetRawText(), StringComparison.Ordinal);
             }
             await ObserveContextBindingAvailabilityAsync(connection, account, "voice-context", false);
             using (var unavailable = await fixture.Client.GetAsync(path))
@@ -162,11 +194,12 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build();
             var authority = new ChannelVoiceContextAuthorization(configuration);
             var target = new ChannelVoiceTarget("voice-name-scope", "voice-context-authority");
+            static (bool, bool, Guid?) Shape(ChannelVoiceContextAuthority read) => (read.CanCollect, read.CanTrigger, read.OwnerUserId);
 
-            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, null, default));
-            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, "context-only-speaker", default));
-            Assert.Equal(new(true, true, account.StateNamespace), await authority.ReadAsync(account, target, "allowed-speaker", default));
-            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, "Allowed-Speaker", default));
+            Assert.Equal((true, false, (Guid?)account.StateNamespace), Shape(await authority.ReadAsync(account, target, null, default)));
+            Assert.Equal((true, false, (Guid?)account.StateNamespace), Shape(await authority.ReadAsync(account, target, "context-only-speaker", default)));
+            Assert.Equal((true, true, (Guid?)account.StateNamespace), Shape(await authority.ReadAsync(account, target, "allowed-speaker", default)));
+            Assert.Equal((true, false, (Guid?)account.StateNamespace), Shape(await authority.ReadAsync(account, target, "Allowed-Speaker", default)));
             Assert.Equal(new(false, false), await authority.ReadAsync(
                 account with { Id = Guid.NewGuid() }, target, "allowed-speaker", default));
             Assert.Equal(new(false, false), await authority.ReadAsync(
@@ -180,7 +213,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 disableUser.Parameters.AddWithValue("id", bindingId);
                 Assert.Equal(1, await disableUser.ExecuteNonQueryAsync());
             }
-            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, "allowed-speaker", default));
+            Assert.Equal((true, false, (Guid?)account.StateNamespace), Shape(await authority.ReadAsync(account, target, "allowed-speaker", default)));
             await using (var disableBinding = new NpgsqlCommand(
                 "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", connection))
             {
@@ -210,7 +243,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await ObserveContextBindingAvailabilityAsync(connection, account, "voice-context-authority", false);
             Assert.Equal(new(false, false), await authority.ReadAsync(account, target, "context-only-speaker", default));
             await ObserveContextBindingAvailabilityAsync(connection, account, "voice-context-authority", true);
-            Assert.Equal(new(true, false, account.StateNamespace), await authority.ReadAsync(account, target, "context-only-speaker", default));
+            Assert.Equal((true, false, (Guid?)account.StateNamespace), Shape(await authority.ReadAsync(account, target, "context-only-speaker", default)));
             await using (var unauthenticated = new NpgsqlCommand(
                 "UPDATE channel_accounts SET enabled=FALSE,authentication_state='unconfigured' WHERE id=@id", connection))
             {

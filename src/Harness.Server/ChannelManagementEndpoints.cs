@@ -1208,7 +1208,7 @@ internal static partial class ChannelManagementEndpoints
         return Results.Ok(new
         {
             context = contexts.Read(binding.Account,
-                new(binding.ScopeId!, binding.ConversationId))
+                new(binding.ScopeId!, binding.ConversationId), binding.Route)
         });
     }
 
@@ -1280,7 +1280,7 @@ internal static partial class ChannelManagementEndpoints
             SELECT a.id, a.state_namespace, a.type, a.configuration::text,
                    a.enabled, a.authentication_state, b.enabled, b.native_available,
                    b.channel_mode,
-                   b.native_scope_id, b.native_conversation_id
+                   b.native_scope_id, b.native_conversation_id, b.route_generation
             FROM channel_bindings b
             INNER JOIN channel_accounts a
               ON a.id=b.account_id
@@ -1296,7 +1296,8 @@ internal static partial class ChannelManagementEndpoints
         return new(account, reader.GetBoolean(4),
             ChannelAuthenticationStates.Parse(reader.GetString(5)), reader.GetBoolean(6),
             reader.GetBoolean(7), reader.GetString(8),
-            reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10));
+            reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10),
+            new(bindingId, reader.GetInt64(11)));
     }
 
     private static async Task<IResult> DeleteBindingAsync(
@@ -2551,7 +2552,8 @@ internal static partial class ChannelManagementEndpoints
         bool NativeAvailable,
         string ChannelMode,
         string? ScopeId,
-        string ConversationId);
+        string ConversationId,
+        ChannelVoiceContextRoute Route);
 
     private sealed record BindingProject(Guid Id, string State, Guid? DefaultProviderId);
 

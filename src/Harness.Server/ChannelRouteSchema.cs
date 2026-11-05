@@ -298,8 +298,11 @@ internal static class ChannelRouteSchema
             EXECUTE FUNCTION harness_channel_connection_maintenance();
 
         -- Whether work of this lineage may still act: its exact route generation is the current enabled one,
-        -- on the connection generation it was admitted under, for an active Administrator. Reads only rows
-        -- without private content.
+        -- on the connection generation it was admitted under, for an active Administrator, and no suspension
+        -- of that owner's bindings there is still pending. The last: a changed identity ends the connection
+        -- generation at once, but the bindings stay enabled until their owner's maintenance row is worked, and
+        -- the restarted bridge carries the new generation; native addresses alone prove no destination then
+        -- (spec 10.3). Reads only rows without private content.
         CREATE OR REPLACE FUNCTION harness_channel_lineage_current(
             p_binding uuid, p_route_generation bigint, p_connection_generation bigint)
             RETURNS boolean LANGUAGE sql STABLE AS $lineage$
@@ -311,7 +314,10 @@ internal static class ChannelRouteSchema
                   AND account.connection_generation = p_connection_generation
                   AND account.enabled AND account.retired_at IS NULL
                   AND account.authentication_state IN ('not_required', 'authenticated')
-                  AND owner_account.state = 'active' AND owner_account.role = 'Administrator')
+                  AND owner_account.state = 'active' AND owner_account.role = 'Administrator'
+                  AND NOT EXISTS (SELECT 1 FROM channel_connection_maintenance pending
+                      WHERE pending.account_id = route.account_id AND pending.owner_user_id = route.owner_user_id
+                        AND pending.suspend_reason IS NOT NULL))
         $lineage$;
 
         -- Replies and voice responses take their lineage from the source event, never from the caller,

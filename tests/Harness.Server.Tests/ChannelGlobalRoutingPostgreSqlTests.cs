@@ -649,6 +649,73 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ANewIdentityReachesNoOldBindingBeforeItsSuspensionIsApplied()
+    {
+        await using var fixture = await GlobalConnection.CreateAsync();
+        var (binding, _) = await fixture.BindAsync(fixture.Other, "room");
+
+        // The restarted bridge reports another identity: the generation ends at once, the bindings stay enabled
+        // until the lifecycle worker suspends them, and the caller is told so it can wake that worker.
+        Assert.True(await CloakRuntimeHost.WriteStatusAsync(fixture.Cs, fixture.Context(), "ready", "replacement-bot", "bot", null, CancellationToken.None));
+        Assert.False(await CloakRuntimeHost.WriteStatusAsync(fixture.Cs, fixture.Context(), "ready", "replacement-bot", "bot", null, CancellationToken.None));
+        Assert.Equal(2L, await fixture.Scalar<long>("SELECT connection_generation FROM channel_accounts WHERE id=@id", ("id", fixture.Account)));
+        Assert.True(await fixture.Scalar<bool>("SELECT enabled FROM channel_routes WHERE binding_id=@id", ("id", binding)));
+
+        // An event the new identity delivers before then, on the new generation, is refused, and no lineage of
+        // that route on that generation is current.
+        await fixture.Inbox.ReceiveAsync(fixture.Context(2), Envelope("before-suspension", "allowed", "hello") with
+        { Address = new("server", "room", null) }, CancellationToken.None);
+        Assert.Equal("connection_fenced", await ReceiptDispositionAsync(fixture, "message:before-suspension"));
+        Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM channel_inbound_events WHERE binding_id=@b", ("b", binding)));
+        Assert.False(await fixture.Scalar<bool>("SELECT harness_channel_lineage_current(@b, 1, 2)", ("b", binding)));
+
+        // Applied: the binding is suspended for its owner to re-enable, after which new events route again.
+        await fixture.Lifecycle.RunConnectionMaintenanceAsync(CancellationToken.None);
+        Assert.Equal("connection_identity_changed", await fixture.Scalar<string>("SELECT suspended_reason FROM channel_bindings WHERE id=@id", ("id", binding)));
+        await fixture.Exec("UPDATE channel_bindings SET enabled=TRUE, suspended_reason=NULL WHERE id=@id", ("id", binding));
+        await fixture.Inbox.ReceiveAsync(fixture.Context(2), Envelope("after-reenable", "allowed", "hello") with
+        { Address = new("server", "room", null) }, CancellationToken.None);
+        Assert.Equal("admitted", await ReceiptDispositionAsync(fixture, "message:after-reenable"));
+    }
+
+    [PostgreSqlFact]
+    public async Task KnownSpeakerNamesAreCachedPerRoomOwner()
+    {
+        await using var fixture = await GlobalConnection.CreateAsync();
+        await fixture.BindAsync(fixture.Creator, "creator-room");
+        await fixture.BindAsync(fixture.Other, "other-room", mode: "voice");
+        await fixture.Inbox.ReceiveAsync(fixture.Context(), Envelope("named", "allowed", "hi") with
+        { Address = new("server", "creator-room", null), NativeUserDisplayName = "Kyle", NativeUserName = "schwi" }, CancellationToken.None);
+        var names = fixture.Factory.Services.GetRequiredService<ChannelKnownNames>();
+
+        // The creator's stored name, cached; the other owner's room in the same server reads only its own rows.
+        Assert.Equal(("Kyle", "schwi"), await names.ReadAsync(fixture.Creator.Id, fixture.Account, "server", "allowed", CancellationToken.None));
+        Assert.Equal((null, null), await names.ReadAsync(fixture.Other.Id, fixture.Account, "server", "allowed", CancellationToken.None));
+    }
+
+    [PostgreSqlFact]
+    public async Task AConnectionObservationIsLoggedOnlyForAnEnabledRouteOfAnEligibleOwner()
+    {
+        await using var fixture = await GlobalConnection.CreateAsync();
+        var (binding, _) = await fixture.BindAsync(fixture.Other, "voice-room", mode: "voice");
+        var log = fixture.Factory.Services.GetRequiredService<ChannelVoiceActivityLog>();
+        Task RecordAsync(string user) => log.RecordAsync(new(null, fixture.Account, "utterance", DateTime.UtcNow, "server",
+            "voice-room", user, Detail: new { outcome = "dropped_no_voice_context" }), CancellationToken.None);
+        Task<long> CountAsync(string user) => fixture.Scalar<long>(
+            "SELECT count(*) FROM channel_voice_activity WHERE account_id=@a AND native_user_id=@u", ("a", fixture.Account), ("u", user));
+
+        await RecordAsync("while-enabled");
+        Assert.Equal(1L, await CountAsync("while-enabled"));
+        await fixture.Exec("UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", ("id", binding));
+        await RecordAsync("while-disabled");
+        await fixture.Exec("UPDATE channel_bindings SET enabled=TRUE WHERE id=@id", ("id", binding));
+        await fixture.Exec("UPDATE users SET role='User' WHERE id=@id", ("id", fixture.Other.Id));
+        await RecordAsync("while-demoted");
+        Assert.Equal(0L, await CountAsync("while-disabled"));
+        Assert.Equal(0L, await CountAsync("while-demoted"));
+    }
+
+    [PostgreSqlFact]
     public async Task TheProjectionHasNoPrivateContentAndOnlyItsBindingWritesIt()
     {
         await using var fixture = await GlobalConnection.CreateAsync();

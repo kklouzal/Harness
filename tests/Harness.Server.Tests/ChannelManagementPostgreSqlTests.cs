@@ -175,9 +175,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Guid? ownerId = null, Guid? routeAccountId = null)
             {
                 var normalized = ChannelManagementValidation.ValidateNativeAddress(address);
-                var route = await ChannelRouteAdmission.ResolveAsync(connectionString, accountId, normalized, CancellationToken.None);
                 await using var generations = new NpgsqlConnection(connectionString);
                 await generations.OpenAsync();
+                var route = await ChannelRouteAdmission.ResolveAsync(generations, null, accountId, normalized, CancellationToken.None);
                 await using var generation = new NpgsqlCommand("SELECT connection_generation FROM channel_accounts WHERE id=@id", generations);
                 generation.Parameters.AddWithValue("id", accountId);
                 return await router.EnsureAsync(new ChannelInboundReceipt(

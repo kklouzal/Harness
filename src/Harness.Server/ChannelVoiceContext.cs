@@ -12,6 +12,9 @@ internal sealed record ChannelVoiceContextParticipant(
     DateTime LastSeenAt, DateTime? LeftAt, ChannelVoiceParticipant VoiceState,
     IReadOnlyList<ChannelVoiceTranscript> Transcripts);
 
+/// <summary>The binding route a room's live speech was captured for: only that route reads it back (spec 11.2).</summary>
+internal sealed record ChannelVoiceContextRoute(Guid BindingId, long Generation);
+
 internal sealed record ChannelVoiceContextSnapshot(
     Guid SessionId, string ScopeId, string ConversationId, DateTime JoinedAt,
     DateTime ObservedAt, IReadOnlyList<ChannelVoiceContextParticipant> Participants,
@@ -20,7 +23,10 @@ internal sealed record ChannelVoiceContextSnapshot(
     int TranscriptRetentionMinutes, int DepartedParticipantRetentionMinutes);
 
 // Live, process-local state. A native account owns at most one context; immutable
-// snapshots never expose mutable collections to API readers or STT consumers.
+// snapshots never expose mutable collections to API readers or STT consumers. The bot's
+// session is the connection's, but its speech history is private to the binding route it
+// was transcribed for: a reader or writer of another route (another owner's binding of the
+// same room, or the same binding after it was closed or re-addressed) starts from empty.
 internal sealed class ChannelVoiceContextStore : IDisposable
 {
     private readonly object _gate = new();
@@ -190,12 +196,13 @@ internal sealed class ChannelVoiceContextStore : IDisposable
     // The ingress worker supplies immutable text already validated by
     // ProviderSpeechContract. This store owns retention and session admission.
     internal bool Append(ChannelAccountContext account, ChannelVoiceContextToken token,
-        CloakVoiceUtterance utterance, string text)
+        CloakVoiceUtterance utterance, string text, ChannelVoiceContextRoute route)
     {
         lock (_gate)
         {
             if (!TryFind(account, utterance.ScopeId, utterance.ConversationId, out var context)
                 || !Matches(context, token)) return false;
+            if (context.Route != route) Rebind(context, route);
             var now = _clock.GetUtcNow().UtcDateTime;
             Prune(context, now);
             if (utterance.NativeUserId != token.NativeUserId
@@ -237,33 +244,38 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         }
     }
 
-    internal ChannelVoiceContextSnapshot? Read(ChannelAccountContext account, ChannelVoiceTarget target)
+    // Another route's reader sees the room's live roster, never the speech, names or counts captured for a route
+    // that is not its own.
+    internal ChannelVoiceContextSnapshot? Read(ChannelAccountContext account, ChannelVoiceTarget target, ChannelVoiceContextRoute route)
     {
         lock (_gate)
         {
             if (!TryFind(account, target.ScopeId, target.ConversationId, out var context)) return null;
             Prune(context, _clock.GetUtcNow().UtcDateTime);
-            var transcripts = context.Transcripts.ToArray();
+            var own = context.Route == route;
+            var transcripts = own ? context.Transcripts.ToArray() : [];
             var byUser = transcripts.ToLookup(t => t.NativeUserId, StringComparer.Ordinal);
             return new(context.SessionId, target.ScopeId, target.ConversationId, context.Session.JoinedAt!.Value,
                 context.ObservedAt, context.Participants.Values.OrderBy(p => p.State.NativeUserId, StringComparer.Ordinal)
-                    .Select(p => new ChannelVoiceContextParticipant(p.State.NativeUserId, p.DisplayName, p.LeftAt is null,
+                    .Select(p => new ChannelVoiceContextParticipant(p.State.NativeUserId, own ? p.DisplayName : null, p.LeftAt is null,
                         p.FirstSeenAt, p.LastSeenAt, p.LeftAt, p.State, byUser[p.State.NativeUserId].ToArray())).ToArray(),
-                transcripts, context.Evicted, context.Rejected, _transcriptMinutes, _departedMinutes);
+                transcripts, own ? context.Evicted : 0, own ? context.Rejected : 0, _transcriptMinutes, _departedMinutes);
         }
     }
 
-    internal ChannelVoiceParticipantsSnapshot? ReadParticipants(ChannelAccountContext account, ChannelVoiceTarget target)
+    internal ChannelVoiceParticipantsSnapshot? ReadParticipants(ChannelAccountContext account, ChannelVoiceTarget target,
+        ChannelVoiceContextRoute route)
     {
         lock (_gate)
         {
             if (!TryFind(account, target.ScopeId, target.ConversationId, out var context)) return null;
+            var own = context.Route == route;
             // Current session membership is already validated/copied by Observe.
             // Project just the connected roster; no transcript scan/copy is needed.
             var participants = context.Session.Participants!
                 .OrderBy(p => p.NativeUserId, StringComparer.Ordinal)
                 .Select(p => new ChannelVoiceCurrentParticipant(p.NativeUserId,
-                    context.Participants[p.NativeUserId].DisplayName, p.Muted, p.Deafened,
+                    own ? context.Participants[p.NativeUserId].DisplayName : null, p.Muted, p.Deafened,
                     p.ServerMuted, p.ServerDeafened, p.Reconnecting)).ToArray();
             return new(context.SessionId, target.ScopeId, target.ConversationId,
                 context.Session.JoinedAt!.Value, context.ObservedAt, participants);
@@ -389,6 +401,18 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         return order == 0 ? a.Sequence.CompareTo(b.Sequence) : order;
     }
 
+    // Speech of another route is dropped, not handed over: the room's session and roster stay.
+    private static void Rebind(Context context, ChannelVoiceContextRoute route)
+    {
+        context.Transcripts.Clear();
+        context.Events.Clear();
+        context.Characters = 0;
+        context.Evicted = 0;
+        context.Rejected = 0;
+        foreach (var participant in context.Participants.Values) participant.DisplayName = null;
+        context.Route = route;
+    }
+
     private static void ForgetTranscript(Context context, ChannelVoiceTranscript transcript)
     {
         context.Characters -= transcript.Text.Length;
@@ -413,6 +437,7 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         internal readonly long Revision = revision;
         internal readonly Guid SessionId = sessionId;
         internal ChannelVoiceSession Session = session;
+        internal ChannelVoiceContextRoute? Route;
         internal DateTime ObservedAt = now;
         internal readonly Dictionary<string, Participant> Participants = new(StringComparer.Ordinal);
         internal readonly List<ChannelVoiceTranscript> Transcripts = [];

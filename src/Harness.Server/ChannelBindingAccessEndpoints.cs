@@ -86,7 +86,7 @@ internal static partial class ChannelManagementEndpoints
             return Conflict("Live voice participants require an enabled, available voice binding and an authenticated account.");
         return Results.Ok(new
         {
-            context = contexts.ReadParticipants(binding.Account, new(binding.ScopeId!, binding.ConversationId))
+            context = contexts.ReadParticipants(binding.Account, new(binding.ScopeId!, binding.ConversationId), binding.Route)
         });
     }
 

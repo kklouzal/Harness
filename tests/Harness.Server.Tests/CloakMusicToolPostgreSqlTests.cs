@@ -77,6 +77,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("""{"message":"Queued."}""", result.Content);
             var call = Assert.Single(fake.MusicCalls);
             Assert.Equal((account, "server", "Kyle K"), (call.AccountId, call.ScopeId, call.Requester));
+            // The bridge acts only in this conversation's bound room, and tags the request with its owner alone.
+            Assert.Equal(["channel"], call.Rooms);
+            Assert.Equal(owner.Id.ToString("N"), call.RequesterTag);
             Assert.Equal(("play", "bohemian rhapsody", "next"), (call.Arguments.MusicAction, call.Arguments.Query, call.Arguments.When));
 
             // The bridge's refusal is the tool's failure.

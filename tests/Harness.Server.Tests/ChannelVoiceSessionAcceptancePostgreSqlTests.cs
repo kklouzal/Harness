@@ -25,7 +25,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await fixture.ProcessAsync(held: false);
             await fixture.Provider.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await fixture.WaitForBlockedInsertAsync(blocker.ProcessID);
-            Assert.Single(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget)!.Transcripts);
+            Assert.Single(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
             fixture.MoveToReplacementRoom();
             Assert.False(fixture.Provider.RequestToken.IsCancellationRequested);
             Assert.False(fixture.Processing!.IsCompleted);
@@ -35,8 +35,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await transaction.CommitAsync();
             await fixture.Processing.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(fixture.Provider.RequestToken.IsCancellationRequested);
-            Assert.Null(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget));
-            Assert.Empty(fixture.Contexts.Read(fixture.Account, fixture.ReplacementTarget)!.Transcripts);
+            Assert.Null(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget)));
+            Assert.Empty(fixture.Contexts.Read(fixture.Account, fixture.ReplacementTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
             var published = Assert.Single(await fixture.ReadPublishedAsync());
             Assert.Equal(fixture.OriginalTarget.ScopeId, published.ScopeId);
             Assert.Equal(fixture.OriginalTarget.ConversationId, published.ConversationId);
@@ -71,8 +71,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.False(File.Exists(fixture.AudioPath));
             Assert.Equal(0, fixture.Spools.OwnerCount);
             Assert.Empty(await fixture.ReadPublishedAsync());
-            Assert.Null(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget));
-            Assert.Empty(fixture.Contexts.Read(fixture.Account, fixture.ReplacementTarget)!.Transcripts);
+            Assert.Null(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget)));
+            Assert.Empty(fixture.Contexts.Read(fixture.Account, fixture.ReplacementTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
         });
     }
 

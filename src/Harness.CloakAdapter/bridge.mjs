@@ -5657,19 +5657,19 @@ async function handleMusicCommand(msg, command) {
 // { videoId, place, added, title, total } (videoId null for a playlist), { added: 0 } when a
 // search finds nothing, or null when the queue was cleared or replaced during a lookup.
 async function queueMusic(music, { serverId, videoId = null, playlistId = null, query = null, whole = false,
-  when = 'last', requester, reply }) {
+  when = 'last', requester, requesterTag = null, reply }) {
   if (query !== null) {
     const search = musicSearch
     if (!search) throw new Error('Music search is unavailable.')
     if (!whole) {
       let found = null
-      const result = await music.enqueueLookup({ serverId, requester, reply, when, lookup: async (room, signal) => {
+      const result = await music.enqueueLookup({ serverId, requester, requesterTag, reply, when, lookup: async (room, signal) => {
         found = firstPlayable(await search(query, 'video', signal))
         return { title: null, tracks: found ? [{ videoId: found.videoId, title: found.title, duration: found.duration }] : [], total: null }
       } })
       return result && { ...result, videoId: found?.videoId ?? null, title: found?.title ?? null }
     }
-    const result = await music.enqueueLookup({ serverId, requester, reply, when, lookup: async (room, signal) => {
+    const result = await music.enqueueLookup({ serverId, requester, requesterTag, reply, when, lookup: async (room, signal) => {
       const [found] = await search(query, 'playlist', signal)
       if (!found) return { title: null, tracks: [], total: null }
       const listed = await musicPlaylists(found.playlistId, room, signal)
@@ -5678,23 +5678,29 @@ async function queueMusic(music, { serverId, videoId = null, playlistId = null, 
     return result && { ...result, videoId: null }
   }
   if (!whole && videoId !== null) {
-    const { place, added } = music.enqueue({ serverId, tracks: [{ videoId }], requester, reply, when })
+    const { place, added } = music.enqueue({ serverId, tracks: [{ videoId }], requester, requesterTag, reply, when })
     return { videoId, place, added, title: null, total: null }
   }
-  const result = await music.enqueuePlaylist({ serverId, playlistId, limit: whole ? undefined : 1, requester, reply, when })
+  const result = await music.enqueuePlaylist({ serverId, playlistId, limit: whole ? undefined : 1, requester, requesterTag, reply, when })
   return result && { ...result, videoId: null }
 }
 
+const MUSIC_TOOL_MAX_ROOMS = 100
 const MUSIC_TOOL_ACTIONS = new Set(['search', 'play', 'playlist', 'pause', 'resume', 'skip', 'clear', 'shuffle', 'volume', 'remove', 'status'])
 
 // The agent's cloak_music tool (Core's CloakToolService validates and authorizes it first). The
 // result is data for the agent: what happened in a sentence, and the music's state afterwards.
+// conversationIds are the voice rooms the calling conversation is bound to in scopeId; requesterTag
+// is an opaque name for the calling owner, kept on the tracks it queues.
 export function validateMusicToolCommand(command) {
   const optionalString = (name, maximum) => command[name] == null || validString(command[name], maximum)
   const optionalInteger = (name, minimum, maximum) => command[name] == null
     || Number.isSafeInteger(command[name]) && command[name] >= minimum && command[name] <= maximum
   if (!command || typeof command !== 'object' || !validString(command.operationId, 100)
       || !validString(command.scopeId) || !MUSIC_TOOL_ACTIONS.has(command.action)
+      || !Array.isArray(command.conversationIds) || command.conversationIds.length < 1
+      || command.conversationIds.length > MUSIC_TOOL_MAX_ROOMS || !command.conversationIds.every(id => validString(id))
+      || !validString(command.requesterTag, 100)
       || !optionalString('query', 200) || !optionalString('url', 2_048) || !optionalString('requester', 64)
       || command.when != null && !['now', 'next', 'last'].includes(command.when)
       || command.kind != null && !['song', 'playlist'].includes(command.kind)
@@ -5703,12 +5709,27 @@ export function validateMusicToolCommand(command) {
   return command
 }
 
-function musicState(music, volumes, serverId, detailed) {
+// The bot's one voice session is the connection's, shared by every owner with a binding in the
+// server: the agent acts only while the bot is in a room its conversation is bound to (search
+// touches no room and is always allowed). Null when it may act, else why not.
+export function musicRoomRefusal(connection, command) {
+  if (command.action === 'search') return null
+  const serverId = normalizedCloakId(command.scopeId)
+  if (!connection || normalizedCloakId(connection.serverId) !== serverId
+      || !command.conversationIds.some(id => normalizedCloakId(id) === normalizedCloakId(connection.channelId)))
+    return "The bot is not in this conversation's voice channel, so nothing was changed."
+  return null
+}
+
+// A track another owner's agent queued keeps its title but not who asked: that name came from that
+// owner's private channel history. Names of native /play commands are the server's own.
+export function musicState(music, volumes, serverId, detailed, requesterTag) {
   const now = music.nowPlaying(serverId)
   const upcoming = music.upcoming(serverId)
   const describe = (track, number) => ({ number, title: track.title ?? track.url,
     ...(track.duration ? { length: formatMusicTime(track.duration) } : {}),
-    ...(track.requester ? { requested_by: track.requester } : {}) })
+    ...(track.requester && (track.requesterTag == null || track.requesterTag === requesterTag)
+      ? { requested_by: track.requester } : {}) })
   return {
     now_playing: now === null ? null : { ...describe(now, 1), state: now.state, position: formatMusicTime(now.elapsed) },
     volume: volumes.get(serverId),
@@ -5765,7 +5786,10 @@ async function handleMusicTool(command) {
   if (!music || !volumes) throw new Error('Music is unavailable while the Cloak bridge starts or stops.')
   const serverId = normalizedCloakId(command.scopeId)
   const requester = command.requester ?? null
+  const requesterTag = command.requesterTag
   const action = command.action
+  const refusal = musicRoomRefusal(client?.voiceConnection(), command)
+  if (refusal !== null) throw new Error(refusal)
   // Tracks the agent queues have no message to answer: the agent speaks the outcome itself, and
   // a later failure is reported in status (recent_failures).
   const reply = () => {}
@@ -5780,9 +5804,6 @@ async function handleMusicTool(command) {
   }
   if (action === 'play' || action === 'playlist') {
     const whole = action === 'playlist'
-    const connection = client?.voiceConnection()
-    if (!connection || normalizedCloakId(connection.serverId) !== serverId)
-      throw new Error("The bot is not in a voice channel in this server, so nothing was queued.")
     let videoId = null, playlistId = null, query = null
     if (command.url != null) {
       const link = youtubeLink(command.url)
@@ -5792,7 +5813,7 @@ async function handleMusicTool(command) {
     } else if (command.query != null) query = command.query
     else throw new Error(`${action} needs a query (what to search for) or a url.`)
     const result = await queueMusic(music, { serverId, videoId, playlistId, query, whole,
-      when: command.when ?? 'last', requester, reply })
+      when: command.when ?? 'last', requester, requesterTag, reply })
     if (result === null) message = 'Nothing was queued: the queue was cleared or replaced while the lookup ran.'
     else if (result.added === 0) message = `No playable ${whole ? 'playlist' : 'song'} was found for "${query}".`
     else {
@@ -5824,7 +5845,7 @@ async function handleMusicTool(command) {
       message = `Volume set to ${level}/10 for now; it could not be saved and resets when the bot restarts.`
     }
   } else message = 'Current music status.'
-  return { message, ...musicState(music, volumes, serverId, action === 'status') }
+  return { message, ...musicState(music, volumes, serverId, action === 'status', requesterTag) }
 }
 
 async function startMusic(config) {

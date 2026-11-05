@@ -503,7 +503,8 @@ internal sealed class CloakRuntimeHost(
     CloakSpoolOwnership spools,
     ChannelRuntimeWakeSignal wakeSignal,
     ILogger<CloakRuntimeHost> logger,
-    ChannelVoiceActivityLog? voiceActivity = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter
+    ChannelVoiceActivityLog? voiceActivity = null,
+    ChannelLifecycleWakeSignal? lifecycleWake = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -843,11 +844,12 @@ internal sealed class CloakRuntimeHost(
     }
 
     public async Task<JsonElement> MusicAsync(
-        Guid accountId, string scopeId, CloakToolArguments arguments, string? requester, CancellationToken cancellationToken)
+        Guid accountId, string scopeId, IReadOnlyList<string> conversationIds, string requesterTag,
+        CloakToolArguments arguments, string? requester, CancellationToken cancellationToken)
     {
         var process = await ReadReadyProcessAsync(accountId, cancellationToken)
             ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
-        return await process.MusicAsync(scopeId, arguments, requester, cancellationToken);
+        return await process.MusicAsync(scopeId, conversationIds, requesterTag, arguments, requester, cancellationToken);
     }
 
     public async Task<CloakCaptureResult> CaptureMediaAsync(
@@ -2083,16 +2085,19 @@ internal sealed class CloakRuntimeHost(
         }
     }
 
-    private Task WriteStatusAsync(
+    // A fenced identity queued every owner's binding suspension; the lifecycle worker applies it now rather
+    // than at its next sweep. Admission and delivery are refused meanwhile (harness_channel_lineage_current).
+    private async Task WriteStatusAsync(
         ChannelAccountContext account,
         string status,
         string? botId,
         string? displayName,
         string? error,
-        CancellationToken cancellationToken) =>
-        WriteStatusAsync(
-            _connectionString, account, status, botId, displayName, error,
-            cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        if (await WriteStatusAsync(_connectionString, account, status, botId, displayName, error, cancellationToken))
+            lifecycleWake?.Signal();
+    }
 
     private async Task PersistRuntimeWarningAsync(
         ChannelAccountContext account,
@@ -2129,7 +2134,8 @@ internal sealed class CloakRuntimeHost(
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal static async Task WriteStatusAsync(
+    /// <summary>Records the runtime status; true when a different reported identity fenced the connection.</summary>
+    internal static async Task<bool> WriteStatusAsync(
         string connectionString,
         ChannelAccountContext account,
         string status,
@@ -2175,11 +2181,12 @@ internal sealed class CloakRuntimeHost(
                     ? null
                     : CloakBridgeLauncher.Bound(error, 1_000)) ?? DBNull.Value;
             await command.ExecuteNonQueryAsync(cancellationToken);
-            await ReconcileNativeIdentityAsync(connection, account.Id, botId, cancellationToken);
+            return await ReconcileNativeIdentityAsync(connection, account.Id, botId, cancellationToken);
         }
         catch (PostgresException exception) when (exception.SqlState == "23503")
         {
             // Account deletion racing a late bridge event is expected.
+            return false;
         }
     }
 
@@ -2403,20 +2410,24 @@ internal sealed class CloakRuntimeHost(
     // The identity the connection actually authenticated. Its first report is recorded. A different one means the
     // native addresses of its bindings no longer prove the same destinations (spec 10.3): the row's trigger ends
     // the connection generation and queues every owner's reconciliation, and the revision restarts the bridge.
-    private static async Task ReconcileNativeIdentityAsync(
+    // True for that fence.
+    private static async Task<bool> ReconcileNativeIdentityAsync(
         NpgsqlConnection connection, Guid account, string? botId, CancellationToken cancellationToken)
     {
-        if (botId is null) return;
+        if (botId is null) return false;
         await using var command = new NpgsqlCommand("""
-            UPDATE channel_accounts
+            WITH prior AS (SELECT native_identity FROM channel_accounts WHERE id=@account FOR UPDATE)
+            UPDATE channel_accounts account
             SET native_identity=@bot,
-                revision=CASE WHEN native_identity IS NULL THEN revision ELSE revision+1 END,
-                updated_at=CASE WHEN native_identity IS NULL THEN updated_at ELSE clock_timestamp() END
-            WHERE id=@account AND native_identity IS DISTINCT FROM @bot;
+                revision=CASE WHEN prior.native_identity IS NULL THEN account.revision ELSE account.revision+1 END,
+                updated_at=CASE WHEN prior.native_identity IS NULL THEN account.updated_at ELSE clock_timestamp() END
+            FROM prior
+            WHERE account.id=@account AND prior.native_identity IS DISTINCT FROM @bot
+            RETURNING prior.native_identity IS NOT NULL;
             """, connection);
         command.Parameters.AddWithValue("account", account);
         command.Parameters.AddWithValue("bot", botId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     private async Task MarkStoppedAsync(Guid accountId, CancellationToken cancellationToken)
