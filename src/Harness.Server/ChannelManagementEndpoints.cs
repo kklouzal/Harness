@@ -115,6 +115,7 @@ internal static partial class ChannelManagementEndpoints
 
     // Every route on a connection by opaque ID and status, including another administrator's and a closed one
     // whose owner is gone (spec 10.3). No agent, owner, address, project or transcript: those stay private.
+    // Live routes come first, then the most recently closed, so closed ones never crowd a live one out.
     private static async Task<IResult> ReadRouteDiagnosticsAsync(
         Guid accountId,
         HttpContext httpContext,
@@ -127,15 +128,17 @@ internal static partial class ChannelManagementEndpoints
             SELECT route.binding_id, route.generation,
                    CASE WHEN NOT route.enabled THEN 'disabled'
                         WHEN owner_account.state='active' AND owner_account.role='Administrator' THEN 'enabled'
-                        ELSE 'owner_ineligible' END
+                        ELSE 'owner_ineligible' END,
+                   NULL::timestamp with time zone AS closed_at
             FROM channel_routes route
             JOIN users owner_account ON owner_account.id=route.owner_user_id
             WHERE route.account_id=@account
             UNION ALL
-            SELECT tombstone.binding_id, tombstone.last_generation, 'closed'
-            FROM channel_route_tombstones tombstone
-            WHERE tombstone.account_id=@account
-            ORDER BY 1 LIMIT 1000;
+            (SELECT tombstone.binding_id, tombstone.last_generation, 'closed', tombstone.closed_at
+             FROM channel_route_tombstones tombstone
+             WHERE tombstone.account_id=@account
+             ORDER BY tombstone.closed_at DESC LIMIT 1000)
+            ORDER BY closed_at DESC NULLS FIRST, binding_id LIMIT 1000;
             """, connection);
         command.Parameters.AddWithValue("account", accountId);
         var routes = new List<object>();

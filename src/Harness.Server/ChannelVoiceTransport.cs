@@ -450,29 +450,39 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken)
     {
         const string sql = """
+            -- Each run is projected once: the runs not yet projected are chosen first, by one index probe each
+            -- (channel_voice_outbox_source_run_idx), so a projected run costs neither a reply read, the lineage
+            -- trigger nor a conflict check on every idle pass. ON CONFLICT still settles a concurrent pass.
+            WITH pending AS MATERIALIZED (
+                SELECT r.id AS run_id, r.owner_user_id, r.status, r.created_at, e.id AS event_id, e.account_id,
+                       e.binding_id, e.native_scope_id, e.native_conversation_id
+                FROM runs r
+                INNER JOIN channel_inbound_events e
+                  ON e.id=r.channel_origin_event_id
+                 AND e.owner_user_id=r.owner_user_id
+                WHERE r.owner_user_id=@owner
+                  AND e.status='admitted' AND e.kind='message' AND e.channel_mode='voice'
+                  AND r.status IN ('succeeded','failed')
+                  AND NOT EXISTS (SELECT 1 FROM channel_voice_outbox projected
+                      WHERE projected.source_run_id=r.id AND projected.owner_user_id=r.owner_user_id)
+            )
             INSERT INTO channel_voice_outbox (
                 id, owner_user_id, account_id, binding_id, source_event_id,
                 source_run_id,
                 native_scope_id, native_conversation_id, content, created_at)
-            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.binding_id, e.id,
-                   r.id,
-                   e.native_scope_id, e.native_conversation_id,
-                   CASE WHEN r.status='succeeded' THEN terminal.content
+            SELECT gen_random_uuid(), pending.owner_user_id, pending.account_id, pending.binding_id, pending.event_id,
+                   pending.run_id,
+                   pending.native_scope_id, pending.native_conversation_id,
+                   CASE WHEN pending.status='succeeded' THEN terminal.content
                         ELSE 'Harness could not complete that request.' END,
-                   r.created_at
-            FROM runs r
-            INNER JOIN channel_inbound_events e
-              ON e.id=r.channel_origin_event_id
-             AND e.owner_user_id=r.owner_user_id
+                   pending.created_at
+            FROM pending
             LEFT JOIN LATERAL (
                 SELECT content FROM messages
-                WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
+                WHERE run_id=pending.run_id AND owner_user_id=pending.owner_user_id AND role='assistant'
                 ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1
             ) terminal ON TRUE
-            WHERE r.owner_user_id=@owner
-              AND e.status='admitted' AND e.kind='message' AND e.channel_mode='voice'
-              AND r.status IN ('succeeded','failed')
-              AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
+            WHERE pending.status <> 'succeeded' OR terminal.content IS NOT NULL
             ON CONFLICT DO NOTHING;
             """;
         foreach (var owner in await ChannelOwners.ActiveAsync(_connectionString, cancellationToken))

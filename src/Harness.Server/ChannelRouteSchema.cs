@@ -111,7 +111,7 @@ internal static class ChannelRouteSchema
         $channel_owner_conversion$;
         """;
 
-    internal const string Sql = """
+    internal static readonly string Sql = $"""
         CREATE TEMP TABLE __harness_channel_route_migration(initial boolean NOT NULL) ON COMMIT DROP;
         INSERT INTO __harness_channel_route_migration
         SELECT to_regclass(format('%I.%I', current_schema(), 'channel_routes')) IS NULL;
@@ -144,6 +144,21 @@ internal static class ChannelRouteSchema
         );
         CREATE INDEX IF NOT EXISTS channel_route_tombstones_account_idx ON channel_route_tombstones (account_id, closed_at DESC);
         CREATE INDEX IF NOT EXISTS channel_route_tombstones_retention_idx ON channel_route_tombstones (closed_at);
+
+        -- Tombstones are diagnostics, kept as long as admitted receipts and other channel history (the storage
+        -- governance floor, ledger MC13). The serving role cannot delete them, so a bounded batch past that age
+        -- is removed here; the caller chooses neither the age nor any other row.
+        CREATE OR REPLACE FUNCTION harness_prune_channel_route_tombstones(p_limit integer) RETURNS integer
+            LANGUAGE sql SECURITY DEFINER AS $prune$
+            WITH removed AS (
+                DELETE FROM channel_route_tombstones WHERE binding_id IN (
+                    SELECT binding_id FROM channel_route_tombstones
+                    WHERE closed_at < clock_timestamp() - make_interval(days => {StorageGovernanceStore.MinimumAgeDays})
+                    ORDER BY closed_at, binding_id
+                    LIMIT LEAST(GREATEST(p_limit, 0), 10000))
+                RETURNING 1)
+            SELECT count(*)::integer FROM removed
+        $prune$;
 
         -- One compact receipt per authenticated connection and event key, whatever became of the event: the
         -- mapping to its original owner and route generation outlives the private row and even the owner, so
@@ -401,7 +416,7 @@ internal static class ChannelRouteSchema
             FOR definer IN SELECT p.oid::regprocedure FROM pg_proc p
                 WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef
                   AND p.proname IN ('harness_project_channel_route', 'harness_tombstone_channel_route',
-                                    'harness_record_native_scope_permission')
+                                    'harness_record_native_scope_permission', 'harness_prune_channel_route_tombstones')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
                 EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);

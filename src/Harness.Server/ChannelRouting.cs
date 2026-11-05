@@ -41,38 +41,41 @@ internal static class ChannelRouteAdmission
         Func<NpgsqlConnection, NpgsqlTransaction, Guid, ChannelLineage, bool, Task> persist,
         CancellationToken cancellationToken)
     {
-        await using var system = await SystemDb.OpenAsync(connectionString, cancellationToken);
-        if (await ReceiptExistsAsync(system, request.Account.Id, Stream, request.EventKey, cancellationToken)) return null;
-        var connectionGeneration = await ReadUsableGenerationAsync(system, null, request.Account, cancellationToken);
-        if (connectionGeneration is null)
+        // Everything an owner-free read can decide, in one statement, on a connection closed before the owner's
+        // transaction opens: an event holds one pool connection at a time. The owner's transaction then decides
+        // again, under locks, only what can have changed since: the owner, the connection and the binding.
+        Prepared prepared;
+        await using (var system = await SystemDb.OpenAsync(connectionString, cancellationToken))
         {
-            await RejectAsync(system, null, request.Account.Id, Stream, request.EventKey, request.NativeMessageId,
-                "connection_fenced", null, null, cancellationToken);
-            return null;
+            prepared = await PrepareAsync(system, request, cancellationToken);
+            if (prepared.Seen) return null;
+            var early = prepared.ConnectionGeneration is null ? "connection_fenced"
+                : prepared.Route is not { } candidate ? "no_route"
+                : !candidate.Enabled ? "route_disabled"
+                : !prepared.OwnerEligible ? "owner_ineligible"
+                : prepared.SuspensionPending ? "connection_fenced"
+                : ProvenanceRefusal(candidate, request.OccurredAt, DateTime.UtcNow);
+            if (early is not null)
+            {
+                await RejectAsync(system, null, request.Account.Id, Stream, request.EventKey, request.NativeMessageId, early,
+                    prepared.ConnectionGeneration is null ? null : prepared.Route,
+                    prepared.ConnectionGeneration, cancellationToken);
+                return null;
+            }
         }
-        var route = await ResolveAsync(system, null, request.Account.Id, request.Address, cancellationToken);
-        var refusal = route is null ? "no_route" : await RefusalAsync(system, null, route, request.Account.Id, request.OccurredAt, DateTime.UtcNow, cancellationToken);
-        if (refusal is not null)
-        {
-            await RejectAsync(system, null, request.Account.Id, Stream, request.EventKey, request.NativeMessageId,
-                refusal, route, connectionGeneration, cancellationToken);
-            return null;
-        }
+        var route = prepared.Route!;
+        var connectionGeneration = prepared.ConnectionGeneration!.Value;
 
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, route!.OwnerUserId, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, route.OwnerUserId, cancellationToken);
         var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
         // Owner, connection, binding: the order management takes, so a binding closing or a connection being
-        // fenced either sees this admission and settles it, or this admission sees the change.
-        await using (var locks = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@owner FOR SHARE", connection, transaction))
-        {
-            locks.Parameters.AddWithValue("owner", route.OwnerUserId);
-            await locks.ExecuteScalarAsync(cancellationToken);
-        }
-        var lockedGeneration = await ReadUsableGenerationAsync(connection, transaction, request.Account, cancellationToken, lockRow: true);
-        refusal = lockedGeneration != connectionGeneration ? "connection_fenced"
+        // fenced either sees this admission and settles it, or this admission sees the change. The route's
+        // enabled state and provenance cannot change while its generation holds.
+        var refusal = !await LockEligibleOwnerAsync(connection, transaction, route.OwnerUserId, cancellationToken) ? "owner_ineligible"
+            : await LockConnectionAsync(connection, transaction, request.Account, route.OwnerUserId, cancellationToken) != connectionGeneration
+                ? "connection_fenced"
             : !await LockCurrentBindingAsync(connection, transaction, route, cancellationToken) ? "route_changed"
-            : await RefusalAsync(connection, transaction, route, request.Account.Id, request.OccurredAt, DateTime.UtcNow, cancellationToken)
-              ?? await AuthorizationRefusalAsync(connection, transaction, route, request, cancellationToken);
+            : await AuthorizationRefusalAsync(connection, transaction, route, request, cancellationToken);
         if (refusal is not null and not "not_authorized")
         {
             await RejectAsync(connection, transaction, request.Account.Id, Stream, request.EventKey, request.NativeMessageId,
@@ -81,7 +84,7 @@ internal static class ChannelRouteAdmission
             return null;
         }
         var id = Guid.NewGuid();
-        var lineage = new ChannelLineage(route.BindingId, route.OwnerUserId, route.Generation, connectionGeneration.Value);
+        var lineage = new ChannelLineage(route.BindingId, route.OwnerUserId, route.Generation, connectionGeneration);
         if (!await InsertReceiptAsync(connection, transaction, id, request.Account.Id, Stream, request.EventKey,
                 request.NativeMessageId, refusal ?? "admitted", route, connectionGeneration, cancellationToken))
             return null;
@@ -90,19 +93,94 @@ internal static class ChannelRouteAdmission
         return refusal is null ? lineage : null;
     }
 
+    // The exact address, else a parent that may route this thread to a child (route columns of channel_routes).
+    private const string RouteMatchSql = """
+        account_id=@account AND native_conversation_id=@conversation
+          AND native_scope_id IS NOT DISTINCT FROM @scope
+          AND (native_thread_id IS NOT DISTINCT FROM @thread OR (@thread IS NOT NULL AND native_thread_id IS NULL))
+        ORDER BY native_thread_id NULLS LAST
+        LIMIT 1
+        """;
+
+    // A suspension of this owner's bindings that the connection's identity change queued and no worker has applied
+    // yet already fences the route (spec 10.3; harness_channel_lineage_current refuses it the same way).
+    private const string SuspensionPendingSql = """
+        EXISTS (SELECT 1 FROM channel_connection_maintenance pending
+            WHERE pending.account_id=@account AND pending.owner_user_id=@owner AND pending.suspend_reason IS NOT NULL)
+        """;
+
+    private sealed record Prepared(bool Seen, long? ConnectionGeneration, ChannelRoute? Route, bool OwnerEligible, bool SuspensionPending);
+
+    // Steps 1-3 without an owner: the receipt, the connection's usable generation, the route, its owner's role and
+    // state, a pending suspension. Reads no private row.
+    private static async Task<Prepared> PrepareAsync(NpgsqlConnection connection, Request request, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT EXISTS (SELECT 1 FROM channel_event_receipts
+                       WHERE account_id=@account AND stream=@stream AND event_key=@key),
+                   account.connection_generation,
+                   route.binding_id, route.owner_user_id, route.generation, route.generation_started_at, route.enabled,
+                   COALESCE(owner_account.state='active' AND owner_account.role='Administrator', FALSE),
+                   {SuspensionPendingSql.Replace("@owner", "route.owner_user_id", StringComparison.Ordinal)}
+            FROM (SELECT 1) AS event
+            LEFT JOIN channel_accounts account ON account.id=@account AND account.enabled AND account.retired_at IS NULL
+              AND account.authentication_state IN ('not_required','authenticated')
+            LEFT JOIN LATERAL (SELECT binding_id, owner_user_id, generation, generation_started_at, enabled
+                FROM channel_routes WHERE {RouteMatchSql}) route ON TRUE
+            LEFT JOIN users owner_account ON owner_account.id=route.owner_user_id;
+            """, connection);
+        command.Parameters.AddWithValue("account", request.Account.Id);
+        command.Parameters.AddWithValue("stream", Stream);
+        command.Parameters.AddWithValue("key", request.EventKey);
+        command.Parameters.AddWithValue("conversation", request.Address.ConversationId);
+        command.Parameters.Add("scope", NpgsqlDbType.Text).Value = (object?)request.Address.ScopeId ?? DBNull.Value;
+        command.Parameters.Add("thread", NpgsqlDbType.Text).Value = (object?)request.Address.ThreadId ?? DBNull.Value;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return new(reader.GetBoolean(0),
+            Usable(request.Account, reader.IsDBNull(1) ? null : reader.GetInt64(1)),
+            reader.IsDBNull(2) ? null
+                : new(reader.GetGuid(2), reader.GetGuid(3), reader.GetInt64(4), reader.GetDateTime(5), reader.GetBoolean(6)),
+            reader.GetBoolean(7), reader.GetBoolean(8));
+    }
+
+    // Holds the owner's role and state for the transaction, and reads them.
+    private static async Task<bool> LockEligibleOwnerAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT state='active' AND role='Administrator' FROM users WHERE id=@owner FOR SHARE", connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    // Holds the connection's generation for the transaction; null when it can no longer accept this caller's input,
+    // or when a suspension of this owner's bindings on it is pending.
+    private static async Task<long?> LockConnectionAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, ChannelAccountContext account, Guid owner,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT connection_generation, {SuspensionPendingSql} FROM channel_accounts
+            WHERE id=@account AND enabled AND retired_at IS NULL
+              AND authentication_state IN ('not_required','authenticated')
+            FOR SHARE;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("account", account.Id);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) && !reader.GetBoolean(1) ? Usable(account, reader.GetInt64(0)) : null;
+    }
+
     /// <summary>The address's route: the exact one, else a parent that may route this thread to a child.</summary>
     internal static async Task<ChannelRoute?> ResolveAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid account, ChannelNativeAddress address,
         CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT binding_id, owner_user_id, generation, generation_started_at, enabled
             FROM channel_routes
-            WHERE account_id=@account AND native_conversation_id=@conversation
-              AND native_scope_id IS NOT DISTINCT FROM @scope
-              AND (native_thread_id IS NOT DISTINCT FROM @thread OR (@thread IS NOT NULL AND native_thread_id IS NULL))
-            ORDER BY native_thread_id NULLS LAST
-            LIMIT 1;
+            WHERE {RouteMatchSql};
             """, connection, transaction);
         command.Parameters.AddWithValue("account", account);
         command.Parameters.AddWithValue("conversation", address.ConversationId);
@@ -147,44 +225,19 @@ internal static class ChannelRouteAdmission
     // connection's last fence is a stale callback: it never reaches a route.
     internal static async Task<long?> ReadUsableGenerationAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, ChannelAccountContext account,
-        CancellationToken cancellationToken, bool lockRow = false)
+        CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand($"""
+        await using var command = new NpgsqlCommand("""
             SELECT connection_generation FROM channel_accounts
             WHERE id=@account AND enabled AND retired_at IS NULL
-              AND authentication_state IN ('not_required','authenticated')
-            {(lockRow ? "FOR SHARE" : "")};
+              AND authentication_state IN ('not_required','authenticated');
             """, connection, transaction);
         command.Parameters.AddWithValue("account", account.Id);
-        var current = await command.ExecuteScalarAsync(cancellationToken) as long?;
-        return current is { } generation && account.ConnectionGeneration is { } captured && captured != generation ? null : current;
+        return Usable(account, await command.ExecuteScalarAsync(cancellationToken) as long?);
     }
 
-    // Step 3 and the event's provenance. Reads no private row. A suspension of this owner's bindings that the
-    // connection's identity change queued and no worker has applied yet fences the route already (spec 10.3).
-    private static async Task<string?> RefusalAsync(
-        NpgsqlConnection connection, NpgsqlTransaction? transaction, ChannelRoute route, Guid account, DateTime? occurredAt,
-        DateTime now, CancellationToken cancellationToken)
-    {
-        if (!route.Enabled) return "route_disabled";
-        await using (var command = new NpgsqlCommand("""
-            SELECT CASE WHEN NOT (state='active' AND role='Administrator') THEN 'owner_ineligible'
-                        WHEN EXISTS (SELECT 1 FROM channel_connection_maintenance pending
-                            WHERE pending.account_id=@account AND pending.owner_user_id=@owner
-                              AND pending.suspend_reason IS NOT NULL) THEN 'connection_fenced' END
-            FROM users WHERE id=@owner
-            """, connection, transaction))
-        {
-            command.Parameters.AddWithValue("owner", route.OwnerUserId);
-            command.Parameters.AddWithValue("account", account);
-            switch (await command.ExecuteScalarAsync(cancellationToken))
-            {
-                case null: return "owner_ineligible";
-                case string refusal: return refusal;
-            }
-        }
-        return ProvenanceRefusal(route, occurredAt, now);
-    }
+    private static long? Usable(ChannelAccountContext account, long? current) =>
+        current is { } generation && account.ConnectionGeneration is { } captured && captured != generation ? null : current;
 
     /// <summary>
     /// Why an event's age cannot establish this route generation: it predates the generation, or is older than

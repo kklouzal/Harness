@@ -762,6 +762,42 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ClosedRouteTombstonesExpireWithChannelHistoryAndNeverHideALiveRoute()
+    {
+        await using var fixture = await GlobalConnection.CreateAsync();
+        var (binding, _) = await fixture.BindAsync(fixture.Other, "room");
+        var age = StorageGovernanceStore.MinimumAgeDays;
+        await fixture.Exec($"""
+            INSERT INTO channel_route_tombstones (binding_id, account_id, last_generation, closed_at)
+            SELECT gen_random_uuid(), @account, 1, clock_timestamp() - interval '1 day' FROM generate_series(1, 1001);
+            INSERT INTO channel_route_tombstones (binding_id, account_id, last_generation, closed_at)
+            SELECT gen_random_uuid(), @account, 1, clock_timestamp() - make_interval(days => {age}, hours => 1) FROM generate_series(1, 3);
+            INSERT INTO channel_route_tombstones (binding_id, account_id, last_generation, closed_at)
+            VALUES (gen_random_uuid(), @account, 1, clock_timestamp() - make_interval(days => {age - 1}));
+            """, ("account", fixture.Account));
+
+        // More closed routes than the listing holds: the live one is still listed, first.
+        using var client = fixture.Factory.CreateClient();
+        using var response = await client.GetAsync($"/api/channel-accounts/{fixture.Account}/routes");
+        var routes = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.EnumerateArray().ToArray();
+        Assert.Equal(1000, routes.Length);
+        Assert.Equal((binding, "enabled"), (routes[0].GetProperty("bindingId").GetGuid(), routes[0].GetProperty("status").GetString()));
+
+        // Past the governance floor they go, through the narrow definer; younger ones stay.
+        var store = fixture.Factory.Services.GetRequiredService<StorageGovernanceStore>();
+        Assert.True(await store.RemoveExpiredChannelReceiptsAsync() >= 3);
+        Assert.Equal(0L, await fixture.Scalar<long>(
+            "SELECT count(*) FROM channel_route_tombstones WHERE account_id=@a AND closed_at < clock_timestamp() - make_interval(days => @d)",
+            ("a", fixture.Account), ("d", age)));
+        Assert.Equal(1002L, await fixture.Scalar<long>("SELECT count(*) FROM channel_route_tombstones WHERE account_id=@a", ("a", fixture.Account)));
+        Assert.True(await fixture.Scalar<bool>("""
+            SELECT p.prosecdef AND array_to_string(p.proconfig, ',') LIKE 'search_path=%'
+               AND NOT EXISTS (SELECT 1 FROM aclexplode(p.proacl) acl WHERE acl.grantee = 0)
+            FROM pg_proc p WHERE p.proname='harness_prune_channel_route_tombstones' AND p.pronamespace=current_schema()::regnamespace
+            """));
+    }
+
+    [PostgreSqlFact]
     public async Task TheProjectionHasNoPrivateContentAndOnlyItsBindingWritesIt()
     {
         await using var fixture = await GlobalConnection.CreateAsync();
