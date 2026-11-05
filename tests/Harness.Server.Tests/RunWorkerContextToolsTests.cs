@@ -6,6 +6,8 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+// Compaction's summarizer is an instance default (spec 9.1), which only this collection's schema has.
+[Collection(InstanceScope.Name)]
 public sealed partial class RunWorkerContextToolsTests
 {
     [PostgreSqlFact]
@@ -180,7 +182,7 @@ public sealed partial class RunWorkerContextToolsTests
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync();
         var compaction = Guid.NewGuid();
-        await using (var seed = new NpgsqlCommand("""
+        await using (var seed = new NpgsqlCommand($$"""
             INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
                 provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,provider_result_content,
                 command,status,exit_code,requested_at,started_at,completed_at)
@@ -192,9 +194,9 @@ public sealed partial class RunWorkerContextToolsTests
                 'skill_lookup','succeeded',0,'2026-01-05T00:00:00Z','2026-01-05T00:00:00Z','2026-01-05T00:00:00Z');
             INSERT INTO conversation_compactions(id,owner_user_id,conversation_id,trigger_run_id,status,
                 cutoff_kind,cutoff_source_id,cutoff_created_at,source_unit_count,source_rendered_tokens,source_digest,model,
-                content,recent_content,output_rendered_tokens,created_at,completed_at)
+                content,recent_content,output_rendered_tokens,created_at,completed_at,{{PostgresTestSupport.CompactionProviderColumns}})
             SELECT @compaction,@owner,@conversation,@run,'succeeded','ordinary_turn',id,created_at,1,100,repeat('a',64),'summary',
-                'Prior requirement summary.','',10,'2026-01-04T00:00:00Z','2026-01-04T00:00:00Z'
+                'Prior requirement summary.','',10,'2026-01-04T00:00:00Z','2026-01-04T00:00:00Z',{{PostgresTestSupport.CompactionProviderValues}}
             FROM messages WHERE conversation_id=@conversation AND run_id IS NULL;
             UPDATE execution_scopes SET active_compaction_id=@compaction WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run);
             """, connection))
@@ -1103,6 +1105,10 @@ public sealed partial class RunWorkerContextToolsTests
             // prefix beyond the protected suffix. No summarizer can be invoked.
             return Task.FromResult(compactable ? Count(messages) / countDivisor : increasingCounts ? CountCalls * 100 : 100);
         }
+        // A run counts its conversation's effective catalogue (ConversationPromptMetrics), not the full one.
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken cancellationToken) =>
+            CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
         public Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
             Task.FromResult(true);
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
@@ -1155,7 +1161,7 @@ public sealed partial class RunWorkerContextToolsTests
         internal static async Task<Fixture> CreateAsync(bool native = false, bool isolated = false, bool largeHistory = false,
             bool noPriorHistory = false)
         {
-            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var connectionString = InstanceScope.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(connectionString,
                 $"context-tools-{Guid.NewGuid():N}", "Context tools owner");
             var user = await TestDatabase.InitializeAsync(configuration);
@@ -1220,7 +1226,7 @@ public sealed partial class RunWorkerContextToolsTests
                     AgentId = agent,
                     Claim = claim,
                     WorkspaceRoot = root,
-                    Workspaces = new(root),
+                    Workspaces = TestWorkspaces.Create(root),
                     DefaultProviderType = defaultProviderType
                 };
             }
@@ -1255,7 +1261,8 @@ public sealed partial class RunWorkerContextToolsTests
                 conversationCompactionMaintenance: maintenance,
                 runtimeContextStatusService: withRuntimeStatus ? new RuntimeContextStatusService() : null,
                 providerRuntimeSystemMessage: withRuntimeStatus ? metrics : null,
-                contextStatusService: new(new()), skillStore: skillStore);
+                contextStatusService: new(new()), skillStore: skillStore,
+                execRuntime: new InProcessExecRuntime(_ => Workspaces.EnsureAgentWorkspace(User.Id, AgentId)));
 
         internal async Task<(string Status, string? Outcome)> ToolStateAsync(string callId)
         {
