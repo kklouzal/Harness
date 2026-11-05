@@ -150,8 +150,8 @@ internal sealed class McpSelectionStore(McpStore store)
     internal async Task<View?> GetAsync(Guid owner, Guid conversationId, Func<McpServerConfig, (string Status, string? Error)> status,
         CancellationToken token)
     {
-        await using var connection = await store.OpenAsync(token);
-        return await ReadAsync(connection, null, owner, conversationId, status, token);
+        await using var ownerDb = await store.ScopeAsync(owner, token);
+        return await ReadAsync(ownerDb.Connection, ownerDb.Transaction, owner, conversationId, status, token);
     }
 
     private static async Task<View?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
@@ -246,8 +246,9 @@ internal sealed class McpSelectionStore(McpStore store)
     internal async Task<View?> UpdateAsync(Guid owner, Guid conversationId, IReadOnlyList<ServerChange> changes,
         Func<McpServerConfig, (string Status, string? Error)> status, CancellationToken token)
     {
-        await using var connection = await store.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await store.BeginAsync(owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (await ResolveAsync(connection, transaction, owner, conversationId, lockRow: true, token) is not { } target) return null;
         if (target.Effective != conversationId)
             throw new McpException("inherited_selection",

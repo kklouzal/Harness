@@ -354,8 +354,8 @@ public sealed class ProjectStorageTests : IDisposable
         var conversation = Guid.NewGuid();
         var resolver = new ExecutionRootResolver(new WorkspaceSettings(_root), new BoundSource(project, conversation), gate);
         await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
-            resolver.ResolveAsync(Guid.NewGuid(), conversation, TestContext.Current.CancellationToken));
-        Assert.Equal(ExecutionRootKind.Agent, (await resolver.ResolveAsync(Guid.NewGuid(), Guid.NewGuid(),
+            resolver.ResolveAsync(Guid.NewGuid(), Guid.NewGuid(), conversation, TestContext.Current.CancellationToken));
+        Assert.Equal(ExecutionRootKind.Agent, (await resolver.ResolveAsync(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             TestContext.Current.CancellationToken)).Kind);
         Assert.Equal([project, project], gate.Checked);
     }
@@ -373,10 +373,10 @@ public sealed class ProjectStorageTests : IDisposable
 
     private sealed class BoundSource(Guid project, Guid conversation) : ICodingRootSource
     {
-        public Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken) =>
+        public Task<CodingRootBinding?> FindCodingConversationAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
             Task.FromResult(conversationId == conversation ? new CodingRootBinding(project, conversation, CodingMode.Build) : null);
 
-        public Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken) =>
+        public Task<Guid?> FindSubagentParentAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
             Task.FromResult<Guid?>(null);
     }
 

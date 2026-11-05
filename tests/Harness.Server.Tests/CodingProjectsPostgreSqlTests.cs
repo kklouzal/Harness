@@ -241,13 +241,13 @@ public sealed class CodingProjectsPostgreSqlTests
         var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
         Assert.Equal("present", branch.WorktreeState);
         Assert.StartsWith("harness/fix-the-parser-", branch.BranchName);
-        var binding = (await harness.Store.FindCodingConversationAsync(conversation, Token))!;
+        var binding = (await harness.Store.FindCodingConversationAsync(harness.Owner.Id, conversation, Token))!;
         Assert.Equal(new CodingRootBinding(project, conversation, CodingMode.Build), binding);
         var resolver = harness.Factory.Services.GetRequiredService<ExecutionRootResolver>();
-        var root = await resolver.ResolveAsync(agent, conversation, Token);
+        var root = await resolver.ResolveAsync(harness.Owner.Id, agent, conversation, Token);
         Assert.Equal(ExecutionRootKind.Worktree, root.Kind);
         _ = resolver.Prepare(root);
-        var baseCheckpoint = Assert.Single(await harness.Store.ListCheckpointsAsync(conversation, 10, null, Token));
+        var baseCheckpoint = Assert.Single(await harness.Store.ListCheckpointsAsync(harness.Owner.Id, conversation, 10, null, Token));
         Assert.Equal(CodingCheckpointKind.Base, baseCheckpoint.Kind);
 
         var worktree = harness.Service.Worktree(branch);
@@ -258,7 +258,7 @@ public sealed class CodingProjectsPostgreSqlTests
         // Concurrent requests for the same completed state coalesce into one capture.
         var concurrent = await Task.WhenAll(Enumerable.Range(0, 3).Select(_ =>
             harness.Service.SnapshotAsync(worktree, harness.Owner.Id, run, 3, Token)));
-        var snapshots = (await harness.Store.ListCheckpointsAsync(conversation, 10, null, Token))
+        var snapshots = (await harness.Store.ListCheckpointsAsync(harness.Owner.Id, conversation, 10, null, Token))
             .Where(checkpoint => checkpoint.Kind == CodingCheckpointKind.Snapshot).ToArray();
         var snapshot = Assert.Single(snapshots);
         Assert.All(concurrent.Where(result => result is not null), result => Assert.Equal(snapshot.Id, result!.Id));
@@ -267,7 +267,7 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal(["dump.bin"], snapshot.OmittedFiles);
         Assert.Equal(baseCheckpoint.CommitSha, await GitAsync(harness, worktree.Root, "rev-parse", snapshot.CommitSha + "^"));
         Assert.Equal(branch.BaseCommit, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
-        var diagnostics = await harness.Store.ListOpenDiagnosticsAsync(project, conversation, 10, Token);
+        var diagnostics = await harness.Store.ListOpenDiagnosticsAsync(harness.Owner.Id, project, conversation, 10, Token);
         Assert.Contains(diagnostics, diagnostic => diagnostic.Kind == "large_files_omitted");
         Assert.Null(await harness.Service.SnapshotAsync(worktree, harness.Owner.Id, run, 4, Token));
 
@@ -278,7 +278,7 @@ public sealed class CodingProjectsPostgreSqlTests
         // The binding survives conversation deletion until maintenance removes the worktree.
         using (var delete = await harness.Client.DeleteAsync($"/api/conversations/{conversation}", Token))
             Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
-        Assert.Equal(CodingMode.Build, (await harness.Store.FindCodingConversationAsync(conversation, Token))!.Mode);
+        Assert.Equal(CodingMode.Build, (await harness.Store.FindCodingConversationAsync(harness.Owner.Id, conversation, Token))!.Mode);
         var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
         var projectRoot = ExecRootDescriptor.Project(agent, project);
         var now = harness.Clock.GetUtcNow().UtcDateTime;
@@ -288,8 +288,8 @@ public sealed class CodingProjectsPostgreSqlTests
         Directory.CreateDirectory(Path.Combine(checkCaches, conversation.ToString("D"), "rust.clippy", "target"));
         await File.WriteAllTextAsync(Path.Combine(checkCaches, conversation.ToString("D"), "rust.clippy.used"), "", Token);
         Directory.CreateDirectory(otherCache);
-        Assert.Equal(1, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
-        Assert.Null(await harness.Store.FindCodingConversationAsync(conversation, Token));
+        Assert.Equal(1, await maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
+        Assert.Null(await harness.Store.FindCodingConversationAsync(harness.Owner.Id, conversation, Token));
         Assert.False(Directory.Exists(worktree.ServerPath));
         Assert.False(Directory.Exists(Path.Combine(checkCaches, conversation.ToString("D"))));
         Assert.True(Directory.Exists(otherCache));
@@ -298,10 +298,10 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, $"refs/heads/{branch.BranchName}", Token));
 
         // Retention keeps every ref for 30 days after abandonment, then deletes them.
-        Assert.Equal(0, await maintenance.RetainAsync(project, projectRoot, now.AddDays(29), Token));
-        Assert.Equal(1, await maintenance.RetainAsync(project, projectRoot, now.AddDays(31), Token));
+        Assert.Equal(0, await maintenance.RetainAsync(harness.Owner.Id, project, projectRoot, now.AddDays(29), Token));
+        Assert.Equal(1, await maintenance.RetainAsync(harness.Owner.Id, project, projectRoot, now.AddDays(31), Token));
         Assert.Empty(await harness.Service.Engine.ListRefsAsync(projectRoot, "refs/harness/", Token));
-        Assert.All(await harness.Store.ListCheckpointsAsync(conversation, 10, null, Token), checkpoint => Assert.True(checkpoint.RefDeleted));
+        Assert.All(await harness.Store.ListCheckpointsAsync(harness.Owner.Id, conversation, 10, null, Token), checkpoint => Assert.True(checkpoint.RefDeleted));
         using (var deleted = await harness.Client.DeleteAsync($"/api/projects/{project}", Token))
             Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
         Assert.False(Directory.Exists(harness.Service.ProjectPath(project)));
@@ -380,27 +380,21 @@ public sealed class CodingProjectsPostgreSqlTests
         var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
         var worktree = harness.Service.Worktree(branch);
         var file = Path.Combine(worktree.ServerPath, "notes.txt");
-        var baseCheckpoint = Assert.Single(await harness.Store.ListCheckpointsAsync(conversation, 10, null, Token));
+        var baseCheckpoint = Assert.Single(await harness.Store.ListCheckpointsAsync(harness.Owner.Id, conversation, 10, null, Token));
         var run = await AdmitTurnAsync(harness, conversation, "Write notes");
         await File.WriteAllTextAsync(file, "one\n", Token);
         var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token))!;
         await FinishRunAsync(harness, run);
         await File.WriteAllTextAsync(file, "uncommitted\n", Token);
 
-        // The rewind row cannot be written (its transaction already failed) after the files were
-        // restored and the branch reset: both are put back to the safety point.
-        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
-        {
-            await connection.OpenAsync(Token);
-            await using var transaction = await connection.BeginTransactionAsync(Token);
-            await using (var broken = new NpgsqlCommand("SELECT 1 / 0;", connection, transaction))
-                await Assert.ThrowsAsync<PostgresException>(() => broken.ExecuteScalarAsync(Token));
-            await Assert.ThrowsAsync<PostgresException>(() => harness.Service.RestoreAsync(worktree, baseCheckpoint, null, "files",
-                "user", Token, connection, transaction));
-        }
+        // The rewind cannot be recorded (the claim it would settle is no longer held) after the files
+        // were restored and the branch reset: both are put back to the safety point.
+        await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.RestoreAsync(worktree, baseCheckpoint, null, "files",
+            "user", Token, Guid.NewGuid()));
         Assert.Equal("uncommitted\n", await File.ReadAllTextAsync(file, Token));
         Assert.Equal(turn.CommitSha, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
-        Assert.Null(await harness.Store.RedoableRewindAsync(conversation, Token));
+        await using (var redoable = await harness.Store.ScopeAsync(harness.Owner.Id, Token))
+            Assert.Null(await CodingStore.RedoableRewindAsync(redoable.Connection, redoable.Transaction, conversation, Token));
     }
 
     [PostgreSqlFact]
@@ -424,12 +418,15 @@ public sealed class CodingProjectsPostgreSqlTests
 
         // The refused admission had already hidden runs (as admission applies a rewind before its
         // wake check), and the branch moved meanwhile, so the files cannot be put back.
-        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        CodingEditClaim editClaim;
+        await using (var claiming = await harness.Store.BeginAsync(harness.Owner.Id, Token))
         {
-            await connection.OpenAsync(Token);
-            await using var transaction = await connection.BeginTransactionAsync(Token);
-            var kept = await Assert.ThrowsAsync<CodingEditRestoreKeptException>(() => harness.Service.EditTurnAsync(connection, transaction,
-                harness.Owner.Id, conversation, second, async () =>
+            editClaim = await harness.Service.ClaimEditTurnAsync(claiming.Connection, claiming.Transaction, harness.Owner.Id, conversation, second, Token);
+            await claiming.CommitAsync(Token);
+        }
+        {
+            var kept = await Assert.ThrowsAsync<CodingEditRestoreKeptException>(() => harness.Service.EditTurnAsync(
+                harness.Owner.Id, conversation, second, editClaim, async (connection, transaction) =>
                 {
                     await using (var hide = new NpgsqlCommand(
                                      "UPDATE runs SET transcript_hidden_by = gen_random_uuid() WHERE id = @run;", connection, transaction))
@@ -632,7 +629,7 @@ public sealed class CodingProjectsPostgreSqlTests
         // A turn still running in the merged conversation, then an open terminal: the worktree stays.
         var run = await AdmitTurnAsync(harness, conversation, "One more change after the merge");
         await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "late.txt"), "uncommitted\n", Token);
-        Assert.Equal(0, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.Equal(0, await maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
         Assert.True(File.Exists(Path.Combine(worktree.ServerPath, "late.txt")));
         var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token))!;
         await FinishRunAsync(harness, run);
@@ -641,13 +638,13 @@ public sealed class CodingProjectsPostgreSqlTests
             INSERT INTO coding_terminals(id, owner_user_id, conversation_id, agent_id, mode)
             VALUES ('{terminal:D}', '{harness.Owner.Id:D}', @conversation, '{agent:D}', 'build');
             """);
-        Assert.Equal(0, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.Equal(0, await maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
         Assert.True(Directory.Exists(worktree.ServerPath));
 
         // Idle: removed and archived, and the open conversation stream hears of it at once.
         await ExecuteAsync($"DELETE FROM coding_terminals WHERE id = '{terminal:D}';");
         using var stream = harness.Factory.Services.GetRequiredService<AssistantDeltaBroadcaster>().Subscribe(harness.Owner.Id, conversation)!;
-        Assert.Equal(1, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.Equal(1, await maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
         Assert.True(stream.DurableStateChanges.TryRead(out _));
         Assert.False(Directory.Exists(worktree.ServerPath));
         Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
@@ -681,9 +678,9 @@ public sealed class CodingProjectsPostgreSqlTests
             }
 
         // A later turn or command is refused as removed before its root is prepared, not as a worktree to repair.
-        var root = await harness.Factory.Services.GetRequiredService<ExecutionRootResolver>().ResolveAsync(agent, conversation, Token);
+        var root = await harness.Factory.Services.GetRequiredService<ExecutionRootResolver>().ResolveAsync(harness.Owner.Id, agent, conversation, Token);
         var refusal = await Assert.ThrowsAsync<CodingWorktreeUnavailableException>(() =>
-            harness.Factory.Services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(root, Token));
+            harness.Factory.Services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(harness.Owner.Id, root, Token));
         Assert.Equal(CodingWorktreeUnavailableException.RemovedCode, refusal.Code);
         Assert.Contains("merged or abandoned", refusal.Message, StringComparison.Ordinal);
 
@@ -719,7 +716,7 @@ public sealed class CodingProjectsPostgreSqlTests
         runtime.Intercept = arguments => arguments is ["update-ref", var reference, ..] && reference == archive
             ? new GitRunResult("failed", 128, [], "fatal: cannot lock ref"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
             : null;
-        var failure = await Assert.ThrowsAsync<GitOperationException>(() => maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        var failure = await Assert.ThrowsAsync<GitOperationException>(() => maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
         Assert.Contains("archive the branch", failure.Message, StringComparison.Ordinal);
         Assert.Equal(branch.BaseCommit, await harness.Service.Engine.ResolveAsync(projectRoot, $"refs/heads/{branch.BranchName}", Token));
         Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, archive, Token));
@@ -730,12 +727,12 @@ public sealed class CodingProjectsPostgreSqlTests
         runtime.Intercept = arguments => arguments is ["update-ref", "-d", ..]
             ? new GitRunResult("failed", 128, [], "fatal: cannot lock ref"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
             : null;
-        await Assert.ThrowsAsync<GitOperationException>(() => maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        await Assert.ThrowsAsync<GitOperationException>(() => maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
         Assert.Equal(branch.BaseCommit, await harness.Service.Engine.ResolveAsync(projectRoot, archive, Token));
         Assert.NotEqual("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
 
         runtime.Intercept = null;
-        Assert.Equal(1, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.Equal(1, await maintenance.ReconcileAsync(harness.Owner.Id, project, projectRoot, now, Token));
         Assert.Equal(branch.BaseCommit, await harness.Service.Engine.ResolveAsync(projectRoot, archive, Token));
         Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, $"refs/heads/{branch.BranchName}", Token));
         Assert.False(Directory.Exists(worktree.ServerPath));
@@ -755,7 +752,7 @@ public sealed class CodingProjectsPostgreSqlTests
         var (project, _) = await ProjectWithConversationAsync(harness, agent);
         using (var second = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations", new { title = "Second" }, Token))
             Assert.Equal(HttpStatusCode.Created, second.StatusCode);
-        var conversations = (await harness.Store.ListBranchesAsync(project, includeRetired: false, Token)).Select(b => b.ConversationId).ToArray();
+        var conversations = (await harness.Store.ListBranchesAsync(harness.Owner.Id, project, includeRetired: false, Token)).Select(b => b.ConversationId).ToArray();
         Assert.Equal(2, conversations.Length);
         var checkCaches = Path.Combine(harness.Service.ProjectPath(project), ExecutionRootLayout.CachesDirectory,
             LanguageProjectCheckRunner.CacheDirectory);
@@ -775,7 +772,7 @@ public sealed class CodingProjectsPostgreSqlTests
                 using (var delete = await harness.Client.DeleteAsync($"/api/conversations/{conversation}", Token))
                     Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
             var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
-            Assert.Equal(2, await maintenance.ReconcileAsync(project, ExecRootDescriptor.Project(agent, project),
+            Assert.Equal(2, await maintenance.ReconcileAsync(harness.Owner.Id, project, ExecRootDescriptor.Project(agent, project),
                 harness.Clock.GetUtcNow().UtcDateTime, Token));
             foreach (var conversation in conversations)
                 Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
@@ -818,7 +815,7 @@ public sealed class CodingProjectsPostgreSqlTests
                 admit.Parameters.AddWithValue("conversation", conversation);
                 await admit.ExecuteNonQueryAsync(Token);
             }
-            var reclaim = maintenance.ReclaimAsync(project, later, Token);
+            var reclaim = maintenance.ReclaimAsync(harness.Owner.Id, project, later, Token);
             await Task.Delay(TimeSpan.FromSeconds(1), Token);
             Assert.False(reclaim.IsCompleted);
             Assert.True(Directory.Exists(Path.Combine(worktree, "node_modules")));
@@ -1166,7 +1163,7 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal("previous", stepDiff.GetProperty("base").GetString());
         Assert.Contains("a.txt", stepDiff.GetProperty("diff").GetString());
         Assert.DoesNotContain("b.txt", stepDiff.GetProperty("diff").GetString());
-        var baseCheckpoint = (await harness.Store.ListCheckpointsAsync(conversation, 10, null, Token)).Single(item => item.Kind == CodingCheckpointKind.Base);
+        var baseCheckpoint = (await harness.Store.ListCheckpointsAsync(harness.Owner.Id, conversation, 10, null, Token)).Single(item => item.Kind == CodingCheckpointKind.Base);
         var chosen = await GetJsonAsync(harness, $"/api/conversations/{conversation}/checkpoints/{turn.Id}/diff?from={baseCheckpoint.Id}");
         Assert.Equal(("checkpoint", baseCheckpoint.Id), (chosen.GetProperty("base").GetString(), chosen.GetProperty("from").GetGuid()));
         Assert.Equal("none", (await GetJsonAsync(harness, $"/api/conversations/{conversation}/checkpoints/{baseCheckpoint.Id}/diff"))
@@ -1471,9 +1468,9 @@ public sealed class CodingProjectsPostgreSqlTests
         }
         using (var stale = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "build", revision = 1 }, Token))
             Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
-        Assert.Equal(CodingMode.Plan, (await harness.Store.FindCodingConversationAsync(conversation, Token))!.Mode);
+        Assert.Equal(CodingMode.Plan, (await harness.Store.FindCodingConversationAsync(harness.Owner.Id, conversation, Token))!.Mode);
         var resolver = harness.Factory.Services.GetRequiredService<ExecutionRootResolver>();
-        var root = await resolver.ResolveAsync(agent, conversation, Token);
+        var root = await resolver.ResolveAsync(harness.Owner.Id, agent, conversation, Token);
         Assert.Equal(ExecRootDescriptor.PlanMode, root.Descriptor.Mode);
 
         using var state = await harness.Client.GetAsync($"/api/conversations/{conversation}/coding", Token);
@@ -1492,7 +1489,7 @@ public sealed class CodingProjectsPostgreSqlTests
         // The overlay reaches prompt assembly and the coding catalogue.
         var overlay = (await CodingOverlay.LoadAsync(connection, transaction, conversation, Token))!;
         Assert.False(overlay.Child);
-        Assert.True(await CodingStore.IsCodingConversationAsync(harness.ConnectionString, conversation, Token));
+        Assert.True(await CodingStore.IsCodingConversationAsync(harness.ConnectionString, harness.Owner.Id, conversation, Token));
         Assert.Contains(GitTools.SyncName, (await ConversationToolCatalog.ResolveAsync(false, harness.ConnectionString,
             harness.Owner.Id, conversation, Token)).Select(tool => tool.Name));
     }
@@ -1510,18 +1507,18 @@ public sealed class CodingProjectsPostgreSqlTests
         Directory.CreateDirectory(Path.Combine(worktree, "node_modules", "left-pad"));
         await File.WriteAllBytesAsync(Path.Combine(worktree, "node_modules", "left-pad", "index.js"), new byte[64 * 1024], Token);
         var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
-        var measured = await maintenance.MeasureAsync(project, harness.Clock.GetUtcNow().UtcDateTime, Token);
+        var measured = await maintenance.MeasureAsync(harness.Owner.Id, project, harness.Clock.GetUtcNow().UtcDateTime, Token);
         Assert.Equal(1, measured.Worktrees);
         Assert.True(measured.DependencyBytes >= 64 * 1024);
         Assert.True(measured.HistoryBytes > 0);
 
         var now = harness.Clock.GetUtcNow().UtcDateTime;
-        Assert.Equal(0, await maintenance.ReclaimAsync(project, now.AddDays(13), Token));
+        Assert.Equal(0, await maintenance.ReclaimAsync(harness.Owner.Id, project, now.AddDays(13), Token));
         Assert.True(Directory.Exists(Path.Combine(worktree, "node_modules")));
-        Assert.Equal(1, await maintenance.ReclaimAsync(project, now.AddDays(15), Token));
+        Assert.Equal(1, await maintenance.ReclaimAsync(harness.Owner.Id, project, now.AddDays(15), Token));
         Assert.False(Directory.Exists(Path.Combine(worktree, "node_modules")));
         Assert.True(File.Exists(Path.Combine(worktree, ".gitignore")));
-        Assert.Equal(0, await maintenance.ReclaimAsync(project, now.AddDays(16), Token));
+        Assert.Equal(0, await maintenance.ReclaimAsync(harness.Owner.Id, project, now.AddDays(16), Token));
 
         // The lease loop runs due tasks and records their results.
         await using (var connection = new NpgsqlConnection(harness.ConnectionString))
@@ -1539,5 +1536,86 @@ public sealed class CodingProjectsPostgreSqlTests
         var body = await Json(storage);
         Assert.True(body.GetProperty("measurement").GetProperty("historyBytes").GetInt64() > 0);
         Assert.NotEqual(JsonValueKind.Null, body.GetProperty("disk").ValueKind);
+    }
+
+    [PostgreSqlFact]
+    public async Task AClaimedConversationRefusesTurnsAndRewindsUntilItsClaimSettles()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-git-claim");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+        Guid claim;
+        await using (var claiming = await harness.Store.BeginAsync(harness.Owner.Id, Token))
+        {
+            claim = await CodingStore.ClaimGitOperationAsync(claiming.Connection, claiming.Transaction, harness.Owner.Id, conversation, Token);
+            await claiming.CommitAsync(Token);
+        }
+        using (var turn = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/turns", new { content = "Held" }, Token))
+            Assert.Equal(HttpStatusCode.Conflict, turn.StatusCode);
+        await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.RedoAsync(harness.Owner.Id, conversation, Token));
+        // A restart releases what a crash left; the holder then finds its claim gone.
+        await harness.Store.ReleaseInterruptedClaimsAsync(harness.Owner.Id, Token);
+        await using (var settling = await harness.Store.BeginAsync(harness.Owner.Id, Token))
+            Assert.False(await CodingStore.SettleGitOperationAsync(settling.Connection, settling.Transaction, conversation, claim, Token));
+        await AdmitTurnAsync(harness, conversation, "Admitted after the claim");
+    }
+
+    [PostgreSqlFact]
+    public async Task AWorktreeClaimedForRemovalRefusesTurnsAndAnActiveOneCannotBeClaimed()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-worktree-claim");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var run = await AdmitTurnAsync(harness, conversation, "Working");
+        Assert.False(await harness.Store.ClaimWorktreeAsync(harness.Owner.Id, conversation, "removing", "TRUE", _ => { }, () => false, Token));
+        await FinishRunAsync(harness, run);
+        Assert.False(await harness.Store.ClaimWorktreeAsync(harness.Owner.Id, conversation, "removing", "TRUE", _ => { }, () => true, Token));
+        Assert.True(await harness.Store.ClaimWorktreeAsync(harness.Owner.Id, conversation, "removing", "TRUE", _ => { }, () => false, Token));
+        var claimed = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Equal("removing", claimed.WorktreeState);
+        await Assert.ThrowsAsync<CodingWorktreeUnavailableException>(() => harness.Service.EnsureWorktreeAsync(claimed, Token));
+        await harness.Store.SetWorktreeStateAsync(harness.Owner.Id, conversation, "present", null, Token);
+        Assert.True(await harness.Store.ClaimWorktreeAsync(harness.Owner.Id, conversation, "reclaiming", "TRUE", _ => { }, () => false, Token));
+        // No holder of the lane is left: a starting turn settles the mark and proceeds.
+        var reclaiming = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Equal("present", (await harness.Service.EnsureWorktreeAsync(reclaiming, Token)).WorktreeState);
+        Assert.Equal(branch.ConversationId, reclaiming.ConversationId);
+    }
+
+    [PostgreSqlFact]
+    public async Task AnInterruptedDefaultBranchRenameFollowsTheRepository()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-rename-claim");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var projectRoot = ExecRootDescriptor.Project(agent, project);
+        async Task MarkAsync(string target)
+        {
+            await using var ownerDb = await harness.Store.ScopeAsync(harness.Owner.Id, Token);
+            await using var mark = new NpgsqlCommand(
+                "UPDATE projects SET renaming_default_branch = @target WHERE id = @id;", ownerDb.Connection);
+            mark.Parameters.AddWithValue("target", target);
+            mark.Parameters.AddWithValue("id", project);
+            await mark.ExecuteNonQueryAsync(Token);
+        }
+        // The crash came before git: the row keeps its name and the mark goes.
+        await MarkAsync("trunk");
+        var marked = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Equal("trunk", marked.RenamingDefaultBranch);
+        await harness.Service.EnsureNotRenamingAsync(marked, Token);
+        var kept = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Null(kept.RenamingDefaultBranch);
+        Assert.Equal("main", kept.DefaultBranch);
+        // The crash came after git: the row follows the repository.
+        await MarkAsync("trunk");
+        await GitAsync(harness, projectRoot, "branch", "-m", "main", "trunk");
+        await harness.Service.FinishInterruptedRenameAsync(harness.Owner.Id, project, Token);
+        var moved = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Null(moved.RenamingDefaultBranch);
+        Assert.Equal("trunk", moved.DefaultBranch);
     }
 }

@@ -44,7 +44,7 @@ public sealed class SkillLearningPostgreSqlTests
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             var call = await store.BeginCallAsync(job, provider.Id, ct);
             Assert.NotNull(call);
-            await store.RecordCallAsync(call.Value, new(20, 10, 30), true, ct);
+            await store.RecordCallAsync(job.Owner, call.Value, new(20, 10, 30), true, ct);
             var state = job.State with { Routines = [new("Inspect archive", "Unsafe paths", [message.ToString("D")], "")] };
             await store.SaveAsync(job, "distill", state, ct);
             var resumed = await new SkillLearningStore(config, catalog).NextAsync(ct);
@@ -219,7 +219,7 @@ public sealed class SkillLearningPostgreSqlTests
                 var call = await store.BeginCallAsync(job, provider.Id, ct);
                 Assert.NotNull(call);
                 if (attempt < SkillLearningContract.MaxAttempts - 1)
-                    await store.RecordCallAsync(call.Value, new(100, 30, 130), true, ct);
+                    await store.RecordCallAsync(job.Owner, call.Value, new(100, 30, 130), true, ct);
                 // The final started receipt represents a lost accounting/save acknowledgement.
             }
             Assert.Null(await store.NextAsync(ct));

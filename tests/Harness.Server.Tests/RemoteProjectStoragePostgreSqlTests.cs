@@ -417,7 +417,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         var interrupted = (await store.InsertProjectAsync(harness.Owner.Id, "Interrupted", "main", agent, null, null, Token, smb)).Id;
         await credentials.UpdateAsync(interrupted, new("replace", "harness", "pw"), Token);
         await storage.EnsureMountedAsync(interrupted, smb, Token);
-        await store.SetStorageCompatibilityAsync(interrupted, SmbLike, Token);
+        await store.SetStorageCompatibilityAsync(harness.Owner.Id, interrupted, SmbLike, Token);
         var partial = harness.Helper.Target(interrupted);
         Directory.CreateDirectory(Path.Combine(partial, "repo.git", "objects"));
         Directory.CreateDirectory(Path.Combine(partial, "worktrees", Guid.NewGuid().ToString("D")));
@@ -569,7 +569,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
 
         // Run start: the root resolver refuses the worktree before anything touches it.
         var resolver = harness.Get<ExecutionRootResolver>();
-        var offline = await Assert.ThrowsAsync<ProjectStorageOfflineException>(() => resolver.ResolveAsync(agent, conversationId, Token));
+        var offline = await Assert.ThrowsAsync<ProjectStorageOfflineException>(() => resolver.ResolveAsync(harness.Owner.Id, agent, conversationId, Token));
         Assert.Equal(id, offline.ProjectId);
 
         // Tool dispatch: the storage policy refuses before deny rules read the tree; ask_user stays.
@@ -609,7 +609,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         harness.Clock.Now += TimeSpan.FromMinutes(1);
         using (var files = await harness.Client.GetAsync($"/api/projects/{id}/files", Token))
             Assert.Equal(HttpStatusCode.OK, files.StatusCode);
-        Assert.Equal(CodingMode.Build, (await resolver.ResolveAsync(agent, conversationId, Token)).Mode);
+        Assert.Equal(CodingMode.Build, (await resolver.ResolveAsync(harness.Owner.Id, agent, conversationId, Token)).Mode);
     }
     [PostgreSqlFact]
     public async Task OneUnreadableStoredSettingsRowDoesNotFailTheRemoteProjectListing()

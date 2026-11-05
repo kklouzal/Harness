@@ -393,7 +393,7 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
                 // A missing root or directory has nothing left to expire. Anything else retries next sweep.
                 try
                 {
-                    var root = await roots.ResolveAsync(agent, conversation, cancellationToken);
+                    var root = await roots.ResolveAsync(owner, agent, conversation, cancellationToken);
                     WorkspaceFileSystem.DeleteTreeIfExists(root.ServerPath, MediaStorage.DeviceOutputDirectory(execution));
                 }
                 catch (ProjectStorageOfflineException) { continue; }

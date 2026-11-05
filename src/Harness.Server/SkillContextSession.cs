@@ -288,9 +288,8 @@ internal sealed partial class SkillContextSession
         string connectionString, Guid owner, Guid agent, Guid scope, string window, CancellationToken token,
         NpgsqlConnection? existingConnection = null, NpgsqlTransaction? transaction = null, bool includeNativeCurrent = false)
     {
-        await using var ownedConnection = existingConnection is null ? new NpgsqlConnection(connectionString) : null;
-        var connection = existingConnection ?? ownedConnection!;
-        if (existingConnection is null) await connection.OpenAsync(token);
+        await using var ownedScope = existingConnection is null ? await OwnerDb.ScopeAsync(connectionString, owner, token) : null;
+        var connection = existingConnection ?? ownedScope!.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT d.skill_id,d.revision,d.anchor_message_id,r.content_hash,r.document::text,r.body,r.validation,
                 d.boundary_tool_id,d.after_anchor,d.system_role,d.guidance_created_at,(d.native_uncertain OR d.status<>'accepted')
@@ -525,13 +524,12 @@ internal sealed partial class SkillContextSession
     internal async Task ReleaseAsync(CancellationToken token)
     {
         if (!dispatchProtected) return;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
-        await ReleaseAsync(connection, null, token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        await ReleaseAsync(ownerDb.Connection, ownerDb.Transaction, token);
         dispatchProtected = false;
     }
 
-    private async Task ReleaseAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, CancellationToken token)
+    private async Task ReleaseAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
     {
         await using var command = new NpgsqlCommand("""
             UPDATE skill_context_deliveries SET needed_run_id=NULL

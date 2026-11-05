@@ -338,7 +338,7 @@ internal static class CodingEndpoints
     {
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (project is null) return Results.NotFound();
-        var branches = (await service.Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
+        var branches = (await service.Store.ListBranchesAsync(identity.User.Id, projectId, includeRetired: false, cancellationToken))
             .Where(branch => branch.ConversationExists).ToArray();
         IReadOnlyDictionary<string, (int Ahead, int Behind)> counts = new Dictionary<string, (int, int)>();
         if (project.State == "ready" && branches.Length > 0)
@@ -404,14 +404,14 @@ internal static class CodingEndpoints
     {
         var branch = await service.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
         if (branch is null || !branch.ConversationExists) return Results.NotFound();
-        var diagnostics = await service.Store.ListOpenDiagnosticsAsync(branch.ProjectId, branch.ConversationId, 20, cancellationToken);
-        var latest = await service.Store.LatestCheckpointAsync(conversationId, cancellationToken);
+        var diagnostics = await service.Store.ListOpenDiagnosticsAsync(identity.User.Id, branch.ProjectId, branch.ConversationId, 20, cancellationToken);
+        var latest = await service.Store.LatestCheckpointAsync(identity.User.Id, conversationId, cancellationToken);
         CodingPendingRewind? pendingRewind;
         Guid? buildRequest;
-        await using (var connection = await service.Store.OpenAsync(cancellationToken))
+        await using (var ownerDb = await service.Store.ScopeAsync(identity.User.Id, cancellationToken))
         {
-            pendingRewind = await CodingStore.PendingRewindAsync(connection, null, conversationId, cancellationToken);
-            buildRequest = await CodingStore.BuildRequestAsync(connection, null, conversationId, cancellationToken);
+            pendingRewind = await CodingStore.PendingRewindAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, cancellationToken);
+            buildRequest = await CodingStore.BuildRequestAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, cancellationToken);
         }
         object? git = null;
         string? gitError = null;
@@ -508,7 +508,7 @@ internal static class CodingEndpoints
         var branch = await service.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
         if (branch is null) return Results.NotFound();
         var size = limit ?? 50;
-        var page = await service.Store.ListCheckpointsAsync(conversationId, size + 1, before, cancellationToken);
+        var page = await service.Store.ListCheckpointsAsync(identity.User.Id, conversationId, size + 1, before, cancellationToken);
         return Results.Ok(new { checkpoints = page.Take(size).Select(CheckpointResponse), more = page.Count > size });
     }
 
@@ -523,14 +523,14 @@ internal static class CodingEndpoints
     {
         if (!ValidBound(maxBytes, out var bound)) return Invalid($"maxBytes must be from {GitTools.MinMaxBytes} to {GitTools.MaxMaxBytes}.");
         var root = await service.CheckpointReadRootAsync(identity.User.Id, conversationId, cancellationToken);
-        var checkpoint = await service.Store.GetCheckpointAsync(conversationId, checkpointId, cancellationToken)
+        var checkpoint = await service.Store.GetCheckpointAsync(identity.User.Id, conversationId, checkpointId, cancellationToken)
                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
         string @base;
         CodingCheckpoint? fromCheckpoint = null;
         string? fromCommit = null;
         if (from is { } requested)
         {
-            fromCheckpoint = await service.Store.GetCheckpointAsync(conversationId, requested, cancellationToken)
+            fromCheckpoint = await service.Store.GetCheckpointAsync(identity.User.Id, conversationId, requested, cancellationToken)
                              ?? throw new KeyNotFoundException("The from checkpoint was not found in this conversation.");
             @base = "checkpoint";
         }
@@ -543,7 +543,7 @@ internal static class CodingEndpoints
         else
         {
             fromCheckpoint = checkpoint.Sequence == 1 ? null
-                : (await service.Store.ListCheckpointsAsync(conversationId, 1, checkpoint.Sequence, cancellationToken)).FirstOrDefault();
+                : (await service.Store.ListCheckpointsAsync(identity.User.Id, conversationId, 1, checkpoint.Sequence, cancellationToken)).FirstOrDefault();
             @base = fromCheckpoint is null ? "none" : "previous";
         }
         fromCommit ??= fromCheckpoint?.CommitSha;
@@ -577,7 +577,7 @@ internal static class CodingEndpoints
             default:
                 if (!Guid.TryParseExact(@base, "D", out var checkpointId))
                     return Invalid("base must be base, head or a checkpoint ID.");
-                from = (await service.Store.GetCheckpointAsync(conversationId, checkpointId, cancellationToken)
+                from = (await service.Store.GetCheckpointAsync(identity.User.Id, conversationId, checkpointId, cancellationToken)
                         ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.")).CommitSha;
                 break;
         }
@@ -683,7 +683,7 @@ internal static class CodingEndpoints
         // The storage gate for server-side tree access outside git: an offline share is 503.
         await service.Engine.RequireProjectTreeAsync(projectId, cancellationToken);
         if (branch.WorktreeState == "present") return (service.Worktree(branch).ServerPath, null);
-        return (null, branch.WorktreeState == "removed"
+        return (null, branch.WorktreeState is "removed" or "removing"
             ? Results.Conflict(new
             {
                 error = "This conversation's worktree was removed (its branch was merged or abandoned); browse its branch or a commit instead.",
@@ -888,7 +888,8 @@ internal static class CodingEndpoints
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (project is null) return Results.NotFound();
         var location = await LocationAsync(project, refresh == true, projectStorage, credentials, cancellationToken);
-        await using var connection = await service.Store.OpenAsync(cancellationToken);
+        await using var ownerDb = await service.Store.ScopeAsync(identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE coding_maintenance SET due_at = LEAST(due_at, clock_timestamp())
             WHERE @refresh AND project_id = @project AND task = 'measure';
@@ -916,7 +917,7 @@ internal static class CodingEndpoints
             : System.Text.Json.JsonSerializer.Deserialize<CodingStorageMeasurement>(measured, CodingMaintenance.JsonOptions);
         // Free space is the workspace disk's; a remote project's share is not inspected here.
         var disk = project.IsRemote ? null : CodingMaintenance.Disk(workspaces.RootPath);
-        var warnings = (await CodingStore.ListOpenDiagnosticsAsync(connection, null, projectId, null, 20, cancellationToken))
+        var warnings = (await CodingStore.ListOpenDiagnosticsAsync(connection, ownerDb.Transaction, projectId, null, 20, cancellationToken))
             .Where(diagnostic => diagnostic.Kind is "storage_warning" or "maintenance_failed");
         return Results.Ok(new
         {

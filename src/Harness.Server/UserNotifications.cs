@@ -22,7 +22,7 @@ internal static class PendingUserQuestionStore
 {
     internal static async Task<bool> ClearAsync(
         NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
+        NpgsqlTransaction transaction,
         Guid ownerUserId,
         Guid conversationId,
         Guid? executionId,
@@ -509,17 +509,25 @@ internal static class UserNotificationEndpoints
         UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(
-            configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        if (!await PendingUserQuestionStore.ClearAsync(
-                connection, null, currentIdentity.User.Id, conversationId,
-                executionId, cancellationToken))
-            return Results.NotFound();
+        await using (var ownerDb = await OwnerDb.ScopeAsync(
+            configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken))
+            if (!await PendingUserQuestionStore.ClearAsync(
+                    ownerDb.Connection, ownerDb.Transaction, currentIdentity.User.Id, conversationId,
+                    executionId, cancellationToken))
+                return Results.NotFound();
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
     }
+
+    // Rows of this owner whose endpoint another account has since claimed.
+    internal const string RemoveSupersededSubscriptionsSql = """
+        DELETE FROM web_push_subscriptions subscription
+        WHERE subscription.owner_user_id=@owner AND NOT EXISTS (
+            SELECT 1 FROM web_push_endpoint_claims claim
+            WHERE claim.endpoint_sha256=sha256(convert_to(subscription.endpoint, 'UTF8'))
+              AND claim.owner_user_id=subscription.owner_user_id)
+        """;
 
     private static async Task<IResult> SaveSubscriptionAsync(
         SavePushSubscriptionRequest request,
@@ -552,15 +560,19 @@ internal static class UserNotificationEndpoints
                 updated_at=clock_timestamp()
             RETURNING id;
             """;
-        await using var connection = new NpgsqlConnection(
-            configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var serialize = new NpgsqlCommand("""
-            SELECT pg_advisory_xact_lock(hashtextextended(@endpoint, 0));
-            DELETE FROM web_push_subscriptions
-            WHERE endpoint=@endpoint AND owner_user_id<>@owner;
+        await using var ownerDb = await OwnerDb.BeginAsync(
+            configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
+        // The claim's row lock serializes subscribers of one endpoint. A previous owner's row stops
+        // delivering once the claim moves, and leaves in that owner's next worker pass.
+        await using (var serialize = new NpgsqlCommand($"""
+            INSERT INTO web_push_endpoint_claims (endpoint_sha256, owner_user_id)
+            VALUES (sha256(convert_to(@endpoint, 'UTF8')), @owner)
+            ON CONFLICT (endpoint_sha256) DO UPDATE
+            SET owner_user_id=EXCLUDED.owner_user_id, updated_at=clock_timestamp();
             SELECT id FROM users WHERE id=@owner FOR UPDATE;
+            {RemoveSupersededSubscriptionsSql};
             """, connection, transaction))
         {
             serialize.Parameters.AddWithValue("endpoint", endpoint!.AbsoluteUri);
@@ -586,7 +598,7 @@ internal static class UserNotificationEndpoints
         await using (var prune = new NpgsqlCommand("""
             DELETE FROM web_push_deliveries delivery
             USING user_notification_events event
-            WHERE delivery.subscription_id=@subscription
+            WHERE delivery.owner_user_id=@owner AND delivery.subscription_id=@subscription
               AND delivery.event_id=event.id
               AND delivery.delivered_at IS NULL AND delivery.abandoned_at IS NULL
               AND ((event.kind IN ('needs_input', 'needs_input_reminder')
@@ -596,6 +608,7 @@ internal static class UserNotificationEndpoints
                     AND NOT @turn_failed));
             """, connection, transaction))
         {
+            prune.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             prune.Parameters.AddWithValue("subscription", subscriptionId);
             prune.Parameters.AddWithValue("needs_input", request.NotifyNeedsInput);
             prune.Parameters.AddWithValue("turn_completed", request.NotifyTurnCompleted);
@@ -612,12 +625,11 @@ internal static class UserNotificationEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(
-            configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(
+            configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         await using var command = new NpgsqlCommand(
             "DELETE FROM web_push_subscriptions WHERE id=@id AND owner_user_id=@owner",
-            connection);
+            ownerDb.Connection);
         command.Parameters.AddWithValue("id", subscriptionId);
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 0
@@ -770,6 +782,7 @@ internal sealed class UserNotificationWorker(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
     private readonly WebPushTransport? _push = settings.Enabled ? new(settings) : null;
+    private readonly OwnerVisitRotation _rotation = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -783,9 +796,12 @@ internal sealed class UserNotificationWorker(
             {
                 try
                 {
-                    await EnqueueDueRemindersAsync(stoppingToken);
-                    await PublishEventsAsync(stoppingToken);
-                    if (_push is not null) await DeliverPushAsync(stoppingToken);
+                    foreach (var owner in _rotation.Order(
+                                 await AccountDirectory.ActiveOwnersAsync(_connectionString, stoppingToken)))
+                    {
+                        _rotation.Visited(owner);
+                        await ProcessOwnerAsync(owner, stoppingToken);
+                    }
                     if (lastCleanup is not { } last || System.Diagnostics.Stopwatch.GetElapsedTime(last) >= TimeSpan.FromHours(6))
                     {
                         await CleanupAsync(stoppingToken);
@@ -819,13 +835,15 @@ internal sealed class UserNotificationWorker(
                 CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    private async Task EnqueueDueRemindersAsync(CancellationToken cancellationToken)
+    // One round trip for an owner with nothing due: enqueue due reminders, claim events to publish,
+    // and read the deliveries due, all in that owner's transaction. Nothing is held across the pushes.
+    private async Task ProcessOwnerAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        const string sql = """
+        const string remindAndPublishSql = """
             WITH due AS (
                 UPDATE pending_user_questions
                 SET reminded_at=clock_timestamp()
-                WHERE reminded_at IS NULL AND reminder_due_at <= clock_timestamp()
+                WHERE owner_user_id=@owner AND reminded_at IS NULL AND reminder_due_at <= clock_timestamp()
                 RETURNING owner_user_id, conversation_id, run_id, tool_execution_id
             )
             INSERT INTO user_notification_events (
@@ -834,19 +852,10 @@ internal sealed class UserNotificationWorker(
                    'needs_input_reminder'
             FROM due
             ON CONFLICT (run_id, kind) WHERE run_id IS NOT NULL DO NOTHING;
-            """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
 
-    private async Task PublishEventsAsync(CancellationToken cancellationToken)
-    {
-        const string claimSql = """
             WITH claimed AS (
                 SELECT id FROM user_notification_events
-                WHERE published_at IS NULL ORDER BY created_at, id
+                WHERE owner_user_id=@owner AND published_at IS NULL ORDER BY created_at, id
                 FOR UPDATE SKIP LOCKED LIMIT 25
             ), deliveries AS (
                 INSERT INTO web_push_deliveries (
@@ -870,61 +879,12 @@ internal sealed class UserNotificationWorker(
             FROM claimed WHERE event.id=claimed.id
             RETURNING event.id;
             """;
-        var ids = new List<long>();
-        await using (var connection = new NpgsqlConnection(_connectionString))
-        {
-            await connection.OpenAsync(cancellationToken);
-            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-            await using var command = new NpgsqlCommand(claimSql, connection, transaction);
-            command.Parameters.AddWithValue("push_enabled", settings.Enabled);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) ids.Add(reader.GetInt64(0));
-            await reader.DisposeAsync();
-            await transaction.CommitAsync(cancellationToken);
-        }
-        foreach (var notification in await ReadNotificationsAsync(ids, cancellationToken))
-            broadcaster.Publish(notification.OwnerUserId, notification);
-    }
-
-    private async Task<IReadOnlyList<UserNotification>> ReadNotificationsAsync(
-        IReadOnlyCollection<long> ids, CancellationToken cancellationToken)
-    {
-        if (ids.Count == 0) return [];
-        const string sql = """
-            SELECT event.id, event.owner_user_id, event.kind, event.conversation_id,
-                   conversation.agent_id, event.run_id,
-                   event.question_execution_id, conversation.title, agent.name,
-                   event.created_at
-            FROM user_notification_events event
-            JOIN conversations conversation ON conversation.id=event.conversation_id
-              AND conversation.owner_user_id=event.owner_user_id
-            JOIN agents agent ON agent.id=conversation.agent_id
-              AND agent.owner_user_id=conversation.owner_user_id
-            WHERE event.id=ANY(@ids)
-            ORDER BY event.created_at, event.id;
-            """;
-        var notifications = new List<UserNotification>(ids.Count);
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("ids", ids.ToArray());
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            notifications.Add(new(reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
-                reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetGuid(5),
-                reader.IsDBNull(6) ? null : reader.GetGuid(6), reader.GetString(7),
-                reader.GetString(8), reader.GetDateTime(9)));
-        return notifications;
-    }
-
-    private async Task DeliverPushAsync(CancellationToken cancellationToken)
-    {
-        const string sql = """
+        const string dueDeliveriesSql = """
             WITH expired AS (
                 UPDATE web_push_deliveries delivery
                 SET abandoned_at=clock_timestamp(), last_error='Notification expired.'
                 FROM user_notification_events event
-                WHERE event.id=delivery.event_id
+                WHERE delivery.owner_user_id=@owner AND event.id=delivery.event_id
                   AND delivery.delivered_at IS NULL AND delivery.abandoned_at IS NULL
                   AND ((event.kind IN ('needs_input', 'needs_input_reminder')
                         AND event.created_at < clock_timestamp() - interval '24 hours')
@@ -938,7 +898,8 @@ internal sealed class UserNotificationWorker(
               ON subscription.id=delivery.subscription_id
              AND subscription.owner_user_id=delivery.owner_user_id
             JOIN user_notification_events event ON event.id=delivery.event_id
-            WHERE delivery.delivered_at IS NULL AND delivery.abandoned_at IS NULL
+            WHERE delivery.owner_user_id=@owner
+              AND delivery.delivered_at IS NULL AND delivery.abandoned_at IS NULL
               AND delivery.next_attempt_at <= clock_timestamp()
               AND ((event.kind IN ('needs_input', 'needs_input_reminder')
                     AND event.created_at >= clock_timestamp() - interval '24 hours')
@@ -959,21 +920,72 @@ internal sealed class UserNotificationWorker(
             ORDER BY delivery.next_attempt_at, delivery.event_id, delivery.subscription_id
             LIMIT 10;
             """;
+        var sql = _push is null ? remindAndPublishSql
+            : $"{UserNotificationEndpoints.RemoveSupersededSubscriptionsSql};\n{remindAndPublishSql}\n{dueDeliveriesSql}";
+        var published = new List<long>();
         var deliveries = new List<(long EventId, Guid SubscriptionId, string Endpoint,
             string P256dh, string Auth)>();
-        await using (var connection = new NpgsqlConnection(_connectionString))
+        await using (var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
-            await using var command = new NpgsqlCommand(sql, connection);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            command.Parameters.AddWithValue("push_enabled", settings.Enabled);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-                deliveries.Add((reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2),
-                    reader.GetString(3), reader.GetString(4)));
+            while (await reader.ReadAsync(cancellationToken)) published.Add(reader.GetInt64(0));
+            if (await reader.NextResultAsync(cancellationToken))
+                while (await reader.ReadAsync(cancellationToken))
+                    deliveries.Add((reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2),
+                        reader.GetString(3), reader.GetString(4)));
+            await reader.DisposeAsync();
+            await ownerDb.CommitAsync(cancellationToken);
         }
-        var notifications = (await ReadNotificationsAsync(
-                deliveries.Select(delivery => delivery.EventId).Distinct().ToArray(),
-                cancellationToken))
+        if (published.Count == 0 && deliveries.Count == 0) return;
+        var notifications = (await ReadNotificationsAsync(ownerUserId,
+                [.. published.Union(deliveries.Select(delivery => delivery.EventId))], cancellationToken))
             .ToDictionary(notification => notification.Id);
+        foreach (var id in published)
+            if (notifications.TryGetValue(id, out var notification))
+                broadcaster.Publish(ownerUserId, notification);
+        await DeliverPushAsync(ownerUserId, deliveries, notifications, cancellationToken);
+    }
+
+    private async Task<IReadOnlyList<UserNotification>> ReadNotificationsAsync(
+        Guid ownerUserId, long[] ids, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT event.id, event.owner_user_id, event.kind, event.conversation_id,
+                   conversation.agent_id, event.run_id,
+                   event.question_execution_id, conversation.title, agent.name,
+                   event.created_at
+            FROM user_notification_events event
+            JOIN conversations conversation ON conversation.id=event.conversation_id
+              AND conversation.owner_user_id=event.owner_user_id
+            JOIN agents agent ON agent.id=conversation.agent_id
+              AND agent.owner_user_id=conversation.owner_user_id
+            WHERE event.owner_user_id=@owner AND event.id=ANY(@ids)
+            ORDER BY event.created_at, event.id;
+            """;
+        var notifications = new List<UserNotification>(ids.Length);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("ids", ids);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            notifications.Add(new(reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
+                reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetGuid(5),
+                reader.IsDBNull(6) ? null : reader.GetGuid(6), reader.GetString(7),
+                reader.GetString(8), reader.GetDateTime(9)));
+        return notifications;
+    }
+
+    private async Task DeliverPushAsync(
+        Guid ownerUserId,
+        IReadOnlyList<(long EventId, Guid SubscriptionId, string Endpoint, string P256dh, string Auth)> deliveries,
+        IReadOnlyDictionary<long, UserNotification> notifications,
+        CancellationToken cancellationToken)
+    {
         foreach (var delivery in deliveries)
         {
             if (!notifications.TryGetValue(delivery.EventId, out var notification)) continue;
@@ -993,13 +1005,13 @@ internal sealed class UserNotificationWorker(
                 };
                 await _push!.Client.RequestPushMessageDeliveryAsync(
                     subscription, message, cancellationToken);
-                await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
+                await MarkDeliveryAsync(ownerUserId, delivery.EventId, delivery.SubscriptionId,
                     succeeded: true, abandon: false, null, cancellationToken);
             }
             catch (PushServiceClientException exception) when (
                 exception.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
             {
-                await DeleteExpiredSubscriptionAsync(delivery.SubscriptionId, cancellationToken);
+                await DeleteExpiredSubscriptionAsync(ownerUserId, delivery.SubscriptionId, cancellationToken);
             }
             catch (PushServiceClientException exception) when (
                 IsPermanentPushRejection(exception.StatusCode))
@@ -1007,7 +1019,7 @@ internal sealed class UserNotificationWorker(
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
                     "Web Push service permanently rejected event {EventId} with {StatusCode}",
                     delivery.EventId, exception.StatusCode);
-                await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
+                await MarkDeliveryAsync(ownerUserId, delivery.EventId, delivery.SubscriptionId,
                     succeeded: false, abandon: true,
                     "Push service permanently rejected delivery.", cancellationToken);
             }
@@ -1016,7 +1028,7 @@ internal sealed class UserNotificationWorker(
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Invalid Web Push subscription {SubscriptionId}: {ErrorType}",
                     delivery.SubscriptionId, exception.GetType().Name);
-                await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
+                await MarkDeliveryAsync(ownerUserId, delivery.EventId, delivery.SubscriptionId,
                     succeeded: false, abandon: true,
                     "Push subscription is invalid.", cancellationToken);
             }
@@ -1025,14 +1037,14 @@ internal sealed class UserNotificationWorker(
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Web Push delivery failed for event {EventId}: {ErrorType}",
                     delivery.EventId, exception.GetType().Name);
-                await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
+                await MarkDeliveryAsync(ownerUserId, delivery.EventId, delivery.SubscriptionId,
                     succeeded: false, abandon: false,
                     "Push service delivery failed.", cancellationToken);
             }
         }
     }
 
-    private async Task MarkDeliveryAsync(long eventId, Guid subscriptionId, bool succeeded,
+    private async Task MarkDeliveryAsync(Guid ownerUserId, long eventId, Guid subscriptionId, bool succeeded,
         bool abandon, string? error, CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1045,12 +1057,13 @@ internal sealed class UserNotificationWorker(
                     clock_timestamp() + make_interval(secs => LEAST(900,
                         15 * power(2, attempts)::integer)) END,
                 last_error=@error
-            WHERE event_id=@event AND subscription_id=@subscription
+            WHERE owner_user_id=@owner AND event_id=@event AND subscription_id=@subscription
               AND delivered_at IS NULL AND abandoned_at IS NULL;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("event", eventId);
         command.Parameters.AddWithValue("subscription", subscriptionId);
         command.Parameters.AddWithValue("succeeded", succeeded);
@@ -1068,25 +1081,30 @@ internal sealed class UserNotificationWorker(
     }
 
     private async Task DeleteExpiredSubscriptionAsync(
-        Guid subscriptionId, CancellationToken cancellationToken)
+        Guid ownerUserId, Guid subscriptionId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "DELETE FROM web_push_subscriptions WHERE id=@id", connection);
+            "DELETE FROM web_push_subscriptions WHERE id=@id AND owner_user_id=@owner", connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("id", subscriptionId);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    // Retention visits every account in any state (spec 8.3).
     private async Task CleanupAsync(CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            DELETE FROM user_notification_events
-            WHERE created_at < clock_timestamp() - interval '30 days';
-            """, connection);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken))
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand("""
+                DELETE FROM user_notification_events
+                WHERE owner_user_id=@owner AND created_at < clock_timestamp() - interval '30 days';
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
     }
 
     private static int RemainingTimeToLive(UserNotification notification)

@@ -33,6 +33,14 @@ internal interface IPendingConversationRewindSource
     Task MarkAppliedAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId, Guid appliedRunId,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// True while a rewind or redo claimed the conversation and is moving its files with no lock held
+    /// (<see cref="CodingStore.ClaimGitOperationAsync"/>): an admission refuses the conversation as busy.
+    /// </summary>
+    Task<bool> HoldsGitOperationAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid conversationId,
+        CancellationToken cancellationToken) => Task.FromResult(false);
 }
 
 /// <summary>No coding rewinds exist: admission never hides transcript history.</summary>

@@ -337,11 +337,11 @@ internal sealed class ChannelAttachmentIngressService(
             reference.MediaType, reference.FileName);
         var id = Guid.NewGuid();
         var roots = services.GetRequiredService<ExecutionRootResolver>();
-        var root = await roots.ResolveAsync(agentId, conversationId, cancellationToken);
+        var root = await roots.ResolveAsync(receipt.OwnerUserId, agentId, conversationId, cancellationToken);
         // The first message of a new coding conversation (forum thread, /new, new binding) arrives
         // while its worktree is still pending: create it first, exactly as before a run, so the
         // attachment has its inbox. A worktree that cannot be created is a reported refusal.
-        try { await services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(root, cancellationToken); }
+        try { await services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(receipt.OwnerUserId, root, cancellationToken); }
         catch (ProjectStorageOfflineException exception)
         {
             throw new ChannelAttachmentUnavailableException(exception.Message, retryable: true, exception);

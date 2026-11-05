@@ -262,7 +262,7 @@ internal sealed class DeviceJobSupervisor(
 
     private async Task FollowRegisteredAsync(DeviceJob job, CancellationToken token, CancellationToken hostToken)
     {
-        var workspace = (await executionRoots.ResolveAsync(job.AgentId, job.ConversationId, hostToken)).ServerPath;
+        var workspace = (await executionRoots.ResolveAsync(job.OwnerId, job.AgentId, job.ConversationId, hostToken)).ServerPath;
         ExecJobStore.EnsureJobDirectory(workspace, job.ConversationId, job.Id);
         var stdoutRelative = ExecJobStore.JobOutputPath(job.ConversationId, job.Id, "stdout.log");
         var stderrRelative = ExecJobStore.JobOutputPath(job.ConversationId, job.Id, "stderr.log");

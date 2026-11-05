@@ -562,7 +562,7 @@ internal sealed class SkillLearningWorker(
             try
             {
                 if (failure is not SkillLearningDeferredException)
-                    await store.RecordCallAsync(callId, usage, success, accounting.Token);
+                    await store.RecordCallAsync(job.Owner, callId, usage, success, accounting.Token);
             }
             catch (Exception exception) when (failure is not null && exception is NpgsqlException or TimeoutException or OperationCanceledException)
             {

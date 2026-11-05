@@ -704,8 +704,8 @@ internal sealed class RunWorker(
         // The run's single root derivation. The hosted worker always supplies its
         // resolver; direct callers without coding projects resolve agent roots.
         executionRoots ??= new(workspaceSettings, NoCodingRootSource.Instance);
-        var resolvedRoot = await executionRoots.ResolveAsync(context.AgentId, claim.ConversationId, cancellationToken);
-        if (coding is not null) await coding.EnsureWorktreeAsync(resolvedRoot, cancellationToken);
+        var resolvedRoot = await executionRoots.ResolveAsync(claim.OwnerUserId, context.AgentId, claim.ConversationId, cancellationToken);
+        if (coding is not null) await coding.EnsureWorktreeAsync(claim.OwnerUserId, resolvedRoot, cancellationToken);
         var executionRoot = executionRoots.Prepare(resolvedRoot);
         var workspace = executionRoot.ServerPath;
         // Coding overlay: the git tools join the catalogue before any request is prepared.

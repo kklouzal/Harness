@@ -902,75 +902,112 @@ internal sealed partial class MemoryStore
     // Reconciliation sweep state, owned by the single MemoryIndexWorker loop (tests drive their own
     // instances). New and edited messages are enqueued by the messages trigger; the sweep exists for
     // what the trigger cannot see: a changed default embedding profile (provider, model, width, served
-    // space) or index version, and rows indexed before such a change. Its generation is the digest of
-    // every owner's current profile and the index version. A changed generation restarts the sweep,
-    // which visits every message once in id order, at most MaxBackfillBatchesPerPass batches per
-    // pass; a completed sweep of an unchanged generation reads only the profiles. A restart sweeps
-    // once more (deployments may change the index version).
-    private byte[]? _backfillGeneration;
-    private byte[]? _backfillAttempts;
-    private Guid? _backfillCursor;
-    private bool _backfillComplete;
+    // space) or index version, and rows indexed before such a change. Each active owner has a sweep:
+    // its generation is the digest of that owner's current profile and the index version. A changed
+    // generation restarts that owner's sweep, which visits their messages once in id order. A pass runs
+    // at most MaxBackfillBatchesPerPass batches shared between owners, starting after the last owner it
+    // reached; a completed sweep of an unchanged generation reads only the owner's profile. A restart
+    // sweeps once more (deployments may change the index version).
+    private sealed class BackfillSweep
+    {
+        internal byte[]? Generation;
+        internal byte[]? Attempts;
+        internal Guid? Cursor;
+        internal bool Complete;
+    }
 
-    // Returns the number of messages the pass visited (0 when the sweep is complete).
+    private readonly Dictionary<Guid, BackfillSweep> _backfill = [];
+    private readonly OwnerVisitRotation _backfillRotation = new();
+    private readonly OwnerVisitRotation _indexClaimRotation = new();
+
+    private const string EmbeddingProfilesSql = """
+        embedding_profiles AS MATERIALIZED (
+            SELECT p.*,d.owner_user_id AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
+                harness_embedding_attempt_fingerprint(p) AS attempt_fingerprint
+            FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
+                AND p.owner_user_id=d.owner_user_id AND p.enabled AND p.embedding_dimensions IS NOT NULL
+            WHERE d.owner_user_id=@owner
+        )
+        """;
+
+    // Returns the number of messages the pass visited (0 when every sweep is complete).
     internal async Task<int> EnqueueBackfillAsync(CancellationToken cancellationToken)
     {
-        const string profiles = """
-            embedding_profiles AS MATERIALIZED (
-                SELECT p.*,d.owner_user_id AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
-                    harness_embedding_attempt_fingerprint(p) AS attempt_fingerprint
-                FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
-                    AND p.owner_user_id=d.owner_user_id AND p.enabled AND p.embedding_dimensions IS NOT NULL
-            )
-            """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var owners = await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken);
+        foreach (var departed in _backfill.Keys.Except(owners).ToArray()) _backfill.Remove(departed);
+        var pending = new Queue<(Guid Owner, BackfillSweep Sweep)>();
+        foreach (var owner in _backfillRotation.Order(owners))
+        {
+            if (!_backfill.TryGetValue(owner, out var sweep)) _backfill.Add(owner, sweep = new());
+            await RefreshBackfillAsync(owner, sweep, cancellationToken);
+            if (!sweep.Complete) pending.Enqueue((owner, sweep));
+        }
+        var visited = 0;
+        for (var batches = 0; batches < MaxBackfillBatchesPerPass && pending.TryDequeue(out var next); batches++)
+        {
+            _backfillRotation.Visited(next.Owner);
+            visited += await EnqueueBackfillBatchAsync(next.Owner, next.Sweep, cancellationToken);
+            if (!next.Sweep.Complete) pending.Enqueue(next);
+        }
+        return visited;
+    }
+
+    private async Task RefreshBackfillAsync(Guid owner, BackfillSweep sweep, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
         byte[] attempts;
         await using (var generation = new NpgsqlCommand($"""
-            WITH {profiles}
+            WITH {EmbeddingProfilesSql}
             SELECT sha256(convert_to(@index_version::text || COALESCE(string_agg(
-                       profile_owner::text || ':' || encode(profile_fingerprint,'hex'), ',' ORDER BY profile_owner), ''), 'UTF8')),
+                       encode(profile_fingerprint,'hex'), ','), ''), 'UTF8')),
                    sha256(convert_to(COALESCE(string_agg(
-                       profile_owner::text || ':' || encode(attempt_fingerprint,'hex'), ',' ORDER BY profile_owner), ''), 'UTF8'))
+                       encode(attempt_fingerprint,'hex'), ','), ''), 'UTF8'))
             FROM embedding_profiles;
             """, connection))
         {
+            generation.Parameters.AddWithValue("owner", owner);
             generation.Parameters.AddWithValue("index_version", IndexVersion);
             await using var reader = await generation.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
             var current = reader.GetFieldValue<byte[]>(0);
             attempts = reader.GetFieldValue<byte[]>(1);
-            if (_backfillGeneration is null || !current.AsSpan().SequenceEqual(_backfillGeneration))
-                (_backfillGeneration, _backfillCursor, _backfillComplete) = (current, null, false);
+            if (sweep.Generation is null || !current.AsSpan().SequenceEqual(sweep.Generation))
+                (sweep.Generation, sweep.Cursor, sweep.Complete) = (current, null, false);
         }
         // A changed attempt identity alone (for example the request timeout, which is not part of
         // the vector identity) rebuilds nothing, so it starts no sweep; it only re-arms the jobs that
         // exist (queued or quarantined) under the new identity, once, as the sweep's conflict rule does.
-        if (_backfillAttempts is null || !attempts.AsSpan().SequenceEqual(_backfillAttempts))
+        if (sweep.Attempts is null || !attempts.AsSpan().SequenceEqual(sweep.Attempts))
         {
-            if (_backfillAttempts is not null)
+            if (sweep.Attempts is not null)
             {
                 await using var rearm = new NpgsqlCommand($"""
-                    WITH {profiles}
+                    WITH {EmbeddingProfilesSql}
                     UPDATE memory_index_jobs job SET
                         provider_fingerprint=p.attempt_fingerprint,available_at=clock_timestamp(),
                         locked_at=NULL,lease_id=NULL,failure_attempts=0,failure_kind=NULL,failure_code=NULL,quarantined_at=NULL,
                         last_error=CASE WHEN job.provider_fingerprint IS NULL AND job.quarantined_at IS NULL
                             THEN job.last_error ELSE NULL END,updated_at=clock_timestamp()
                     FROM messages m JOIN embedding_profiles p ON p.profile_owner=m.owner_user_id
-                    WHERE m.id=job.source_message_id
+                    WHERE m.id=job.source_message_id AND m.owner_user_id=@owner
                       AND job.provider_fingerprint IS DISTINCT FROM p.attempt_fingerprint;
                     """, connection);
+                rearm.Parameters.AddWithValue("owner", owner);
                 await rearm.ExecuteNonQueryAsync(cancellationToken);
             }
-            _backfillAttempts = attempts;
+            sweep.Attempts = attempts;
         }
-        if (_backfillComplete) return 0;
+    }
+
+    // One batch, committed by itself so its job rows stay locked no longer than the batch.
+    private async Task<int> EnqueueBackfillBatchAsync(Guid owner, BackfillSweep sweep, CancellationToken cancellationToken)
+    {
         var sql = $"""
-            WITH {profiles},
+            WITH {EmbeddingProfilesSql},
             batch AS MATERIALIZED (
                 SELECT m.id FROM messages m
-                WHERE @after::uuid IS NULL OR m.id > @after
+                WHERE m.owner_user_id=@owner AND (@after::uuid IS NULL OR m.id > @after)
                 ORDER BY m.id LIMIT @batch
             ), enqueued AS (
                 INSERT INTO memory_index_jobs (source_message_id,provider_fingerprint)
@@ -1007,26 +1044,23 @@ internal sealed partial class MemoryStore
             )
             SELECT count(*)::integer, (SELECT id FROM batch ORDER BY id DESC LIMIT 1) FROM batch;
             """;
-        var visited = 0;
-        for (var pass = 0; pass < MaxBackfillBatchesPerPass && !_backfillComplete; pass++)
-        {
-            await using var command = new NpgsqlCommand(sql, connection);
-            command.Parameters.AddWithValue("index_version", IndexVersion);
-            command.Parameters.AddWithValue("batch", BackfillBatchSize);
-            command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)_backfillCursor ?? DBNull.Value);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            await reader.ReadAsync(cancellationToken);
-            var count = reader.GetInt32(0);
-            visited += count;
-            if (count > 0) _backfillCursor = reader.GetGuid(1);
-            _backfillComplete = count < BackfillBatchSize;
-        }
-        return visited;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("index_version", IndexVersion);
+        command.Parameters.AddWithValue("batch", BackfillBatchSize);
+        command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)sweep.Cursor ?? DBNull.Value);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var count = reader.GetInt32(0);
+        if (count > 0) sweep.Cursor = reader.GetGuid(1);
+        sweep.Complete = count < BackfillBatchSize;
+        return count;
     }
 
     internal async Task<bool> ProcessNextIndexJobAsync(CancellationToken cancellationToken)
     {
-        var job = await ClaimNextIndexJobAsync(cancellationToken);
+        var job = await _indexClaimRotation.ClaimFirstAsync(_connectionString, ClaimNextIndexJobAsync, cancellationToken);
         if (job is null) return false;
 
         using var work = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1035,7 +1069,7 @@ internal sealed partial class MemoryStore
 
         try
         {
-            var source = await LoadSourceAsync(job.SourceMessageId, workToken);
+            var source = await LoadSourceAsync(job, workToken);
             // A rewound (hidden) message is never recalled, so it is not embedded either; an index
             // row it already has stays, unrecalled (docs/context.md "Rewind").
             if (source is null || !source.Visible)
@@ -1087,7 +1121,8 @@ internal sealed partial class MemoryStore
         }
     }
 
-    private async Task<IndexJob?> ClaimNextIndexJobAsync(CancellationToken cancellationToken)
+    // memory_index_jobs carries no owner: a job belongs to its source message's owner.
+    private async Task<IndexJob?> ClaimNextIndexJobAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             WITH exhausted AS (
@@ -1095,18 +1130,21 @@ internal sealed partial class MemoryStore
                     failure_kind='permanent',failure_code='attempts_exhausted',
                     last_error='Lifetime embedding failure accounting is exhausted; recovery is unavailable.',updated_at=clock_timestamp()
                 WHERE source_message_id IN (
-                    SELECT source_message_id FROM memory_index_jobs WHERE attempts=@history_limit AND quarantined_at IS NULL
-                        AND available_at<=clock_timestamp() AND (locked_at IS NULL OR locked_at<clock_timestamp()-interval '10 minutes')
-                    ORDER BY available_at,created_at,source_message_id FOR UPDATE SKIP LOCKED LIMIT 1)
+                    SELECT queued.source_message_id FROM memory_index_jobs queued
+                    JOIN messages m ON m.id=queued.source_message_id AND m.owner_user_id=@owner
+                    WHERE queued.attempts=@history_limit AND queued.quarantined_at IS NULL
+                        AND queued.available_at<=clock_timestamp() AND (queued.locked_at IS NULL OR queued.locked_at<clock_timestamp()-interval '10 minutes')
+                    ORDER BY queued.available_at,queued.created_at,queued.source_message_id FOR UPDATE OF queued SKIP LOCKED LIMIT 1)
             ), candidate AS (
-                SELECT source_message_id
-                FROM memory_index_jobs
-                WHERE available_at <= clock_timestamp()
-                  AND quarantined_at IS NULL
-                  AND attempts<@history_limit
-                  AND (locked_at IS NULL OR locked_at < clock_timestamp() - interval '10 minutes')
-                ORDER BY available_at, created_at, source_message_id
-                FOR UPDATE SKIP LOCKED
+                SELECT queued.source_message_id
+                FROM memory_index_jobs queued
+                JOIN messages m ON m.id=queued.source_message_id AND m.owner_user_id=@owner
+                WHERE queued.available_at <= clock_timestamp()
+                  AND queued.quarantined_at IS NULL
+                  AND queued.attempts<@history_limit
+                  AND (queued.locked_at IS NULL OR queued.locked_at < clock_timestamp() - interval '10 minutes')
+                ORDER BY queued.available_at, queued.created_at, queued.source_message_id
+                FOR UPDATE OF queued SKIP LOCKED
                 LIMIT 1
             )
             UPDATE memory_index_jobs j
@@ -1115,24 +1153,29 @@ internal sealed partial class MemoryStore
             WHERE j.source_message_id = candidate.source_message_id
             RETURNING j.source_message_id, j.lease_id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("history_limit", ProviderTelemetryContract.MaxJsonSafeInteger);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? new IndexJob(reader.GetGuid(0), reader.GetGuid(1))
+            ? new IndexJob(reader.GetGuid(0), reader.GetGuid(1), ownerUserId)
             : null;
     }
 
-    private async Task<IndexSource?> LoadSourceAsync(Guid sourceMessageId, CancellationToken cancellationToken) =>
-        (await LoadSourcesAsync([sourceMessageId], cancellationToken)).GetValueOrDefault(sourceMessageId);
+    private async Task<IndexSource?> LoadSourceAsync(IndexJob job, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, job.OwnerUserId, cancellationToken);
+        return (await LoadSourcesAsync([job.SourceMessageId], cancellationToken, ownerDb.Connection, ownerDb.Transaction))
+            .GetValueOrDefault(job.SourceMessageId);
+    }
 
     // One coherent, batched source projection for indexing and deliberate recovery.
     // The recovery caller holds the sorted owned source/attachment locks already.
     private async Task<IReadOnlyDictionary<Guid, IndexSource>> LoadSourcesAsync(
         IReadOnlyList<Guid> sourceMessageIds, CancellationToken cancellationToken,
-        NpgsqlConnection? existingConnection = null, NpgsqlTransaction? transaction = null)
+        NpgsqlConnection connection, NpgsqlTransaction transaction)
     {
         if (sourceMessageIds.Count is < 1 or > 100)
             throw new ArgumentException("Memory source projection selection exceeds its bound.", nameof(sourceMessageIds));
@@ -1157,9 +1200,6 @@ internal sealed partial class MemoryStore
             WHERE message_id = ANY(@source_message_ids)
             ORDER BY message_id, ordinal, id;
             """;
-        await using var ownedConnection = existingConnection is null ? new NpgsqlConnection(_connectionString) : null;
-        var connection = existingConnection ?? ownedConnection!;
-        if (ownedConnection is not null) await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("source_message_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, sourceMessageIds.ToArray());
         command.Parameters.AddWithValue("text_prefix_bytes",
@@ -1324,7 +1364,7 @@ internal sealed partial class MemoryStore
                 updated_at = clock_timestamp()
             WHERE source_message_id = @source_message_id AND lease_id=@lease_id AND attempts<@history_limit AND failure_attempts<8;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, job.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
@@ -1341,7 +1381,7 @@ internal sealed partial class MemoryStore
         IndexJob job,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, job.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
@@ -1430,7 +1470,7 @@ internal sealed partial class MemoryStore
         string Content,
         byte[]? ProviderFingerprint);
 
-    private sealed record IndexJob(Guid SourceMessageId, Guid LeaseId);
+    private sealed record IndexJob(Guid SourceMessageId, Guid LeaseId, Guid OwnerUserId);
 
     private sealed record IndexSource(
         Guid Id,

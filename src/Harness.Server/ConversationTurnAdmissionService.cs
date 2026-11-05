@@ -331,6 +331,8 @@ internal sealed class ConversationTurnAdmissionService(
         // A pending files-and-conversation rewind becomes final with this turn (its
         // redo window ends here). Applying it first also revokes the autonomous
         // wakes it held, so they cannot outrank the turn that hides their origin.
+        if (await _pendingRewinds.HoldsGitOperationAsync(connection, transaction, conversationId, cancellationToken))
+            return new(ConversationTurnAdmissionStatus.Busy);
         var rewind = await _pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken);
         if (rewind is not null && editRewind is not null)
             throw new InvalidOperationException("An edited turn's rewind cannot be admitted while another rewind is pending.");

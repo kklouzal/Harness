@@ -78,7 +78,7 @@ internal static partial class CodingSchema
             base_commit text NOT NULL CHECK (base_commit ~ '{{ShaPattern}}'),
             forked_from_checkpoint_id uuid,
             status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'abandoned', 'merged')),
-            worktree_state text NOT NULL CHECK (worktree_state IN ('pending', 'present', 'removed')),
+            worktree_state text NOT NULL CHECK (worktree_state IN ('pending', 'present', 'removing', 'reclaiming', 'removed')),
             worktree_error text CHECK (worktree_error IS NULL OR char_length(worktree_error) <= {{MaximumDiagnosticMessageLength}}),
             status_changed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             last_activity_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -123,6 +123,22 @@ internal static partial class CodingSchema
 
         -- Set when the first turn of a forked conversation delivered where the fork started (CodingOverlay).
         ALTER TABLE coding_conversations ADD COLUMN IF NOT EXISTS fork_noted_at timestamptz;
+        -- Git and storage work never runs inside a transaction. Under the row lock the work is claimed by
+        -- one of these durable marks; the work runs with no lock held and the mark's owner settles it:
+        -- a conversation's rewind or redo, a worktree being removed or cleaned (worktree_state), a
+        -- default-branch rename, a remote project being deleted. Startup settles what a crash left.
+        ALTER TABLE coding_conversations ADD COLUMN IF NOT EXISTS git_operation_id uuid;
+        ALTER TABLE projects ADD COLUMN IF NOT EXISTS renaming_default_branch text;
+        ALTER TABLE projects ADD COLUMN IF NOT EXISTS deletion_claimed_at timestamptz;
+        DO $worktree_claim_states$ BEGIN
+            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_branches'::regclass
+                AND conname = 'project_branches_worktree_state_check'
+                AND pg_get_constraintdef(oid) NOT LIKE '%removing%') THEN
+                ALTER TABLE project_branches DROP CONSTRAINT project_branches_worktree_state_check;
+                ALTER TABLE project_branches ADD CONSTRAINT project_branches_worktree_state_check
+                    CHECK (worktree_state IN ('pending', 'present', 'removing', 'reclaiming', 'removed'));
+            END IF;
+        END $worktree_claim_states$;
 
         CREATE TABLE IF NOT EXISTS coding_checkpoints (
             id uuid PRIMARY KEY,
@@ -351,7 +367,7 @@ internal sealed record CodingBranch(
     Guid ConversationId, Guid ProjectId, Guid OwnerUserId, Guid AgentId, string BranchName, string BaseCommit,
     Guid? ForkedFromCheckpointId, string Status, string WorktreeState, string? WorktreeError,
     DateTime LastActivityAt, DateTime CreatedAt, bool ConversationExists, CodingMode Mode, long ModeRevision,
-    string? SyncOperation, string DefaultBranch, string? Title)
+    string? SyncOperation, string DefaultBranch, string? Title, string? RenamingDefaultBranch = null)
 {
     internal ExecRootDescriptor BuildRoot => ExecRootDescriptor.Worktree(AgentId, ProjectId, ConversationId, CodingMode.Build);
     internal ExecRootDescriptor ProjectRoot => ExecRootDescriptor.Project(AgentId, ProjectId);
@@ -433,7 +449,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         b.conversation_id, b.project_id, b.owner_user_id, b.agent_id, b.branch_name, b.base_commit,
         b.forked_from_checkpoint_id, b.status, b.worktree_state, b.worktree_error, b.last_activity_at, b.created_at,
         cc.conversation_id IS NOT NULL, COALESCE(cc.mode, 'build'), COALESCE(cc.mode_revision, 0), cc.sync_operation,
-        p.default_branch, c.title
+        p.default_branch, c.title, p.renaming_default_branch
         """;
 
     private const string BranchFrom = """
@@ -454,46 +470,43 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         w.safety_ref, w.safety_commit, w.previous_tip, w.reset_tip, w.restored_paths, w.state, w.created_at
         """;
 
-    internal async Task<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken)
-    {
-        var connection = new NpgsqlConnection(ConnectionString);
-        try
-        {
-            await connection.OpenAsync(cancellationToken);
-            return connection;
-        }
-        catch
-        {
-            await connection.DisposeAsync();
-            throw;
-        }
-    }
+    /// <summary>The owner's scope for reads and independent statements (the coding services' own statements use it too).</summary>
+    internal Task<OwnerTransaction> ScopeAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+        OwnerDb.ScopeAsync(ConnectionString, ownerUserId, cancellationToken);
+
+    /// <summary>The owner's transaction for atomic work; it rolls back unless committed.</summary>
+    internal Task<OwnerTransaction> BeginAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+        OwnerDb.BeginAsync(ConnectionString, ownerUserId, cancellationToken);
 
     // ICodingRootSource. A conversation codes in a worktree while its coding row exists; after the
     // conversation is gone the binding keeps resolving (build mode) until the worktree is removed.
-    public async Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken)
+    public async Task<CodingRootBinding?> FindCodingConversationAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT b.project_id, cc.mode
             FROM project_branches b
             LEFT JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
-            WHERE b.conversation_id = @conversation
+            WHERE b.conversation_id = @conversation AND b.owner_user_id = @owner
               AND (cc.conversation_id IS NOT NULL OR b.worktree_state <> 'removed');
             """, connection);
         command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var mode = reader.IsDBNull(1) ? CodingMode.Build : CodingModes.Parse(reader.GetString(1));
         return new(reader.GetGuid(0), conversationId, mode);
     }
 
-    public async Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken)
+    public async Task<Guid?> FindSubagentParentAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id = @conversation;", connection);
+            "SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id = @conversation AND owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) is Guid parent ? parent : null;
     }
 
@@ -508,10 +521,10 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             WHERE coding_child.child_conversation_id = {conversation})
         """;
 
-    internal static async Task<bool> IsCodingConversationAsync(string connectionString, Guid conversationId,
+    internal static async Task<bool> IsCodingConversationAsync(string connectionString, Guid ownerUserId, Guid conversationId,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"SELECT {IsCodingConversationSql("@conversation")};", connection);
         command.Parameters.AddWithValue("conversation", conversationId);
@@ -528,8 +541,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, CancellationToken cancellationToken,
         Harness.Storage.RemoteStorageSettings? storage = null)
     {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         CodingProject project;
         await using (var command = new NpgsqlCommand($"""
             INSERT INTO projects AS p(id, owner_user_id, name, default_branch, default_agent_id, default_provider_id,
@@ -573,43 +587,53 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return project;
     }
 
-    internal async Task CompleteProjectAsync(Guid projectId, string mainCommit, CancellationToken cancellationToken)
+    internal async Task CompleteProjectAsync(Guid ownerUserId, Guid projectId, string mainCommit, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE projects SET state = 'ready', main_commit = @main, updated_at = clock_timestamp(), revision = revision + 1
-            WHERE id = @id AND state = 'creating';
+            WHERE id = @id AND owner_user_id = @owner AND state = 'creating';
             INSERT INTO coding_maintenance(project_id, task, due_at)
             SELECT @id, task, clock_timestamp() + interval '1 hour'
             FROM unnest(ARRAY['pack','retention','reconcile','reclaim','measure']) task
             ON CONFLICT DO NOTHING;
             """, connection);
         command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("main", mainCommit);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task SetStorageCompatibilityAsync(Guid projectId, Harness.Storage.GitCompatibilityReport report,
+    internal async Task SetStorageCompatibilityAsync(Guid ownerUserId, Guid projectId, Harness.Storage.GitCompatibilityReport report,
         CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "UPDATE projects SET storage_compatibility = @report::jsonb WHERE id = @id;", connection);
+            "UPDATE projects SET storage_compatibility = @report::jsonb WHERE id = @id AND owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("report", JsonSerializer.Serialize(report, StorageJson));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    // IRemoteProjectSource: remote projects for the storage monitor and the tree gate.
+    // IRemoteProjectSource: remote projects for the storage monitor and the tree gate. Mount health is
+    // infrastructure with no owner of its own, so the monitor visits each active owner's projects.
     public async Task<IReadOnlyList<RemoteProject>> ListAsync(CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "SELECT id, storage_settings::text FROM projects WHERE storage_kind <> 'local' AND state = 'ready' ORDER BY id;", connection);
         var projects = new List<RemoteProject>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            projects.Add(ReadRemoteProject(reader.GetGuid(0), reader.GetString(1)));
+        foreach (var owner in await AccountDirectory.ActiveOwnersAsync(ConnectionString, cancellationToken))
+        {
+            await using var ownerDb = await ScopeAsync(owner, cancellationToken);
+            await using var command = new NpgsqlCommand(
+                "SELECT id, storage_settings::text FROM projects WHERE owner_user_id = @owner AND storage_kind <> 'local' AND state = 'ready' AND deletion_claimed_at IS NULL ORDER BY id;",
+                ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                projects.Add(ReadRemoteProject(reader.GetGuid(0), reader.GetString(1)));
+        }
         return projects;
     }
 
@@ -629,20 +653,54 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         }
     }
 
+    // Callers that hold only an execution root know a project by id, not its owner (the tree gate and
+    // a tool's language settings). A project's owner never changes, so each project costs one visit of
+    // the owners per process; a project created later is found by a later visit.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Guid> _projectOwners = new();
+
+    private async Task<Guid?> OwnerOfProjectAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        if (_projectOwners.TryGetValue(projectId, out var known)) return known;
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(ConnectionString, cancellationToken))
+        {
+            await using var ownerDb = await ScopeAsync(owner, cancellationToken);
+            await using var command = new NpgsqlCommand(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = @id AND owner_user_id = @owner);", ownerDb.Connection);
+            command.Parameters.AddWithValue("id", projectId);
+            command.Parameters.AddWithValue("owner", owner);
+            if (await command.ExecuteScalarAsync(cancellationToken) is true)
+            {
+                _projectOwners[projectId] = owner;
+                return owner;
+            }
+        }
+        return null;
+    }
+
     public async Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        if (await OwnerOfProjectAsync(projectId, cancellationToken) is not { } owner) return null;
+        await using var ownerDb = await ScopeAsync(owner, cancellationToken);
         await using var command = new NpgsqlCommand(
-            "SELECT storage_settings::text FROM projects WHERE id = @id AND storage_kind <> 'local';", connection);
+            "SELECT storage_settings::text FROM projects WHERE id = @id AND owner_user_id = @owner AND storage_kind <> 'local';",
+            ownerDb.Connection);
         command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", owner);
         return await command.ExecuteScalarAsync(cancellationToken) is string settings
             ? ReadRemoteProject(projectId, settings)
             : null;
     }
 
+    /// <summary>The language settings of a project known only by id; null when it does not exist.</summary>
+    internal async Task<ProjectLanguageSettings?> GetLanguageSettingsAsync(Guid projectId, CancellationToken cancellationToken) =>
+        await OwnerOfProjectAsync(projectId, cancellationToken) is { } owner
+            ? await GetLanguageSettingsAsync(owner, projectId, cancellationToken)
+            : null;
+
     internal async Task<IReadOnlyList<CodingProject>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             $"SELECT {ProjectColumns} FROM projects p WHERE p.owner_user_id = @owner ORDER BY lower(p.name), p.id;", connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -654,7 +712,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     internal async Task<CodingProject?> GetProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             $"SELECT {ProjectColumns} FROM projects p WHERE p.id = @id AND p.owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("id", projectId);
@@ -668,7 +727,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         string name, Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, long softQuotaBytes,
         CancellationToken cancellationToken, ProjectLanguageSettings? language = null)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             UPDATE projects p SET name = @name, default_agent_id = @agent, default_provider_id = @provider,
                 default_model = @model, soft_quota_bytes = @quota,
@@ -715,8 +775,65 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     internal async Task<bool> DeleteProjectRowsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken,
         Func<CancellationToken, Task>? beforeDelete = null)
     {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (beforeDelete is not null)
+        {
+            // Claim, work, revalidate: the external step (a remote unmount) runs with no lock held. The
+            // claim stops new conversations and the storage monitor; whatever targeted the project
+            // meanwhile is found by the second check, which leaves the project in place.
+            await using (var claim = await BeginAsync(ownerUserId, cancellationToken))
+            {
+                if (!await LockDeletableProjectAsync(claim.Connection, claim.Transaction, ownerUserId, projectId, cancellationToken)) return false;
+                await using var mark = new NpgsqlCommand(
+                    "UPDATE projects SET deletion_claimed_at = clock_timestamp() WHERE id = @id AND owner_user_id = @owner;",
+                    claim.Connection, claim.Transaction);
+                mark.Parameters.AddWithValue("id", projectId);
+                mark.Parameters.AddWithValue("owner", ownerUserId);
+                await mark.ExecuteNonQueryAsync(cancellationToken);
+                await claim.CommitAsync(cancellationToken);
+            }
+            try { await beforeDelete(cancellationToken); }
+            catch
+            {
+                await ReleaseProjectDeletionAsync(ownerUserId, projectId);
+                throw;
+            }
+        }
+        try
+        {
+            await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
+            if (!await LockDeletableProjectAsync(connection, transaction, ownerUserId, projectId, cancellationToken)) return false;
+            await using (var delete = new NpgsqlCommand(
+                             "DELETE FROM projects WHERE id = @id AND owner_user_id = @owner;", connection, transaction))
+            {
+                delete.Parameters.AddWithValue("id", projectId);
+                delete.Parameters.AddWithValue("owner", ownerUserId);
+                await delete.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await transaction.CommitAsync(cancellationToken);
+            return true;
+        }
+        catch when (beforeDelete is not null)
+        {
+            await ReleaseProjectDeletionAsync(ownerUserId, projectId);
+            throw;
+        }
+    }
+
+    private async Task ReleaseProjectDeletionAsync(Guid ownerUserId, Guid projectId)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, CancellationToken.None);
+        await using var command = new NpgsqlCommand(
+            "UPDATE projects SET deletion_claimed_at = NULL WHERE id = @id AND owner_user_id = @owner;", ownerDb.Connection);
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await command.ExecuteNonQueryAsync(CancellationToken.None);
+    }
+
+    private static async Task<bool> LockDeletableProjectAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
         await using (var lockProject = new NpgsqlCommand(
                          "SELECT 1 FROM projects WHERE id = @id AND owner_user_id = @owner FOR UPDATE;", connection, transaction))
         {
@@ -743,27 +860,16 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                     "remove the project from those bindings or delete them first (Channel Bindings).");
         }
         await using (var live = new NpgsqlCommand("""
-            SELECT count(*) FROM coding_conversations WHERE project_id = @id;
+            SELECT count(*) FROM coding_conversations WHERE project_id = @id AND owner_user_id = @owner;
             """, connection, transaction))
         {
             live.Parameters.AddWithValue("id", projectId);
+            live.Parameters.AddWithValue("owner", ownerUserId);
             var count = (long)(await live.ExecuteScalarAsync(cancellationToken))!;
             if (count > 0)
                 throw new CodingConflictException(
                     $"The project still has {count} conversation(s); delete them first (their deletion settles their commands and browsers).");
         }
-        // Runs with the project row locked and every blocker checked, so nothing can start
-        // targeting the project between the external step (a remote unmount) and the delete;
-        // a failure rolls the deletion back.
-        if (beforeDelete is not null) await beforeDelete(cancellationToken);
-        await using (var delete = new NpgsqlCommand(
-                         "DELETE FROM projects WHERE id = @id AND owner_user_id = @owner;", connection, transaction))
-        {
-            delete.Parameters.AddWithValue("id", projectId);
-            delete.Parameters.AddWithValue("owner", ownerUserId);
-            await delete.ExecuteNonQueryAsync(cancellationToken);
-        }
-        await transaction.CommitAsync(cancellationToken);
         return true;
     }
 
@@ -777,6 +883,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         OR EXISTS(SELECT 1 FROM subagent_tasks active_child WHERE active_child.parent_conversation_id = {conversation}
             AND active_child.settled_at IS NULL)
         OR EXISTS(SELECT 1 FROM coding_terminals open_terminal WHERE open_terminal.conversation_id = {conversation})
+        OR EXISTS(SELECT 1 FROM coding_conversations git_claim WHERE git_claim.conversation_id = {conversation}
+            AND git_claim.git_operation_id IS NOT NULL)
         """;
 
     // Branches and coding conversations -----------------------------------------------------------
@@ -789,8 +897,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         string title, string baseCommit, Guid? forkedFromCheckpointId, CancellationToken cancellationToken)
     {
         var conversationId = Guid.NewGuid();
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO conversations(id, owner_user_id, agent_id, title, provider_id, selected_model)
             SELECT @id, @owner, a.id, @title, @provider, @model
@@ -831,7 +940,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit,
                 forked_from_checkpoint_id, worktree_state)
             SELECT @id, p.id, @owner, @agent, @branch, COALESCE(@base, p.main_commit), @fork, 'pending'
-            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner AND p.state = 'ready';
+            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner AND p.state = 'ready' AND p.deletion_claimed_at IS NULL;
             INSERT INTO coding_conversations(conversation_id, owner_user_id, project_id)
             SELECT @id, @owner, @project WHERE EXISTS(SELECT 1 FROM project_branches WHERE conversation_id = @id);
             """, connection, transaction);
@@ -847,7 +956,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     internal async Task<CodingBranch?> GetBranchAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             $"SELECT {BranchColumns} FROM {BranchFrom} WHERE b.conversation_id = @id AND b.owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("id", conversationId);
@@ -856,27 +966,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return await reader.ReadAsync(cancellationToken) ? ReadBranch(reader, 0) : null;
     }
 
-    /// <summary>Owner-independent lookup for hosted work (run hooks, maintenance).</summary>
-    internal async Task<CodingBranch?> GetBranchAsync(Guid conversationId, CancellationToken cancellationToken)
-    {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(
-            $"SELECT {BranchColumns} FROM {BranchFrom} WHERE b.conversation_id = @id;", connection);
-        command.Parameters.AddWithValue("id", conversationId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? ReadBranch(reader, 0) : null;
-    }
-
-    internal async Task<IReadOnlyList<CodingBranch>> ListBranchesAsync(Guid projectId, bool includeRetired,
+    internal async Task<IReadOnlyList<CodingBranch>> ListBranchesAsync(Guid ownerUserId, Guid projectId, bool includeRetired,
         CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {BranchColumns} FROM {BranchFrom}
-            WHERE b.project_id = @project AND (@retired OR b.retired_at IS NULL)
+            WHERE b.project_id = @project AND b.owner_user_id = @owner AND (@retired OR b.retired_at IS NULL)
             ORDER BY b.created_at DESC, b.conversation_id;
             """, connection);
         command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("retired", includeRetired);
         var branches = new List<CodingBranch>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -888,57 +989,67 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// Records that the turn commit of a channel-originated run was attempted, releasing its final
     /// channel reply (<see cref="CodingChannelReplies"/>). Runs from other surfaces need no record.
     /// </summary>
-    internal async Task RecordTurnSettledAsync(Guid runId, CancellationToken cancellationToken)
+    internal async Task RecordTurnSettledAsync(Guid ownerUserId, Guid runId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO coding_turn_settlements(run_id)
-            SELECT id FROM runs WHERE id = @run AND channel_origin_event_id IS NOT NULL
+            SELECT id FROM runs WHERE id = @run AND owner_user_id = @owner AND channel_origin_event_id IS NOT NULL
             ON CONFLICT DO NOTHING;
             """, connection);
         command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task<string?> NotifiedTipAsync(Guid conversationId, CancellationToken cancellationToken)
+    internal async Task<string?> NotifiedTipAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "SELECT notified_tip FROM project_branches WHERE conversation_id = @id;", connection);
+            "SELECT notified_tip FROM project_branches WHERE conversation_id = @id AND owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) as string;
     }
 
-    internal async Task SetNotifiedTipAsync(Guid conversationId, string tip, CancellationToken cancellationToken)
+    internal async Task SetNotifiedTipAsync(Guid ownerUserId, Guid conversationId, string tip, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "UPDATE project_branches SET notified_tip = @tip WHERE conversation_id = @id;", connection);
+            "UPDATE project_branches SET notified_tip = @tip WHERE conversation_id = @id AND owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("tip", tip);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task SetDefaultBranchAsync(Guid projectId, string defaultBranch, CancellationToken cancellationToken)
+    internal async Task SetDefaultBranchAsync(Guid ownerUserId, Guid projectId, string defaultBranch, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "UPDATE projects SET default_branch = @branch WHERE id = @id AND state = 'creating';", connection);
+            "UPDATE projects SET default_branch = @branch WHERE id = @id AND owner_user_id = @owner AND state = 'creating';", connection);
         command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("branch", defaultBranch);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task SetWorktreeStateAsync(Guid conversationId, string state, string? error, CancellationToken cancellationToken)
+    internal async Task SetWorktreeStateAsync(Guid ownerUserId, Guid conversationId, string state, string? error, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         // A removed worktree's project-diagnostics cache goes with it (docs/language-packs.md#project-wide-diagnostics).
         await using var command = new NpgsqlCommand($"""
             UPDATE project_branches SET worktree_state = @state, worktree_error = @error
-            WHERE conversation_id = @id;
+            WHERE conversation_id = @id AND owner_user_id = @owner;
             {ProjectDiagnosticsStore.DeleteSql} AND @state = 'removed';
             """, connection);
         command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("state", state);
         command.Parameters.Add(new NpgsqlParameter("error", NpgsqlDbType.Text)
         {
@@ -957,8 +1068,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         Guid ownerUserId, Guid conversationId, CodingMode mode, long? expectedRevision, bool allowRunningJobs,
         CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         string current;
         long revision;
         await using (var read = new NpgsqlCommand("""
@@ -1016,24 +1128,27 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return (mode, revision, [], []);
     }
 
-    internal async Task SetSyncOperationAsync(Guid conversationId, string? operation, CancellationToken cancellationToken)
+    internal async Task SetSyncOperationAsync(Guid ownerUserId, Guid conversationId, string? operation, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE coding_conversations SET sync_operation = @operation,
                 sync_started_at = CASE WHEN @operation IS NULL THEN NULL ELSE clock_timestamp() END
-            WHERE conversation_id = @id;
+            WHERE conversation_id = @id AND owner_user_id = @owner;
             """, connection);
         command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.Add(new NpgsqlParameter("operation", NpgsqlDbType.Text) { Value = (object?)operation ?? DBNull.Value });
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     // Checkpoints --------------------------------------------------------------------------------
 
-    internal async Task<CodingCheckpoint> InsertCheckpointAsync(NewCodingCheckpoint checkpoint, CancellationToken cancellationToken)
+    internal async Task<CodingCheckpoint> InsertCheckpointAsync(Guid ownerUserId, NewCodingCheckpoint checkpoint, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             WITH inserted AS (
                 INSERT INTO coding_checkpoints AS k(id, conversation_id, sequence, kind, run_id, run_sequence, ref_name,
@@ -1068,9 +1183,10 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return ReadCheckpoint(reader, 0);
     }
 
-    internal async Task<CodingCheckpoint?> GetCheckpointAsync(Guid conversationId, Guid checkpointId, CancellationToken cancellationToken)
+    internal async Task<CodingCheckpoint?> GetCheckpointAsync(Guid ownerUserId, Guid conversationId, Guid checkpointId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             $"SELECT {CheckpointColumns} FROM coding_checkpoints k WHERE k.id = @id AND k.conversation_id = @conversation;", connection);
         command.Parameters.AddWithValue("id", checkpointId);
@@ -1117,7 +1233,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     internal async Task<CodingCheckpoint?> GetProjectCheckpointAsync(Guid ownerUserId, Guid projectId, Guid checkpointId,
         CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {CheckpointColumns} FROM coding_checkpoints k
             JOIN project_branches b ON b.conversation_id = k.conversation_id
@@ -1130,17 +1247,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
     }
 
-    internal async Task<CodingCheckpoint?> LatestCheckpointAsync(Guid conversationId, CancellationToken cancellationToken)
+    internal async Task<CodingCheckpoint?> LatestCheckpointAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        var page = await ListCheckpointsAsync(conversationId, 1, null, cancellationToken);
+        var page = await ListCheckpointsAsync(ownerUserId, conversationId, 1, null, cancellationToken);
         return page.Count == 0 ? null : page[0];
     }
 
     /// <summary>Newest first; <paramref name="beforeSequence"/> pages backwards.</summary>
-    internal async Task<IReadOnlyList<CodingCheckpoint>> ListCheckpointsAsync(Guid conversationId, int limit,
+    internal async Task<IReadOnlyList<CodingCheckpoint>> ListCheckpointsAsync(Guid ownerUserId, Guid conversationId, int limit,
         int? beforeSequence, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {CheckpointColumns} FROM coding_checkpoints k
             WHERE k.conversation_id = @conversation AND (@before IS NULL OR k.sequence < @before)
@@ -1156,10 +1274,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>Branch-commit checkpoints at or before <paramref name="sequence"/>, newest first.</summary>
-    internal async Task<IReadOnlyList<CodingCheckpoint>> BranchCheckpointsThroughAsync(Guid conversationId, int sequence,
+    internal async Task<IReadOnlyList<CodingCheckpoint>> BranchCheckpointsThroughAsync(Guid ownerUserId, Guid conversationId, int sequence,
         int limit, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {CheckpointColumns} FROM coding_checkpoints k
             WHERE k.conversation_id = @conversation AND k.sequence <= @sequence AND k.kind <> 'snapshot'
@@ -1174,10 +1293,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return checkpoints;
     }
 
-    internal async Task<int> CountCheckpointsAsync(Guid conversationId, Guid runId, CodingCheckpointKind kind,
+    internal async Task<int> CountCheckpointsAsync(Guid ownerUserId, Guid conversationId, Guid runId, CodingCheckpointKind kind,
         CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT count(*) FROM coding_checkpoints WHERE conversation_id = @conversation AND run_id = @run AND kind = @kind;",
             connection);
@@ -1188,9 +1308,10 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>The transcript position closing a tool call's group (a mid-run checkpoint's visible-through point).</summary>
-    internal async Task<int?> ToolRunSequenceAsync(Guid executionId, CancellationToken cancellationToken)
+    internal async Task<int?> ToolRunSequenceAsync(Guid ownerUserId, Guid executionId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         // The group's last result: a visible prefix must never split a tool group.
         await using var command = new NpgsqlCommand("""
             SELECT max(sibling.run_sequence) FROM tool_executions call
@@ -1259,17 +1380,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// files-and-conversation rewind rewinds the transcript to the checkpoint's run, or, with
     /// <paramref name="editedRunId"/> (edit and resend), to just before that turn, which is hidden too.
     /// </summary>
-    internal async Task<CodingRewind> InsertRewindAsync(Guid conversationId, CodingCheckpoint checkpoint, string scope,
+    internal static async Task<CodingRewind> InsertRewindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, CodingCheckpoint checkpoint, string scope,
         string origin, string safetyRef, string safetyCommit, string previousTip, string? resetTip, int restoredPaths,
-        CancellationToken cancellationToken, NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null,
-        Guid? editedRunId = null)
+        CancellationToken cancellationToken, Guid? editedRunId = null)
     {
         if (editedRunId is not null && scope != "files_and_conversation")
             throw new ArgumentException("An edited turn rewinds files and conversation.", nameof(editedRunId));
-        await using var owned = lockedConnection is null ? await OpenAsync(cancellationToken) : null;
-        var connection = lockedConnection ?? owned!;
-        await using var ownedTransaction = lockedTransaction is null ? await connection.BeginTransactionAsync(cancellationToken) : null;
-        var transaction = lockedTransaction ?? ownedTransaction!;
         await using (var supersede = new NpgsqlCommand("""
             UPDATE coding_rewinds SET state = 'superseded', settled_at = clock_timestamp()
             WHERE conversation_id = @conversation AND state IN ('pending', 'restored');
@@ -1313,7 +1430,6 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             await reader.ReadAsync(cancellationToken);
             rewind = ReadRewind(reader, 0);
         }
-        if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
         return rewind;
     }
 
@@ -1326,15 +1442,14 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// The newest user rewind that can still be redone: pending, or a files-only restore with no
     /// turn admitted since. Locked when read inside the caller's transaction.
     /// </summary>
-    internal async Task<CodingRewind?> RedoableRewindAsync(Guid conversationId, CancellationToken cancellationToken,
-        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
+    internal static async Task<CodingRewind?> RedoableRewindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var owned = lockedConnection is null ? await OpenAsync(cancellationToken) : null;
         await using var command = new NpgsqlCommand($"""
             SELECT {RewindColumns} FROM coding_rewinds w WHERE {RedoableSql}
             ORDER BY w.created_at DESC LIMIT 1
-            {(lockedTransaction is null ? "" : "FOR UPDATE OF w")};
-            """, lockedConnection ?? owned!, lockedTransaction);
+            FOR UPDATE OF w;
+            """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadRewind(reader, 0) : null;
@@ -1344,7 +1459,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// The redoable user rewind (as <see cref="RedoableRewindAsync"/>) with its checkpoint's sequence,
     /// for the API and the conversation state stream: what the pending-rewind banner names.
     /// </summary>
-    internal static async Task<CodingPendingRewind?> PendingRewindAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+    internal static async Task<CodingPendingRewind?> PendingRewindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
@@ -1365,7 +1480,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// conversation in Plan mode (its tool execution ID), or null. The executed arguments are
     /// re-parsed like every question projection, so an unparsable row never claims the intent.
     /// </summary>
-    internal static async Task<Guid?> BuildRequestAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+    internal static async Task<Guid?> BuildRequestAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
@@ -1399,7 +1514,150 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// (wakes, cron occurrences) are held until the next user turn applies it or a redo cancels it.
     /// </summary>
     internal static string PendingRewindSql(string conversation) =>
-        $"EXISTS(SELECT 1 FROM coding_rewinds pending_rewind WHERE pending_rewind.conversation_id = {conversation} AND pending_rewind.state = 'pending')";
+        $"(EXISTS(SELECT 1 FROM coding_rewinds pending_rewind WHERE pending_rewind.conversation_id = {conversation} AND pending_rewind.state = 'pending')"
+        + $" OR EXISTS(SELECT 1 FROM coding_conversations git_claim WHERE git_claim.conversation_id = {conversation} AND git_claim.git_operation_id IS NOT NULL))";
+
+    // IPendingConversationRewindSource: a rewind or redo is moving this conversation's files.
+    public async Task<bool> HoldsGitOperationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM coding_conversations WHERE conversation_id = @conversation AND git_operation_id IS NOT NULL);",
+            connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    /// <summary>
+    /// Under the caller's conversation lock, after its idle check: claims the conversation for git work
+    /// that runs after this transaction commits. Turn admission refuses a claimed conversation as busy,
+    /// autonomous turns are held, and rewinds, redo and worktree maintenance see it as active work, so
+    /// the conversation stays as the idle check found it until the claim settles.
+    /// </summary>
+    internal static async Task<Guid> ClaimGitOperationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        var claim = Guid.NewGuid();
+        await using var command = new NpgsqlCommand("""
+            UPDATE coding_conversations SET git_operation_id = @claim
+            WHERE conversation_id = @conversation AND owner_user_id = @owner AND git_operation_id IS NULL;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("claim", claim);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new CodingConflictException("Another rewind of this conversation is in progress; retry when it finishes.");
+        return claim;
+    }
+
+    /// <summary>Ends a claim inside the transaction that records its outcome. False when it is no longer held.</summary>
+    internal static async Task<bool> SettleGitOperationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, Guid claim, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE coding_conversations SET git_operation_id = NULL WHERE conversation_id = @conversation AND git_operation_id = @claim;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("claim", claim);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    /// <summary>Releases a claim whose work changed nothing or was put back. Not cancellable: it must not stay held.</summary>
+    internal async Task ReleaseGitOperationAsync(Guid ownerUserId, Guid conversationId, Guid claim)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, CancellationToken.None);
+        await SettleGitOperationAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, claim, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// After a restart nothing works on the owner's trees, so marks a crash left can be settled: claims
+    /// are released, a worktree being cleaned is usable again (its content is rebuildable), and rows left
+    /// mid-removal, mid-rename or mid-deletion are returned for the maintenance pass to finish.
+    /// </summary>
+    internal async Task ReleaseInterruptedClaimsAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE coding_conversations SET git_operation_id = NULL WHERE owner_user_id = @owner AND git_operation_id IS NOT NULL;
+            UPDATE project_branches SET worktree_state = 'present' WHERE owner_user_id = @owner AND worktree_state = 'reclaiming';
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // Worktree claims --------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Under the conversation row lock that turn and terminal admission take, checks the worktree idle and
+    /// marks it <paramref name="state"/> (<c>removing</c>, <c>reclaiming</c>) before the lock is released.
+    /// A turn admitted afterwards stops at <see cref="CodingService.EnsureWorktreeAsync"/> and a terminal
+    /// at its state check, so the git work that follows cannot run under either. False when not idle.
+    /// </summary>
+    internal async Task<bool> ClaimWorktreeAsync(Guid ownerUserId, Guid conversationId, string state, string eligibleSql,
+        Action<NpgsqlCommand> bind, Func<bool> isSettling, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
+        await using (var idle = new NpgsqlCommand($"""
+            SELECT 1 FROM conversations WHERE id = @conversation AND owner_user_id = @owner FOR UPDATE;
+            SELECT ({eligibleSql}) AND NOT ({ActiveWorkSql("@conversation")});
+            """, connection, transaction))
+        {
+            idle.Parameters.AddWithValue("conversation", conversationId);
+            idle.Parameters.AddWithValue("owner", ownerUserId);
+            bind(idle);
+            await using var reader = await idle.ExecuteReaderAsync(cancellationToken);
+            await reader.NextResultAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            if (!reader.GetBoolean(0) || isSettling()) return false;
+        }
+        await using (var mark = new NpgsqlCommand(
+            "UPDATE project_branches SET worktree_state = @state WHERE conversation_id = @conversation AND owner_user_id = @owner;",
+            connection, transaction))
+        {
+            mark.Parameters.AddWithValue("state", state);
+            mark.Parameters.AddWithValue("conversation", conversationId);
+            mark.Parameters.AddWithValue("owner", ownerUserId);
+            await mark.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>Ends a cleaning claim; <paramref name="reclaimedAt"/> is null when the clean failed.</summary>
+    internal async Task SettleReclaimAsync(Guid ownerUserId, Guid conversationId, DateTime? reclaimedAt, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE project_branches SET worktree_state = 'present',
+                dependencies_reclaimed_at = COALESCE(@now, dependencies_reclaimed_at)
+            WHERE conversation_id = @conversation AND owner_user_id = @owner AND worktree_state = 'reclaiming';
+            """, ownerDb.Connection);
+        command.Parameters.Add(new NpgsqlParameter("now", NpgsqlDbType.TimestampTz) { Value = (object?)reclaimedAt ?? DBNull.Value });
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // Default-branch rename claims ----------------------------------------------------------------------
+
+    /// <summary>Records the rename's outcome: the row names <paramref name="newName"/> when it took effect. False without the mark.</summary>
+    internal async Task<bool> SettleDefaultBranchRenameAsync(Guid ownerUserId, Guid projectId, string? newName, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE projects SET renaming_default_branch = NULL,
+                default_branch = COALESCE(@name, default_branch),
+                revision = revision + CASE WHEN @name IS NULL THEN 0 ELSE 1 END,
+                updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner AND renaming_default_branch IS NOT NULL;
+            """, ownerDb.Connection);
+        command.Parameters.Add(new NpgsqlParameter("name", NpgsqlDbType.Text) { Value = (object?)newName ?? DBNull.Value });
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
 
     // IPendingConversationRewindSource
     public async Task<PendingConversationRewind?> FindPendingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -1436,7 +1694,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     internal async Task RecordDiagnosticAsync(Guid ownerUserId, Guid projectId, Guid? conversationId, Guid? runId,
         string kind, string code, string message, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO coding_diagnostics(id, owner_user_id, project_id, conversation_id, run_id, kind, code, message)
             SELECT @id, @owner, @project, @conversation, @run, @kind, @code, @message
@@ -1458,16 +1717,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>Resolves open diagnostics of these kinds (and, when given, only these codes).</summary>
-    internal async Task ResolveDiagnosticsAsync(Guid projectId, Guid? conversationId, IReadOnlyList<string> kinds,
+    internal async Task ResolveDiagnosticsAsync(Guid ownerUserId, Guid projectId, Guid? conversationId, IReadOnlyList<string> kinds,
         IReadOnlyList<string>? exceptCodes, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE coding_diagnostics SET resolved_at = clock_timestamp()
-            WHERE project_id = @project AND conversation_id IS NOT DISTINCT FROM @conversation
+            WHERE project_id = @project AND owner_user_id = @owner AND conversation_id IS NOT DISTINCT FROM @conversation
               AND kind = ANY(@kinds) AND resolved_at IS NULL AND NOT code = ANY(@except);
             """, connection);
         command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.Add(new NpgsqlParameter("conversation", NpgsqlDbType.Uuid) { Value = (object?)conversationId ?? DBNull.Value });
         command.Parameters.AddWithValue("kinds", kinds.ToArray());
         command.Parameters.AddWithValue("except", (exceptCodes ?? []).ToArray());
@@ -1475,7 +1736,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     internal static async Task<IReadOnlyList<CodingDiagnostic>> ListOpenDiagnosticsAsync(NpgsqlConnection connection,
-        NpgsqlTransaction? transaction, Guid projectId, Guid? conversationId, int limit, CancellationToken cancellationToken)
+        NpgsqlTransaction transaction, Guid projectId, Guid? conversationId, int limit, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
             SELECT id, project_id, conversation_id, run_id, kind, code, message, occurrences, created_at, last_seen_at
@@ -1496,11 +1757,12 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return diagnostics;
     }
 
-    internal async Task<IReadOnlyList<CodingDiagnostic>> ListOpenDiagnosticsAsync(Guid projectId, Guid? conversationId,
+    internal async Task<IReadOnlyList<CodingDiagnostic>> ListOpenDiagnosticsAsync(Guid ownerUserId, Guid projectId, Guid? conversationId,
         int limit, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
-        return await ListOpenDiagnosticsAsync(connection, null, projectId, conversationId, limit, cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        return await ListOpenDiagnosticsAsync(connection, ownerDb.Transaction, projectId, conversationId, limit, cancellationToken);
     }
 
     // Readers ------------------------------------------------------------------------------------
@@ -1515,23 +1777,27 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>Sets a project's language settings during creation (no revision change).</summary>
-    internal async Task SetLanguageSettingsAsync(Guid projectId, ProjectLanguageSettings language, CancellationToken cancellationToken)
+    internal async Task SetLanguageSettingsAsync(Guid ownerUserId, Guid projectId, ProjectLanguageSettings language, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "UPDATE projects SET language_packs = @language_packs, format_on_edit = @format_on_edit WHERE id = @id AND @set_language;",
+            "UPDATE projects SET language_packs = @language_packs, format_on_edit = @format_on_edit WHERE id = @id AND owner_user_id = @owner AND @set_language;",
             connection);
         command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         AddLanguage(command, language);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     /// <summary>The language settings of a project, or null when it does not exist.</summary>
-    internal async Task<ProjectLanguageSettings?> GetLanguageSettingsAsync(Guid projectId, CancellationToken cancellationToken)
+    internal async Task<ProjectLanguageSettings?> GetLanguageSettingsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT language_packs, format_on_edit FROM projects WHERE id = @id;", connection);
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        await using var command = new NpgsqlCommand("SELECT language_packs, format_on_edit FROM projects WHERE id = @id AND owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new ProjectLanguageSettings(reader.IsDBNull(0) ? null : reader.GetFieldValue<string[]>(0),
@@ -1566,7 +1832,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         reader.GetDateTime(offset + 10), reader.GetDateTime(offset + 11), reader.GetBoolean(offset + 12),
         CodingModes.Parse(reader.GetString(offset + 13)), reader.GetInt64(offset + 14),
         reader.IsDBNull(offset + 15) ? null : reader.GetString(offset + 15), reader.GetString(offset + 16),
-        reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17));
+        reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
+        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18));
 
     internal static CodingCheckpoint ReadCheckpoint(NpgsqlDataReader reader, int offset) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetInt32(offset + 2),

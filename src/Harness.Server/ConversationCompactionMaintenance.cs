@@ -156,7 +156,7 @@ internal sealed class ConversationCompactionMaintenance(
                 _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken, runId: triggerRunId);
             var effectiveTools = ConversationToolCatalog.WithMcp(HarnessToolCatalog.ForConversation(loaded.IsSubagent,
                 configurationSnapshot.CloakBound,
-                await CodingStore.IsCodingConversationAsync(_connectionString, conversationId, cancellationToken),
+                await CodingStore.IsCodingConversationAsync(_connectionString, ownerUserId, conversationId, cancellationToken),
                 configurationSnapshot.LanguageTools, nodeTools: configurationSnapshot.NodeTools), configurationSnapshot.Mcp);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);

@@ -281,9 +281,9 @@ internal sealed class TestCodingRoots : ICodingRootSource
     internal Dictionary<Guid, CodingRootBinding> Bindings { get; } = [];
     internal Dictionary<Guid, Guid> Parents { get; } = [];
 
-    public Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken) =>
+    public Task<CodingRootBinding?> FindCodingConversationAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         Task.FromResult(Bindings.TryGetValue(conversationId, out var binding) ? binding : null);
 
-    public Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken) =>
+    public Task<Guid?> FindSubagentParentAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         Task.FromResult(Parents.TryGetValue(conversationId, out var parent) ? parent : (Guid?)null);
 }

@@ -69,9 +69,14 @@ internal sealed class CodingTerminalService(
     internal async Task RecoverAsync(CancellationToken cancellationToken)
     {
         await recovery.WaitAsync(cancellationToken);
-        await using var connection = await store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("DELETE FROM coding_terminals;", connection);
-        var removed = await command.ExecuteNonQueryAsync(cancellationToken);
+        var removed = 0;
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(store.ConnectionString, cancellationToken))
+        {
+            await using var ownerDb = await store.ScopeAsync(owner, cancellationToken);
+            await using var command = new NpgsqlCommand("DELETE FROM coding_terminals WHERE owner_user_id = @owner;", ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            removed += await command.ExecuteNonQueryAsync(cancellationToken);
+        }
         if (removed > 0 && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation("Removed {Count} project terminal row(s) of the previous server lifetime", removed);
         _ready.TrySetResult();
@@ -138,14 +143,17 @@ internal sealed class CodingTerminalService(
     /// </summary>
     private async Task<(Guid Agent, CodingMode Mode)> AdmitAsync(CodingBranch branch, Guid id, CancellationToken cancellationToken)
     {
-        await using var connection = await store.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await store.BeginAsync(branch.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         Guid agent;
         CodingMode mode;
         await using (var read = new NpgsqlCommand("""
             SELECT c.agent_id, cc.mode, b.status, b.worktree_state,
-                (SELECT count(*)::int FROM coding_terminals t WHERE t.conversation_id = cc.conversation_id)
+                (SELECT count(*)::int FROM coding_terminals t WHERE t.conversation_id = cc.conversation_id),
+                cc.git_operation_id IS NOT NULL OR p.renaming_default_branch IS NOT NULL
             FROM coding_conversations cc
+            JOIN projects p ON p.id = cc.project_id
             JOIN conversations c ON c.id = cc.conversation_id AND c.owner_user_id = cc.owner_user_id
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
             WHERE cc.conversation_id = @id AND cc.owner_user_id = @owner
@@ -160,6 +168,8 @@ internal sealed class CodingTerminalService(
             mode = CodingModes.Parse(reader.GetString(1));
             if (reader.GetString(2) != "active" || reader.GetString(3) != "present")
                 throw new CodingConflictException("Terminals need the conversation's live worktree; this branch is merged, abandoned or has no worktree.");
+            if (reader.GetBoolean(5))
+                throw new CodingConflictException("The conversation's files are being rewound or its project's default branch renamed; retry in a moment.");
             if (reader.GetInt32(4) >= PerConversationLimit)
                 throw new CodingConflictException(
                     $"This conversation already has {PerConversationLimit} open terminals; close one before opening another.");
@@ -251,11 +261,11 @@ internal sealed class CodingTerminalService(
     internal async Task<bool> CloseAgentAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
     {
         var ids = new HashSet<Guid>();
-        await using (var connection = await store.OpenAsync(cancellationToken))
+        await using (var ownerDb = await store.ScopeAsync(ownerUserId, cancellationToken))
         await using (var command = new NpgsqlCommand("""
             SELECT t.id FROM coding_terminals t JOIN conversations c ON c.id = t.conversation_id
             WHERE t.owner_user_id = @owner AND (t.agent_id = @agent OR c.agent_id = @agent);
-            """, connection))
+            """, ownerDb.Connection))
         {
             command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("agent", agentId);
@@ -389,7 +399,8 @@ internal sealed class CodingTerminalService(
         }
         try
         {
-            await using var connection = await store.OpenAsync(CancellationToken.None);
+            await using var ownerDb = await store.ScopeAsync(entry.OwnerUserId, CancellationToken.None);
+            var connection = ownerDb.Connection;
             await using var command = failure is null
                 ? new NpgsqlCommand("DELETE FROM coding_terminals WHERE id = @id;", connection)
                 : new NpgsqlCommand("UPDATE coding_terminals SET cleanup_error = @error WHERE id = @id;", connection);

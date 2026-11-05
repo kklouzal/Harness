@@ -52,6 +52,9 @@ internal sealed record CodingConversationCreated(CodingBranch Branch, string? Wo
 /// the next capture (D3: one snapshot in flight per conversation; git runs share the foreground
 /// slots). Entries exist only while used.
 /// </summary>
+/// <summary>A claimed edit-and-resend: where the files return to, and the conversation's claim.</summary>
+internal sealed record CodingEditClaim(Guid RestorePoint, Guid Claim);
+
 internal sealed class CodingConversationGates
 {
     private readonly Dictionary<Guid, Entry> _entries = [];
@@ -230,8 +233,8 @@ internal sealed class CodingService(
         {
             GitCompatibilityReport? compatibility = null;
             if (storage is not null)
-                compatibility = await PrepareRemoteStorageAsync(project.Id, storage, storageCredential, cancellationToken);
-            if (language is not null) await Store.SetLanguageSettingsAsync(project.Id, language, cancellationToken);
+                compatibility = await PrepareRemoteStorageAsync(ownerUserId, project.Id, storage, storageCredential, cancellationToken);
+            if (language is not null) await Store.SetLanguageSettingsAsync(ownerUserId, project.Id, language, cancellationToken);
             await engine.InitializeRepositoryAsync(root, defaultBranch, cancellationToken);
             if (compatibility is not null) await engine.ApplyStorageConfigAsync(root, compatibility.GitConfig, cancellationToken);
             WriteRepositoryExclude(project.Id);
@@ -246,7 +249,7 @@ internal sealed class CodingService(
                         $"The repository's default branch '{TextBounds.BoundDiagnostic(cloned.DefaultBranch, 100)}' is not a simple branch name Harness supports as a project's default branch.");
                 var head = await engine.RunAsync(root, ["symbolic-ref", "HEAD", $"refs/heads/{cloned.DefaultBranch}"], token: cancellationToken);
                 if (head.Status != "succeeded") throw new GitOperationException("The cloned repository's HEAD could not be set.");
-                await Store.SetDefaultBranchAsync(project.Id, cloned.DefaultBranch, cancellationToken);
+                await Store.SetDefaultBranchAsync(ownerUserId, project.Id, cloned.DefaultBranch, cancellationToken);
                 main = cloned.HeadCommit;
             }
             else if (importAgentId is { } agent)
@@ -273,7 +276,7 @@ internal sealed class CodingService(
             else
                 main = await engine.CreateInitialCommitAsync(root, defaultBranch, $"Initialize {name}", cancellationToken,
                     string.IsNullOrEmpty(gitIgnoreAddition) ? null : Encoding.UTF8.GetBytes(gitIgnoreAddition));
-            await Store.CompleteProjectAsync(project.Id, main, cancellationToken);
+            await Store.CompleteProjectAsync(ownerUserId, project.Id, main, cancellationToken);
             return new((await Store.GetProjectAsync(ownerUserId, project.Id, cancellationToken))!, imported, omitted);
         }
         catch (Exception failure)
@@ -292,7 +295,7 @@ internal sealed class CodingService(
     /// still <c>creating</c> is the proof that what its layout names on the share is Harness's own
     /// (<see cref="RemoveCreatedShareContentAsync"/>).
     /// </summary>
-    private async Task<GitCompatibilityReport> PrepareRemoteStorageAsync(Guid projectId, RemoteStorageSettings storage,
+    private async Task<GitCompatibilityReport> PrepareRemoteStorageAsync(Guid ownerUserId, Guid projectId, RemoteStorageSettings storage,
         SmbCredential? credential, CancellationToken cancellationToken)
     {
         if (credential is not null)
@@ -311,7 +314,7 @@ internal sealed class CodingService(
                     $"The share directory is not empty ({string.Join(", ", existing.Select(entry => TextBounds.BoundDiagnostic(entry, 80)))}); " +
                     "create the project on an empty export, share or subdirectory. Harness never adopts or overwrites existing files.");
         }
-        await Store.SetStorageCompatibilityAsync(projectId, report, cancellationToken);
+        await Store.SetStorageCompatibilityAsync(ownerUserId, projectId, report, cancellationToken);
         return report;
     }
 
@@ -371,7 +374,8 @@ internal sealed class CodingService(
 
     private async Task<Guid?> AnyAgentAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT id FROM agents WHERE owner_user_id = @owner ORDER BY name, id LIMIT 1;", connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -380,7 +384,8 @@ internal sealed class CodingService(
 
     private async Task<bool> OwnsAgentAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner);", connection);
         command.Parameters.AddWithValue("agent", agentId);
@@ -492,9 +497,11 @@ internal sealed class CodingService(
         var stored = storageCredentials.ListProjectIds();
         if (stored.Count == 0) return 0;
         var existing = new HashSet<Guid>();
-        await using (var connection = await Store.OpenAsync(cancellationToken))
-        await using (var command = new NpgsqlCommand("SELECT id FROM projects WHERE id = ANY(@ids);", connection))
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(Store.ConnectionString, cancellationToken))
         {
+            await using var ownerDb = await Store.ScopeAsync(owner, cancellationToken);
+            await using var command = new NpgsqlCommand("SELECT id FROM projects WHERE owner_user_id = @owner AND id = ANY(@ids);", ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
             command.Parameters.AddWithValue("ids", stored.ToArray());
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) existing.Add(reader.GetGuid(0));
@@ -514,9 +521,10 @@ internal sealed class CodingService(
     /// has a GitHub upstream (local main is then the upstream's mirror, and its fetch refspec and
     /// pull-request base name it), while any of its conversations has active work (a turn, background
     /// command, subagent or open terminal: <see cref="CodingStore.ActiveWorkSql"/>), or while its storage
-    /// is offline. The project row and every conversation row of the project stay locked (the lock
-    /// turn and terminal admission take) from the check through the rename, so nothing starts
-    /// against a half-renamed branch.
+    /// is offline. Under the project and conversation row locks (the lock turn and terminal admission
+    /// take) the rename is checked and claimed; git then runs with no lock held. A turn admitted meanwhile
+    /// waits for the project's git lane in <see cref="EnsureNotRenamingAsync"/>, and a terminal is
+    /// refused by the mark, so nothing starts against a half-renamed branch.
     /// </summary>
     internal async Task<CodingProject> RenameDefaultBranchAsync(Guid ownerUserId, Guid projectId, long expectedRevision,
         string newName, CancellationToken cancellationToken)
@@ -524,54 +532,76 @@ internal sealed class CodingService(
         if (!CodingSchema.IsValidDefaultBranch(newName))
             throw new ArgumentException("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
         await engine.RequireProjectTreeAsync(projectId, cancellationToken);
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        using var lane = await gates.EnterAsync(projectId, cancellationToken);
         string current;
-        await using (var command = new NpgsqlCommand($"""
-            SELECT p.default_branch, p.revision, p.state, EXISTS(SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id)
-            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner FOR UPDATE;
-            SELECT c.id FROM conversations c JOIN coding_conversations cc ON cc.conversation_id = c.id
-            WHERE cc.project_id = @project ORDER BY c.id FOR UPDATE OF c;
-            SELECT EXISTS(SELECT 1 FROM coding_conversations active WHERE active.project_id = @project
-                AND ({CodingStore.ActiveWorkSql("active.conversation_id")}));
-            """, connection, transaction))
+        await using (var claim = await Store.BeginAsync(ownerUserId, cancellationToken))
         {
-            command.Parameters.AddWithValue("project", projectId);
-            command.Parameters.AddWithValue("owner", ownerUserId);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) throw new KeyNotFoundException("The project was not found.");
-            current = reader.GetString(0);
-            if (reader.GetInt64(1) != expectedRevision)
-                throw new CodingConflictException("The project changed since it was read; reload it and retry.");
-            if (reader.GetString(2) != "ready") throw new CodingConflictException("The project is still being created.");
-            if (reader.GetBoolean(3))
-                throw new CodingConflictException(
-                    $"This project's {current} mirrors its GitHub upstream's default branch, so it cannot be renamed here. Rename the branch on GitHub, or remove the upstream first.");
-            await reader.NextResultAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) { }
-            await reader.NextResultAsync(cancellationToken);
-            await reader.ReadAsync(cancellationToken);
-            if (reader.GetBoolean(0))
-                throw new CodingConflictException(
-                    "Cannot rename the default branch while a conversation of this project has an active or queued turn, a running background command, an open terminal or an unsettled subagent; stop, close or wait for them first.");
+            var connection = claim.Connection;
+            var transaction = claim.Transaction;
+            await using (var command = new NpgsqlCommand($"""
+                SELECT p.default_branch, p.revision, p.state, EXISTS(SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id),
+                       p.renaming_default_branch
+                FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner FOR UPDATE;
+                SELECT c.id FROM conversations c JOIN coding_conversations cc ON cc.conversation_id = c.id
+                WHERE cc.project_id = @project AND c.owner_user_id = @owner ORDER BY c.id FOR UPDATE OF c;
+                SELECT EXISTS(SELECT 1 FROM coding_conversations active WHERE active.project_id = @project
+                    AND ({CodingStore.ActiveWorkSql("active.conversation_id")}));
+                """, connection, transaction))
+            {
+                command.Parameters.AddWithValue("project", projectId);
+                command.Parameters.AddWithValue("owner", ownerUserId);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken)) throw new KeyNotFoundException("The project was not found.");
+                current = reader.GetString(0);
+                if (reader.GetInt64(1) != expectedRevision)
+                    throw new CodingConflictException("The project changed since it was read; reload it and retry.");
+                if (reader.GetString(2) != "ready") throw new CodingConflictException("The project is still being created.");
+                if (reader.GetBoolean(3))
+                    throw new CodingConflictException(
+                        $"This project's {current} mirrors its GitHub upstream's default branch, so it cannot be renamed here. Rename the branch on GitHub, or remove the upstream first.");
+                if (!reader.IsDBNull(4))
+                    throw new CodingConflictException("An interrupted rename of the default branch is still being settled; retry in a moment.");
+                await reader.NextResultAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) { }
+                await reader.NextResultAsync(cancellationToken);
+                await reader.ReadAsync(cancellationToken);
+                if (reader.GetBoolean(0))
+                    throw new CodingConflictException(
+                        "Cannot rename the default branch while a conversation of this project has an active or queued turn, a running background command, an open terminal or an unsettled subagent; stop, close or wait for them first.");
+            }
+            if (current != newName)
+            {
+                await using var mark = new NpgsqlCommand(
+                    "UPDATE projects SET renaming_default_branch = @branch WHERE id = @project AND owner_user_id = @owner;", connection, transaction);
+                mark.Parameters.AddWithValue("project", projectId);
+                mark.Parameters.AddWithValue("owner", ownerUserId);
+                mark.Parameters.AddWithValue("branch", newName);
+                await mark.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await claim.CommitAsync(cancellationToken);
         }
         if (current == newName) return (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
-        await using (var update = new NpgsqlCommand("""
-            UPDATE projects SET default_branch = @branch, revision = revision + 1, updated_at = clock_timestamp() WHERE id = @project;
-            """, connection, transaction))
-        {
-            update.Parameters.AddWithValue("project", projectId);
-            update.Parameters.AddWithValue("branch", newName);
-            await update.ExecuteNonQueryAsync(cancellationToken);
-        }
         var project = (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
         var root = ProjectRoot(project);
-        var renamed = await engine.RunAsync(root, ["branch", "-m", current, newName], token: cancellationToken);
-        if (renamed.Status != "succeeded")
-            throw new GitOperationException($"The default branch could not be renamed: {TextBounds.BoundDiagnostic(Encoding.UTF8.GetString(renamed.Stderr).Trim(), 400)}");
+        GitRunResult renamed;
         try
         {
-            await transaction.CommitAsync(cancellationToken);
+            renamed = await engine.RunAsync(root, ["branch", "-m", current, newName], token: cancellationToken);
+        }
+        catch
+        {
+            await FinishRenameAsync(project, current, newName);
+            throw;
+        }
+        if (renamed.Status != "succeeded")
+        {
+            await Store.SettleDefaultBranchRenameAsync(ownerUserId, projectId, null, CancellationToken.None);
+            throw new GitOperationException($"The default branch could not be renamed: {TextBounds.BoundDiagnostic(Encoding.UTF8.GetString(renamed.Stderr).Trim(), 400)}");
+        }
+        try
+        {
+            if (!await Store.SettleDefaultBranchRenameAsync(ownerUserId, projectId, newName, cancellationToken))
+                throw new CodingConflictException("The project was removed while its default branch was being renamed.");
         }
         catch (Exception failure)
         {
@@ -581,12 +611,53 @@ internal sealed class CodingService(
                 throw new AggregateException(
                     $"The rename of {current} to {newName} could not be recorded, and the branch could not be renamed back; rename it back with git.",
                     failure);
+            await Store.SettleDefaultBranchRenameAsync(ownerUserId, projectId, null, CancellationToken.None);
             throw;
         }
-        foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
+        foreach (var branch in await Store.ListBranchesAsync(ownerUserId, projectId, includeRetired: false, cancellationToken))
             if (branch.ConversationExists) Notify(ownerUserId, branch.ConversationId);
         return (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
     }
+
+    // Whether the ref moved decides: the row follows the repository.
+    private async Task FinishRenameAsync(CodingProject project, string current, string newName)
+    {
+        var moved = await engine.ResolveAsync(ProjectRoot(project), $"refs/heads/{newName}", CancellationToken.None) is not null
+                    && await engine.ResolveAsync(ProjectRoot(project), $"refs/heads/{current}", CancellationToken.None) is null;
+        await Store.SettleDefaultBranchRenameAsync(project.OwnerUserId, project.Id, moved ? newName : null, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// A turn or command starting while its project's default branch is being renamed waits for the
+    /// rename: the holder has the project's git lane. A mark still there once the lane is free was left
+    /// by a crash, and is settled here.
+    /// </summary>
+    internal async Task EnsureNotRenamingAsync(CodingBranch branch, CancellationToken cancellationToken)
+    {
+        if (branch.RenamingDefaultBranch is null) return;
+        await FinishInterruptedRenameAsync(branch.OwnerUserId, branch.ProjectId, cancellationToken);
+    }
+
+    internal async Task FinishInterruptedRenameAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        using var lane = await gates.EnterAsync(projectId, cancellationToken);
+        var project = await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken);
+        if (project is null) return;
+        string? target;
+        await using (var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken))
+        await using (var command = new NpgsqlCommand(
+            "SELECT renaming_default_branch FROM projects WHERE id = @id AND owner_user_id = @owner;", ownerDb.Connection))
+        {
+            command.Parameters.AddWithValue("id", projectId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            target = await command.ExecuteScalarAsync(cancellationToken) as string;
+        }
+        if (target is not null) await FinishRenameAsync(project, project.DefaultBranch, target);
+    }
+
+    /// <summary>The conversation's git lane, which every change to its worktree's files holds.</summary>
+    internal async Task<IDisposable> EnterGitLaneAsync(Guid conversationId, CancellationToken cancellationToken) =>
+        await gates.EnterAsync(conversationId, cancellationToken);
 
     // Conversations and worktrees --------------------------------------------------------------------
 
@@ -628,12 +699,19 @@ internal sealed class CodingService(
     internal async Task<CodingBranch> EnsureWorktreeAsync(CodingBranch branch, CancellationToken cancellationToken)
     {
         if (branch.WorktreeState == "present") return branch;
-        if (branch.WorktreeState == "removed") throw CodingWorktreeUnavailableException.Removed();
+        if (branch.WorktreeState is "removed" or "removing") throw CodingWorktreeUnavailableException.Removed();
         // An offline share is refused as such, not recorded as a worktree creation failure.
         await engine.RequireProjectTreeAsync(branch.ProjectId, cancellationToken);
+        // A worktree being cleaned (CodingMaintenance.ReclaimAsync) is settled when its lane is free.
         using var lease = await gates.EnterAsync(branch.ConversationId, cancellationToken);
-        var current = await Store.GetBranchAsync(branch.ConversationId, cancellationToken) ?? branch;
+        var current = await Store.GetBranchAsync(branch.OwnerUserId, branch.ConversationId, cancellationToken) ?? branch;
         if (current.WorktreeState == "present") return current;
+        if (current.WorktreeState is "removed" or "removing") throw CodingWorktreeUnavailableException.Removed();
+        if (current.WorktreeState == "reclaiming")
+        {
+            await Store.SettleReclaimAsync(current.OwnerUserId, current.ConversationId, null, cancellationToken);
+            return (await Store.GetBranchAsync(current.OwnerUserId, current.ConversationId, cancellationToken))!;
+        }
         try
         {
             var worktree = Worktree(current);
@@ -641,18 +719,18 @@ internal sealed class CodingService(
                 await engine.AddWorktreeAsync(current.ProjectRoot, current.ConversationId, current.BranchName, current.BaseCommit,
                     cancellationToken);
             var tree = await engine.TreeOfAsync(current.BuildRoot, current.BaseCommit, cancellationToken);
-            if (await Store.LatestCheckpointAsync(current.ConversationId, cancellationToken) is null)
+            if (await Store.LatestCheckpointAsync(current.OwnerUserId, current.ConversationId, cancellationToken) is null)
             {
                 var id = Guid.NewGuid();
                 var reference = GitEngine.CheckpointRef(current.ConversationId, id);
                 await engine.CreateRefAsync(current.BuildRoot, reference, current.BaseCommit, cancellationToken);
-                await Store.InsertCheckpointAsync(new(id, current.ConversationId, CodingCheckpointKind.Base, null, null, reference,
+                await Store.InsertCheckpointAsync(current.OwnerUserId, new(id, current.ConversationId, CodingCheckpointKind.Base, null, null, reference,
                     current.BaseCommit, tree, "Branch created", 0, 0, 0, []), cancellationToken);
             }
             await SetWorktreeStateAsync(current, "present", null, cancellationToken);
-            await Store.ResolveDiagnosticsAsync(current.ProjectId, current.ConversationId, ["worktree_unavailable"], null,
+            await Store.ResolveDiagnosticsAsync(current.OwnerUserId, current.ProjectId, current.ConversationId, ["worktree_unavailable"], null,
                 cancellationToken);
-            return (await Store.GetBranchAsync(current.ConversationId, cancellationToken))!;
+            return (await Store.GetBranchAsync(current.OwnerUserId, current.ConversationId, cancellationToken))!;
         }
         catch (Exception failure) when (failure is not OperationCanceledException)
         {
@@ -670,7 +748,7 @@ internal sealed class CodingService(
     /// </summary>
     internal async Task SetWorktreeStateAsync(CodingBranch branch, string state, string? error, CancellationToken cancellationToken)
     {
-        await Store.SetWorktreeStateAsync(branch.ConversationId, state, error, cancellationToken);
+        await Store.SetWorktreeStateAsync(branch.OwnerUserId, branch.ConversationId, state, error, cancellationToken);
         Notify(branch.OwnerUserId, branch.ConversationId);
     }
 
@@ -706,15 +784,15 @@ internal sealed class CodingService(
     {
         var tree = await engine.CaptureTreeAsync(worktree.Root, worktree.ServerPath, cancellationToken);
         await ReportOmittedAsync(worktree.Branch, runId, tree);
-        var latest = await Store.LatestCheckpointAsync(worktree.ConversationId, cancellationToken);
+        var latest = await Store.LatestCheckpointAsync(ownerUserId, worktree.ConversationId, cancellationToken);
         if (latest is not null && latest.TreeSha == tree.TreeSha)
         {
-            await Store.ResolveDiagnosticsAsync(worktree.Branch.ProjectId, worktree.ConversationId, ["snapshot_failed"], null,
+            await Store.ResolveDiagnosticsAsync(ownerUserId, worktree.Branch.ProjectId, worktree.ConversationId, ["snapshot_failed"], null,
                 cancellationToken);
             return null;
         }
         var parent = latest?.CommitSha ?? await engine.HeadAsync(worktree.Root, cancellationToken);
-        var number = await Store.CountCheckpointsAsync(worktree.ConversationId, runId, CodingCheckpointKind.Snapshot,
+        var number = await Store.CountCheckpointsAsync(ownerUserId, worktree.ConversationId, runId, CodingCheckpointKind.Snapshot,
             cancellationToken) + 1;
         var stats = await engine.DiffStatsAsync(worktree.Root, latest?.TreeSha ?? await engine.TreeOfAsync(worktree.Root, parent,
             cancellationToken), tree.TreeSha, cancellationToken);
@@ -723,10 +801,10 @@ internal sealed class CodingService(
             engine.HarnessIdentity(), cancellationToken);
         var reference = GitEngine.SnapshotRef(worktree.ConversationId, runId, number);
         await engine.CreateRefAsync(worktree.Root, reference, commit, cancellationToken);
-        var checkpoint = await Store.InsertCheckpointAsync(new(Guid.NewGuid(), worktree.ConversationId, CodingCheckpointKind.Snapshot,
+        var checkpoint = await Store.InsertCheckpointAsync(worktree.Branch.OwnerUserId, new(Guid.NewGuid(), worktree.ConversationId, CodingCheckpointKind.Snapshot,
             runId, runSequence, reference, commit, tree.TreeSha, null, stats.FilesChanged, stats.Insertions, stats.Deletions,
             tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported).ToArray()), cancellationToken);
-        await Store.ResolveDiagnosticsAsync(worktree.Branch.ProjectId, worktree.ConversationId, ["snapshot_failed"], null,
+        await Store.ResolveDiagnosticsAsync(ownerUserId, worktree.Branch.ProjectId, worktree.ConversationId, ["snapshot_failed"], null,
             cancellationToken);
         Notify(ownerUserId, worktree.ConversationId);
         return checkpoint;
@@ -743,7 +821,7 @@ internal sealed class CodingService(
         try
         {
             using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
-            var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+            var branch = await Store.GetBranchAsync(worktree.Branch.OwnerUserId, worktree.ConversationId, cancellationToken) ?? worktree.Branch;
             if (branch.SyncOperation is not null)
             {
                 await DiagnoseAsync(branch, runId, "turn_commit_failed", "sync_in_progress",
@@ -763,10 +841,10 @@ internal sealed class CodingService(
             var tipTree = await engine.TreeOfAsync(worktree.Root, tip, cancellationToken);
             if (tipTree == tree.TreeSha)
             {
-                await Store.ResolveDiagnosticsAsync(branch.ProjectId, branch.ConversationId, ["turn_commit_failed"], null, cancellationToken);
+                await Store.ResolveDiagnosticsAsync(ownerUserId, branch.ProjectId, branch.ConversationId, ["turn_commit_failed"], null, cancellationToken);
                 return null;
             }
-            var (agentName, request) = await TurnTextAsync(runId, cancellationToken);
+            var (agentName, request) = await TurnTextAsync(ownerUserId, runId, cancellationToken);
             var stats = await engine.DiffStatsAsync(worktree.Root, tipTree, tree.TreeSha, cancellationToken);
             var id = Guid.NewGuid();
             var message = TurnCommitMessage(agentName, request, stats, runId, branch.ConversationId, id, tree.OmittedFiles.Count);
@@ -776,11 +854,11 @@ internal sealed class CodingService(
             await engine.ResetIndexAsync(worktree.Root, cancellationToken);
             var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
             await engine.CreateRefAsync(worktree.Root, reference, commit, cancellationToken);
-            var checkpoint = await Store.InsertCheckpointAsync(new(id, branch.ConversationId, CodingCheckpointKind.Turn, runId, null,
+            var checkpoint = await Store.InsertCheckpointAsync(worktree.Branch.OwnerUserId, new(id, branch.ConversationId, CodingCheckpointKind.Turn, runId, null,
                 reference, commit, tree.TreeSha, TextBounds.BoundDiagnostic(FirstLine(request), CodingSchema.MaximumCheckpointLabelLength),
                 stats.FilesChanged, stats.Insertions, stats.Deletions,
                 tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported).ToArray()), cancellationToken);
-            await Store.ResolveDiagnosticsAsync(branch.ProjectId, branch.ConversationId, ["turn_commit_failed"], null, cancellationToken);
+            await Store.ResolveDiagnosticsAsync(ownerUserId, branch.ProjectId, branch.ConversationId, ["turn_commit_failed"], null, cancellationToken);
             Notify(ownerUserId, branch.ConversationId);
             return checkpoint;
         }
@@ -813,16 +891,18 @@ internal sealed class CodingService(
         return body.ToString();
     }
 
-    private async Task<(string AgentName, string Request)> TurnTextAsync(Guid runId, CancellationToken cancellationToken)
+    private async Task<(string AgentName, string Request)> TurnTextAsync(Guid ownerUserId, Guid runId, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT a.name, COALESCE((SELECT m.content FROM messages m WHERE m.run_id = r.id AND m.run_sequence = 0
                 AND m.role = 'user' LIMIT 1), '')
             FROM runs r JOIN conversations c ON c.id = r.conversation_id JOIN agents a ON a.id = c.agent_id
-            WHERE r.id = @run;
+            WHERE r.id = @run AND r.owner_user_id = @owner;
             """, connection);
         command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? (reader.GetString(0), reader.GetString(1)) : ("Agent", "");
     }
@@ -832,7 +912,7 @@ internal sealed class CodingService(
         string agentName, CancellationToken cancellationToken)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
-        var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+        var branch = await Store.GetBranchAsync(worktree.Branch.OwnerUserId, worktree.ConversationId, cancellationToken) ?? worktree.Branch;
         if (branch.SyncOperation is not null)
             throw new CodingConflictException("A git_sync is in progress; continue or abort it before saving a milestone.");
         if (await engine.CurrentBranchAsync(worktree.Root, cancellationToken) != $"refs/heads/{branch.BranchName}")
@@ -850,7 +930,7 @@ internal sealed class CodingService(
         await engine.ResetIndexAsync(worktree.Root, cancellationToken);
         var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
         await engine.CreateRefAsync(worktree.Root, reference, commit, cancellationToken);
-        return await Store.InsertCheckpointAsync(new(id, branch.ConversationId, CodingCheckpointKind.Milestone, runId, runSequence,
+        return await Store.InsertCheckpointAsync(worktree.Branch.OwnerUserId, new(id, branch.ConversationId, CodingCheckpointKind.Milestone, runId, runSequence,
             reference, commit, tree.TreeSha, message, stats.FilesChanged, stats.Insertions, stats.Deletions,
             tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported).ToArray()), cancellationToken);
     }
@@ -866,16 +946,42 @@ internal sealed class CodingService(
     /// With <paramref name="paths"/> only those paths are restored and the branch never moves.
     /// </summary>
     internal async Task<CodingRestoreOutcome> RestoreAsync(CodingWorktree worktree, CodingCheckpoint? checkpoint,
-        IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken,
-        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null, Guid? editedRunId = null)
+        IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken, Guid? claim = null)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
-        var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+        var restore = await MoveFilesAsync(worktree, checkpoint, paths, cancellationToken);
+        var branch = restore.Branch;
+        try
+        {
+            // The owner's transaction opens only now: every git step above and below runs outside it.
+            await using var ownerDb = await Store.BeginAsync(branch.OwnerUserId, CancellationToken.None);
+            var rewind = await RecordRestoreAsync(ownerDb, branch.ConversationId, restore, scope, origin, claim, null);
+            await ownerDb.CommitAsync(CancellationToken.None);
+            Notify(branch.OwnerUserId, branch.ConversationId);
+            return new(rewind, restore.Source, restore.Changed, restore.ResetTo);
+        }
+        catch (Exception failure)
+        {
+            await PutRestoreBackAsync(worktree, restore, failure);
+            throw;
+        }
+    }
+
+    private sealed record MovedFiles(CodingBranch Branch, CodingCheckpoint Source, string SafetyBase, string SafetyCommit, string PreviousTip,
+        string? ResetTo, int Changed);
+
+    // From the first file write on, the restore is completed and recorded, or undone: a cancelled
+    // request never leaves files half-restored without a rewind row (each git step is bounded by the
+    // runner's timeout). The caller holds the conversation's git lane.
+    private async Task<MovedFiles> MoveFilesAsync(CodingWorktree worktree, CodingCheckpoint? checkpoint,
+        IReadOnlyList<string>? paths, CancellationToken cancellationToken)
+    {
+        var branch = await Store.GetBranchAsync(worktree.Branch.OwnerUserId, worktree.ConversationId, cancellationToken) ?? worktree.Branch;
         if (branch.SyncOperation is not null)
             throw new CodingConflictException("A git_sync is in progress; continue or abort it before restoring files.");
         var root = worktree.Root;
         var tip = await engine.HeadAsync(root, cancellationToken);
-        var latest = await Store.LatestCheckpointAsync(branch.ConversationId, cancellationToken);
+        var latest = await Store.LatestCheckpointAsync(branch.OwnerUserId, branch.ConversationId, cancellationToken);
         var source = checkpoint ?? latest ?? throw new InvalidOperationException("The conversation has no checkpoint.");
         if (checkpoint is null && paths is null) throw new ArgumentException("A whole restore needs a checkpoint.");
         var sourceCommit = checkpoint?.CommitSha ?? tip;
@@ -895,17 +1001,15 @@ internal sealed class CodingService(
         var sourceTree = checkpoint?.TreeSha ?? await engine.TreeOfAsync(root, tip, cancellationToken);
         var changed = await engine.ChangedPathsAsync(root, sourceTree, current.TreeSha,
             relative?.Where(path => path != ".").ToArray() is { Length: > 0 } filtered ? filtered : null, cancellationToken);
-        // From the first file write on, the restore is completed and recorded, or undone: a
-        // cancelled request never leaves files half-restored without a rewind row (each git step
-        // is bounded by the runner's timeout).
         var mutation = CancellationToken.None;
         string? resetTo = null;
+        var moved = new MovedFiles(branch, source, safetyBase, safetyCommit, tip, resetTo, changed.Count);
         try
         {
             await engine.RestorePathsAsync(root, sourceCommit, changed, mutation);
             if (checkpoint is not null && relative is null)
             {
-                foreach (var candidate in await Store.BranchCheckpointsThroughAsync(branch.ConversationId, checkpoint.Sequence, 50,
+                foreach (var candidate in await Store.BranchCheckpointsThroughAsync(branch.OwnerUserId, branch.ConversationId, checkpoint.Sequence, 50,
                              mutation))
                 {
                     if (!await engine.IsAncestorAsync(root, candidate.CommitSha, tip, mutation)) continue;
@@ -918,79 +1022,121 @@ internal sealed class CodingService(
                     break;
                 }
             }
-            var rewind = await Store.InsertRewindAsync(branch.ConversationId, source, scope, origin, safetyBase, safetyCommit, tip,
-                resetTo, changed.Count, mutation, lockedConnection, lockedTransaction, editedRunId);
-            if (lockedTransaction is null) Notify(branch.OwnerUserId, branch.ConversationId);
-            return new(rewind, source, changed.Count, resetTo);
+            return moved with { ResetTo = resetTo };
         }
         catch (Exception failure)
         {
-            // Nothing records this restore: put the files and branch back to the safety point.
-            try
-            {
-                await ReturnToSafetyPointAsync(worktree, safetyCommit, tip, resetTo, mutation);
-            }
-            catch (Exception putBack)
-            {
-                if (logger.IsEnabled(LogLevel.Error))
-                    logger.LogError(new AggregateException(failure, putBack),
-                        "A failed restore of conversation {ConversationId} could not be put back", branch.ConversationId);
-                throw new CodingConflictException(
-                    $"The restore failed ({TextBounds.BoundDiagnostic(failure.Message, 300)}) and the files could not be put back " +
-                    $"({TextBounds.BoundDiagnostic(putBack.Message, 300)}). The previous files and branch tip are kept under " +
-                    $"{safetyBase}/files and {safetyBase}/tip.");
-            }
+            await PutRestoreBackAsync(worktree, moved with { ResetTo = resetTo }, failure);
             throw;
         }
     }
 
+    // Records a completed restore and ends the claim that kept the conversation idle while it ran.
+    private async Task<CodingRewind> RecordRestoreAsync(OwnerTransaction ownerDb, Guid conversationId, MovedFiles restore, string scope,
+        string origin, Guid? claim, Guid? editedRunId)
+    {
+        if (claim is { } held
+            && !await CodingStore.SettleGitOperationAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, held, CancellationToken.None))
+            throw new CodingConflictException("The conversation's restore lost its claim during a server restart.");
+        return await CodingStore.InsertRewindAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, restore.Source, scope, origin,
+            restore.SafetyBase, restore.SafetyCommit, restore.PreviousTip, restore.ResetTo, restore.Changed, CancellationToken.None, editedRunId);
+    }
+
+    // Nothing records this restore: put the files and branch back to the safety point.
+    private async Task PutRestoreBackAsync(CodingWorktree worktree, MovedFiles restore, Exception failure)
+    {
+        try
+        {
+            await ReturnToSafetyPointAsync(worktree, restore.SafetyCommit, restore.PreviousTip, restore.ResetTo, CancellationToken.None);
+        }
+        catch (Exception putBack)
+        {
+            if (logger.IsEnabled(LogLevel.Error))
+                logger.LogError(new AggregateException(failure, putBack),
+                    "A failed restore of conversation {ConversationId} could not be put back", restore.Branch.ConversationId);
+            throw new CodingConflictException(
+                $"The restore failed ({TextBounds.BoundDiagnostic(failure.Message, 300)}) and the files could not be put back " +
+                $"({TextBounds.BoundDiagnostic(putBack.Message, 300)}). The previous files and branch tip are kept under " +
+                $"{restore.SafetyBase}/files and {restore.SafetyBase}/tip.");
+        }
+    }
+
     /// <summary>
-    /// User rewind (API, /undo). Runs under the conversation row lock that turn admission holds
-    /// while applying pending rewinds, refused while the conversation has active work (D1.9), and
-    /// validated so that the next admission can apply it.
+    /// User rewind (API, /undo). Checked and claimed under the conversation row lock that turn
+    /// admission holds while applying pending rewinds, refused while the conversation has active work
+    /// (D1.9), and validated so that the next admission can apply it. The files move with no lock held:
+    /// the claim refuses admissions and other rewinds until the rewind is recorded.
     /// </summary>
     internal async Task<CodingRestoreOutcome> RewindAsync(Guid ownerUserId, Guid conversationId, Guid checkpointId, string scope,
         CancellationToken cancellationToken)
     {
         var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        var checkpoint = await Store.GetCheckpointAsync(conversationId, checkpointId, cancellationToken)
+        var checkpoint = await Store.GetCheckpointAsync(ownerUserId, conversationId, checkpointId, cancellationToken)
                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "rewind", cancellationToken);
-        if (scope == "files_and_conversation"
-            && await CodingStore.ConversationRewindRefusalAsync(connection, transaction, conversationId, checkpoint, cancellationToken)
-                is { } refusal)
-            throw new ArgumentException(refusal);
-        RequireSettled(conversationId, "rewind");
-        var outcome = await RestoreAsync(Worktree(branch), checkpoint, null, scope, "user", cancellationToken, connection, transaction);
-        // The files moved: record the rewind whatever the request does.
-        await transaction.CommitAsync(CancellationToken.None);
-        Notify(ownerUserId, conversationId);
-        return outcome;
+        Guid claim;
+        await using (var ownerDb = await Store.BeginAsync(ownerUserId, cancellationToken))
+        {
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
+            await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "rewind", cancellationToken);
+            if (scope == "files_and_conversation"
+                && await CodingStore.ConversationRewindRefusalAsync(connection, transaction, conversationId, checkpoint, cancellationToken)
+                    is { } refusal)
+                throw new ArgumentException(refusal);
+            RequireSettled(conversationId, "rewind");
+            claim = await CodingStore.ClaimGitOperationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+            await ownerDb.CommitAsync(cancellationToken);
+        }
+        try
+        {
+            // The files moved: the rewind is recorded whatever the request does.
+            return await RestoreAsync(Worktree(branch), checkpoint, null, scope, "user", cancellationToken, claim);
+        }
+        catch
+        {
+            await Store.ReleaseGitOperationAsync(ownerUserId, conversationId, claim);
+            throw;
+        }
     }
 
     /// <summary>
     /// Redoes the newest redoable user rewind (files back to its safety point, branch back to its
-    /// old tip) and cancels it, under the same conversation lock as rewind creation.
+    /// old tip) and cancels it, checked and claimed under the same conversation lock as rewind creation.
     /// </summary>
     internal async Task<CodingRewind> RedoAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
         var worktree = Worktree(branch);
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "redo", cancellationToken);
-        RequireSettled(conversationId, "redo");
         using var lease = await gates.EnterAsync(conversationId, cancellationToken);
-        var rewind = await Store.RedoableRewindAsync(conversationId, cancellationToken, connection, transaction)
+        CodingRewind rewind;
+        Guid claim;
+        await using (var ownerDb = await Store.BeginAsync(ownerUserId, cancellationToken))
+        {
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
+            await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "redo", cancellationToken);
+            RequireSettled(conversationId, "redo");
+            rewind = await CodingStore.RedoableRewindAsync(connection, transaction, conversationId, cancellationToken)
                      ?? throw new CodingConflictException("There is no rewind to redo (a new turn started, or it was already redone).");
-        // Once files move, the redo runs to its recorded end whatever the request does; a failed
-        // redo leaves the rewind redoable, and a retry continues from a branch already moved back.
-        await ReturnToSafetyPointAsync(worktree, rewind, CancellationToken.None);
-        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, CancellationToken.None))
-            throw new CodingConflictException("The rewind changed state while it was being redone.");
-        await transaction.CommitAsync(CancellationToken.None);
+            claim = await CodingStore.ClaimGitOperationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+            await ownerDb.CommitAsync(cancellationToken);
+        }
+        try
+        {
+            // Once files move, the redo runs to its recorded end whatever the request does; a failed
+            // redo leaves the rewind redoable, and a retry continues from a branch already moved back.
+            await ReturnToSafetyPointAsync(worktree, rewind, CancellationToken.None);
+            await using var ownerDb = await Store.BeginAsync(ownerUserId, CancellationToken.None);
+            if (!await CodingStore.SettleGitOperationAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, claim, CancellationToken.None)
+                || !await CodingStore.MarkRedoneAsync(ownerDb.Connection, ownerDb.Transaction, rewind.Id, CancellationToken.None))
+                throw new CodingConflictException("The rewind changed state while it was being redone.");
+            await ownerDb.CommitAsync(CancellationToken.None);
+        }
+        catch
+        {
+            await Store.ReleaseGitOperationAsync(ownerUserId, conversationId, claim);
+            throw;
+        }
         Notify(ownerUserId, conversationId);
         // Wakes held by the pending rewind are due again; the scheduler does not poll held ones.
         wakes?.Signal();
@@ -1037,86 +1183,117 @@ internal sealed class CodingService(
     }
 
     /// <summary>
-    /// Edit and resend in a coding conversation (the web's Edit on a user message), inside the
-    /// caller's transaction, which holds the conversation row lock and has refused active work and
-    /// validated <paramref name="runId"/> as a visible settled turn. Files return to how they were
-    /// when that turn started (<see cref="CodingStore.EditRestorePointAsync"/>), a files-and-
-    /// conversation rewind that also hides that turn is recorded pending, and <paramref name="admit"/>
-    /// admits the edited turn, which applies it. When the admission is refused the files and branch
-    /// are put back before the caller rolls back, so no rewind is left. If putting them back fails,
-    /// the transaction is committed with the rewind pending (so redo can return them) and
-    /// <see cref="CodingEditRestoreKeptException"/> says so.
+    /// Edit and resend, first part: inside the caller's transaction, which holds the conversation row lock
+    /// and has refused active work and validated <paramref name="runId"/> as a visible settled turn. Finds
+    /// the restore point and claims the conversation; the caller commits, then calls
+    /// <see cref="EditTurnAsync"/> with no transaction held.
     /// </summary>
-    internal async Task<(CodingRestoreOutcome Restore, ConversationTurnAdmissionOutcome Admission)> EditTurnAsync(
-        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId, Guid runId,
-        Func<Task<ConversationTurnAdmissionOutcome>> admit, CancellationToken cancellationToken)
+    internal async Task<CodingEditClaim> ClaimEditTurnAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, Guid runId, CancellationToken cancellationToken)
     {
         RequireSettled(conversationId, "edit a message");
-        var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        var worktree = Worktree(branch);
         var pointId = await CodingStore.EditRestorePointAsync(connection, transaction, conversationId, runId, cancellationToken)
                       ?? throw new CodingConflictException("No checkpoint records this conversation's files before that turn.");
-        var point = await Store.GetCheckpointAsync(conversationId, pointId, cancellationToken)
-                    ?? throw new InvalidOperationException("The edit's restore checkpoint disappeared.");
-        var restore = await RestoreAsync(worktree, point, null, "files_and_conversation", "user", cancellationToken, connection,
-            transaction, runId);
-        // A refused admission may already have applied the rewind (admission applies it before its
-        // wake and attachment checks): a kept rewind must stay pending, never applied without a turn.
-        await transaction.SaveAsync(EditAdmissionSavepoint, cancellationToken);
-        ConversationTurnAdmissionOutcome admission;
+        return new(pointId, await CodingStore.ClaimGitOperationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken));
+    }
+
+    /// <summary>
+    /// Edit and resend in a coding conversation (the web's Edit on a user message). Files return to how
+    /// they were when that turn started (<see cref="CodingStore.EditRestorePointAsync"/>) under the claim,
+    /// with no transaction held. Then one transaction records a files-and-conversation rewind that also
+    /// hides that turn and <paramref name="admit"/> admits the edited turn, which applies it, and commits
+    /// both. When the admission is refused that transaction rolls back and the files and branch are put
+    /// back, so no rewind is left. If putting them back fails after a refusal the rewind is recorded
+    /// pending (so redo can return them), and <see cref="CodingEditRestoreKeptException"/> says so.
+    /// </summary>
+    internal async Task<(CodingRestoreOutcome? Restore, ConversationTurnAdmissionOutcome Admission)> EditTurnAsync(
+        Guid ownerUserId, Guid conversationId, Guid runId, CodingEditClaim claim,
+        Func<NpgsqlConnection, NpgsqlTransaction, Task<ConversationTurnAdmissionOutcome>> admit, CancellationToken cancellationToken)
+    {
+        var settled = false;
         try
         {
-            admission = await admit();
-            if (admission.Status == ConversationTurnAdmissionStatus.Admitted) return (restore, admission);
-        }
-        catch (Exception failure)
-        {
-            await PutBackAsync(failure);
-            throw;
-        }
-        await PutBackAsync(null);
-        return (restore, admission);
-
-        // Not cancellable: once files moved, they are put back (or the rewind is kept) whatever the request does.
-        async Task PutBackAsync(Exception? admissionFailure)
-        {
-            using var lease = await gates.EnterAsync(conversationId, CancellationToken.None);
+            var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
+            var worktree = Worktree(branch);
+            var point = await Store.GetCheckpointAsync(ownerUserId, conversationId, claim.RestorePoint, cancellationToken)
+                        ?? throw new InvalidOperationException("The edit's restore checkpoint disappeared.");
+            using var lease = await gates.EnterAsync(conversationId, cancellationToken);
+            var restore = await MoveFilesAsync(worktree, point, null, cancellationToken);
+            ConversationTurnAdmissionOutcome admission;
+            CodingRewind rewind;
             try
             {
-                await ReturnToSafetyPointAsync(worktree, restore.Rewind, CancellationToken.None);
-            }
-            catch (Exception failure) when (failure is GitOperationException or CodingConflictException or InvalidOperationException
-                                                or IOException)
-            {
-                if (logger.IsEnabled(LogLevel.Error))
-                    logger.LogError(failure, "Files of conversation {ConversationId} could not be put back after a refused edit",
-                        conversationId);
-                // A refused (not failed) admission leaves the transaction usable: keep the rewind
-                // pending so redo returns the files. A failed one rolls back; the safety ref remains.
-                var kept = admissionFailure is null;
-                if (kept)
+                await using var ownerDb = await Store.BeginAsync(ownerUserId, CancellationToken.None);
+                await using (var conversationLock = new NpgsqlCommand(
+                    "SELECT 1 FROM conversations WHERE id = @conversation AND owner_user_id = @owner FOR UPDATE;",
+                    ownerDb.Connection, ownerDb.Transaction))
                 {
-                    await transaction.RollbackAsync(EditAdmissionSavepoint, CancellationToken.None);
-                    await transaction.CommitAsync(CancellationToken.None);
+                    conversationLock.Parameters.AddWithValue("conversation", conversationId);
+                    conversationLock.Parameters.AddWithValue("owner", ownerUserId);
+                    await conversationLock.ExecuteNonQueryAsync(CancellationToken.None);
                 }
-                throw new CodingEditRestoreKeptException(restore.Checkpoint.Sequence, kept, restore.Rewind.SafetyRef, failure);
+                rewind = await RecordRestoreAsync(ownerDb, conversationId, restore, "files_and_conversation", "user", claim.Claim, runId);
+                admission = await admit(ownerDb.Connection, ownerDb.Transaction);
+                if (admission.Status == ConversationTurnAdmissionStatus.Admitted)
+                {
+                    await ownerDb.CommitAsync(CancellationToken.None);
+                    settled = true;
+                    return (new(rewind, restore.Source, restore.Changed, restore.ResetTo), admission);
+                }
             }
-            // The rewind row rolls back, so its safety refs would be orphans.
-            try
+            catch (Exception failure)
             {
-                await engine.DeleteRefsAsync(worktree.Branch.ProjectRoot,
-                    [restore.Rewind.SafetyRef + "/files", restore.Rewind.SafetyRef + "/tip"], CancellationToken.None);
+                await PutBackAsync(worktree, restore, failure);
+                throw;
             }
-            catch (GitOperationException failure)
+            await PutBackAsync(worktree, restore, null);
+            return (null, admission);
+
+            // Not cancellable: once files moved, they are put back (or the rewind is kept) whatever the request does.
+            async Task PutBackAsync(CodingWorktree target, MovedFiles moved, Exception? admissionFailure)
             {
-                if (logger.IsEnabled(LogLevel.Warning))
-                    logger.LogWarning(failure, "Safety refs of a refused edit in conversation {ConversationId} could not be deleted",
-                        conversationId);
+                try
+                {
+                    await ReturnToSafetyPointAsync(target, moved.SafetyCommit, moved.PreviousTip, moved.ResetTo, CancellationToken.None);
+                }
+                catch (Exception failure) when (failure is GitOperationException or CodingConflictException or InvalidOperationException
+                                                    or IOException)
+                {
+                    if (logger.IsEnabled(LogLevel.Error))
+                        logger.LogError(failure, "Files of conversation {ConversationId} could not be put back after a refused edit",
+                            conversationId);
+                    // A refused (not failed) admission keeps the rewind pending so redo returns the
+                    // files. After a failed one no rewind is recorded; the safety ref remains.
+                    var kept = admissionFailure is null;
+                    if (kept)
+                    {
+                        await using var ownerDb = await Store.BeginAsync(ownerUserId, CancellationToken.None);
+                        await RecordRestoreAsync(ownerDb, conversationId, moved, "files_and_conversation", "user", claim.Claim, runId);
+                        await ownerDb.CommitAsync(CancellationToken.None);
+                        settled = true;
+                    }
+                    throw new CodingEditRestoreKeptException(moved.Source.Sequence, kept, moved.SafetyBase, failure);
+                }
+                // No rewind row records them, so its safety refs would be orphans.
+                try
+                {
+                    await engine.DeleteRefsAsync(target.Branch.ProjectRoot,
+                        [moved.SafetyBase + "/files", moved.SafetyBase + "/tip"], CancellationToken.None);
+                }
+                catch (GitOperationException failure)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(failure, "Safety refs of a refused edit in conversation {ConversationId} could not be deleted",
+                            conversationId);
+                }
             }
+        }
+        finally
+        {
+            if (!settled) await Store.ReleaseGitOperationAsync(ownerUserId, conversationId, claim.Claim);
         }
     }
 
-    private const string EditAdmissionSavepoint = "coding_edit_admission";
 
     /// <summary>
     /// /undo: undoes the newest committed turn, rewinding files and conversation to the turn
@@ -1125,7 +1302,7 @@ internal sealed class CodingService(
     internal async Task<CodingRestoreOutcome> UndoAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        var recent = await Store.ListCheckpointsAsync(conversationId, 500, null, cancellationToken);
+        var recent = await Store.ListCheckpointsAsync(ownerUserId, conversationId, 500, null, cancellationToken);
         var turns = recent.Where(checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn).ToArray();
         if (turns.Length == 0) throw new CodingConflictException("Nothing to undo: no turn has committed changes yet.");
         var target = turns.Length > 1 ? turns[1]
@@ -1179,7 +1356,7 @@ internal sealed class CodingService(
     internal async Task<(string Tip, bool Rewritten)?> UnnotifiedTipAsync(CodingBranch branch, CancellationToken cancellationToken)
     {
         var tip = await engine.ResolveAsync(branch.BuildRoot, $"refs/heads/{branch.BranchName}", cancellationToken);
-        var notified = await Store.NotifiedTipAsync(branch.ConversationId, cancellationToken);
+        var notified = await Store.NotifiedTipAsync(branch.OwnerUserId, branch.ConversationId, cancellationToken);
         if (tip is null || tip == notified) return null;
         var rewritten = notified is not null && (await engine.ResolveAsync(branch.BuildRoot, notified + "^{commit}", cancellationToken) is null
                                                  || !await engine.IsAncestorAsync(branch.BuildRoot, notified, tip, cancellationToken));
@@ -1256,7 +1433,7 @@ internal sealed class CodingService(
         int? runSequence, string agentName, CancellationToken cancellationToken)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
-        var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+        var branch = await Store.GetBranchAsync(worktree.Branch.OwnerUserId, worktree.ConversationId, cancellationToken) ?? worktree.Branch;
         var root = worktree.Root;
         var identity = engine.AgentIdentity(agentName, branch.AgentId);
         GitSyncOutcome outcome;
@@ -1276,7 +1453,7 @@ internal sealed class CodingService(
                 outcome = await engine.StartSyncAsync(root, worktree.ServerAdministration, branch.DefaultBranch, merge,
                     branch.BranchName, identity, cancellationToken);
                 if (outcome.Status == "conflicts")
-                    await Store.SetSyncOperationAsync(branch.ConversationId, merge ? "merge" : "rebase", cancellationToken);
+                    await Store.SetSyncOperationAsync(branch.OwnerUserId, branch.ConversationId, merge ? "merge" : "rebase", cancellationToken);
                 break;
             case "continue":
                 merge = branch.SyncOperation == "merge";
@@ -1288,19 +1465,19 @@ internal sealed class CodingService(
                 merge = branch.SyncOperation == "merge";
                 if (branch.SyncOperation is null) return new("aborted", [], "No git_sync was in progress.");
                 await engine.AbortSyncAsync(root, worktree.ServerAdministration, merge, cancellationToken);
-                await Store.SetSyncOperationAsync(branch.ConversationId, null, cancellationToken);
+                await Store.SetSyncOperationAsync(branch.OwnerUserId, branch.ConversationId, null, cancellationToken);
                 Notify(branch.OwnerUserId, branch.ConversationId);
                 return new("aborted", [], "The sync was aborted; the branch is as it was before start.");
         }
         if (outcome.Status == "completed")
         {
-            await Store.SetSyncOperationAsync(branch.ConversationId, null, cancellationToken);
+            await Store.SetSyncOperationAsync(branch.OwnerUserId, branch.ConversationId, null, cancellationToken);
             await engine.ResetIndexAsync(root, cancellationToken);
             var head = await engine.HeadAsync(root, cancellationToken);
             var id = Guid.NewGuid();
             var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
             await engine.CreateRefAsync(root, reference, head, cancellationToken);
-            await Store.InsertCheckpointAsync(new(id, branch.ConversationId, CodingCheckpointKind.Sync, runId, runSequence, reference,
+            await Store.InsertCheckpointAsync(worktree.Branch.OwnerUserId, new(id, branch.ConversationId, CodingCheckpointKind.Sync, runId, runSequence, reference,
                 head, await engine.TreeOfAsync(root, head, cancellationToken), $"Synced with {branch.DefaultBranch}", 0, 0, 0, []),
                 cancellationToken);
             outcome = outcome with { Message = $"{branch.BranchName} now contains {branch.DefaultBranch}." };
@@ -1309,11 +1486,13 @@ internal sealed class CodingService(
         return outcome;
     }
 
-    internal async Task<string> AgentNameAsync(Guid agentId, CancellationToken cancellationToken)
+    internal async Task<string> AgentNameAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT name FROM agents WHERE id = @id;", connection);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        await using var command = new NpgsqlCommand("SELECT name FROM agents WHERE id = @id AND owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("id", agentId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) as string ?? "Agent";
     }
 
@@ -1322,8 +1501,8 @@ internal sealed class CodingService(
     internal async Task<IReadOnlyList<GitInvariantViolation>> CheckInvariantsAsync(CodingWorktree worktree,
         CancellationToken cancellationToken)
     {
-        var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
-        var project = await MainCommitAsync(branch.ProjectId, cancellationToken);
+        var branch = await Store.GetBranchAsync(worktree.Branch.OwnerUserId, worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+        var project = await MainCommitAsync(branch.OwnerUserId, branch.ProjectId, cancellationToken);
         return await engine.CheckInvariantsAsync(worktree.Root, worktree.ServerAdministration, branch.BranchName,
             branch.DefaultBranch, project, branch.SyncOperation, cancellationToken);
     }
@@ -1337,7 +1516,7 @@ internal sealed class CodingService(
             var violations = await CheckInvariantsAsync(worktree, cancellationToken);
             foreach (var violation in violations)
                 await DiagnoseAsync(worktree.Branch, runId, "invariant_violation", violation.Code, violation.Message);
-            await Store.ResolveDiagnosticsAsync(worktree.Branch.ProjectId, worktree.ConversationId, ["invariant_violation"],
+            await Store.ResolveDiagnosticsAsync(worktree.Branch.OwnerUserId, worktree.Branch.ProjectId, worktree.ConversationId, ["invariant_violation"],
                 violations.Select(violation => violation.Code).ToArray(), cancellationToken);
             return violations;
         }
@@ -1349,11 +1528,13 @@ internal sealed class CodingService(
         }
     }
 
-    internal async Task<string?> MainCommitAsync(Guid projectId, CancellationToken cancellationToken)
+    internal async Task<string?> MainCommitAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT main_commit FROM projects WHERE id = @id;", connection);
+        await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        await using var command = new NpgsqlCommand("SELECT main_commit FROM projects WHERE id = @id AND owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) as string;
     }
 
@@ -1369,7 +1550,7 @@ internal sealed class CodingService(
     {
         var branch = await Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
         if (branch is null || !branch.ConversationExists) throw new KeyNotFoundException("Coding conversation was not found.");
-        if (branch.WorktreeState == "removed") return branch.ProjectRoot;
+        if (branch.WorktreeState is "removed" or "removing") return branch.ProjectRoot;
         return Worktree(await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken)).Root;
     }
 
@@ -1386,7 +1567,7 @@ internal sealed class CodingService(
     {
         if (tree.OmittedFiles.Count == 0 && !tree.ListingTruncated)
         {
-            await Store.ResolveDiagnosticsAsync(branch.ProjectId, branch.ConversationId, ["large_files_omitted"], null,
+            await Store.ResolveDiagnosticsAsync(branch.OwnerUserId, branch.ProjectId, branch.ConversationId, ["large_files_omitted"], null,
                 CancellationToken.None);
             return;
         }

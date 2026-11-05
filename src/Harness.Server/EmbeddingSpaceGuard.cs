@@ -95,7 +95,7 @@ internal sealed class EmbeddingSpaceGuard
         var adopted = 0;
         foreach (var (provider, fingerprint) in ownerUserId is null
                      ? await NextOwnerPageAsync(cancellationToken)
-                     : await ReadDefaultProvidersAsync(ownerUserId, null, cancellationToken))
+                     : await ReadDefaultProviderAsync(ownerUserId.Value, cancellationToken))
         {
             try
             {
@@ -141,7 +141,7 @@ internal sealed class EmbeddingSpaceGuard
             observed = mismatch.ActualDimensions;
         }
         var similarities = observed == configured && fresh.Count > 0
-            ? await CompareAsync(fingerprint, configured, fresh, cancellationToken) : [];
+            ? await CompareAsync(provider.OwnerUserId, fingerprint, configured, fresh, cancellationToken) : [];
         var verdict = Classify(configured, observed, similarities);
         if (verdict == EmbeddingSpaceVerdict.Same) return false;
         var evidence = similarities.Count == 0 ? "no comparable vectors"
@@ -163,20 +163,32 @@ internal sealed class EmbeddingSpaceGuard
         return true;
     }
 
-    // The next page of the global pass. A short page ends the cycle; an empty page after a cursor
-    // restarts it at once instead of spending a whole interval on nothing.
+    // The next page of the global pass, over active owners: verification calls the model. A short
+    // page ends the cycle; an empty page after a cursor restarts it at once instead of spending a
+    // whole interval on nothing.
     internal async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> NextOwnerPageAsync(
         CancellationToken cancellationToken)
     {
-        var page = await ReadDefaultProvidersAsync(null, _ownerCursor, cancellationToken);
+        var owners = await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken);
+        var start = _ownerCursor is { } cursor ? owners.ToList().IndexOf(cursor) + 1 : 0;
+        var page = await ReadOwnerPageAsync(owners, start, cancellationToken);
         if (page.Count == 0 && _ownerCursor is not null)
-            page = await ReadDefaultProvidersAsync(null, null, cancellationToken);
+            page = await ReadOwnerPageAsync(owners, 0, cancellationToken);
         _ownerCursor = page.Count < OwnersPerPass ? null : page[^1].Provider.OwnerUserId;
         return page;
     }
 
-    private async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> ReadDefaultProvidersAsync(
-        Guid? ownerUserId, Guid? afterOwnerUserId, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> ReadOwnerPageAsync(
+        IReadOnlyList<Guid> owners, int start, CancellationToken cancellationToken)
+    {
+        var page = new List<(ProviderConfig, byte[])>();
+        for (var index = start; index < owners.Count && page.Count < OwnersPerPass; index++)
+            page.AddRange(await ReadDefaultProviderAsync(owners[index], cancellationToken));
+        return page;
+    }
+
+    private async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> ReadDefaultProviderAsync(
+        Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds,
@@ -185,23 +197,18 @@ internal sealed class EmbeddingSpaceGuard
             FROM provider_defaults d
             JOIN providers p ON p.id=d.default_embedding_provider_id AND p.owner_user_id=d.owner_user_id
             WHERE p.enabled AND p.embedding_dimensions IS NOT NULL
-              AND (@owner::uuid IS NULL OR d.owner_user_id=@owner)
-              AND (@after::uuid IS NULL OR d.owner_user_id>@after)
+              AND d.owner_user_id=@owner
               -- An owner with nothing indexed or queued has no vectors to protect;
               -- its first failing index attempt requests verification instead.
               AND (EXISTS (SELECT 1 FROM agent_memories am WHERE am.owner_user_id=d.owner_user_id)
                 OR EXISTS (SELECT 1 FROM memory_index_jobs job
                            JOIN messages m ON m.id=job.source_message_id
-                           WHERE m.owner_user_id=d.owner_user_id))
-            ORDER BY d.owner_user_id
-            LIMIT @limit;
+                           WHERE m.owner_user_id=d.owner_user_id));
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("limit", OwnersPerPass);
-        command.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, (object?)ownerUserId ?? DBNull.Value);
-        command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)afterOwnerUserId ?? DBNull.Value);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var providers = new List<(ProviderConfig, byte[])>();
         while (await reader.ReadAsync(cancellationToken))
@@ -245,20 +252,21 @@ internal sealed class EmbeddingSpaceGuard
     }
 
     private async Task<IReadOnlyList<double>> CompareAsync(
-        byte[] fingerprint, int dimensions, IReadOnlyList<(Guid SourceId, float[] Vector)> fresh,
+        Guid ownerUserId, byte[] fingerprint, int dimensions, IReadOnlyList<(Guid SourceId, float[] Vector)> fresh,
         CancellationToken cancellationToken)
     {
         // Sources re-embedded or retired since sampling simply drop out of the comparison.
         const string sql = """
             SELECT 1 - (am.embedding OPERATOR(public.<=>) sample.embedding::public.vector)
             FROM unnest(@sources, @embeddings) AS sample(source_message_id, embedding)
-            JOIN agent_memories am ON am.source_message_id=sample.source_message_id
+            JOIN agent_memories am ON am.source_message_id=sample.source_message_id AND am.owner_user_id=@owner
              AND am.embedding_provider_fingerprint=@fingerprint AND am.embedding_dimensions=@dimensions
             ORDER BY sample.source_message_id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("sources", NpgsqlDbType.Array | NpgsqlDbType.Uuid,
             fresh.Select(sample => sample.SourceId).ToArray());
         command.Parameters.AddWithValue("embeddings", NpgsqlDbType.Array | NpgsqlDbType.Text,

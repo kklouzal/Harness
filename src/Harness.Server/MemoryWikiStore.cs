@@ -297,35 +297,44 @@ internal sealed partial class MemoryEditQueue
             DO UPDATE SET id = memory_write_candidates.id
             RETURNING id, action, content, status;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue("agent_id", agentId);
-        command.Parameters.AddWithValue("action", action.ToContractValue());
-        command.Parameters.AddWithValue("content", content);
-        command.Parameters.AddWithValue(
-            "content_hash", NpgsqlDbType.Bytea,
-            SHA256.HashData(Encoding.UTF8.GetBytes(content)));
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
-            throw new InvalidOperationException("Memory edits are unavailable for this agent.");
-        if (!string.Equals(reader.GetString(1), action.ToContractValue(), StringComparison.Ordinal)
-            || !string.Equals(reader.GetString(2), content, StringComparison.Ordinal))
-            throw new InvalidOperationException("Memory edit identity conflicted.");
-        var receipt = new QueuedMemoryEdit(reader.GetGuid(0), reader.GetString(3));
-        // ExecuteReader may not have consumed the command's completion message.
-        // Publish the hint only after the durable autocommit command is drained.
-        await reader.DisposeAsync();
+        QueuedMemoryEdit receipt;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+        {
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("action", action.ToContractValue());
+            command.Parameters.AddWithValue("content", content);
+            command.Parameters.AddWithValue(
+                "content_hash", NpgsqlDbType.Bytea,
+                SHA256.HashData(Encoding.UTF8.GetBytes(content)));
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new InvalidOperationException("Memory edits are unavailable for this agent.");
+            if (!string.Equals(reader.GetString(1), action.ToContractValue(), StringComparison.Ordinal)
+                || !string.Equals(reader.GetString(2), content, StringComparison.Ordinal))
+                throw new InvalidOperationException("Memory edit identity conflicted.");
+            receipt = new QueuedMemoryEdit(reader.GetGuid(0), reader.GetString(3));
+        }
+        // Publish the hint only after the durable statement has committed.
         _wake?.Signal();
         return receipt;
     }
+
+    private readonly OwnerVisitRotation _claimRotation = new();
 
     internal async Task<IReadOnlyList<MemoryEditRequest>> ClaimBatchAsync(
         int limit,
         CancellationToken cancellationToken = default)
     {
         if (limit < 1) throw new ArgumentOutOfRangeException(nameof(limit));
+        return await _claimRotation.ClaimFirstAsync(
+            _connectionString, (owner, token) => ClaimBatchAsync(owner, limit, token), cancellationToken) ?? [];
+    }
+
+    private async Task<IReadOnlyList<MemoryEditRequest>?> ClaimBatchAsync(
+        Guid owner, int limit, CancellationToken cancellationToken)
+    {
         // A retrying earlier edit must not be overtaken by a later opposite edit.
         // Lock the owning agent only for this claim, never over provider work.
         // NO KEY UPDATE serializes claimers without blocking normal FK readers.
@@ -343,7 +352,8 @@ internal sealed partial class MemoryEditQueue
                          queued.created_at, queued.id
                 LIMIT 1
             ) head
-            WHERE ((head.status='pending' AND head.available_at <= statement_timestamp())
+            WHERE agent.owner_user_id=@owner_user_id
+              AND ((head.status='pending' AND head.available_at <= statement_timestamp())
                 OR (head.status='processing' AND head.locked_at < statement_timestamp() - interval '30 minutes'))
               AND NOT EXISTS (
                   SELECT 1 FROM memory_write_candidates active
@@ -403,16 +413,15 @@ internal sealed partial class MemoryEditQueue
                       queued.effective_at, queued.evidence_message_ids;
             """;
         var results = new List<MemoryEditRequest>();
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        Guid owner;
         Guid agent;
         await using (var select = new NpgsqlCommand(selectScopeSql, connection, transaction))
-        await using (var reader = await select.ExecuteReaderAsync(cancellationToken))
         {
-            if (!await reader.ReadAsync(cancellationToken)) return results;
-            owner = reader.GetGuid(0);
+            select.Parameters.AddWithValue("owner_user_id", owner);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
             agent = reader.GetGuid(1);
         }
         // Revoke expired ownership before starting a different batch. Otherwise
@@ -452,6 +461,7 @@ internal sealed partial class MemoryEditQueue
             }
         }
         await transaction.CommitAsync(cancellationToken);
+        if (results.Count == 0) return null;
         // Admission prioritizes intentional requests; in the model sequence,
         // admitted explicit edits are the final authority over dreamed material.
         return results.OrderBy(item => item.Origin == MemoryEditOrigin.Explicit)

@@ -35,13 +35,16 @@ public sealed class UserNotificationsPostgreSqlTests
                            'https://fcm.googleapis.com/fcm/send/existing-' || ordinal,
                            @p256dh, @auth
                     FROM generate_series(1, @maximum) ordinal;
+                    INSERT INTO web_push_endpoint_claims (endpoint_sha256, owner_user_id)
+                    SELECT sha256(convert_to('https://fcm.googleapis.com/fcm/send/existing-' || ordinal, 'UTF8')), @owner
+                    FROM generate_series(1, @maximum) ordinal;
                     """, connection);
                 fill.Parameters.AddWithValue("owner", owner.Id);
                 fill.Parameters.AddWithValue("p256dh", keys.Public);
                 fill.Parameters.AddWithValue("auth", Encode(new byte[16]));
                 fill.Parameters.AddWithValue(
                     "maximum", UserNotificationEndpoints.MaxPushSubscriptionsPerOwner);
-                Assert.Equal(UserNotificationEndpoints.MaxPushSubscriptionsPerOwner,
+                Assert.Equal(2 * UserNotificationEndpoints.MaxPushSubscriptionsPerOwner,
                     await fill.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
             }
 
@@ -118,6 +121,26 @@ public sealed class UserNotificationsPostgreSqlTests
                        TestContext.Current.CancellationToken))
                 transfer.EnsureSuccessStatusCode();
 
+            // Claiming the endpoint touched no row of the previous owner. Their row delivers nothing now,
+            // and leaves in their own next write.
+            Assert.True(await ExistsAsync(connectionString, """
+                SELECT EXISTS (
+                    SELECT 1 FROM web_push_subscriptions subscription
+                    WHERE subscription.owner_user_id=@id
+                      AND subscription.endpoint='https://fcm.googleapis.com/fcm/send/existing-1');
+                """, owner.Id));
+            Assert.True(await ExistsAsync(connectionString, """
+                SELECT EXISTS (
+                    SELECT 1 FROM web_push_endpoint_claims
+                    WHERE endpoint_sha256=sha256(convert_to('https://fcm.googleapis.com/fcm/send/existing-1', 'UTF8'))
+                      AND owner_user_id=@id);
+                """, other.Id));
+            using (var ownerUpdate = await ownerClient.PostAsJsonAsync(
+                       "/api/push/subscriptions",
+                       existingRequest with { endpoint = "https://fcm.googleapis.com/fcm/send/existing-2" },
+                       TestContext.Current.CancellationToken))
+                ownerUpdate.EnsureSuccessStatusCode();
+
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync(TestContext.Current.CancellationToken);
             await using var counts = new NpgsqlCommand("""
@@ -136,6 +159,33 @@ public sealed class UserNotificationsPostgreSqlTests
             Assert.Equal(31, reader.GetInt64(0));
             Assert.Equal(1, reader.GetInt64(1));
             Assert.Equal(1, reader.GetInt64(2));
+            await reader.DisposeAsync();
+
+            // The worker removes a superseded row in its owner's own pass, with no delivery attempt.
+            using (var back = await ownerClient.PostAsJsonAsync(
+                       "/api/push/subscriptions", existingRequest, TestContext.Current.CancellationToken))
+                back.EnsureSuccessStatusCode();
+            var readiness = new DatabaseInitializationReadiness();
+            readiness.MarkReady();
+            using var broadcaster = new UserNotificationBroadcaster();
+            using var worker = new UserNotificationWorker(
+                PostgresTestSupport.Configuration(connectionString, "push-worker", "Push Worker"),
+                readiness, broadcaster, settings, NullLogger<UserNotificationWorker>.Instance);
+            await worker.StartAsync(TestContext.Current.CancellationToken);
+            try
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                while (await ExistsAsync(connectionString,
+                           "SELECT EXISTS (SELECT 1 FROM web_push_subscriptions WHERE owner_user_id=@id);", other.Id))
+                {
+                    Assert.True(DateTime.UtcNow < deadline);
+                    await Task.Delay(100, TestContext.Current.CancellationToken);
+                }
+            }
+            finally
+            {
+                await worker.StopAsync(TestContext.Current.CancellationToken);
+            }
         }
         finally
         {

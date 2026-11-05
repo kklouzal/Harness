@@ -267,7 +267,7 @@ internal static class ManagedAttachmentRetirements
         // An offline remote project share is an unavailable root like any other: the copy
         // keeps its journal entry and bounded retry, and a captured copy still finishes in
         // its private quarantine (CleanupCoreAsync) instead of the failure escaping untyped.
-        try { root = await roots.ResolveAsync(copy.AgentId, copy.ConversationId, token); }
+        try { root = await roots.ResolveAsync(copy.OwnerUserId, copy.AgentId, copy.ConversationId, token); }
         catch (ProjectStorageOfflineException) { return null; }
         foreach (var area in new[] { "inbox", "outbox" })
             if (copy.WorkspacePath == $"{root.ManagedAreaDirectory(area)}/{copy.Id:D}/{copy.FileName}")

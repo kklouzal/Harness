@@ -1612,7 +1612,8 @@ internal static class FeatureEndpoints
         await reader.DisposeAsync();
         // A pending rewind hides history only at the next turn; a reset cut at its
         // still-visible tail would be rolled back by that same turn.
-        if (await pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken) is not null)
+        if (await pendingRewinds.HoldsGitOperationAsync(connection, transaction, conversationId, cancellationToken)
+            || await pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken) is not null)
             return Results.Conflict(new
             {
                 error = "A rewind is pending. Send the next message or redo the rewind before clearing context.",
@@ -2530,7 +2531,7 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
         var response = ReadExecJob(reader, conversationId, capacity);
-        var agentWorkspace = (await executionRoots.ResolveAsync(reader.GetGuid(12), conversationId, cancellationToken)).ServerPath;
+        var agentWorkspace = (await executionRoots.ResolveAsync(identity.User.Id, reader.GetGuid(12), conversationId, cancellationToken)).ServerPath;
         var stdoutTail = ExecJobStore.ReadTail(
             agentWorkspace, conversationId, jobId, response.StdoutPath, "stdout.log");
         var stderrTail = ExecJobStore.ReadTail(

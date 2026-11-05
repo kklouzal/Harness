@@ -291,7 +291,7 @@ internal sealed class ExecJobWorker(
             // The job's root is resolved when it starts, so a coding job runs in
             // its conversation's worktree under the current mode's policy.
             var root = executionRoots.Prepare(
-                await executionRoots.ResolveAsync(claim.AgentId, claim.ConversationId, jobToken));
+                await executionRoots.ResolveAsync(claim.OwnerId, claim.AgentId, claim.ConversationId, jobToken));
             workspace = root.ServerPath;
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
             fence = execRuntime.FileExecutionFence

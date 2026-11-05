@@ -468,13 +468,14 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
         }
         var id = Guid.NewGuid();
         // The connection is held only to record the request, not while it waits for the owner.
-        await using (var connection = await store.OpenAsync(token))
+        await using (var ownerDb = await store.BeginAsync(context.OwnerUserId, token))
         {
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
             if (await UnattendedAsync(connection, context, token))
                 return (McpElicitationResponse.Decline, Result("declined", "Nobody attends this run (a scheduled run or a subagent), so the request was declined."));
             // Inserts of one conversation are serialized, so the limit holds under concurrent calls; a
             // request past its expiry no longer counts (closing it is best effort).
-            await using var transaction = await connection.BeginTransactionAsync(token);
             await using (var fence = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended('mcp-elicitation:' || @conversation::text, 0))",
                 connection, transaction))
             {
@@ -571,7 +572,8 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await using var connection = await store.OpenAsync(timeout.Token);
+            await using var ownerDb = await store.ScopeAsync(owner, timeout.Token);
+            var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 UPDATE mcp_elicitations SET status=@status, resolution=@resolution, resolved_at=clock_timestamp()
                 WHERE id=@id AND status='pending'
@@ -628,7 +630,8 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             throw McpException.InvalidField("action", "action must be accept, decline or cancel.");
         if (action != "accept" && content is not null)
             throw McpException.InvalidField("content", "content is sent only with accept.");
-        await using var connection = await store.OpenAsync(token);
+        await using var ownerDb = await store.BeginAsync(owner, token);
+        var connection = ownerDb.Connection;
         string mode;
         JsonElement? stored;
         await using (var read = new NpgsqlCommand("""
@@ -661,23 +664,23 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             throw new McpException("elicitation_closed", "This request for input is no longer active (its tool call ended or Harness restarted).");
         }
         var status = StatusOf(action);
-        await using (var transaction = await connection.BeginTransactionAsync(token))
+        var transaction = ownerDb.Transaction;
+        if (record is not null && !await record(connection, transaction, status, token))
         {
-            if (record is not null && !await record(connection, transaction, status, token))
-            {
-                await transaction.CommitAsync(token);
-                return null;
-            }
-            await using var update = new NpgsqlCommand("""
-                UPDATE mcp_elicitations SET status=@status, resolution='Answered by the owner.', resolved_at=clock_timestamp()
-                WHERE id=@id AND status='pending' AND expires_at > clock_timestamp()
-                """, connection, transaction);
+            await ownerDb.CommitAsync(token);
+            return null;
+        }
+        await using (var update = new NpgsqlCommand("""
+            UPDATE mcp_elicitations SET status=@status, resolution='Answered by the owner.', resolved_at=clock_timestamp()
+            WHERE id=@id AND status='pending' AND expires_at > clock_timestamp()
+            """, connection, transaction))
+        {
             update.Parameters.AddWithValue("id", id);
             update.Parameters.AddWithValue("status", status);
             if (await update.ExecuteNonQueryAsync(token) == 0)
                 throw new McpException("elicitation_closed", "This request for input is no longer pending.");
-            await transaction.CommitAsync(token);
         }
+        await ownerDb.CommitAsync(token);
         waiter.Answer.TrySetResult(new McpElicitationResponse(action, answer));
         await NotifyResolvedAsync(new(id, owner, conversationId, status));
         return status;
@@ -714,13 +717,15 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
     public async Task StartAsync(CancellationToken token)
     {
         var closed = new List<Resolved>();
-        await using (var connection = await store.OpenAsync(token))
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(store.ConnectionString, token))
         {
+            await using var ownerDb = await store.ScopeAsync(owner, token);
             await using var command = new NpgsqlCommand("""
                 UPDATE mcp_elicitations SET status='cancelled', resolution='Harness restarted before an answer.', resolved_at=clock_timestamp()
-                WHERE status='pending'
+                WHERE status='pending' AND owner_user_id=@owner
                 RETURNING id, owner_user_id, conversation_id
-                """, connection);
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token)) closed.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), "cancelled"));
         }

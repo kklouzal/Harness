@@ -400,8 +400,8 @@ internal sealed class CommandExecutionRoots(Lazy<ExecutionRootResolver> roots, L
     internal async Task<CommandExecutionRoot> ResolveAsync(CommandRoute route, CancellationToken cancellationToken)
     {
         var resolver = roots.Value;
-        var root = await resolver.ResolveAsync(route.AgentId, route.ConversationId, cancellationToken);
-        if (coding is not null) await coding.Value.EnsureWorktreeAsync(root, cancellationToken);
+        var root = await resolver.ResolveAsync(route.OwnerUserId, route.AgentId, route.ConversationId, cancellationToken);
+        if (coding is not null) await coding.Value.EnsureWorktreeAsync(route.OwnerUserId, root, cancellationToken);
         return new(resolver.Prepare(root));
     }
 }

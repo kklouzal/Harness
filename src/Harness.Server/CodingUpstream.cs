@@ -23,14 +23,14 @@ internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engin
         var tip = await engine.ResolveAsync(branch.ProjectRoot, $"refs/heads/{branch.BranchName}", cancellationToken);
         if (tip is null) return null; // Archived after merge or abandonment.
         var summaries = new List<string>();
-        await using (var connection = await store.OpenAsync(cancellationToken))
+        await using (var ownerDb = await store.ScopeAsync(ownerUserId, cancellationToken))
         await using (var command = new NpgsqlCommand("""
             SELECT label FROM (
                 SELECT label, sequence FROM coding_checkpoints
                 WHERE conversation_id = @conversation AND kind IN ('turn', 'milestone') AND label IS NOT NULL
                 ORDER BY sequence DESC LIMIT @limit) recent
             ORDER BY sequence;
-            """, connection))
+            """, ownerDb.Connection))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("limit", UpstreamService.MaximumTurnSummaries);
@@ -43,44 +43,53 @@ internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engin
     public async Task MarkBranchMergedAsync(Guid ownerUserId, Guid projectId, Guid conversationId, string? mergeCommit,
         CancellationToken cancellationToken)
     {
-        await using var connection = await store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using (var ownerDb = await store.ScopeAsync(ownerUserId, cancellationToken))
+        await using (var command = new NpgsqlCommand("""
             UPDATE project_branches SET status = 'merged', merge_commit = COALESCE(@merge, merge_commit),
                 status_changed_at = clock_timestamp()
             WHERE conversation_id = @conversation AND project_id = @project AND owner_user_id = @owner AND status <> 'merged';
             UPDATE coding_maintenance SET due_at = LEAST(due_at, clock_timestamp())
             WHERE project_id = @project AND task = 'reconcile';
-            """, connection);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        command.Parameters.AddWithValue("project", projectId);
-        command.Parameters.AddWithValue("owner", ownerUserId);
-        command.Parameters.Add(new NpgsqlParameter("merge", NpgsqlDbType.Text)
+            """, ownerDb.Connection))
         {
-            Value = GitEngine.IsSha(mergeCommit) ? mergeCommit! : DBNull.Value
-        });
-        await command.ExecuteNonQueryAsync(cancellationToken);
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("project", projectId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            command.Parameters.Add(new NpgsqlParameter("merge", NpgsqlDbType.Text)
+            {
+                Value = GitEngine.IsSha(mergeCommit) ? mergeCommit! : DBNull.Value
+            });
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
         broadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
     }
 
     public async Task DefaultBranchUpdatedAsync(Guid ownerUserId, Guid projectId, string commit, CancellationToken cancellationToken)
     {
         if (!GitEngine.IsSha(commit)) throw new ArgumentException("The default branch commit must be a full commit ID.", nameof(commit));
-        await using var connection = await store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            UPDATE projects SET main_commit = @commit, updated_at = clock_timestamp()
-            WHERE id = @project AND owner_user_id = @owner AND state = 'ready';
-            """, connection);
-        command.Parameters.AddWithValue("project", projectId);
-        command.Parameters.AddWithValue("owner", ownerUserId);
-        command.Parameters.AddWithValue("commit", commit);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        var affected = new List<Guid>();
+        await using (var ownerDb = await store.ScopeAsync(ownerUserId, cancellationToken))
+        {
+            var connection = ownerDb.Connection;
+            await using (var command = new NpgsqlCommand("""
+                UPDATE projects SET main_commit = @commit, updated_at = clock_timestamp()
+                WHERE id = @project AND owner_user_id = @owner AND state = 'ready';
+                """, connection))
+            {
+                command.Parameters.AddWithValue("project", projectId);
+                command.Parameters.AddWithValue("owner", ownerUserId);
+                command.Parameters.AddWithValue("commit", commit);
+                await command.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await using var conversations = new NpgsqlCommand(
+                "SELECT conversation_id FROM coding_conversations WHERE project_id = @project AND owner_user_id = @owner;", connection);
+            conversations.Parameters.AddWithValue("project", projectId);
+            conversations.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await conversations.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) affected.Add(reader.GetGuid(0));
+        }
         // Every branch's behind count changed: the state streams carry the new main commit, which
         // the Coding rail follows to re-read its rows.
-        await using var conversations = new NpgsqlCommand(
-            "SELECT conversation_id FROM coding_conversations WHERE project_id = @project AND owner_user_id = @owner;", connection);
-        conversations.Parameters.AddWithValue("project", projectId);
-        conversations.Parameters.AddWithValue("owner", ownerUserId);
-        await using var reader = await conversations.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken)) broadcaster?.NotifyDurableStateChanged(ownerUserId, reader.GetGuid(0));
+        foreach (var conversation in affected) broadcaster?.NotifyDurableStateChanged(ownerUserId, conversation);
     }
 }
