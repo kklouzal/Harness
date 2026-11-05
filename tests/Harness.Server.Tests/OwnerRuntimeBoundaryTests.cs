@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -236,12 +237,10 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
     public async Task BothComponentsAnswerAtTheLongestSupportedSocketPathAndLongerIsRefused()
     {
         var (owner, generation) = (Guid.NewGuid(), Guid.NewGuid());
-        // <control>/<36>/<36>/native/runtime.sock, padded until the whole path is exactly 107 bytes.
-        const int suffix = 1 + 36 + 1 + 36 + 1 + 6 + 1 + 12;
-        // Not the configured temporary directory, which may already be longer than the whole bound.
-        var parent = Directory.CreateDirectory(Path.Combine("/tmp", "hc-" + Guid.NewGuid().ToString("N")[..8])).FullName;
-        var control = parent + "/" + new string('c', OwnerRuntimeSettings.MaximumSocketPathBytes - suffix - parent.Length - 1);
-        Directory.CreateDirectory(control);
+        // <control>/<36>/<36>/native/runtime.sock leaves 13 bytes of the 107 for the root. Not the configured
+        // temporary directory, which may already be longer than that.
+        var control = "/tmp/" + Guid.NewGuid().ToString("N")[..8];
+        var parent = Directory.CreateDirectory(control).FullName;
         OwnerRuntimeSettings Settings(string root) => new("ns", "node", "e", "n", "/h/w", "/h/n", "/h/c", "/h/t", _root, _root, root,
             1, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
         var settings = Settings(control);
@@ -272,6 +271,30 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         app.MapGet("/v1/identity", () => Results.Ok(new { owner, generation, podUid, protocol, runtime = RuntimeIdentity.Current }));
         await app.StartAsync();
         return app;
+    }
+
+    // The coordinator sits under everything that takes a lease, and its recovery touches durable stores: this is
+    // the composition production runs, whose validation would refuse a dependency cycle at start.
+    [PostgreSqlFact]
+    public async Task ThePodCoordinatorComposesWithTheWholeServer()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"compose-{Guid.NewGuid():N}", "Compose"));
+        try
+        {
+            var settings = new OwnerRuntimeSettings("harness-execution", "node", "e", "n", "/h/w", "/h/n", "/h/c", "/h/t", _root, _root, "/run/hc",
+                1, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+            await using var factory = new DatabaseApplicationFactory(cs, owner, _root, services =>
+            {
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddOwnerRuntimes(settings);
+                services.RemoveAll<IHostedService>();
+            });
+            using var client = factory.CreateClient();
+            Assert.IsType<OwnerRuntimeCoordinator>(factory.Services.GetRequiredService<IOwnerRuntimes>());
+            Assert.IsType<OwnerGenerationRecovery>(Assert.Single(factory.Services.GetServices<IOwnerRuntimeRecovery>()));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
     // Spec 13.2: these answer from a stopped environment, and starting one would defeat idle stop.

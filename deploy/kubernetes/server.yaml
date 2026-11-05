@@ -176,8 +176,9 @@ spec:
           env:
             - name: HttpsAutomation__Enabled
               value: "true"
+            # A Pod here reaches only its own node's API address, so this is k8s-cp-03's (root-rotator.yaml).
             - name: HttpsAutomation__ApiBaseUrl
-              value: https://172.16.0.10:6443/
+              value: https://172.16.0.12:6443/
             - name: HttpsAutomation__Namespace
               value: harness
             - name: HttpsAutomation__IngressClassName

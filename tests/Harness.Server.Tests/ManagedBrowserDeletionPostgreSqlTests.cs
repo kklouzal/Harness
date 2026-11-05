@@ -259,7 +259,7 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
         DeletionRuntime runtime) => new(cs, user, workspace, services =>
         {
             services.RemoveAll<IOwnerRuntimes>();
-            services.AddSingleton<IExecRuntime>(runtime);
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
         });
 
     [PostgreSqlTheory]

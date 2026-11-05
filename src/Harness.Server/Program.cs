@@ -326,19 +326,7 @@ builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddSingleton<ExecJobRecovery>();
 // One on-demand Pod per owner (docs/execution.md). Without Execution settings (Compose) every operation that needs
 // execution reports it plainly: nothing runs on the server or in another owner's runtime.
-builder.Services.AddSingleton<IOwnerRuntimeRecovery, OwnerGenerationRecovery>();
-if (OwnerRuntimeSettings.FromConfiguration(builder.Configuration) is { } ownerRuntimeSettings)
-{
-    builder.Services.AddSingleton(ownerRuntimeSettings);
-    builder.Services.AddSingleton<OwnerRuntimeStore>();
-    builder.Services.AddSingleton<OwnerRuntimeFiles>();
-    builder.Services.AddSingleton<IOwnerPodApi, KubernetesOwnerPodApi>();
-    builder.Services.AddSingleton<IOwnerRuntimeConnector, OwnerRuntimeConnector>();
-    builder.Services.AddSingleton<OwnerRuntimeCoordinator>();
-    builder.Services.AddSingleton<IOwnerRuntimes>(sp => sp.GetRequiredService<OwnerRuntimeCoordinator>());
-    builder.Services.AddHostedService(sp => sp.GetRequiredService<OwnerRuntimeCoordinator>());
-}
-else builder.Services.AddSingleton<IOwnerRuntimes, UnsupportedOwnerRuntimes>();
+builder.Services.AddOwnerRuntimes(OwnerRuntimeSettings.FromConfiguration(builder.Configuration));
 builder.Services.AddSingleton<GitRunnerClient>();
 builder.Services.AddSingleton(_ => LanguagePackCatalog.LoadShipped());
 builder.Services.AddSingleton(sp => new LanguagePackStore(sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres")

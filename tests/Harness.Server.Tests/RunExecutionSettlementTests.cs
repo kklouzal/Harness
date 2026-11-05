@@ -1133,7 +1133,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(HttpStatusCode.Conflict, held.StatusCode);
                 Assert.Contains("foreground execution cleanup remains owned", await held.Content.ReadAsStringAsync(), StringComparison.Ordinal);
             }
-            Assert.False(Directory.Exists(Path.Combine(root, fixture.AgentId.ToString("D"))));
+            Assert.False(Directory.Exists(Path.Combine(root, WorkspaceSettings.UsersDirectory, fixture.UserId.ToString("D"), fixture.AgentId.ToString("D"))));
             physical.TrySetResult();
             await confirmed.Task.WaitAsync(TimeSpan.FromSeconds(5));
             using (var deleted = await client.DeleteAsync(path)) Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
@@ -1141,7 +1141,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.False(settlement.HoldsAgent(fixture.AgentId));
             lease.ConfirmCleanup();
             lease.Dispose();
-            Assert.False(Directory.Exists(Path.Combine(root, fixture.AgentId.ToString("D"))));
+            Assert.False(Directory.Exists(Path.Combine(root, WorkspaceSettings.UsersDirectory, fixture.UserId.ToString("D"), fixture.AgentId.ToString("D"))));
         }
         finally
         {

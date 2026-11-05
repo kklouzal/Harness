@@ -245,7 +245,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             new(fixture.Identity.OwnerUserId, "Upload deletion fixture"), fixture.Workspace, services =>
             {
                 services.RemoveAll<IOwnerRuntimes>();
-                services.AddSingleton<IExecRuntime>(nativeBoundary);
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(nativeBoundary));
             });
         using var client = factory.CreateClient();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);

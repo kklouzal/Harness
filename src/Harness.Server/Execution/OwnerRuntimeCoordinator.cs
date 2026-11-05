@@ -402,6 +402,8 @@ internal sealed class OwnerRuntimeCoordinator(
         }
         if (Volatile.Read(ref entry.Leases) > 0 || entry.Connection is null) return;
         var last = new DateTimeOffset(Volatile.Read(ref entry.LastActivityTicks), TimeSpan.Zero);
+        // Status reads the durable row, with the server's own clock; a client's timestamp never reaches this.
+        if (last > row.LastActivityAt) await store.TouchAsync(row.OwnerUserId, cancellationToken);
         if (timeProvider.GetUtcNow() - last < settings.IdleTimeout) return;
         if (!await entry.Gate.WaitAsync(0, cancellationToken)) return;
         try

@@ -57,13 +57,14 @@ internal sealed class EngineFixture : IDisposable
 {
     internal EngineFixture()
     {
-        Root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-engine-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(Root);
-        Workspaces = new(Root);
+        _managed = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-engine-" + Guid.NewGuid().ToString("N"));
+        Workspaces = TestWorkspaces.Create(_managed);
+        Root = Workspaces.EnsureOwner(TestWorkspaces.Owner).RootPath;
         Runtime = new(Workspaces);
         Engine = new(new GitRunnerClient(new TestOwnerRuntimes(Runtime)), Clock);
     }
 
+    private readonly string _managed;
     internal string Root { get; }
     internal WorkspaceSettings Workspaces { get; }
     internal ManagedGitRuntime Runtime { get; }
@@ -103,10 +104,10 @@ internal sealed class EngineFixture : IDisposable
 
     public void Dispose()
     {
-        if (!Directory.Exists(Root)) return;
-        foreach (var file in Directory.EnumerateFileSystemEntries(Root, "*", SearchOption.AllDirectories))
+        if (!Directory.Exists(_managed)) return;
+        foreach (var file in Directory.EnumerateFileSystemEntries(_managed, "*", SearchOption.AllDirectories))
             if (File.Exists(file)) File.SetAttributes(file, FileAttributes.Normal);
-        Directory.Delete(Root, recursive: true);
+        Directory.Delete(_managed, recursive: true);
     }
 }
 

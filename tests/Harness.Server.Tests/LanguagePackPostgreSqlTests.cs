@@ -385,7 +385,7 @@ public sealed class LanguagePackPostgreSqlTests
             Assert.True(stored.FormatOnEdit);
 
             // Imports extend the imported .gitignore, adding only the missing patterns.
-            var source = Path.Combine(root, agent.ToString("D"), "app");
+            var source = Path.Combine(root, WorkspaceSettings.UsersDirectory, user.Id.ToString("D"), agent.ToString("D"), "app");
             Directory.CreateDirectory(source);
             await File.WriteAllTextAsync(Path.Combine(source, ".gitignore"), "*.o", token);
             using (var imported = await client.PostAsJsonAsync("/api/projects", new

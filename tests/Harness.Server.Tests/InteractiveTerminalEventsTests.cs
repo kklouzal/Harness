@@ -276,7 +276,7 @@ public sealed class InteractiveTerminalEventsTests
         new(connectionString, user, configureServices: services =>
         {
             services.RemoveAll<IOwnerRuntimes>();
-            services.AddSingleton<IExecRuntime>(runtime);
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
         });
 
     private static string Path(Guid conversationId, Guid runId, Guid sessionId) =>

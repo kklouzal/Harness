@@ -7,8 +7,9 @@ namespace Harness.Server.Tests;
 
 public sealed class PlaywrightPageToolTests : IDisposable
 {
-    private readonly string _workspaceRoot = Path.Combine(
-        Path.GetTempPath(), "harness-playwright-tests", Guid.NewGuid().ToString("N"));
+    // A runtime's tree is its mount: it exists before anything runs.
+    private readonly string _workspaceRoot = Directory.CreateDirectory(Path.Combine(
+        Path.GetTempPath(), "harness-playwright-tests", Guid.NewGuid().ToString("N"))).FullName;
 
     [Theory]
     [InlineData("screenshot")]

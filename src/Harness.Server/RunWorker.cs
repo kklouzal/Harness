@@ -6447,6 +6447,7 @@ internal sealed class RunWorker(
             OperationCanceledException => "Run was cancelled.",
             GoalLedgerUnavailableException => Bound(exception.Message, MaxErrorLength),
             ForegroundSettlementException => Bound(exception.Message, MaxErrorLength),
+            OwnerRuntimeUnavailableException => Bound(exception.Message, MaxErrorLength),
             InvalidOperationException => Bound(exception.Message, MaxErrorLength),
             _ => "Run failed unexpectedly."
         };

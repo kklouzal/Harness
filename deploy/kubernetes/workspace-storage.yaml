@@ -270,7 +270,7 @@ spec:
 
 ---
 # Language packs (docs/language-packs.md): written by the server, mounted
-# read-only into the execution sidecar at /opt/harness-tools.
+# read-only into each owner's execution container at /opt/harness-tools.
 apiVersion: v1
 kind: PersistentVolume
 metadata:

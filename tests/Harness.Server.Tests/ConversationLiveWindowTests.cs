@@ -214,7 +214,7 @@ public sealed partial class ConversationEventsTests
             await using var factory = new DatabaseApplicationFactory(cs, owner, configureServices: services =>
             {
                 services.RemoveAll<IOwnerRuntimes>();
-                services.AddSingleton<IExecRuntime>(runtime);
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
             });
             using var client = factory.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;

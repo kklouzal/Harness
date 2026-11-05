@@ -123,6 +123,8 @@ test('runtime status decodes available and unavailable reports', () => {
   assert.deepEqual(readLanguagePackRuntime(runtime), runtime)
   const unavailable = { status: 'unavailable', error: 'The execution service is not reachable.', limits: null, sessions: [] }
   assert.deepEqual(readLanguagePackRuntime(unavailable), unavailable)
+  const stopped = { status: 'stopped', error: null, limits: null, sessions: [] }
+  assert.deepEqual(readLanguagePackRuntime(stopped), stopped)
   const unknownMemory = structuredClone(runtime); unknownMemory.sessions[0]!.rssBytes = null as never
   assert.equal(readLanguagePackRuntime(unknownMemory).sessions[0]!.rssBytes, null)
 })

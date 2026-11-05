@@ -7,6 +7,8 @@ namespace Harness.Server.Tests;
 internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyCollection<Guid>? runningOwners = null) : IOwnerRuntimes
 {
     private readonly INativeWorkerClient _native = new NoLiveWork();
+    /// <summary>The runtime standing in, for tests that inspect or script it.</summary>
+    internal IExecRuntime? Runtime => runtime;
     internal Guid Generation { get; } = Guid.NewGuid();
     internal OwnerRuntimeStatus Status { get; set; } = new(OwnerRuntimeStates.Stopped, null, null, null, false);
     /// <summary>Every acquisition: what would have started a Pod in production.</summary>

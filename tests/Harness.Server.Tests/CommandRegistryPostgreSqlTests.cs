@@ -35,9 +35,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 sp.GetRequiredService<ICommandInterpolationPolicy>(), NullLogger<CommandInterpolationRunner>.Instance));
         });
 
-    private static void WriteTemplate(string root, Guid agentId, string directory, string name, string content)
+    private static void WriteTemplate(string root, Guid owner, Guid agentId, string directory, string name, string content)
     {
-        var path = Path.Combine(root, agentId.ToString("D"), directory);
+        var path = Path.Combine(root, WorkspaceSettings.UsersDirectory, owner.ToString("D"), agentId.ToString("D"), directory);
         Directory.CreateDirectory(path);
         File.WriteAllText(Path.Combine(path, name), content);
     }
@@ -96,13 +96,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("review", Assert.Single((await JsonAsync(await client.GetAsync("/api/command-templates"),
                 HttpStatusCode.OK)).EnumerateArray()).GetProperty("name").GetString());
 
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "review.md", "Workspace review");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "deploy.md",
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "review.md", "Workspace review");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "deploy.md",
                 "---\ndescription: Deploy\n---\nDeploy $1");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "status.md", "Shadowed status");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "Bad.md", "Bad name");
-            WriteTemplate(root, conversation.AgentId, ".opencode/command", "deploy.md", "OpenCode deploy");
-            WriteTemplate(root, conversation.AgentId, ".claude/commands", "claude-only.md",
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "status.md", "Shadowed status");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "Bad.md", "Bad name");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".opencode/command", "deploy.md", "OpenCode deploy");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".claude/commands", "claude-only.md",
                 "---\nallowed-tools: Bash(git:*)\n---\nFrom Claude");
 
             Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync("/api/commands")).StatusCode);
@@ -164,13 +164,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
             var workspace = Path.Combine(root, conversation.AgentId.ToString("D"));
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "deploy.md",
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "deploy.md",
                 "---\ndescription: Deploy\n---\nDeploy $1 using $2.\nState: !`echo run >> runs.txt; wc -l < runs.txt; printf '%s|' \"$@\"`");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "denied.md", "Never !`forbidden thing`");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "switch.md", "---\nmodel: test-model\n---\nUse $ARGUMENTS");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "unknown-model.md", "---\nmodel: invented\n---\nx");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore $ARGUMENTS");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside-shell.md",
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "denied.md", "Never !`forbidden thing`");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "switch.md", "---\nmodel: test-model\n---\nUse $ARGUMENTS");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "unknown-model.md", "---\nmodel: invented\n---\nx");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore $ARGUMENTS");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "aside-shell.md",
                 "---\nsubagent: true\n---\nExplore !`echo ran > aside-shell.txt`");
 
             var status = await JsonAsync(await CommandAsync(client, conversation.Id, "status"), HttpStatusCode.OK);
@@ -293,8 +293,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
             var workspace = Path.Combine(root, conversation.AgentId.ToString("D"));
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "mark.md", "Mark !`echo ran > child-marker.txt`");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "elsewhere.md",
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "mark.md", "Mark !`echo ran > child-marker.txt`");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "elsewhere.md",
                 "---\nsubagent: true\n---\nExplore $ARGUMENTS");
             await JsonAsync(await client.PostAsJsonAsync("/api/command-templates",
                 new { name = "owned", content = "Global $ARGUMENTS" }), HttpStatusCode.Created);
@@ -372,7 +372,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await using var factory = CommandFactory(connectionString, owner, root);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore $ARGUMENTS");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore $ARGUMENTS");
             const string requestId = "aside-race";
             var created = CommandConversationIds.For(conversation.Id, requestId);
             var content = "[Harness command /aside · .harness/commands/aside.md]\nExplore the logs";
@@ -444,8 +444,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var accountId = Guid.NewGuid();
             await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
                 conversation.AgentId, conversation.Id);
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "deploy.md", "Deploy $1: !`echo ok`");
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "deploy.md", "Deploy $1: !`echo ok`");
+            WriteTemplate(root, conversation.OwnerUserId, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore");
             var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
             var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
             var worker = CreateInboxWorker(factory, inbox);

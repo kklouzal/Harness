@@ -21,6 +21,7 @@ public sealed class CodingProjectsPostgreSqlTests
     private sealed class Harness : IAsyncDisposable
     {
         internal required CurrentUser Owner { get; init; }
+        internal string OwnerRoot => Path.Combine(Root, WorkspaceSettings.UsersDirectory, Owner.Id.ToString("D"));
         internal required DatabaseApplicationFactory Factory { get; init; }
         internal required HttpClient Client { get; init; }
         internal required string Root { get; init; }
@@ -138,9 +139,9 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal("ready", project.GetProperty("state").GetString());
             Assert.Equal("main", project.GetProperty("defaultBranch").GetString());
             var id = project.GetProperty("id").GetGuid();
-            Assert.True(File.Exists(Path.Combine(harness.Root, "projects", id.ToString("D"), "repo.git", "HEAD")));
+            Assert.True(File.Exists(Path.Combine(harness.OwnerRoot, "projects", id.ToString("D"), "repo.git", "HEAD")));
             Assert.Contains("/.harness/exec-output/", await File.ReadAllTextAsync(
-                Path.Combine(harness.Root, "projects", id.ToString("D"), "repo.git", "info", "exclude"), Token));
+                Path.Combine(harness.OwnerRoot, "projects", id.ToString("D"), "repo.git", "info", "exclude"), Token));
             using var rules = await harness.Client.GetAsync("/api/rules", Token);
             Assert.Contains((await Json(rules)).GetProperty("rules").EnumerateArray(),
                 rule => rule.GetProperty("scope").GetString() == "project" && rule.GetProperty("projectId").GetGuid() == id);
@@ -150,7 +151,7 @@ public sealed class CodingProjectsPostgreSqlTests
 
         // Import copies the subtree: links are recreated literally, nested repositories and runtime
         // directories are skipped, and a link on the source path is refused.
-        var workspace = Path.Combine(harness.Root, agent.ToString("D"));
+        var workspace = Path.Combine(harness.OwnerRoot, agent.ToString("D"));
         Directory.CreateDirectory(Path.Combine(workspace, "app", "src"));
         Directory.CreateDirectory(Path.Combine(workspace, "app", ".git"));
         Directory.CreateDirectory(Path.Combine(workspace, "app", ".home"));
@@ -178,7 +179,7 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal([".harness/commands/review.md", "link", "src/main.c"], files.Split('\n'));
         Assert.Equal("120000", (await GitAsync(harness, root, "ls-tree", "refs/heads/main", "link")).Split(' ')[0]);
         Assert.Equal("../../outside/secret", await GitAsync(harness, root, "cat-file", "blob", "refs/heads/main:link"));
-        Assert.Empty(Directory.EnumerateDirectories(Path.Combine(harness.Root, "projects", importedId.ToString("D"), "worktrees")));
+        Assert.Empty(Directory.EnumerateDirectories(Path.Combine(harness.OwnerRoot, "projects", importedId.ToString("D"), "worktrees")));
 
         // The file browser reads the default branch.
         using var listing = await harness.Client.GetAsync($"/api/projects/{importedId}/files?path=src", Token);
@@ -190,7 +191,7 @@ public sealed class CodingProjectsPostgreSqlTests
 
         using (var delete = await harness.Client.DeleteAsync($"/api/projects/{importedId}", Token))
             Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
-        Assert.False(Directory.Exists(Path.Combine(harness.Root, "projects", importedId.ToString("D"))));
+        Assert.False(Directory.Exists(Path.Combine(harness.OwnerRoot, "projects", importedId.ToString("D"))));
     }
 
     [PostgreSqlFact]
@@ -213,7 +214,7 @@ public sealed class CodingProjectsPostgreSqlTests
                 seed.Parameters.AddWithValue("owner", other.Id);
                 await seed.ExecuteNonQueryAsync(Token);
             }
-            var workspace = Path.Combine(harness.Root, foreign.ToString("D"), "app");
+            var workspace = Path.Combine(harness.Root, "users", other.Id.ToString("D"), foreign.ToString("D"), "app");
             Directory.CreateDirectory(workspace);
             await File.WriteAllTextAsync(Path.Combine(workspace, "secret.txt"), "another owner's data\n", Token);
 
@@ -222,7 +223,7 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal(HttpStatusCode.NotFound, refused.StatusCode);
             using var listing = await harness.Client.GetAsync("/api/projects", Token);
             Assert.Empty((await Json(listing)).EnumerateArray());
-            var projects = Path.Combine(harness.Root, "projects");
+            var projects = Path.Combine(harness.OwnerRoot, "projects");
             Assert.False(Directory.Exists(projects) && Directory.EnumerateFileSystemEntries(projects).Any());
         }
         finally
@@ -733,7 +734,7 @@ public sealed class CodingProjectsPostgreSqlTests
         using (var delete = await harness.Client.DeleteAsync($"/api/conversations/{conversation}", Token))
             Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
 
-        var runtime = (ManagedGitRuntime)harness.Factory.Services.GetRequiredService<IExecRuntime>();
+        var runtime = (ManagedGitRuntime)((TestOwnerRuntimes)harness.Factory.Services.GetRequiredService<IOwnerRuntimes>()).Runtime!;
         var archive = GitEngine.ArchiveRef(conversation);
         runtime.Intercept = arguments => arguments is ["update-ref", var reference, ..] && reference == archive
             ? new GitRunResult("failed", 128, [], "fatal: cannot lock ref"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
@@ -865,7 +866,7 @@ public sealed class CodingProjectsPostgreSqlTests
         var path = $"/api/projects/{project}/file?path=notes.txt&ref={Uri.EscapeDataString(branch.BranchName)}";
         Assert.Equal("committed\n", (await GetJsonAsync(harness, path)).GetProperty("content").GetString());
 
-        var runtime = (ManagedGitRuntime)harness.Factory.Services.GetRequiredService<IExecRuntime>();
+        var runtime = (ManagedGitRuntime)((TestOwnerRuntimes)harness.Factory.Services.GetRequiredService<IOwnerRuntimes>()).Runtime!;
         runtime.Intercept = arguments => arguments is ["cat-file", "-s", ..]
             ? new GitRunResult("failed", 128, [], "fatal: unable to read object"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
             : null;
@@ -1145,7 +1146,7 @@ public sealed class CodingProjectsPostgreSqlTests
     {
         SkipWithoutGit();
         await using var harness = await StartAsync("coding-rows");
-        var git = (ManagedGitRuntime)harness.Factory.Services.GetRequiredService<IExecRuntime>();
+        var git = (ManagedGitRuntime)((TestOwnerRuntimes)harness.Factory.Services.GetRequiredService<IOwnerRuntimes>()).Runtime!;
         int Walks() => git.Calls.Count(call => call.Any(argument => argument.Contains("%(ahead-behind:", StringComparison.Ordinal)));
         var agent = await CreateAgentAsync(harness.Client, "Ada");
         var (project, conversation) = await ProjectWithConversationAsync(harness, agent);

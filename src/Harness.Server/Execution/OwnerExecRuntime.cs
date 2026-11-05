@@ -14,3 +14,21 @@ internal sealed class UnsupportedOwnerRuntimes : IOwnerRuntimes
         Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Stopped, null, null, OwnerRuntimeUnavailableException.NoRuntime, false));
     public void MarkActivity(Guid owner) { }
 }
+
+internal static class OwnerRuntimeRegistration
+{
+    internal static IServiceCollection AddOwnerRuntimes(this IServiceCollection services, OwnerRuntimeSettings? settings)
+    {
+        if (settings is null) return services.AddSingleton<IOwnerRuntimes, UnsupportedOwnerRuntimes>();
+        services.AddSingleton(settings);
+        services.AddSingleton<OwnerRuntimeStore>();
+        services.AddSingleton<OwnerRuntimeFiles>();
+        services.AddSingleton<IOwnerPodApi, KubernetesOwnerPodApi>();
+        services.AddSingleton<IOwnerRuntimeConnector, OwnerRuntimeConnector>();
+        services.AddSingleton<IOwnerRuntimeRecovery, OwnerGenerationRecovery>();
+        services.AddSingleton<OwnerRuntimeCoordinator>();
+        services.AddSingleton<IOwnerRuntimes>(provider => provider.GetRequiredService<OwnerRuntimeCoordinator>());
+        services.AddHostedService(provider => provider.GetRequiredService<OwnerRuntimeCoordinator>());
+        return services;
+    }
+}

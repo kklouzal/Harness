@@ -428,7 +428,7 @@ public sealed class CommandRegistryTests : IDisposable
         Assert.All(seen, call =>
         {
             Assert.Equal(ExecTool.Name, call.Operation.ToolName);
-            Assert.Equal(Path.Combine(_root, agent.ToString("D")), call.Subject.WorkspaceRoot);
+            Assert.Equal(Path.Combine(_root, WorkspaceSettings.UsersDirectory, owner.ToString("D"), agent.ToString("D")), call.Subject.WorkspaceRoot);
             Assert.Null(call.Subject.ProjectId);
         });
         Assert.Equal(["git status", "rm -rf build"], seen.Select(call => call.Operation.ShellCommand));

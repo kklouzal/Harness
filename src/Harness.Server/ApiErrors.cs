@@ -18,6 +18,8 @@ internal static class ApiErrors
                 BadHttpRequestException badRequest => badRequest.StatusCode,
                 // A remote project's share is offline: an actionable, retryable refusal.
                 ProjectStorageOfflineException => StatusCodes.Status503ServiceUnavailable,
+                // The owner's execution environment or its storage cannot be used: stated plainly, with no fallback.
+                OwnerRuntimeUnavailableException => StatusCodes.Status503ServiceUnavailable,
                 _ => StatusCodes.Status500InternalServerError
             }
         });
@@ -49,6 +51,12 @@ internal static class ApiErrors
             context.ProblemDetails.Extensions["error"] = offline.Message;
             context.ProblemDetails.Extensions["code"] = ProjectStorageOfflineException.Code;
             context.ProblemDetails.Extensions["projectId"] = offline.ProjectId;
+            return;
+        }
+        if (context.Exception is OwnerRuntimeUnavailableException unavailable)
+        {
+            context.ProblemDetails.Extensions["error"] = unavailable.Message;
+            context.ProblemDetails.Extensions["code"] = unavailable.Code;
             return;
         }
         context.ProblemDetails.Extensions["error"] = MessageFor(statusCode);

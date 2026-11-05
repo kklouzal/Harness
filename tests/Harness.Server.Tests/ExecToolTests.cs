@@ -86,7 +86,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
             var linkedAgent = Guid.NewGuid();
             var agentTarget = Path.Combine(testRoot, "agent-target");
             Directory.CreateDirectory(agentTarget);
-            Directory.CreateSymbolicLink(Path.Combine(realRoot, linkedAgent.ToString("D")), agentTarget);
+            Directory.CreateSymbolicLink(Path.Combine(realRoot, WorkspaceSettings.UsersDirectory, TestWorkspaces.Owner.ToString("D"), linkedAgent.ToString("D")), agentTarget);
 
             Assert.Contains("must not be a symbolic link", Assert.Throws<InvalidOperationException>(() =>
                 settings.EnsureAgentWorkspace(TestWorkspaces.Owner, linkedAgent)).Message);
@@ -156,7 +156,8 @@ public sealed class WorkspaceSettingsTests : IDisposable
     {
         var settings = Settings(_root);
         var agent = Guid.NewGuid();
-        var workspace = Path.Combine(_root, agent.ToString("D"));
+        settings.EnsureOwner(TestWorkspaces.Owner);
+        var workspace = Path.Combine(settings.OwnerRoot(TestWorkspaces.Owner), agent.ToString("D"));
         var outside = Path.Combine(_root, "outside-setup");
         Directory.CreateDirectory(outside);
         var publicPath = swapped == "workspace" ? workspace : Path.Combine(workspace, ".tools");
@@ -214,11 +215,16 @@ public sealed class WorkspaceSettingsTests : IDisposable
         Assert.Equal(new[] { "node" }, Directory.GetFileSystemEntries(heldBin).Select(Path.GetFileName).ToArray());
     }
 
-    private static WorkspaceSettings Settings(string root) => WorkspaceSettings.FromConfiguration(
-        new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["Workspaces:RootPath"] = root
-        }).Build());
+    private static WorkspaceSettings Settings(string root)
+    {
+        var settings = WorkspaceSettings.FromConfiguration(
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Workspaces:RootPath"] = root
+            }).Build());
+        TestWorkspaces.Provision(root);
+        return settings;
+    }
 
     public void Dispose()
     {

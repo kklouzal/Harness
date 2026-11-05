@@ -195,7 +195,7 @@ public sealed class CodingTerminalsPostgreSqlTests
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
         {
             services.RemoveAll<IOwnerRuntimes>();
-            services.AddSingleton<IExecRuntime>(runtime);
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
             services.RemoveAll<TimeProvider>();
             services.AddSingleton<TimeProvider>(clock);
         });
