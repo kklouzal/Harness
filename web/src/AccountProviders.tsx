@@ -133,7 +133,9 @@ function NativeKindCard({ kind, plugin, reload }: { kind: NativeProviderKind; pl
       onConfirm={() => void act(() => api<unknown>(accountProviderPaths.erase(kind.kind), { method: 'POST' }), 'That account could not be erased. Work may still be using it.')}>Erase account</ConfirmButton>}
     {signIn.providerAccountError && <p className="provider-auth-login-error" role="alert">{signIn.providerAccountError}</p>}
     {signIn.providerLoginError && <p className="provider-auth-login-error" role="alert">{signIn.providerLoginError}</p>}
-    {!login && plugin && <button className="provider-auth-connect-button" disabled={signIn.providerLoginStarting} onClick={() => void signIn.startProviderLogin()} type="button">{signIn.providerLoginStarting ? `Starting ${kind.displayName} sign-in…` : `${kind.status.state === 'signed_in' ? 'Reconnect' : 'Sign in to'} ${kind.displayName}`}</button>}
+    {!login && signIn.providerLoginCancelled && <p className="provider-auth-login-error" role="status">Sign-in cancelled. {kind.displayName} is unavailable until a new sign-in completes.</p>}
+    {!login && !signIn.providerLoginCancelled && plugin && kind.status.state === 'signed_in' && <p className="muted">Reconnecting replaces this sign-in. Once it starts, cancelling leaves {kind.displayName} unavailable until a new sign-in completes.</p>}
+    {!login && plugin && <button className="provider-auth-connect-button" disabled={signIn.providerLoginStarting} onClick={() => void signIn.startProviderLogin()} type="button">{signIn.providerLoginStarting ? `Starting ${kind.displayName} sign-in…` : signIn.providerLoginCancelled ? `Start ${kind.displayName} sign-in again` : `${kind.status.state === 'signed_in' ? 'Reconnect' : 'Sign in to'} ${kind.displayName}`}</button>}
     {login && <div className="provider-auth-login-flow">
       <p className="provider-auth-login-status" role="status"><strong>{signIn.providerLoginCancelling ? 'Cancelling sign-in' : signIn.providerLoginError ? 'Sign-in needs attention' : 'Waiting for sign-in'}</strong><span>Complete sign-in before {formatProviderAuthenticationExpiry(login.expiresAt)}.</span></p>
       {login.flowKind === 'deviceCode' && <p aria-label={`${kind.displayName} sign-in code: ${login.userCode}`} className="provider-auth-user-code">{login.userCode}</p>}
@@ -156,6 +158,7 @@ function NativeKindCard({ kind, plugin, reload }: { kind: NativeProviderKind; pl
         : <p role="status">{signIn.providerCodeSubmission === 'submitting' ? 'Submitting authorization code…'
           : signIn.providerCodeSubmission === 'accepted' ? 'Authorization code submitted. Waiting for sign-in to finish.'
             : 'Waiting for sign-in status. Your pasted code has been cleared.'}</p>)}
+      <p className="muted">If you cancel, {kind.displayName} stays unavailable until a new sign-in completes.</p>
       <button className="secondary-button" disabled={signIn.providerLoginCancelling} onClick={() => void signIn.cancelProviderLogin()} type="button">{signIn.providerLoginCancelling ? 'Cancelling sign-in…' : 'Cancel sign-in'}</button>
     </div>}
     {kind.configurations.length > 0 && <ul className="provider-list">
