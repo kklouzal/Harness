@@ -201,8 +201,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                    enabled, display_order, embedding_dimensions, configuration::text, embedding_space_generation
             FROM providers WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", providerId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -266,8 +266,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                AND p.owner_user_id = d.owner_user_id
             WHERE d.owner_user_id = @owner_user_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

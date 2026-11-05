@@ -153,8 +153,8 @@ internal static class AttachmentEndpoints
               AND message_id IS NULL AND source_tool_execution_id IS NULL
             ORDER BY created_at, id;
             """;
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         command.Parameters.AddWithValue("conversation", conversationId);
@@ -332,8 +332,8 @@ internal static class AttachmentEndpoints
             FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner AND message_id IS NOT NULL;
             """;
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         if (await ReserveForResponseAsync(connection, """
             SELECT octet_length(content) FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner AND message_id IS NOT NULL;
@@ -373,8 +373,8 @@ internal static class AttachmentEndpoints
             FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner;
             """;
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         if (await ReserveForResponseAsync(connection, generatedImage ? """
             SELECT octet_length(a.content)
             FROM message_attachments a

@@ -470,8 +470,8 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
               AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
             ON CONFLICT DO NOTHING;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -531,8 +531,8 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                       o.native_scope_id, o.native_conversation_id, o.content,
                       candidate.binding_active;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
@@ -555,8 +555,8 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             SET first_audio_at=clock_timestamp(), updated_at=clock_timestamp()
             WHERE id=@id AND status='playing' AND attempt_count=@attempt AND first_audio_at IS NULL;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", item.Id);
         command.Parameters.AddWithValue("attempt", item.AttemptNumber);
@@ -577,8 +577,8 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                 completed_at=clock_timestamp(), updated_at=clock_timestamp()
             WHERE id=@id AND status='playing' AND attempt_count=@attempt;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", item.Id);
         command.Parameters.AddWithValue("attempt", item.AttemptNumber);

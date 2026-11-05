@@ -270,8 +270,8 @@ internal static class CommandEndpoints
     private static async Task<FeatureEndpoints.ConversationResponse?> ReadConversationAsync(
         IConfiguration configuration, Guid owner, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), owner, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name, c.selected_model, c.reasoning_effort, cc.project_id,
                 t.parent_conversation_id

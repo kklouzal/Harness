@@ -196,8 +196,8 @@ internal sealed class EmbeddingSpaceGuard
             ORDER BY d.owner_user_id
             LIMIT @limit;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("limit", OwnersPerPass);
         command.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, (object?)ownerUserId ?? DBNull.Value);
@@ -230,8 +230,8 @@ internal sealed class EmbeddingSpaceGuard
             ORDER BY am.embedded_at DESC, am.source_message_id
             LIMIT @limit;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
@@ -256,8 +256,8 @@ internal sealed class EmbeddingSpaceGuard
              AND am.embedding_provider_fingerprint=@fingerprint AND am.embedding_dimensions=@dimensions
             ORDER BY sample.source_message_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("sources", NpgsqlDbType.Array | NpgsqlDbType.Uuid,
             fresh.Select(sample => sample.SourceId).ToArray());
@@ -281,9 +281,9 @@ internal sealed class EmbeddingSpaceGuard
     private async Task<int?> AdoptAsync(
         ProviderConfig provider, byte[] fingerprint, int dimensions, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, provider.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var registryLock = new NpgsqlCommand(
             "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
         {

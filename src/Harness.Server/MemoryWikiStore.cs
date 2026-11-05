@@ -69,8 +69,8 @@ internal sealed partial class MemoryWikiStore
             """;
         // Every row has the same query-term denominator, so counting matched terms
         // preserves the existing lexical ranking without repeated division.
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -120,8 +120,8 @@ internal sealed partial class MemoryWikiStore
             LIMIT @limit;
             """;
         var results = new List<WikiPage>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -179,8 +179,8 @@ internal sealed partial class MemoryWikiStore
             LIMIT @limit;
             """;
         var pages = new List<WikiPage>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -211,9 +211,9 @@ internal sealed partial class MemoryWikiStore
                     clock_timestamp(), agent_memory_wiki_pages.updated_at + interval '1 microsecond')
             RETURNING id, path, title, markdown, created_at, updated_at, revision;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, ownerUserId, agentId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -242,8 +242,8 @@ internal sealed partial class MemoryWikiStore
         object selectorValue,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -297,8 +297,8 @@ internal sealed partial class MemoryEditQueue
             DO UPDATE SET id = memory_write_candidates.id
             RETURNING id, action, content, status;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -403,9 +403,9 @@ internal sealed partial class MemoryEditQueue
                       queued.effective_at, queued.evidence_message_ids;
             """;
         var results = new List<MemoryEditRequest>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         Guid owner;
         Guid agent;
         await using (var select = new NpgsqlCommand(selectScopeSql, connection, transaction))
@@ -465,8 +465,8 @@ internal sealed partial class MemoryEditQueue
         Guid requestId,
         CancellationToken cancellationToken = default)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT candidate.id, candidate.action, candidate.status,
                    suppression.memory_id IS NOT NULL,
@@ -536,8 +536,8 @@ internal sealed partial class MemoryEditQueue
             LIMIT @limit;
             """;
         var results = new List<StoredMemorySearchResult>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -578,8 +578,8 @@ internal sealed partial class MemoryEditQueue
             ORDER BY updated_at DESC, id
             LIMIT @limit;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -618,9 +618,9 @@ internal sealed partial class MemoryEditQueue
             || suppressedMemoryIds.Any(id => !suppliedMemoryIds.Contains(id))
             || (suppressedMemoryIds.Count > 0 && requests.All(request =>
                 request.Action == MemoryEditAction.Remember))) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, first.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Source corrections lock message rows before invalidating dreamed
         // candidates. Acquire source-message read locks before the candidate
         // lease, rather than invert that order while checking suppression proof.
@@ -955,9 +955,9 @@ internal sealed partial class MemoryEditQueue
     {
         if (requests.Count == 0) return true;
         if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, first.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("ids", ids);
         command.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);

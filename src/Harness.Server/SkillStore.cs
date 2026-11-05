@@ -290,7 +290,8 @@ internal sealed class SkillStore
 
     internal async Task<SkillMode> GetModeAsync(Guid owner, CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("SELECT mode FROM user_skill_settings WHERE owner_user_id=@owner", connection);
         command.Parameters.AddWithValue("owner", owner);
         return ParseMode(await command.ExecuteScalarAsync(cancellationToken) as string);
@@ -299,7 +300,8 @@ internal sealed class SkillStore
     internal async Task SetModeAsync(Guid owner, SkillMode mode, CancellationToken cancellationToken = default)
     {
         if (!Enum.IsDefined(mode)) throw new ArgumentOutOfRangeException(nameof(mode));
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO user_skill_settings(owner_user_id,mode) VALUES(@owner,@mode)
             ON CONFLICT(owner_user_id) DO UPDATE SET mode=excluded.mode,updated_at=clock_timestamp(),
@@ -327,7 +329,8 @@ internal sealed class SkillStore
     private async Task<IReadOnlyList<StoredSkill>> SearchAsync(Guid owner, Guid agent, string query, bool learning, CancellationToken cancellationToken)
     {
         query = SkillContract.NormalizeQuery(query);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             WITH terms AS MATERIALIZED (
               SELECT DISTINCT term,plainto_tsquery('simple',term) AS token
@@ -381,7 +384,8 @@ internal sealed class SkillStore
     internal async Task<StoredSkill?> GetRevisionAsync(Guid owner, Guid agent, Guid id, int revision,
         CancellationToken cancellationToken = default)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason
             FROM skills s JOIN skill_revisions r ON r.skill_id=s.id
@@ -547,7 +551,8 @@ internal sealed class SkillStore
 
     internal async Task<bool> RecordUseAsync(Guid owner, Guid agent, Guid skillId, string receipt, CancellationToken cancellationToken = default, Guid? runId = null)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        var connection = ownerDb.Connection;
         return await RecordUseAsync(connection, null, owner, agent, skillId, receipt, cancellationToken, runId);
     }
 
@@ -580,8 +585,9 @@ internal sealed class SkillStore
         CancellationToken cancellationToken = default)
     {
         if (expectedRevision <= 0) throw new ArgumentOutOfRangeException(nameof(expectedRevision));
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var mode = new NpgsqlCommand("SELECT mode FROM user_skill_settings WHERE owner_user_id=@owner FOR SHARE", connection, transaction);
         mode.Parameters.AddWithValue("owner", owner);
         var activeMode = ParseMode(await mode.ExecuteScalarAsync(cancellationToken) as string) == SkillMode.Active;
@@ -610,8 +616,9 @@ internal sealed class SkillStore
     {
         var sweepTime = _timeProvider.GetUtcNow().UtcDateTime;
         var cutoff = sweepTime - TimeSpan.FromDays(StorageGovernanceStore.MinimumAgeDays);
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var reason = new NpgsqlCommand("SELECT set_config('harness.skill_cleanup','retention',true)", connection, transaction))
             await reason.ExecuteNonQueryAsync(cancellationToken);
         var removed = 0;

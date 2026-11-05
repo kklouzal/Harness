@@ -164,9 +164,9 @@ internal sealed class BuiltInCommands(
 
     private async Task<CommandResult> StopAsync(CommandInvocation invocation, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var route = await invocation.Authority.ReadAsync(connection, transaction, true, cancellationToken);
         if (route is null) return CommandResult.Denied();
 
@@ -238,9 +238,9 @@ internal sealed class BuiltInCommands(
         }
         // The web keeps the old conversation and opens a new one for the same agent
         // with the current provider, model and thinking selection.
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var route = await invocation.Authority.ReadAsync(connection, transaction, true, cancellationToken);
         if (route is null) return CommandResult.Denied();
         var created = CommandConversationIds.For(route.ConversationId, invocation.Request.RequestKey);
@@ -324,9 +324,9 @@ internal sealed class BuiltInCommands(
         string? reasoning,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var current = await invocation.Authority.ReadAsync(connection, transaction, true, cancellationToken);
         if (current is null) return SelectionUpdateStatus.Denied;
         if (current.ConversationId != discovered.ConversationId

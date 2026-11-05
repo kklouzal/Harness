@@ -445,8 +445,8 @@ internal sealed class CommandTemplateExpander(
 
     private async Task<IReadOnlyList<Guid>> FindAgentsAsync(Guid ownerUserId, string agent, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT id FROM agents
             WHERE owner_user_id=@owner AND (name=@agent OR id::text=lower(@agent))

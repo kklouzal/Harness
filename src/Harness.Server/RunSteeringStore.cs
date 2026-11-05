@@ -159,9 +159,9 @@ internal static class RunSteeringStore
         RunWorker.RunClaim claim,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         Guid scopeId;
         await using (var run = new NpgsqlCommand("""
             SELECT execution_scope_id FROM runs WHERE id=@run AND owner_user_id=@owner

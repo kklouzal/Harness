@@ -511,8 +511,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     internal static async Task<bool> IsCodingConversationAsync(string connectionString, Guid conversationId,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"SELECT {IsCodingConversationSql("@conversation")};", connection);
         command.Parameters.AddWithValue("conversation", conversationId);
         return await command.ExecuteScalarAsync(cancellationToken) is true;

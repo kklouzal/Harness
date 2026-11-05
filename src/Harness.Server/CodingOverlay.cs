@@ -186,8 +186,8 @@ internal static class CodingOverlay
     internal static async Task<ForkNote?> PendingForkNoteAsync(string connectionString, Guid codingConversationId,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT source.title, k.sequence, k.kind, k.label, k.commit_sha
             FROM coding_conversations cc
@@ -207,8 +207,8 @@ internal static class CodingOverlay
     internal static async Task<IReadOnlyList<FileRewindNote>> PendingRewindNotesAsync(string connectionString,
         Guid codingConversationId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT w.id, k.sequence, k.kind, w.created_at, w.restored_paths
             FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
@@ -233,8 +233,8 @@ internal static class CodingOverlay
         string windowKey, Guid anchorMessageId, CodingMode mode, string content, IReadOnlyList<Guid> notedRewinds,
         bool forkNoted, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             WITH authority AS MATERIALIZED (
                 SELECT run.id FROM runs run

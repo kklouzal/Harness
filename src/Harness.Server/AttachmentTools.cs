@@ -256,9 +256,9 @@ internal sealed class AssistantAttachmentService(
             relativePath, workspace, bytes, cancellationToken);
         try
         {
-            await using var connection = new NpgsqlConnection(_connectionString);
-            await connection.OpenAsync(cancellationToken);
-            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerUserId, cancellationToken);
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
             await using (var active = new NpgsqlCommand("""
             SELECT tool.provider_tool_name
             FROM tool_executions tool

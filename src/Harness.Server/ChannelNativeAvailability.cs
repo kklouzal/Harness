@@ -30,8 +30,8 @@ internal static class ChannelNativeAvailability
             )
             SELECT max(at),COALESCE(bool_or(NOT isfinite(at)),FALSE) FROM observations;
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("account", account);
@@ -135,9 +135,9 @@ internal static class ChannelNativeAvailability
         Guid owner, Guid account, string scope, bool viewText, DateTime observedAt, CancellationToken token)
     {
         ValidateTime(observedAt);
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await ApplyScopePermissionAsync(connection, transaction, owner, account, scope, viewText, observedAt, token);
         await transaction.CommitAsync(token);
     }

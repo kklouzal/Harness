@@ -12,8 +12,8 @@ internal static class ProviderDeletion
         Guid providerId, IConfiguration configuration, CurrentIdentity identity,
         ProviderPluginDescriptorCatalog plugins, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         var preview = await ReadPreviewAsync(connection, null, identity.User.Id,
             providerId, plugins, cancellationToken);
         return preview is null ? Results.NotFound() : Results.Ok(preview);
@@ -25,9 +25,9 @@ internal static class ProviderDeletion
         CancellationToken cancellationToken, long? expectedConversationCount = null,
         Guid? expectedReplacementProviderId = null, string? expectedReplacementModel = null)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         try
         {
             await using (var owner = Command("SELECT id FROM users WHERE id=@owner FOR UPDATE",

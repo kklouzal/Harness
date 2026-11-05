@@ -23,8 +23,8 @@ internal static class ToolMediaPreviews
         Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT preview.media_type, octet_length(preview.content) " + OwnedPreview, connection);
         command.Parameters.AddWithValue("id", toolExecutionId);
@@ -42,8 +42,8 @@ internal static class ToolMediaPreviews
         Guid toolExecutionId, bool? download, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT preview.content, preview.media_type, encode(preview.sha256, 'hex') " + OwnedPreview, connection);
         command.Parameters.AddWithValue("id", toolExecutionId);

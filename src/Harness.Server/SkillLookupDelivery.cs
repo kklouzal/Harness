@@ -12,9 +12,9 @@ internal static class SkillLookupDelivery
     {
         if (selected.Count > 3 || selected.Select(skill => skill.Id).Distinct().Count() != selected.Count)
             throw new ArgumentException("Skill lookup delivery requires at most three distinct skills.");
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Keep the conversation alive and participate in the evidence fence,
         // without blocking a source writer's compatible KEY SHARE acquisition.
         // An exclusive conversation lock here would invert source-row -> fence

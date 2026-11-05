@@ -220,8 +220,8 @@ internal sealed class SideQuestionService(
     // the run owns the provider lane.
     private async Task RefuseBusyAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @conversation AND owner_user_id = @owner
                        AND status IN ('queued', 'running')),
@@ -249,8 +249,8 @@ internal sealed class SideQuestionService(
         CancellationToken cancellationToken)
     {
         var id = Guid.NewGuid();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE side_question_calls SET status = 'unknown', completed_at = clock_timestamp()
             WHERE status = 'started' AND created_at < clock_timestamp() - @stale;
@@ -285,8 +285,8 @@ internal sealed class SideQuestionService(
         try
         {
             using var accounting = new CancellationTokenSource(TimeSpan.FromSeconds(7), _clock);
-            await using var connection = new NpgsqlConnection(_connectionString);
-            await connection.OpenAsync(accounting.Token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, accounting.Token);
+            var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 UPDATE side_question_calls
                 SET status = @status, failure = @failure, prompt_tokens = @prompt, completion_tokens = @completion,

@@ -122,3 +122,34 @@ internal static class SystemDb
         }
     }
 }
+
+/// <summary>
+/// Account enumeration for system work: schedulers visit each owner, then claim due work in that owner's
+/// transaction, so no query reads across owners. The directory holds identity and state, no content.
+/// </summary>
+internal static class AccountDirectory
+{
+    /// <summary>Owners whose work may start: only active accounts.</summary>
+    internal static Task<IReadOnlyList<Guid>> ActiveOwnersAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM users WHERE state = 'active' ORDER BY id", cancellationToken);
+
+    /// <summary>Every owner in any state, for settlement, retention and deletion maintenance only.</summary>
+    internal static Task<IReadOnlyList<Guid>> AllOwnersAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM users ORDER BY id", cancellationToken);
+
+    private static async Task<IReadOnlyList<Guid>> ReadAsync(string connectionString, string sql, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var owners = new List<Guid>();
+        while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));
+        return owners;
+    }
+}
+
+internal static class OwnerConversionMarker
+{
+    // Removed when the store conversion finishes: marks a site whose owner still needs deriving.
+    internal static Guid OWNER_REQUIRED => throw new InvalidOperationException("Unconverted owner site.");
+}

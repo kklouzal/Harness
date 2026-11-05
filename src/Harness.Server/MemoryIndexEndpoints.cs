@@ -39,9 +39,9 @@ internal sealed partial class MemoryStore
 
     internal async Task<IndexStatus?> GetIndexStatusAsync(Guid owner, Guid agent, CancellationToken token = default)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, token, System.Data.IsolationLevel.RepeatableRead);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var exists = new NpgsqlCommand("SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner", connection, transaction))
         {
             exists.Parameters.AddWithValue("agent", agent); exists.Parameters.AddWithValue("owner", owner);
@@ -86,9 +86,9 @@ internal sealed partial class MemoryStore
     {
         if (ids.Count is < 1 or > 100 || ids.Any(id => id == Guid.Empty) || ids.Distinct().Count() != ids.Count)
             throw new ArgumentException("Invalid memory index recovery selection.", nameof(ids));
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         void AddScope(NpgsqlCommand command)
         {
             command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);

@@ -99,8 +99,8 @@ internal sealed class ChannelInboxStore(
                 @question_id, @command_name, @user_name, @reply_user_name)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
         command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
@@ -192,8 +192,8 @@ internal sealed class ChannelInboxStore(
 
     internal async Task<ChannelInboundReceipt?> ClaimAsync(CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(ClaimSql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
@@ -239,8 +239,8 @@ internal sealed class ChannelInboxStore(
               AND attempt_count=@attempt
             RETURNING status=@status;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("status", status);
@@ -259,8 +259,8 @@ internal sealed class ChannelInboxStore(
         CancellationToken cancellationToken,
         ChannelMessagePresentation? presentation = null)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         var applied = await FinishWithResponseAsync(connection, null, receipt, status, disposition, content, presentation, cancellationToken);
         SignalFinished(applied);
         return applied is true;
@@ -352,8 +352,8 @@ internal sealed class ChannelInboxStore(
             WHERE id=@id AND owner_user_id=@owner AND status='processing'
               AND attempt_count=@attempt;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("disposition", disposition);
@@ -372,8 +372,8 @@ internal sealed class ChannelInboxStore(
             WHERE id=@id AND owner_user_id=@owner AND status='processing' AND attempt_count=@attempt
                 AND turn_revision=@revision AND source_mutation_revision=@source_revision;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddReceiptParameters(command, receipt);
         await command.ExecuteNonQueryAsync(cancellationToken);
@@ -396,8 +396,8 @@ internal sealed class ChannelInboxStore(
             """;
     internal async Task<bool> HasPendingCurrentAttachmentCleanupAsync(ChannelInboundReceipt receipt, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(PendingAttachmentCleanupSql, connection);
         AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("account", receipt.AccountId);
@@ -846,9 +846,9 @@ internal sealed class ChannelInboxWorker(
               AND u.native_user_id = @user_id AND u.enabled
             FOR UPDATE OF b;
             """;
-        await using var connection = new NpgsqlConnection(store.ConnectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(store.ConnectionString, receipt.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var ownerLock = new NpgsqlCommand(
             "SELECT 1 FROM users WHERE id=@owner_user_id FOR UPDATE", connection, transaction))
         {
@@ -1374,8 +1374,8 @@ internal sealed class ChannelTypingWorker(
               AND a.authentication_state IN ('not_required','authenticated')
             ORDER BY e.created_at, e.id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var result = new Dictionary<Guid, ChannelTypingTarget>();
@@ -1472,8 +1472,8 @@ internal sealed class ChannelOutboxStore(
             FROM channel_inbound_events WHERE id=@event_id
             ON CONFLICT DO NOTHING;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("event_id", eventId);
         command.Parameters.AddWithValue("content", content);
@@ -1490,8 +1490,8 @@ internal sealed class ChannelOutboxStore(
     // projected assistant rows.
     internal async Task ProjectResponsesAsync(CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(_projectResponsesSql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (await reader.ReadAsync(cancellationToken)
@@ -1545,8 +1545,8 @@ internal sealed class ChannelOutboxStore(
                 presentation_pending=false, updated_at=clock_timestamp()
             WHERE id=@id AND status='queued' AND presentation_pending;
             """;
-        await using var updateConnection = new NpgsqlConnection(_connectionString);
-        await updateConnection.OpenAsync(cancellationToken);
+        await using var updateConnectionOwnerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var updateConnection = updateConnectionOwnerDb.Connection;
         await using var update = new NpgsqlCommand(updateSql, updateConnection);
         update.Parameters.AddWithValue("id", source.Id);
         update.Parameters.AddWithValue("content", projection.Content);
@@ -1581,8 +1581,8 @@ internal sealed class ChannelOutboxStore(
         long count = 0, bytes = 0;
         if (reply.SourceMessageId is { } messageId)
         {
-            await using var connection = new NpgsqlConnection(_connectionString);
-            await connection.OpenAsync(cancellationToken);
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, reply.OwnerUserId, cancellationToken);
+            var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 SELECT count(*), COALESCE(sum(byte_length), 0)::bigint
                 FROM message_attachments
@@ -1897,8 +1897,8 @@ internal sealed class ChannelOutboxStore(
               AND status='succeeded'
             ORDER BY run_sequence DESC, id DESC LIMIT 1;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("run_id", runId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -1996,8 +1996,8 @@ internal sealed class ChannelOutboxStore(
             ) reasoning
             ORDER BY run_sequence DESC, id DESC LIMIT 4;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("run_id", runId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -2128,9 +2128,9 @@ internal sealed class ChannelOutboxStore(
               ON a.id=claimed.account_id AND a.owner_user_id=claimed.owner_user_id
             INNER JOIN channel_inbound_events e ON e.id=claimed.source_event_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         Guid id;
         Guid accountId;
@@ -2272,8 +2272,8 @@ internal sealed class ChannelOutboxStore(
             WHERE outbox_id=changed.id
               AND attempt_number=changed.attempt_count AND outcome='sending';
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", item.Id);
         command.Parameters.AddWithValue("attempt", item.AttemptNumber);
@@ -2353,8 +2353,8 @@ internal sealed class ChannelOutboxStore(
             FROM changed c
             WHERE d.outbox_id=c.id AND d.attempt_number=c.attempt_count;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", deliveryId);
         command.Parameters.AddWithValue("account_id", account.Id);

@@ -20,8 +20,8 @@ internal static class PersistentGoalEndpoints
         if ((limit ?? 25) is < 1 or > 50 || state is not (null or "all" or "active" or "paused" or "satisfied" or "cancelled")
             || !TryCursor(after, out var cursor) || cursor?.GoalId is not null)
             return Results.BadRequest(new { error = "Invalid goal page: limit must be 1–50, with a valid state and cursor." });
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, token);
+        var connection = ownerDb.Connection;
         var scope = await ResolveScopeAsync(connection, identity.User.Id, conversationId, runId, token);
         if (scope is null) return Results.NotFound(new { error = "Goal scope not found." });
         if (cursor is not null && cursor.ScopeId != scope)
@@ -110,8 +110,8 @@ internal static class PersistentGoalEndpoints
         if ((limit ?? 10) is < 1 or > 50 || !TryCursor(after, out var cursor)
             || cursor is not null && cursor.GoalId != goalId)
             return Results.BadRequest(new { error = "Invalid goal-history page or cursor." });
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, token);
+        var connection = ownerDb.Connection;
         // A node lookup owns its historical scope; it must not silently switch
         // to the latest scheduled occurrence when no run selector was supplied.
         await using var find = new NpgsqlCommand("""

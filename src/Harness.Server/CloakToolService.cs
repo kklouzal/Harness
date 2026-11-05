@@ -322,9 +322,9 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
     private async Task RequireCurrentAsync(RunWorker.RunClaim claim, Guid agent, Guid execution, string tool,
         Binding binding, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Match channel mutation order: account, binding, optional child, then
         // active work. Generic snapshot reads deliberately acquire no row locks.
         await using (var accountLock = new NpgsqlCommand("SELECT id FROM channel_accounts WHERE id=@account AND owner_user_id=@owner FOR SHARE;", connection, transaction))
@@ -367,8 +367,8 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
             JOIN channel_inbound_events e ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
             WHERE r.id=@run AND r.owner_user_id=@owner
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("run", claim.Id);
         command.Parameters.AddWithValue("owner", claim.OwnerUserId);

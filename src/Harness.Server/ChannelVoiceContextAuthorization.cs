@@ -35,8 +35,8 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
               AND b.native_thread_id IS NULL
             LIMIT 1;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", account.Id);
         command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);

@@ -237,8 +237,8 @@ internal sealed partial class MemoryMaintenanceStore
                 WHERE kind='consolidate' AND status IN ('pending', 'processing')
             DO NOTHING;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("message_age", DreamMessageAge);
         command.Parameters.AddWithValue("stage_delay", DreamStageDelay);
@@ -313,8 +313,8 @@ internal sealed partial class MemoryMaintenanceStore
                       run.chunk_count, run.consolidation_complete,
                       run.embedding_unavailable;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("consolidation_overdue", ConsolidationOverdueInterval);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -382,8 +382,8 @@ internal sealed partial class MemoryMaintenanceStore
             LIMIT @fetch_limit;
             """;
         var messages = new List<DreamMessage>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
         command.Parameters.AddWithValue("agent_id", run.AgentId);
@@ -428,8 +428,8 @@ internal sealed partial class MemoryMaintenanceStore
             ORDER BY available_at, created_at, id
             LIMIT 1;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(pageSql, connection);
         command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
         command.Parameters.AddWithValue("agent_id", run.AgentId);
@@ -452,7 +452,7 @@ internal sealed partial class MemoryMaintenanceStore
             // dreaming model, so the unfinished page is invalidated whole, as a projection change
             // is: its uncurated candidates are discarded (trigger) and its still-visible members
             // become eligible for a new page. Completed pages and curated results stay.
-            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            var transaction = ownerDb.Transaction;
             if (await LockLeaseAsync(connection, transaction, run, cancellationToken))
             {
                 await using var retract = new NpgsqlCommand($"""
@@ -492,9 +492,9 @@ internal sealed partial class MemoryMaintenanceStore
             || (initialStage == 2) != (stageOneCompletedAt is not null)
             || messages.Any(message => message.ConversationId != run.ConversationId)) return false;
         var pageId = Guid.NewGuid();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         if (!await ValidateDreamPageMessagesAsync(
                 connection, transaction, run, messages, initialStage, cancellationToken))
@@ -551,8 +551,8 @@ internal sealed partial class MemoryMaintenanceStore
               AND (kind='dream' OR provider_calls < provider_call_limit)
             RETURNING provider_calls;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);
         var result = await command.ExecuteScalarAsync(cancellationToken);
@@ -566,8 +566,8 @@ internal sealed partial class MemoryMaintenanceStore
     {
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
             || page.ConversationId != run.ConversationId) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT EXISTS (
                 SELECT 1 FROM memory_dream_pages current
@@ -598,8 +598,8 @@ internal sealed partial class MemoryMaintenanceStore
         CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Dream) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE memory_maintenance_runs
             SET attempts=0, last_error=NULL, locked_at=clock_timestamp(),
@@ -657,9 +657,9 @@ internal sealed partial class MemoryMaintenanceStore
         if (chunkLimit >= (page.StageChunkLimit ?? int.MaxValue)) return false;
         // The range is bounded by the immutable page's message count above.
         var retryUntilItem = page.StageItemCursor + failedMessageCount;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await using (var narrow = new NpgsqlCommand($"""
             UPDATE memory_dream_pages current
@@ -748,9 +748,9 @@ internal sealed partial class MemoryMaintenanceStore
                     && !edit.EvidenceMessageIds.Any(id => evidence[id].IsHumanEvidence)))
             return false;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await using (var lockPage = new NpgsqlCommand($"""
             SELECT id
@@ -937,9 +937,9 @@ internal sealed partial class MemoryMaintenanceStore
             || run.DatabasePages >= MaxConsolidationDatabasePagesPerDay) return 0;
         var remaining = Math.Min(ConsolidationIndexBatchSize,
             MaxConsolidationDatabasePagesPerDay - run.DatabasePages);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return 0;
         await using var command = new NpgsqlCommand("""
             WITH dirty AS (
@@ -1036,8 +1036,8 @@ internal sealed partial class MemoryMaintenanceStore
             LIMIT @limit;
             """;
         var pages = new List<ConsolidationEmbeddingPage>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
         command.Parameters.AddWithValue("agent_id", run.AgentId);
@@ -1079,9 +1079,9 @@ internal sealed partial class MemoryMaintenanceStore
             || providerFingerprint.Length != 32
             || embeddings.Any(chunks => chunks.Count is < 1 or > HarnessProviderLimits.MaxEmbeddingChunks
                 || chunks.Any(value => value.Length != dimensions || value.Any(component => !float.IsFinite(component))))) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, run.OwnerUserId, providerFingerprint, cancellationToken))
             throw new ConsolidationProjectionChangedException();
@@ -1184,8 +1184,8 @@ internal sealed partial class MemoryMaintenanceStore
                      page.updated_at, page.path, page.id
             LIMIT 1;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         ConsolidationPage? target;
         await using (var command = new NpgsqlCommand(targetSql, connection))
         {
@@ -1315,9 +1315,9 @@ internal sealed partial class MemoryMaintenanceStore
             || ambiguousCount < 0
             || (!providerCallRegistered && suppliedPages.Count
                 > MaxConsolidationDatabasePagesPerDay - run.DatabasePages)) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, run.OwnerUserId, run.AgentId, cancellationToken);
         await ValidateConsolidationPagesAsync(
@@ -1409,9 +1409,9 @@ internal sealed partial class MemoryMaintenanceStore
             || nextOffset > target.Page.Markdown.Length
             || target.Page.Revision > run.TargetRevision.Value
             || keep.Page.Revision > run.TargetRevision.Value) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await MemoryWikiEditorial.AcquireAsync(connection, transaction, run.OwnerUserId, run.AgentId, cancellationToken);
         await ValidateConsolidationPagesAsync(connection, transaction, run,
@@ -1510,9 +1510,9 @@ internal sealed partial class MemoryMaintenanceStore
             || pages.Any(page => page.Revision <= 0 || page.Revision > run.TargetRevision.Value)
             || provider.OwnerUserId != run.OwnerUserId || !provider.Enabled) return false;
         var fingerprint = EmbeddingIndexProfile.Fingerprint(provider);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, run.OwnerUserId, fingerprint, cancellationToken))
             throw new ConsolidationProjectionChangedException();
@@ -1576,9 +1576,9 @@ internal sealed partial class MemoryMaintenanceStore
         CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Consolidate) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await using (var reset = new NpgsqlCommand("""
             UPDATE memory_consolidation_page_state
@@ -1619,9 +1619,9 @@ internal sealed partial class MemoryMaintenanceStore
         MaintenanceRun run,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
         await using (var ensureState = new NpgsqlCommand("""
             INSERT INTO agent_memory_wiki_state (owner_user_id, agent_id)
@@ -1672,8 +1672,8 @@ internal sealed partial class MemoryMaintenanceStore
         CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Consolidate) return false;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE memory_maintenance_runs
             SET attempts=0, last_error=NULL, locked_at=clock_timestamp(),
@@ -1751,8 +1751,8 @@ internal sealed partial class MemoryMaintenanceStore
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
               AND status = 'processing' AND lease_id = @lease_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);
         command.Parameters.AddWithValue("error",
@@ -1926,8 +1926,8 @@ internal sealed partial class MemoryMaintenanceStore
             LEFT JOIN agent_memory_wiki_state state
               ON state.owner_user_id=@owner_user_id AND state.agent_id=@agent_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -2351,8 +2351,8 @@ internal sealed partial class MemoryMaintenanceStore
         int? databasePageLimit = null,
         TimeSpan? delay = null)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);
         if (databasePageLimit is not null)

@@ -68,11 +68,10 @@ internal static class AttentionPages
         string? connectionString, Guid owner, AttentionCursor? cursor, Guid? agentId, Guid? conversationId,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken, IsolationLevel.RepeatableRead);
+        var connection = ownerDb.Connection;
         // One short read-only snapshot: the count, page, agent set and selected point agree.
-        await using var transaction = await connection.BeginTransactionAsync(
-            IsolationLevel.RepeatableRead, cancellationToken);
+        var transaction = ownerDb.Transaction;
         await using (var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, transaction))
             await readOnly.ExecuteNonQueryAsync(cancellationToken);
 
@@ -214,8 +213,8 @@ internal static class AttentionPages
               AND te.status='succeeded' AND te.provider_tool_name='ask_user'
               AND {TranscriptVisibility.ToolSql("te")};
             """;
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id);

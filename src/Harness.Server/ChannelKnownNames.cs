@@ -31,8 +31,8 @@ internal sealed class ChannelKnownNames(IConfiguration configuration, TimeProvid
         lock (_gate)
             if (_cache.TryGetValue(key, out var cached) && timeProvider.GetElapsedTime(cached.At) < Lifetime)
                 return (cached.Display, cached.UserName);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT native_user_display_name, native_user_name
             FROM channel_inbound_events

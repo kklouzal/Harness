@@ -24,8 +24,8 @@ internal sealed class ExecJobStore(
     internal async Task<Guid?> ResolveAccessibleConversationAsync(
         RunWorker.RunClaim claim, Guid jobId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT job.conversation_id FROM exec_jobs job
             WHERE job.id=@job AND job.owner_user_id=@owner
@@ -80,9 +80,9 @@ internal sealed class ExecJobStore(
     internal async Task<CancelResult> CancelAsync(
         Guid ownerId, Guid conversationId, Guid jobId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         CancelResult? result = null;
         await using (var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status='cancelled',
@@ -233,8 +233,8 @@ internal sealed class ExecJobStore(
         Guid ownerId, Guid conversationId, Guid jobId, int tailBytes,
         CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerId, token);
+        var connection = ownerDb.Connection;
         var capacity = await _scheduling.ReadCapacityAsync(connection, null, ownerId, token);
         await using var command = new NpgsqlCommand($$"""
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
@@ -302,15 +302,15 @@ internal sealed class ExecJobStore(
 
     internal async Task<ExecJobSchedulingPolicy.Capacity> ReadCapacityAsync(Guid ownerId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerId, token);
+        var connection = ownerDb.Connection;
         return await _scheduling.ReadCapacityAsync(connection, null, ownerId, token);
     }
 
     internal async Task<SettlementResult> SettleAsync(Guid ownerId, Guid conversationId, Guid jobId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerId, token);
+        var connection = ownerDb.Connection;
         ExecFileFence? fence;
         await using (var read = new NpgsqlCommand("""
             SELECT status,started_at,process_settled_at,execution_runtime_instance_id,execution_runtime_generation
@@ -378,8 +378,8 @@ internal sealed class ExecJobStore(
     {
         if (parentClaim is not null && (parentClaim.OwnerUserId != ownerId || parentClaim.ConversationId != conversationId))
             throw new ArgumentException("The parent claim must match the requested job owner and conversation.", nameof(parentClaim));
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerId, token);
+        var connection = ownerDb.Connection;
         var capacity = await _scheduling.ReadCapacityAsync(connection, null, ownerId, token);
         await using var command = new NpgsqlCommand($$"""
             SELECT id, status, created_at, started_at, completed_at, exit_code,

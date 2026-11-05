@@ -339,9 +339,9 @@ internal static class ManagedAttachmentRetirements
             try
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await using var recovery = new NpgsqlConnection(connectionString);
-                await recovery.OpenAsync(deadline.Token);
-                await using var recoveryTransaction = await recovery.BeginTransactionAsync(deadline.Token);
+                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, deadline.Token);
+                var recovery = recoveryOwnerDb.Connection;
+                var recoveryTransaction = recoveryOwnerDb.Transaction;
                 // Same owner fence as registration. Missing owner is meaningful:
                 // deletion cannot complete until the original lock is released.
                 foreach (var owner in copies.Select(copy => copy.OwnerUserId).Distinct().Order())
@@ -386,8 +386,8 @@ internal static class ManagedAttachmentRetirements
     internal static async Task<ManagedAttachmentRetirement?> ReadOwnedAsync(string connectionString,
         Guid owner, Guid conversation, Guid id, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"SELECT {ReceiptColumns} FROM managed_attachment_retirements WHERE attachment_id=@id AND owner_user_id=@owner AND conversation_id=@conversation", connection);
         command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("conversation", conversation);
@@ -422,9 +422,9 @@ internal static class ManagedAttachmentRetirements
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         var bounded = deadline.Token;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(bounded);
-        await using var transaction = await connection.BeginTransactionAsync(bounded);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, bounded);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         ManagedAttachmentRetirement copy; int attempts; string? previousError; bool available; bool completed; bool captured; Guid? captureAttempt;
         await using (var command = new NpgsqlCommand($"SELECT {ReceiptColumns},automatic_attempts,last_error_code,available_at<=clock_timestamp(),completed_at IS NOT NULL,captured_at IS NOT NULL,capture_attempt_id FROM managed_attachment_retirements WHERE attachment_id=@id FOR UPDATE", connection, transaction))
         {

@@ -86,8 +86,8 @@ internal sealed partial class SkillContextSession
     }
     private async Task<Boundary> ReadBoundaryAsync(CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT settings.mode,COALESCE(catalog.version,'0:0'),scope.evidence_epoch,run.status='running',
                 input.id,anchor.message_id,anchor.tool_id,latest.ledger::text,operation.description,input.task,input.hash,
@@ -240,8 +240,8 @@ internal sealed partial class SkillContextSession
         if (!native || string.IsNullOrWhiteSpace(thread)) return;
         if (threadId is not null && threadId != thread) throw new InvalidOperationException("Skill input crossed native thread identity.");
         threadId = thread;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE skill_context_deliveries SET native_thread_id=@thread
             WHERE scope_id=@scope AND window_key=@window AND run_id=@run AND native_thread_id IS NULL;
@@ -276,8 +276,8 @@ internal sealed partial class SkillContextSession
     private async Task MarkNativeUncertainAsync(CancellationToken token)
     {
         if (!native) return;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("UPDATE skill_context_deliveries SET native_uncertain=true WHERE scope_id=@scope AND window_key=@window", connection);
         command.Parameters.AddWithValue("scope", scopeId); command.Parameters.AddWithValue("window", windowKey);
         await command.ExecuteNonQueryAsync(token);
@@ -292,9 +292,9 @@ internal sealed partial class SkillContextSession
         dispatched = [];
         outgoingDispatch = [];
         proposedDispatch = [];
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand("""
             DELETE FROM skill_context_deliveries WHERE scope_id=@scope AND window_key=@window
               AND run_id=@run AND status='submitted'

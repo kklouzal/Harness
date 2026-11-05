@@ -15,9 +15,9 @@ internal static class ExecJobEvidence
     internal static async Task CaptureAsync(string connectionString, ExecutionRootResolver roots,
         Guid jobId, bool drained, CancellationToken token, DateTime? recoveredBefore = null)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var fence = new NpgsqlCommand($$"""
             SELECT c.id FROM conversations c JOIN exec_jobs j ON j.conversation_id=c.id
             JOIN user_skill_settings s ON s.owner_user_id=j.owner_user_id
@@ -89,8 +89,8 @@ internal static class ExecJobEvidence
 
     internal static async Task BackfillAsync(string connectionString, ExecutionRootResolver roots, CancellationToken token, DateTime? recoveredBefore = null)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($$"""
             SELECT j.id FROM exec_jobs j JOIN user_skill_settings s ON s.owner_user_id=j.owner_user_id
             WHERE s.mode<>'disabled' AND j.learning_evidence_at IS NULL AND {{EnrolledSource}}

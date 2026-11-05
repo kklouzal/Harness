@@ -113,8 +113,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             ORDER BY j.created_at, j.id;
             """;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -137,9 +137,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
     {
         var jobId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockScheduleAsync(connection, transaction, cancellationToken);
         if (!await LockProviderSnapshotAsync(
                 connection, transaction, ownerUserId, input.Provider, cancellationToken))
@@ -195,9 +195,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         CancellationToken cancellationToken,
         Guid? expectedAgentId = null)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var lockJob = new NpgsqlCommand("""
             SELECT agent_id, conversation_id, interval_seconds, isolated,
                    next_run_at, revision,
@@ -355,9 +355,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
     {
         if (lease.RootConversationId != conversationId) return ConversationDeletionStatus.Conflict;
         var expectedAgentId = lease.AgentId;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockScheduleAsync(connection, transaction, cancellationToken);
         var eligibility = requireFinished ? $"{FinishedOneShotSql} AND {NoPendingGoalObservationSql}" : "TRUE";
         await using (var command = new NpgsqlCommand($$"""
@@ -462,8 +462,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             LIMIT @limit OFFSET @offset;
             """;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -489,9 +489,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         Guid jobId,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         Guid conversationId;
         await using (var command = new NpgsqlCommand("""
             SELECT conversation_id
@@ -626,9 +626,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         DateTime utcNow,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockScheduleAsync(connection, transaction, cancellationToken);
         await using var candidate = new NpgsqlCommand($$"""
             SELECT j.id, j.owner_user_id, j.agent_id, j.conversation_id,
@@ -909,8 +909,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                   AND cr.timed_out_at IS NULL
             ) wake_times;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
         var value = await command.ExecuteScalarAsync(cancellationToken);
@@ -958,8 +958,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             ) latest ON TRUE
             WHERE j.id=@id AND j.owner_user_id=@owner_user_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", jobId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);

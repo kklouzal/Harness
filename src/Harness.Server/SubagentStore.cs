@@ -65,9 +65,9 @@ internal sealed class SubagentStore(
     internal async Task<string> CreateAsync(RunWorker.RunClaim parent, Guid toolId,
         SubagentTools.Arguments arguments, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
         Guid scope;
         await using (var command = new NpgsqlCommand("""
@@ -144,9 +144,9 @@ internal sealed class SubagentStore(
 
     internal async Task<string> StatusAsync(RunWorker.RunClaim parent, Guid toolId, Guid? taskId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
         var items = new List<object>();
         var observed = new List<Guid>();
@@ -208,9 +208,9 @@ internal sealed class SubagentStore(
 
     internal async Task<string> CancelAsync(RunWorker.RunClaim parent, Guid toolId, Guid taskId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
         await using var command = new NpgsqlCommand("""
             SELECT t.id FROM subagent_tasks t JOIN runs p ON p.id=@run AND p.execution_scope_id=t.parent_execution_scope_id
@@ -236,9 +236,9 @@ internal sealed class SubagentStore(
 
     internal async Task<string> WaitAsync(RunWorker.RunClaim parent, Guid toolId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
         await using (var check = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM conversation_wakes WHERE steering_run_id=@run),
@@ -357,9 +357,9 @@ internal sealed class SubagentStore(
     {
         if (subagentId is null == toolExecutionId is null)
             throw new ArgumentException("Exactly one of the subagent and the tool execution selects the children.");
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, token, System.Data.IsolationLevel.RepeatableRead);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var owned = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner)",
             connection, transaction))
         {
@@ -434,8 +434,8 @@ internal sealed class SubagentStore(
 
     internal async Task RecordCleanupFailureAsync(Guid runId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE subagent_tasks SET cleanup_error='Foreground cleanup or settlement could not be confirmed. This task remains quarantined until server restart and execution-runtime recovery; do not assume its processes stopped.'
             WHERE id=@id AND settled_at IS NULL
@@ -447,8 +447,8 @@ internal sealed class SubagentStore(
 
     internal async Task SettleAsync(Guid runId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE subagent_tasks SET settled_at=clock_timestamp() WHERE id=@id AND settled_at IS NULL
             RETURNING owner_user_id,parent_conversation_id,cleanup_error IS NOT NULL;
@@ -471,8 +471,8 @@ internal sealed class SubagentStore(
 
     internal async Task RecoverAsync(CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE subagent_tasks t SET settled_at=clock_timestamp() FROM runs r
             WHERE r.id=t.id AND r.status NOT IN ('queued','running') AND t.settled_at IS NULL;
@@ -482,8 +482,8 @@ internal sealed class SubagentStore(
 
     internal async Task ReconcileAsync(CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         if (await ConversationWakeStore.RouteTerminalChildJobWakesAsync(connection, token) > 0)
             conversationWake.Signal();
         await using (var pending = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM subagent_tasks WHERE reported_at IS NULL)", connection))
@@ -508,7 +508,7 @@ internal sealed class SubagentStore(
                 while (await reader.ReadAsync(token)) targets.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3)));
             foreach (var target in targets)
             {
-                await using var transaction = await connection.BeginTransactionAsync(token);
+                var transaction = ownerDb.Transaction;
                 var mutation = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
                     target.Owner, target.Id, token, suppressAutonomousWakes: true);
                 if (mutation is null) continue;

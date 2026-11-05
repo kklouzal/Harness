@@ -54,9 +54,9 @@ internal static class ManagedAttachmentPublication
             try
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await using var recovery = new NpgsqlConnection(connectionString);
-                await recovery.OpenAsync(deadline.Token);
-                await using var recoveryTransaction = await recovery.BeginTransactionAsync(deadline.Token);
+                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, deadline.Token);
+                var recovery = recoveryOwnerDb.Connection;
+                var recoveryTransaction = recoveryOwnerDb.Transaction;
                 await LockRecoveryFenceAsync(recovery, recoveryTransaction, identity, deadline.Token);
                 var proof = await ReadProofAsync(recovery, recoveryTransaction, identity, deadline.Token);
                 if (proof == true)

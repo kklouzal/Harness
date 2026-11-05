@@ -29,9 +29,9 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, receipt.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         const string sql = """
             SELECT b.id, b.owner_user_id, b.agent_id, b.conversation_id,
                    b.display_name, b.routing_mode,b.native_available,

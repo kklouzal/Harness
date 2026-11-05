@@ -72,9 +72,9 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             request.NativeUserId, "Native user ID");
         var requestKey = ValidateRequestKey(request.RequestKey);
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var binding = await LockAuthorizedBindingAsync(
             connection, transaction, request.AccountId, address, nativeUserId,
             cancellationToken);
@@ -100,9 +100,9 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
                 "Expected revision must be non-negative.");
         requestKey = ValidateRequestKey(requestKey);
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var binding = await LockOwnedBindingAsync(
             connection, transaction, ownerUserId, bindingId, cancellationToken);
         if (binding is null)

@@ -748,8 +748,8 @@ internal static class HarnessReasoningReplay
         var restored = new Dictionary<Guid, string>();
         if (needed.Count > 0)
         {
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync(token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+            var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 SELECT reasoning.id,octet_length(reasoning.content),reasoning.content
                 FROM reasoning_messages reasoning INNER JOIN runs source ON source.id=reasoning.run_id

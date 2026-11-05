@@ -102,8 +102,8 @@ internal sealed class GoalLedgerPendingWorker(
     internal static async Task<GoalLedgerPendingWork?> ReadPendingAsync(string connectionString,
         Guid afterScope, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($$"""
             SELECT scope.owner_user_id,scope.conversation_id,scope.id,
                 ledger.dirty_generation,ledger.progress_revision

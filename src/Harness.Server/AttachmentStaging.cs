@@ -99,9 +99,9 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
         {
             // Commit: under the agent key share and the conversation row lock (agent deletion's
             // agent-then-conversation order; the key share also admits the attachment FK check).
-            await using var connection = new NpgsqlConnection(_connectionString);
-            await connection.OpenAsync(cancellationToken);
-            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
             await using (var command = new NpgsqlCommand(agentSql, connection, transaction))
             {
                 command.Parameters.AddWithValue("conversation", conversationId);

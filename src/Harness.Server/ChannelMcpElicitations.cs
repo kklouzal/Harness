@@ -195,8 +195,8 @@ internal static partial class ChannelMcpElicitations
         if (receipt.Kind != "message" || receipt.ChannelMode != "text"
             || receipt.QuestionId is null && (receipt.Attachments.Count > 0 || string.IsNullOrWhiteSpace(receipt.Content)))
             return Answer.None;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, receipt.OwnerUserId, token);
+        var connection = ownerDb.Connection;
         McpElicitationService.View target;
         Question question;
         Choice? choice;
@@ -326,8 +326,8 @@ internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuratio
     public async Task CreatedAsync(McpElicitationService.Created request, CancellationToken token)
     {
         var projection = ChannelMcpElicitations.Present(request);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, request.Context.OwnerUserId, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO channel_outbox (
                 id, owner_user_id, account_id, source_event_id, source_elicitation_id, conversation_kind,
@@ -478,8 +478,8 @@ internal sealed class ChannelMcpElicitationCardWorker(
     {
         // A pending request past its expiry can no longer be answered (an answer requires
         // expires_at in the future), so its card is retired as expired.
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT o.id, a.id, a.owner_user_id, a.type, a.configuration::text,
                    o.conversation_kind, o.native_scope_id, o.native_conversation_id, o.native_thread_id,
@@ -516,8 +516,8 @@ internal sealed class ChannelMcpElicitationCardWorker(
 
     private async Task SettleAsync(Guid id, string? error, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE channel_outbox
             SET elicitation_retired_at=clock_timestamp(), elicitation_retirement_error=@error, updated_at=clock_timestamp()
@@ -530,8 +530,8 @@ internal sealed class ChannelMcpElicitationCardWorker(
 
     private async Task<int> FailAsync(Guid id, string error, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE channel_outbox
             SET elicitation_retirement_attempts=elicitation_retirement_attempts + 1,

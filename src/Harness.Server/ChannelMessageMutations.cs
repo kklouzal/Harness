@@ -34,9 +34,9 @@ internal sealed class ChannelMessageMutationService(
         CancellationToken cancellationToken)
     {
         input = ChannelMessageMutationContract.Validate(input);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, account.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
 
         await using (var ownerLock = new NpgsqlCommand(
             "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
@@ -583,9 +583,9 @@ internal sealed class ChannelMessageMutationService(
         string projectedPrefix,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, generation.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var ownerLock = new NpgsqlCommand(
             "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
         {
@@ -750,9 +750,9 @@ internal sealed class ChannelMessageMutationService(
 
     private async Task<bool> IsCurrentGenerationAsync(ChannelSourceGeneration generation, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var current = await generation.TryLockAsync(connection, transaction, token);
         await transaction.CommitAsync(token);
         return current;

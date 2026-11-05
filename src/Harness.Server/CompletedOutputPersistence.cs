@@ -14,9 +14,9 @@ internal static class CompletedOutputPersistence
         ProviderResultContract.ValidateOrderedOutput(output);
         ArgumentOutOfRangeException.ThrowIfNegative(runSequence);
         var nextSequence = checked(runSequence + output.Count);
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockRunAsync(connection, transaction, claim, cancellationToken);
         var existing = await ReadPrefixAsync(connection, transaction, claim,
             runSequence, nextSequence, output, cancellationToken);
@@ -37,9 +37,9 @@ internal static class CompletedOutputPersistence
                 await transaction.DisposeAsync();
                 await connection.DisposeAsync();
                 using var recoveryTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await using var recovery = new NpgsqlConnection(connectionString);
-                await recovery.OpenAsync(recoveryTimeout.Token);
-                await using var recoveryTransaction = await recovery.BeginTransactionAsync(recoveryTimeout.Token);
+                await using var recoveryOwnerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, recoveryTimeout.Token);
+                var recovery = recoveryOwnerDb.Connection;
+                var recoveryTransaction = recoveryOwnerDb.Transaction;
                 await LockRunAsync(recovery, recoveryTransaction, claim, recoveryTimeout.Token);
                 var persisted = await ReadPrefixAsync(recovery, recoveryTransaction, claim,
                     runSequence, nextSequence, output, recoveryTimeout.Token);

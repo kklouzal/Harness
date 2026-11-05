@@ -861,9 +861,9 @@ internal sealed class ConversationCompactionMaintenance(
                 @provider_id, @provider_name, @provider_type, @provider_base_url,
                 @provider_model, @provider_configuration::jsonb, @provider_timeout);
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Under the conversation lock turn admission takes: once this row is pending, admission
         // refuses, so no rewind or edit can hide the loaded source while it is summarized. One
         // applied since the load (a new evidence epoch) refuses the compaction before any provider
@@ -951,9 +951,9 @@ internal sealed class ConversationCompactionMaintenance(
                      AND conversation_id=@conversation AND kind='ordinary'))
               AND active_compaction_id IS NOT DISTINCT FROM @parent;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken, System.Data.IsolationLevel.Serializable);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var fence = new NpgsqlCommand("SET LOCAL lock_timeout='5s'", connection, transaction))
             await fence.ExecuteNonQueryAsync(cancellationToken);
         await CompactionPublicationGuard.LockCloakCatalogAsync(connection, transaction,
@@ -1037,8 +1037,8 @@ internal sealed class ConversationCompactionMaintenance(
             WHERE id = @id AND owner_user_id = @owner
               AND conversation_id = @conversation AND status = 'pending';
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", ownerUserId);

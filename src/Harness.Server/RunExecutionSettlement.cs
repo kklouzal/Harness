@@ -234,8 +234,8 @@ internal sealed class RunExecutionSettlement
                     return new(DeletionAdmissionStatus.Acquired, controller);
                 }
             }
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync(token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
+            var connection = ownerDb.Connection;
             await using var lookup = new NpgsqlCommand(wholeAgent
                 ? "SELECT id FROM agents WHERE id=@target AND owner_user_id=@owner"
                 : "SELECT agent_id FROM conversations WHERE id=@target AND owner_user_id=@owner", connection);

@@ -49,9 +49,9 @@ internal sealed class RunSteeringService(
         string content,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
 
         const string stateSql = """
             SELECT r.conversation_id, r.status, COALESCE(r.provider_type, p.type),
@@ -337,9 +337,9 @@ internal sealed class RunSteeringService(
             FROM delivered
             WHERE message.run_id=delivered.run_id AND message.role='user';
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await ConversationInputMutation.MarkAppendAsync(connection, transaction,
             "user_steering", requestId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
@@ -413,9 +413,9 @@ internal sealed class RunSteeringService(
         string requestId,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var cancellation = await RunCancellationPersistence.CancelInTransactionAsync(
             connection, transaction, ownerUserId, runId, cancellationToken);
         await ConvertPendingToRestartAsync(

@@ -53,8 +53,8 @@ internal static class ConversationMaintenanceFailures
     internal static async Task<Guid?> ReadVersionAsync(string connectionString, Guid owner,
         Guid conversation, Guid scope, string kind, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT latest_failure_id FROM conversation_maintenance_failures
             WHERE owner_user_id=@owner AND conversation_id=@conversation
@@ -68,8 +68,8 @@ internal static class ConversationMaintenanceFailures
         Guid conversation, Guid scope, string kind, string phase, ProviderConfig? provider,
         Exception failure, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO conversation_maintenance_failures(owner_user_id,conversation_id,
                 execution_scope_id,kind,state,phase,provider_id,provider_name,provider_model,
@@ -122,8 +122,8 @@ internal static class ConversationMaintenanceFailures
         Guid conversation, Guid scope, string kind, Guid? version, CancellationToken token)
     {
         if (version is null) return;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE conversation_maintenance_failures SET state='resolved',
                 resolved_at=GREATEST(last_failed_at,clock_timestamp())
@@ -190,8 +190,8 @@ internal static class ConversationMaintenanceFailures
             Guid conversationId, Guid? runId, IConfiguration configuration, CurrentIdentity identity,
             CancellationToken token) =>
         {
-            await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-            await connection.OpenAsync(token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres"), identity.User.Id, token);
+            var connection = ownerDb.Connection;
             await using var exists = new NpgsqlCommand("""
                 SELECT EXISTS(SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner)
                     AND (@run IS NULL OR EXISTS(SELECT 1 FROM runs

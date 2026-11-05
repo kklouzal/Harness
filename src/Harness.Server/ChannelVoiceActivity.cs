@@ -144,8 +144,8 @@ internal sealed class ChannelVoiceActivityWorker(
             WHERE a.type='cloak' AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated');
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("pending_reply_seconds", PendingReplySeconds);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

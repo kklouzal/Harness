@@ -195,8 +195,8 @@ internal static class RuntimeStatusFrames
         ArgumentException.ThrowIfNullOrWhiteSpace(content);
         if (content.Length > MaximumContentLength)
             throw new InvalidOperationException("Runtime status exceeded its persisted frame bound.");
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             WITH authority AS MATERIALIZED (
                 SELECT run.id FROM runs run

@@ -202,8 +202,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
             WHERE singleton = TRUE;
             """;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("default_reserved_completion_tokens", defaults.ReservedCompletionTokens);
         command.Parameters.AddWithValue("default_foreground_exec_timeout_seconds", defaults.ForegroundExecTimeoutSeconds);
@@ -280,8 +279,7 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
                    memory_prompt_caching, skill_learning_prompt_caching, device_capture_retention_days;
             """;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("reserved_completion_tokens", reservedCompletionTokens);
         command.Parameters.AddWithValue("foreground_exec_timeout_seconds", foregroundExecTimeoutSeconds);

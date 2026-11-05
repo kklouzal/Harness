@@ -97,8 +97,8 @@ internal sealed class ChannelTopologyStore(
                     @scope, @conversation, @subconversation, @group, @occurred)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", account.OwnerUserId);
         command.Parameters.AddWithValue("account", account.Id);
@@ -137,8 +137,8 @@ internal sealed class ChannelTopologyStore(
                       event.native_subconversation_id, event.native_group_id,
                       event.occurred_at, event.attempt_count;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
@@ -157,9 +157,9 @@ internal sealed class ChannelTopologyStore(
         CancellationToken cancellationToken)
     {
         var observation = ChannelTopologyContract.Validate(item.Event);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await ChannelNativeAvailability.ApplyTopologyAsync(connection, transaction,
             item.OwnerUserId, item.AccountId, observation, cancellationToken);
         await using (var finish = new NpgsqlCommand("""
@@ -188,8 +188,8 @@ internal sealed class ChannelTopologyStore(
                 lease_until=NULL, error=@error, updated_at=clock_timestamp()
             WHERE id=@id AND status='processing' AND attempt_count=@attempt;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", item.Id);
         command.Parameters.AddWithValue("attempt", item.AttemptCount);

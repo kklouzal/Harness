@@ -28,8 +28,8 @@ internal sealed class GoalGuidanceStore(string connectionString)
 
     internal async Task<GoalGuidanceLoad> LoadAsync(Guid owner, Guid run, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT scope.id,scope.evidence_epoch,COALESCE(delivery.version,0),delivery.payload::text,
                    goals.semantic_revision,latest.revision,latest.ledger::text,
@@ -117,9 +117,9 @@ internal sealed class GoalGuidanceStore(string connectionString)
             WHERE scope_id=@scope AND version=@version AND {authority}
             RETURNING version;
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Serialize only this small write against evidence-epoch invalidation.
         // SHARE conflicts with a non-key epoch UPDATE, unlike KEY SHARE. The
         // invalidation trigger either deletes this commit afterward or this
@@ -153,8 +153,8 @@ internal sealed class GoalGuidanceStore(string connectionString)
     internal async Task<bool> IsCurrentAsync(Guid owner, Guid run, Guid scope, long epoch,
         long revision, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM runs run JOIN execution_scopes scope ON scope.id=run.execution_scope_id
                 JOIN goal_ledgers goals ON goals.scope_id=scope.id

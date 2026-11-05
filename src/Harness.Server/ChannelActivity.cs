@@ -349,8 +349,8 @@ internal sealed class ChannelActivityWorker(
               AND a.authentication_state IN ('not_required','authenticated')
             ORDER BY e.created_at, e.id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var result = new List<ChannelActivityProjection>();
@@ -393,8 +393,8 @@ internal sealed class ChannelActivityWorker(
             WHERE id=@id
               AND activity_reaction_cleanup_required IS DISTINCT FROM @required;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", eventId);
         command.Parameters.AddWithValue("required", required);

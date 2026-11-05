@@ -54,8 +54,8 @@ internal sealed class ConversationTurnAdmissionService(
         Guid conversationId,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         foreach (var (sql, status) in new[]
                  {
                      (ActiveSql, ConversationTurnAdmissionStatus.Busy),
@@ -67,7 +67,7 @@ internal sealed class ConversationTurnAdmissionService(
         if (!await ExistsAsync(DueWakeSql)) return null;
         // Due wakes are held, not pending, while a rewind is pending: the admission
         // applies the rewind and revokes them. The source contract needs the lock.
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var transaction = ownerDb.Transaction;
         await using (var conversation = new NpgsqlCommand(
             "SELECT 1 FROM conversations WHERE id=@conversation_id AND owner_user_id=@owner_user_id FOR UPDATE",
             connection, transaction))
@@ -99,9 +99,9 @@ internal sealed class ConversationTurnAdmissionService(
         Guid? resumeRunId = null,
         CommandModelSelection? modelSelection = null)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         ConversationTurnAdmissionOutcome outcome;
         try
         {

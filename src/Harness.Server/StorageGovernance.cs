@@ -174,8 +174,8 @@ internal sealed class StorageGovernanceStore
                 AND completed_at IS NULL AND (automatic_attempts>=8 OR last_error_code IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed')));
             """;
         var cutoff = Cutoff();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("cutoff", cutoff);
@@ -272,9 +272,9 @@ internal sealed class StorageGovernanceStore
         // page, without waiting: a source already being deleted is skipped, and a deleter
         // arriving later waits for this short transaction instead of forming a cycle with it.
         // The index job and vector rows keep the publication order (job, then cache).
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var candidates = new List<(Guid MessageId, Guid OwnerUserId, Guid AgentId, Guid MemoryId)>();
         await using (var select = new NpgsqlCommand(selectSql, connection, transaction))
         {
@@ -445,8 +445,8 @@ internal sealed class StorageGovernanceStore
             FROM candidates
             WHERE event.id=candidates.id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("cutoff", Cutoff());
         command.Parameters.AddWithValue("limit", CleanupBatchSize);
@@ -466,8 +466,8 @@ internal sealed class StorageGovernanceStore
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit);
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("cutoff", Cutoff());
         command.Parameters.AddWithValue("limit", CleanupBatchSize);
@@ -488,8 +488,8 @@ internal sealed class StorageGovernanceStore
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit);
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("cutoff", Cutoff());
         command.Parameters.AddWithValue("limit", CleanupBatchSize);
@@ -543,8 +543,8 @@ internal sealed class StorageGovernanceStore
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit);
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         var removed = 0;
         for (var batch = 0; batch < MaxMaintenanceRunBatchesPerPass; batch++)
         {

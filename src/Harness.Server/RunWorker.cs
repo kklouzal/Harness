@@ -292,8 +292,8 @@ internal sealed class RunWorker(
         string connectionString, Guid runId, ILogger logger, CancellationToken cancellationToken = default) =>
         CleanupDiagnostic.TryPersistAsync(async token =>
         {
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync(token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+            var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 UPDATE runs
                 SET error = LEFT(COALESCE(NULLIF(error, '') || E'\n', '') || @error, 1000)
@@ -393,9 +393,9 @@ internal sealed class RunWorker(
             SELECT owner_user_id, conversation_id FROM interrupted_compactions;
             """;
 
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("recovery_notice", InterruptedRunRecoveryNotice);
         command.Parameters.AddWithValue("mcp_restart", "Server restarted while this MCP tool was executing. "
@@ -478,8 +478,8 @@ internal sealed class RunWorker(
                       r.default_node_id, r.node_scope;
             """;
 
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("unsettled_conversations",
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, unsettledConversations ?? []);
@@ -526,8 +526,8 @@ internal sealed class RunWorker(
                 WHERE run.id=@run_id AND run.owner_user_id=@owner_user_id
                     AND {ExecutionAuthoritySql});
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("run_id", runId);
@@ -598,8 +598,8 @@ internal sealed class RunWorker(
             languageTools is null ? null : token => LanguagePackStore.AnyInstalledAsync(connectionString, token), mcpCatalog,
             nodeTools is null ? null : async token =>
             {
-                await using var nodeConnection = new NpgsqlConnection(connectionString);
-                await nodeConnection.OpenAsync(token);
+                await using var nodeConnectionOwnerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+                var nodeConnection = nodeConnectionOwnerDb.Connection;
                 return await NodeSelectionStore.HasNodeToolsAsync(nodeConnection, null, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, token);
             });
         await toolCatalog.RefreshAsync(cancellationToken);
@@ -4315,8 +4315,8 @@ internal sealed class RunWorker(
                   WHERE id = @run_id AND owner_user_id = @owner_user_id
                     AND conversation_id = @conversation_id AND status = 'running');
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         AddActiveRunParameters(command, claim);
         command.Parameters.AddWithValue("expected_continuation_id", expectedContinuationId);
@@ -4340,9 +4340,9 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (continuationId is not null)
         {
             await using var command = new NpgsqlCommand("""
@@ -5030,9 +5030,9 @@ internal sealed class RunWorker(
             RETURNING failed.owner_user_id, failed.conversation_id;
             """;
 
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
@@ -5187,8 +5187,8 @@ internal sealed class RunWorker(
             ORDER BY f.created_at, f.anchor_message_id, f.kind;
             """;
 
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, null, claim.ConversationId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, null, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
@@ -5402,8 +5402,8 @@ internal sealed class RunWorker(
                     AND run.conversation_id = @conversation_id
                     AND {ExecutionAuthoritySql});
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", executionId);
         command.Parameters.AddWithValue("run_id", claim.Id);
@@ -5431,9 +5431,9 @@ internal sealed class RunWorker(
         IReadOnlyList<HarnessOutputItem>? orderedOutput = null,
         Guid? reasoningId = null)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         turnGroupId ??= Guid.NewGuid();
         Guid? assistantMessageId = null;
 
@@ -5635,8 +5635,8 @@ internal sealed class RunWorker(
             {{previewSql}}
             SELECT count(*) FROM completed;
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         if (mediaPreview is not null)
         {
@@ -5668,9 +5668,9 @@ internal sealed class RunWorker(
         ExecJobStore store,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var timeoutSeconds = requestedTimeoutSeconds
             ?? (runtimeSettingsAccessor is null
                 ? RuntimeSettingsDefaults.DefaultBackgroundExecTimeoutSeconds
@@ -5767,8 +5767,8 @@ internal sealed class RunWorker(
             WHERE id = @run_id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
         command.Parameters.AddWithValue("run_sequence", runSequence);
@@ -5789,9 +5789,9 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         ProviderResultContract.ValidateOrderedOutput(output);
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var runLock = new NpgsqlCommand("""
             SELECT 1 FROM runs
             WHERE id=@run_id AND owner_user_id=@owner_user_id
@@ -5848,9 +5848,9 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken,
         Guid? reasoningId = null)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var runLock = new NpgsqlCommand("""
             SELECT 1 FROM runs
             WHERE id=@run_id AND owner_user_id=@owner_user_id
@@ -5916,9 +5916,9 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         var notice = RunStepLimit.Notice(claim.StepLimit!.Value);
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var runLock = new NpgsqlCommand("""
             SELECT 1 FROM runs
             WHERE id=@run_id AND owner_user_id=@owner_user_id
@@ -5948,8 +5948,8 @@ internal sealed class RunWorker(
         string message,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var stop = new NpgsqlCommand("""
             UPDATE runs SET stop_reason=@stop_reason
             WHERE id=@run_id AND owner_user_id=@owner_user_id
@@ -5985,9 +5985,9 @@ internal sealed class RunWorker(
               AND conversation_id = @conversation_id AND status = 'running';
             """;
 
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var nextSequence = runSequence;
 
         if (partialTurn.ReasoningContent is { Length: > 0 } reasoning)
@@ -6052,9 +6052,9 @@ internal sealed class RunWorker(
               AND conversation_id = @conversation_id AND status = 'running';
             """;
 
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var messageId = Guid.NewGuid();
         await using (var insert = new NpgsqlCommand(insertSql, connection, transaction))
         {
@@ -6240,8 +6240,8 @@ internal sealed class RunWorker(
             WHERE id = @id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);

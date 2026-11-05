@@ -50,9 +50,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         ProviderConfig? provider, CancellationToken cancellationToken,
         int? maxInputBytes = null, Guid? executionScopeId = null)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (provider is not null)
         {
             // Deletion holds the owner's UPDATE gate while checking pending
@@ -312,8 +312,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     internal async Task<GoalLedgerMainRequest?> ReadMainRequestAsync(
         Guid owner, Guid conversation, Guid run, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT provider_id,provider_name,provider_type,provider_base_url,provider_model,
                 provider_request_timeout_seconds,COALESCE(provider_configuration::text,'{}'),TRUE,provider_reasoning_effort
@@ -343,8 +343,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         var cursor = events.Count > 0 ? Cursor(events[^1]) : source.InputCursor;
         if (source.ContextEvidence.Any(item => !WithinFrontier(item, cursor)))
             throw new GoalLedgerUnavailableException("Requested evidence is beyond the resized chronological frontier.");
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE conversation_goal_ledger_updates SET observation_cursor=@cursor::jsonb
             WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation AND status='pending';
@@ -361,9 +361,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         Guid owner, Guid conversation, PersistentGoalContextRequestException request, CancellationToken token,
         bool preserveEvidenceWindow = false)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockAsync(connection, transaction, owner, conversation, token);
         var refs = source.PersistentState!.Goals.Select(goal => $"g{goal.Alias}").Concat(request.Refs).Distinct().ToArray();
         var persisted = await PersistentGoalStore.LoadAsync(connection, transaction, source.ScopeId, token, refs, request.Query);
@@ -529,9 +529,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         if (index is < 0 or >= GoalProgressSummary.MaximumRequests
             || Encoding.UTF8.GetByteCount(auditJson) > GoalProgressSummary.MaximumAuditBytes / GoalProgressSummary.MaximumRequests)
             throw new InvalidOperationException("Goal summary audit exceeded its bounded contract.");
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (runningProviderId is Guid providerId)
         {
             // Provider deletion serializes its check-and-delete under this owner
@@ -636,9 +636,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         // ledger lock; the transaction below still checks the exact source/revision.
         if (budget is not null)
             await budget.ValidateAsync(projection, source.SourceUserContent, cancellationToken);
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         if (await ReadCompletedAsync(connection, transaction) is { } completed) return completed;
         await using (var advance = new NpgsqlCommand("""
@@ -732,9 +732,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     repairCandidateAvailable = audit.RepairCandidateAvailable
                 }
             });
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockAsync(connection, transaction, ownerUserId, conversationId, token);
         var column = contextRequest ? "context_requests" : "rejected_proposals";
         await using var command = new NpgsqlCommand($"""
@@ -767,9 +767,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         string error, CancellationToken cancellationToken, HarnessTextUsage? usage = null,
         bool holdGeneration = true)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         // Failure and the unchanged-work hold share one commit. Only this pending
         // attempt may settle its snapshot; late failure cannot overwrite success,
@@ -910,9 +910,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         // Persisted attempts settle their own failure atomically. This fallback
         // also bounds deterministic admission failures before an attempt exists.
         // Partial progress/new evidence stay eligible; already settled holds do no work.
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, work.Owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockAsync(connection, transaction, work.Owner, work.Conversation, token, allowMissing: true)) return;
         await using var command = new NpgsqlCommand("""
             UPDATE goal_ledgers ledger SET failed_generation=@generation

@@ -187,8 +187,7 @@ internal sealed class LanguagePackStore(string connectionString)
 
     internal async Task<IReadOnlyList<LanguagePackRow>> ListAsync(CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT pack_id,active_version,installed_at,operation,operation_version,operation_started_at,last_error,
                    last_error_at
@@ -208,8 +207,7 @@ internal sealed class LanguagePackStore(string connectionString)
     internal async Task<bool> BeginAsync(string packId, string operation, string version, Guid operationId,
         Guid? requestedBy, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             INSERT INTO language_pack_installations AS p(pack_id,operation,operation_id,operation_version,operation_started_at,requested_by)
             VALUES(@pack,@operation,@id,@version,clock_timestamp(),@user)
@@ -257,9 +255,9 @@ internal sealed class LanguagePackStore(string connectionString)
     internal async Task ReconcileAsync(IReadOnlyList<InstalledLanguagePack> published, IReadOnlyList<string> problems,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var command = new NpgsqlCommand("""
             UPDATE language_pack_installations SET last_error='The operation was interrupted by a server restart; nothing beyond the published version was kept.',
                 last_error_at=clock_timestamp(),operation=NULL,operation_id=NULL,operation_version=NULL,operation_started_at=NULL,
@@ -307,8 +305,8 @@ internal sealed class LanguagePackStore(string connectionString)
 
     private async Task ExecuteAsync(string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
         await command.ExecuteNonQueryAsync(cancellationToken);

@@ -641,8 +641,8 @@ internal sealed partial class MemoryStore
         var candidateLimit = Math.Max(40, limit * 8);
         var sql = SearchSql;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -719,8 +719,8 @@ internal sealed partial class MemoryStore
                 LIMIT @cap
             ) pending;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -801,8 +801,8 @@ internal sealed partial class MemoryStore
               AND (memory.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
             ORDER BY attachment.ordinal, attachment.id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("memory_id", memoryId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -881,8 +881,8 @@ internal sealed partial class MemoryStore
             LIMIT @limit;
             """;
         var results = new List<MemoryRecallSource>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
@@ -923,8 +923,8 @@ internal sealed partial class MemoryStore
                     AND p.owner_user_id=d.owner_user_id AND p.enabled AND p.embedding_dimensions IS NOT NULL
             )
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         byte[] attempts;
         await using (var generation = new NpgsqlCommand($"""
             WITH {profiles}
@@ -1115,8 +1115,8 @@ internal sealed partial class MemoryStore
             WHERE j.source_message_id = candidate.source_message_id
             RETURNING j.source_message_id, j.lease_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("history_limit", ProviderTelemetryContract.MaxJsonSafeInteger);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -1240,9 +1240,9 @@ internal sealed partial class MemoryStore
                 embedded_at = clock_timestamp(),
                 updated_at = clock_timestamp();
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, source.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var lease = new NpgsqlCommand("""
             SELECT source_message_id FROM memory_index_jobs
             WHERE source_message_id=@source_message_id AND lease_id=@lease_id
@@ -1324,8 +1324,8 @@ internal sealed partial class MemoryStore
                 updated_at = clock_timestamp()
             WHERE source_message_id = @source_message_id AND lease_id=@lease_id AND attempts<@history_limit AND failure_attempts<8;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
         command.Parameters.AddWithValue("lease_id", job.LeaseId);
@@ -1341,8 +1341,8 @@ internal sealed partial class MemoryStore
         IndexJob job,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
         command.Parameters.AddWithValue("lease_id", job.LeaseId);

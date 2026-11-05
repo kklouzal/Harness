@@ -138,7 +138,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<int> RequestHistoryAsync(Guid owner, Guid? agent, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO skill_learning_scopes(scope_id,after_at,history_before,history_after_at)
             SELECT s.id,'-infinity','-infinity','infinity' FROM execution_scopes s
@@ -155,7 +156,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<int> RetryAsync(Guid owner, Guid? agent, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             WITH selected AS MATERIALIZED (
                 SELECT j.id,settings.mode FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
@@ -180,7 +182,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<SkillLearningStatus> GetStatusAsync(Guid owner, Guid? agent, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             WITH jobs AS MATERIALIZED (
                 SELECT j.id,j.stage,j.failure_category,j.updated_at FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
@@ -213,7 +216,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task RecoverAsync(CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(ExhaustedAttemptsSql + """
             UPDATE skill_learning_calls SET status='unknown',completed_at=clock_timestamp() WHERE status='started';
             """, connection);
@@ -224,7 +228,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<SkillLearningSelection> SelectAsync(CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         // Reconciliation is restart-safe and excludes historical scopes until explicitly requested.
         await using (var enroll = new NpgsqlCommand(ExhaustedAttemptsSql + """
             DELETE FROM skill_learning_jobs WHERE id IN (
@@ -558,8 +563,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<IReadOnlyList<SkillLearningEvidence>?> LoadEvidenceAsync(SkillLearningJob job, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return null;
         if (!await CurrentAsync(connection, transaction, job, token)) return null;
         var result = new List<SkillLearningEvidence>();
@@ -656,8 +662,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task<Guid?> BeginCallAsync(SkillLearningJob job, Guid provider, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, job.Owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Deletion owns the owner's UPDATE lock while checking active work.
         // Register the started receipt under its compatible KEY SHARE gate:
         // deletion either sees this receipt or wins before any provider IO.
@@ -696,7 +703,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     // mode, or stage must never be revived by foreground-pressure deferral.
     internal async Task DeferUndispatchedAsync(SkillLearningJob job, Guid call, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             WITH settled AS (
                 UPDATE skill_learning_calls SET status='deferred',prompt_tokens=0,completion_tokens=0,total_tokens=0,
@@ -718,7 +726,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task RecordCallAsync(Guid call, HarnessTextUsage? usage, bool success, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE skill_learning_calls SET status=@status,prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total,completed_at=clock_timestamp()
             WHERE id=@id AND status='started';
@@ -732,8 +741,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task SaveAsync(SkillLearningJob job, string stage, SkillLearningState state, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return;
         if (!await CurrentAsync(connection, transaction, job, token)) stage = "stale";
         if (stage is "stale" or "failed") state = state with { Candidate = null, Routines = [], Unresolved = [], Reads = [] };
@@ -764,7 +774,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task DeferAsync(SkillLearningJob job, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp()+interval '30 seconds' WHERE id=@id AND stage=@stage", connection);
         command.Parameters.AddWithValue("id", job.Id); command.Parameters.AddWithValue("stage", job.Stage);
         await command.ExecuteNonQueryAsync(token);
@@ -772,7 +783,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal async Task FailAsync(SkillLearningJob job, string category, bool retry, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE skill_learning_jobs SET stage=CASE WHEN @retry AND attempts<3 THEN stage ELSE 'failed' END,
               state=CASE WHEN @retry AND attempts<3 THEN state ELSE state || '{"Candidate":null,"Routines":[],"Unresolved":[],"Reads":[]}'::jsonb END,
@@ -800,8 +812,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     // False when a row it needs was held by another writer; nothing was written.
     private async Task<bool> TryPublishAsync(SkillLearningJob job, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return true;
         await using (var lockJob = new NpgsqlCommand("""
             SELECT stage='publish' AND evidence_epoch=@epoch FROM skill_learning_jobs

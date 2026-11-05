@@ -354,8 +354,8 @@ internal static class ContextInjectionStore
     internal static async Task<Page?> ReadAsync(string connectionString, Guid ownerUserId, Guid conversationId, long after,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);
             SELECT id, sequence, run_id, provider_request, kind, label, carrier, anchor_kind, anchor_id, position, content,
@@ -541,8 +541,8 @@ internal sealed class ContextInjectionRecorder(string connectionString, Guid own
         using var deadline = new CancellationTokenSource(RecordDeadline);
         try
         {
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync(deadline.Token);
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, deadline.Token);
+            var connection = ownerDb.Connection;
             await capture(connection, deadline.Token);
         }
         catch (Exception exception)

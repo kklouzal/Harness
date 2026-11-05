@@ -197,8 +197,8 @@ internal static class ProjectInstructions
         Guid scopeId, string windowKey, Guid anchorMessageId, RootFrame frame, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(frame);
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             WITH authority AS MATERIALIZED (
                 SELECT run.id FROM runs run
@@ -334,8 +334,8 @@ internal static class ProjectInstructions
             command.Parameters.AddWithValue("loaded", loaded);
             command.Parameters.AddWithValue("verbatim", verbatim);
         }
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         var delivered = new Dictionary<string, string>(StringComparer.Ordinal);
         await using (var query = new NpgsqlCommand($"""
             SELECT d.directory,d.source_sha256 FROM project_instruction_deliveries d

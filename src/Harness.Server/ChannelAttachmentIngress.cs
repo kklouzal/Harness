@@ -176,8 +176,8 @@ internal sealed class ChannelAttachmentIngressService(
     private async Task<long> StagedBytesAsync(Guid owner, IReadOnlyList<Guid> ids, CancellationToken cancellationToken)
     {
         if (ids.Count == 0) return 0;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT COALESCE(sum(byte_length), 0)::bigint FROM message_attachments WHERE owner_user_id=@owner AND id = ANY(@ids)",
             connection);
@@ -207,9 +207,9 @@ internal sealed class ChannelAttachmentIngressService(
             FOR UPDATE;
             """;
         var candidates = new List<ManagedAttachmentRetirement>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, generation.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await generation.TryLockAsync(connection, transaction, cancellationToken))
             return false;
         await using (var select = new NpgsqlCommand(selectSql, connection, transaction))
@@ -281,8 +281,7 @@ internal sealed class ChannelAttachmentIngressService(
             WHERE id=@account AND owner_user_id=@owner AND enabled
               AND authentication_state IN ('not_required','authenticated');
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account", receipt.AccountId);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
@@ -307,8 +306,8 @@ internal sealed class ChannelAttachmentIngressService(
             WHERE owner_user_id=@owner AND source_channel_event_id=@event
               AND native_source_attachment_id=@native_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, receipt.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("event", receipt.Id);
@@ -363,9 +362,9 @@ internal sealed class ChannelAttachmentIngressService(
             VALUES (@id, @owner, @agent, @conversation, @name, @kind, @media,
                     @length, @sha256, @content, @path, @event, @native_id);
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, receipt.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await ChannelSourceGeneration.FromReceipt(receipt)
                 .TryLockAsync(connection, transaction, cancellationToken))
             throw new ChannelAttachmentUnavailableException(

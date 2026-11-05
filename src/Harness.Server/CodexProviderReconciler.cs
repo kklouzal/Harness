@@ -33,9 +33,9 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
             ?? visibleModels[0];
         var availableIds = visibleModels.Select(model => model.Id).ToHashSet(StringComparer.Ordinal);
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
 
         // The owner row is the registry mutex shared with ordinary provider mutations.
         await using (var ownerLock = new NpgsqlCommand(

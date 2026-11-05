@@ -27,9 +27,9 @@ internal sealed partial class MemoryMaintenanceStore
         var fingerprint = proofs[0].ProviderFingerprint;
         if (proofs.Any(proof => !proof.ProviderFingerprint.AsSpan().SequenceEqual(fingerprint)))
             throw new ConsolidationProjectionChangedException();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, run.OwnerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, token)) return false;
         if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, run.OwnerUserId, fingerprint, token))
             throw new ConsolidationProjectionChangedException();

@@ -88,8 +88,8 @@ internal sealed partial class SkillContextSession
         string taskQuery, CancellationToken token, bool native = false, string? continuationId = null,
         string? continuationScope = null, IReadOnlyList<HarnessMessage>? knownContext = null, TimeProvider? timeProvider = null)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("SELECT execution_scope_id FROM runs WHERE id=@run AND owner_user_id=@owner", connection);
         command.Parameters.AddWithValue("run", claim.Id); command.Parameters.AddWithValue("owner", claim.OwnerUserId);
         var scopeId = (Guid)(await command.ExecuteScalarAsync(token) ?? throw new InvalidOperationException("Run scope unavailable."));
@@ -415,9 +415,9 @@ internal sealed partial class SkillContextSession
         if (references.Length > 12 || references.Distinct().Count() != references.Length)
             throw new InvalidOperationException("Outgoing automatic guidance requires at most twelve distinct references.");
         if (references.Length == 0) return messages;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var mode = new NpgsqlCommand("SELECT mode FROM user_skill_settings WHERE owner_user_id=@owner FOR SHARE", connection, transaction))
         {
             mode.Parameters.AddWithValue("owner", claim.OwnerUserId);
@@ -525,8 +525,8 @@ internal sealed partial class SkillContextSession
     internal async Task ReleaseAsync(CancellationToken token)
     {
         if (!dispatchProtected) return;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await ReleaseAsync(connection, null, token);
         dispatchProtected = false;
     }
@@ -549,9 +549,9 @@ internal sealed partial class SkillContextSession
         var uses = dispatched.Where(reference => currentNeed.Contains(reference) && !usedThisRun.Contains(reference)).ToArray();
         if (uses.Length == 0 && windowAccepted
             && dispatched.All(reference => confirmed.Contains((reference.SkillId, reference.Revision)))) return;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, claim.OwnerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Withdrawal locks the skill before deleting its delivery references.
         // Take the same order so receipt accounting cannot deadlock privacy deletion.
         await using (var skillLocks = new NpgsqlCommand("SELECT id FROM skills WHERE id=ANY(@skills) AND owner_user_id=@owner ORDER BY id FOR UPDATE", connection, transaction))

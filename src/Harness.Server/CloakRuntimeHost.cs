@@ -1849,8 +1849,7 @@ internal sealed class CloakRuntimeHost(
             WHERE type = 'cloak' AND enabled
               AND authentication_state = 'authenticated';
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var result = new Dictionary<Guid, CloakRuntimeAccount>();
@@ -1893,8 +1892,8 @@ internal sealed class CloakRuntimeHost(
             ORDER BY account.id, target.native_scope_id,
                      target.native_conversation_id, target.id;
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue(
             "overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
@@ -1953,8 +1952,8 @@ internal sealed class CloakRuntimeHost(
             ORDER BY a.id, target.native_scope_id,
                      target.native_conversation_id, target.binding_id;
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue(
             "target_overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
@@ -2011,8 +2010,8 @@ internal sealed class CloakRuntimeHost(
                      target.native_conversation_id,
                      target.native_thread_id NULLS FIRST, target.id;
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue(
             "overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
@@ -2053,9 +2052,9 @@ internal sealed class CloakRuntimeHost(
             .Where(observation => observation.Reason != "visibility_unknown")
             .ToArray();
         if (definitive.Length == 0) return;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         foreach (var observation in definitive)
         {
             await ChannelNativeAvailability.ApplyCompleteBindingObservationAsync(connection, transaction,
@@ -2101,8 +2100,7 @@ internal sealed class CloakRuntimeHost(
             SET last_error=@warning, updated_at=clock_timestamp()
             WHERE account_id=@account_id AND owner_user_id=@owner_user_id;
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", account.Id);
         command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
@@ -2146,8 +2144,7 @@ internal sealed class CloakRuntimeHost(
             """;
         try
         {
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync(cancellationToken);
+            await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
             await using var command = new NpgsqlCommand(sql, connection);
             command.Parameters.AddWithValue("account_id", account.Id);
             command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);
@@ -2393,8 +2390,7 @@ internal sealed class CloakRuntimeHost(
                 updated_at=clock_timestamp()
             WHERE account_id=@account_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", accountId);
         await command.ExecuteNonQueryAsync(cancellationToken);
@@ -2413,8 +2409,7 @@ internal sealed class CloakRuntimeHost(
                 updated_at=clock_timestamp()
             WHERE account_id=@account_id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", accountId);
         await command.ExecuteNonQueryAsync(cancellationToken);
@@ -2433,8 +2428,7 @@ internal sealed class CloakRuntimeHost(
               AND revision=@revision
               AND authentication_state='authenticated';
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("account_id", account.Id);
         command.Parameters.AddWithValue("owner_user_id", account.OwnerUserId);

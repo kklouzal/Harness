@@ -29,9 +29,9 @@ internal sealed class ConversationTurnEditService(
     internal async Task<ConversationTurnEditOutcome> EditAsync(Guid ownerUserId, Guid conversationId, Guid runId,
         string content, string? requestId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         bool codingConversation;
         await using (var lockRow = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id = c.id),

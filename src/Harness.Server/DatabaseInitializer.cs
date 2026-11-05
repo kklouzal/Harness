@@ -6050,9 +6050,9 @@ internal sealed class DatabaseInitializer(
             configuration.GetConnectionString("PostgresMigration") ?? configuration.GetConnectionString("Postgres"),
             "ConnectionStrings:PostgresMigration");
 
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var guard = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", connection, transaction))
         {
             guard.Parameters.AddWithValue("key", MigrationLockKey);

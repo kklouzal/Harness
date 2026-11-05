@@ -436,9 +436,9 @@ internal sealed class ToolPairCompactionMaintenance(
             ORDER BY requested_at, id;
             """;
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, ownerUserId, conversationId,
             triggerRunId, cancellationToken);
@@ -603,8 +603,8 @@ internal sealed class ToolPairCompactionMaintenance(
               AND id IN (SELECT r.execution_scope_id FROM runs r
                   INNER JOIN compacted ON compacted.run_id=r.id);
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("summary", summary);
         command.Parameters.AddWithValue("as_of", asOf);
@@ -663,8 +663,8 @@ internal sealed class ToolPairCompactionMaintenance(
                     AND (ledger.observation_cursor->>'Offset')::int
                         < (ledger.observation_cursor->>'TotalCharacters')::int);
             """;
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("as_of", asOf);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);

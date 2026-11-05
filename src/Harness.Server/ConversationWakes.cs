@@ -111,9 +111,9 @@ internal sealed class ConversationWakeStore(
     {
         if (items.Count == 0) return;
         if (items.Count > RuntimeLifecycleJournal.Capacity) throw new ArgumentOutOfRangeException(nameof(items));
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var batch = new NpgsqlBatch(connection, transaction);
         foreach (var item in items)
         {
@@ -149,8 +149,8 @@ internal sealed class ConversationWakeStore(
             $"Runtime event journal: {droppedOldest} dropped, oldest-first (bounded at {RuntimeLifecycleJournal.Capacity}); " +
             "delivered conversation events are durable.";
         EnsureContent(content);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at,channel_origin_event_id)
             SELECT gen_random_uuid(),c.owner_user_id,c.id,'runtime',
@@ -188,9 +188,9 @@ internal sealed class ConversationWakeStore(
         EnsureContent(content);
         var providerResult = YieldUntilTool.ProviderResult(wakeId, wakeAtUtc, arguments.Note);
 
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO conversation_wakes (
                 id, owner_user_id, conversation_id, kind, source_id,
@@ -457,8 +457,8 @@ internal sealed class ConversationWakeStore(
             ORDER BY wake.wake_at, wake.created_at, wake.id
             LIMIT @limit;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
         command.Parameters.AddWithValue("limit", MaximumBatchSize);
@@ -504,9 +504,9 @@ internal sealed class ConversationWakeStore(
     // database lock across provider I/O. User follow-ups share this capacity budget.
     internal async Task<string?> ReserveSteeringAsync(Guid wakeId, Guid runId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var run = new NpgsqlCommand($$"""
             SELECT run.id FROM runs run
             JOIN conversation_wakes wake ON wake.id=@wake
@@ -580,9 +580,9 @@ internal sealed class ConversationWakeStore(
         Guid runId,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         string? content;
         await using (var deliver = new NpgsqlCommand("""
             UPDATE conversation_wakes wake
@@ -634,9 +634,9 @@ internal sealed class ConversationWakeStore(
         CancellationToken cancellationToken,
         Guid? executionScopeId = null)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Cron scheduling locks its job before its private conversation. Match
         // that order before this method later records cron_job_runs, otherwise a
         // due wake and scheduler tick could each hold the row the other needs.
@@ -827,9 +827,9 @@ internal sealed class ConversationWakeStore(
         CancellationToken cancellationToken,
         bool passiveOnly = false)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Status observation and native steering take this same run -> wake
         // lock order. A report is admitted through exactly one durable path.
         await using (var run = new NpgsqlCommand("""
@@ -935,8 +935,8 @@ internal sealed class ConversationWakeStore(
         TimeSpan maximumDelay,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($$"""
             SELECT MIN(wake.wake_at)
             FROM conversation_wakes wake

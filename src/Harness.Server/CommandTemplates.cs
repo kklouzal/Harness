@@ -256,8 +256,7 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
 
     internal async Task<IReadOnlyList<StoredTemplate>> ListAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT id, name, content, revision, created_at, updated_at
             FROM command_templates WHERE owner_user_id=@owner ORDER BY name;
@@ -272,8 +271,7 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
     internal async Task<(WriteStatus Status, StoredTemplate? Template)> CreateAsync(
         Guid ownerUserId, string name, string content, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockOwnerAsync(connection, transaction, ownerUserId, cancellationToken);
         await using (var count = new NpgsqlCommand(
@@ -305,8 +303,7 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
         Guid ownerUserId, Guid id, string name, string content, int expectedRevision,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockOwnerAsync(connection, transaction, ownerUserId, cancellationToken);
         var revision = await LockRevisionAsync(connection, transaction, ownerUserId, id, cancellationToken);
@@ -344,8 +341,7 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
     internal async Task<WriteStatus> DeleteAsync(
         Guid ownerUserId, Guid id, int expectedRevision, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var revision = await LockRevisionAsync(connection, transaction, ownerUserId, id, cancellationToken);
         if (revision is null) return WriteStatus.NotFound;

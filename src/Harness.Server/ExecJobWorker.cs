@@ -131,8 +131,8 @@ internal sealed class ExecJobWorker(
 
     private async Task<DateTime> ReadDatabaseClockAsync(CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var clock = new NpgsqlCommand("SELECT clock_timestamp()", connection);
         return (DateTime)(await clock.ExecuteScalarAsync(token))!;
     }
@@ -140,9 +140,9 @@ internal sealed class ExecJobWorker(
     internal async Task<DateTime> InterruptRunningAsync(CancellationToken token = default,
         ExecFileControlResult? recovery = null, DateTime? cutoff = null)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using var clock = new NpgsqlCommand("SELECT clock_timestamp()", connection, transaction);
         var recoveryBoundary = (DateTime)(await clock.ExecuteScalarAsync(token))!;
         if (recovery is { SettlementConfirmed: true } && cutoff is { } boundary)
@@ -238,9 +238,9 @@ internal sealed class ExecJobWorker(
 
     internal async Task<JobClaim?> ClaimAsync(CancellationToken token = default)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await ExecJobSchedulingPolicy.LockAsync(connection, transaction, token);
         await using var command = new NpgsqlCommand(ClaimSql, connection, transaction);
         command.Parameters.AddWithValue("queue_limit", _scheduling.MaxQueued);
@@ -386,8 +386,8 @@ internal sealed class ExecJobWorker(
         ExecFileFence fence,
         CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerId, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs
             SET stdout_path=@stdout_path, stderr_path=@stderr_path,

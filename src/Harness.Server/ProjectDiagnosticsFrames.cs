@@ -105,8 +105,8 @@ internal static class ProjectDiagnosticsFrames
     internal static async Task<bool> RecordAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId, string windowKey,
         Guid anchorMessageId, string summaryKey, string content, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             WITH authority AS MATERIALIZED (
                 SELECT run.id FROM runs run

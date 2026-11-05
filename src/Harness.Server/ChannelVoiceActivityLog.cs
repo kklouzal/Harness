@@ -63,8 +63,8 @@ internal sealed class ChannelVoiceActivityLog(IConfiguration configuration, Time
     {
         try
         {
-            await using var connection = new NpgsqlConnection(_connectionString);
-            await connection.OpenAsync(cancellationToken);
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, entry.OwnerUserId, cancellationToken);
+            var connection = ownerDb.Connection;
             await using var command = new NpgsqlCommand("""
                 INSERT INTO channel_voice_activity (id, owner_user_id, account_id, native_scope_id,
                     native_conversation_id, kind, native_user_id, occurred_at, ended_at, native_message_id,
@@ -103,8 +103,8 @@ internal sealed class ChannelVoiceActivityLog(IConfiguration configuration, Time
     /// <summary>Deletes rows older than the retention, in bounded batches. Returns the rows deleted.</summary>
     internal async Task<int> PruneAsync(CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             DELETE FROM channel_voice_activity
             WHERE id IN (SELECT id FROM channel_voice_activity

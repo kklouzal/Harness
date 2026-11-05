@@ -26,8 +26,8 @@ internal sealed partial class MemoryEditQueue
             )
             SELECT min(due) FROM eligible;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         var due = await command.ExecuteScalarAsync(token);
         if (due is not DateTime at) return maximum;
@@ -73,8 +73,8 @@ internal sealed partial class MemoryEditQueue
                    ARRAY(SELECT failed FROM failures ORDER BY failed DESC,error NULLS LAST)
             FROM scoped;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         await using var reader = await command.ExecuteReaderAsync(token);
@@ -111,9 +111,9 @@ internal sealed partial class MemoryEditQueue
     // (only the oldest failed duplicate of an identical group is selected).
     internal async Task<CurationRequeueResult> RequeueFailedAsync(Guid owner, Guid agent, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var exists = new NpgsqlCommand(
             "SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner FOR KEY SHARE;", connection, transaction))
         {
@@ -223,8 +223,8 @@ internal sealed partial class MemoryWikiStore
               AND (@after::text IS NULL OR path COLLATE "C">@after COLLATE "C")
             ORDER BY path COLLATE "C" LIMIT @limit;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         command.Parameters.AddWithValue("query", query ?? ""); command.Parameters.AddWithValue("limit", limit + 1);
@@ -267,8 +267,8 @@ internal sealed partial class MemoryWikiStore
                 (SELECT count(*) FROM terms WHERE strpos(lower(path||' '||title),term)>0) DESC,
                 updated_at DESC,path COLLATE "C" LIMIT 60;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         command.Parameters.AddWithValue("query", query);
@@ -290,8 +290,8 @@ internal sealed partial class MemoryWikiStore
     internal async Task ValidateProposalAsync(Guid owner, Guid agent,
         IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations, bool forgetting, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        var connection = ownerDb.Connection;
         // An occupied new path is a correctable model/context mistake. Keep this
         // discovery outside the commit path, whose existing race guards remain
         // authoritative if another writer creates the path after this check.
@@ -320,9 +320,9 @@ internal sealed partial class MemoryWikiStore
         IReadOnlyList<string> MissingTargets, IReadOnlyList<WikiLintIssue> Lint, DateTime UpdatedAt);
     internal async Task<LinkInspection?> InspectLinksAsync(Guid owner, Guid agent, Guid pageId, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, token, System.Data.IsolationLevel.RepeatableRead);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         WikiPage page;
         await using (var selected = new NpgsqlCommand("""
             SELECT id,path,title,markdown,created_at,updated_at,revision FROM agent_memory_wiki_pages
@@ -382,8 +382,8 @@ internal sealed partial class MemoryMaintenanceStore
     internal async Task ValidateConsolidationPlanAsync(MaintenanceRun run, IReadOnlyList<MemoryWikiStore.WikiPage> pages,
         MemoryMaintenanceCoordinator.WikiConsolidationPlan plan, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
+        var connection = ownerDb.Connection;
         await MemoryWikiEditorial.ValidateFinalAsync(connection, null, run.OwnerUserId, run.AgentId,
             ConsolidationOperations(pages, plan.Deletes, plan.Updates), false, token);
     }

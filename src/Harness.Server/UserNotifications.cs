@@ -835,8 +835,8 @@ internal sealed class UserNotificationWorker(
             FROM due
             ON CONFLICT (run_id, kind) WHERE run_id IS NOT NULL DO NOTHING;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -904,8 +904,8 @@ internal sealed class UserNotificationWorker(
             ORDER BY event.created_at, event.id;
             """;
         var notifications = new List<UserNotification>(ids.Count);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("ids", ids.ToArray());
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -1048,8 +1048,8 @@ internal sealed class UserNotificationWorker(
             WHERE event_id=@event AND subscription_id=@subscription
               AND delivered_at IS NULL AND abandoned_at IS NULL;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("event", eventId);
         command.Parameters.AddWithValue("subscription", subscriptionId);
@@ -1070,8 +1070,8 @@ internal sealed class UserNotificationWorker(
     private async Task DeleteExpiredSubscriptionAsync(
         Guid subscriptionId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "DELETE FROM web_push_subscriptions WHERE id=@id", connection);
         command.Parameters.AddWithValue("id", subscriptionId);
@@ -1080,8 +1080,8 @@ internal sealed class UserNotificationWorker(
 
     private async Task CleanupAsync(CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             DELETE FROM user_notification_events
             WHERE created_at < clock_timestamp() - interval '30 days';

@@ -162,8 +162,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
 
     internal async Task<IReadOnlyList<DenyRule>> ListAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {Columns} FROM deny_rules WHERE owner_user_id=@owner
             ORDER BY CASE scope WHEN 'global' THEN 0 WHEN 'project' THEN 1 ELSE 2 END,
@@ -177,8 +177,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
     internal async Task<IReadOnlyList<DenyRule>> LoadApplicableAsync(Guid ownerUserId, Guid? agentId, Guid? projectId,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {Columns} FROM deny_rules
             WHERE owner_user_id=@owner AND enabled
@@ -195,8 +195,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
 
     internal async Task<bool> AgentExistsAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
             "SELECT EXISTS (SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)", connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -206,9 +206,9 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
 
     internal async Task<DenyRuleMutation> CreateAsync(Guid ownerUserId, DenyRuleInput input, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Serialize this owner's rule writes so the count bound and default positions are exact.
         if (!await LockOwnerAsync(connection, transaction, ownerUserId, cancellationToken))
             return new(DenyRuleMutationStatus.NotFound);
@@ -244,9 +244,9 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
     internal async Task<DenyRuleMutation> UpdateAsync(Guid ownerUserId, Guid ruleId, long expectedRevision,
         DenyRuleInput input, CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockOwnerAsync(connection, transaction, ownerUserId, cancellationToken))
             return new(DenyRuleMutationStatus.NotFound);
         var current = await GetAsync(connection, transaction, ownerUserId, ruleId, cancellationToken);
@@ -282,8 +282,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
     internal async Task<DenyRuleMutationStatus> DeleteAsync(Guid ownerUserId, Guid ruleId, long? expectedRevision,
         CancellationToken cancellationToken)
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             WITH target AS (
                 SELECT id, revision FROM deny_rules WHERE id=@id AND owner_user_id=@owner FOR UPDATE),

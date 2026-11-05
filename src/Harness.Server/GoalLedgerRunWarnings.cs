@@ -13,8 +13,8 @@ internal static class GoalLedgerRunWarnings
         string reason, AssistantDeltaBroadcaster? broadcaster, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE runs SET goal_ledger_error=@reason
             WHERE id=@run AND owner_user_id=@owner AND conversation_id=@conversation
