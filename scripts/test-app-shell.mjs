@@ -117,6 +117,9 @@ const authenticationProvider = (id, name, type) => ({ id, name, type, baseUrl: n
   isDefaultChat: false, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
   isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultGoalLedger: false,
   isDefaultImageGeneration: false, isDefaultSkillLearning: false })
+// After a cancelled sign-in the card offers to start again and says the provider stays unavailable (spec 9.2.3, AC82).
+const startAgain = (displayName) => `Start ${displayName} sign-in again`
+const cancelledNotice = (displayName) => `Sign-in cancelled. ${displayName} is unavailable until a new sign-in completes.`
 const nativeAccountAfter = (signIn, operation) => {
   const authenticationKey = `after${operation}Authenticated`, identifierKey = `after${operation}DisplayIdentifier`
   if (Object.hasOwn(signIn, authenticationKey)) signIn.authenticated = signIn[authenticationKey]
@@ -1371,13 +1374,14 @@ try {
         assert.equal(await authCard.getByText('DEVICE-1111', { exact: true }).count(), 1)
         assert.equal(await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).count(), 0)
         release()
-        await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).waitFor()
+        await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
+        await authCard.getByRole('status').filter({ hasText: cancelledNotice('Device') }).waitFor()
         assert.equal(await authCard.getByText('DEVICE-1111', { exact: true }).count(), 0)
       } finally { release() }
     })
 
     await check('a cancellation failure keeps a retryable challenge and cannot start another login', async () => {
-      await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).click()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).click()
       await authCard.getByText('DEVICE-1111', { exact: true }).waitFor()
       signIns.codex.cancelStatus = 503
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
@@ -1386,7 +1390,7 @@ try {
       assert.equal(await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).count(), 0)
       signIns.codex.cancelStatus = 200
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
     })
 
     await check('leaving Providers cancels a known login and ignores its stale successful poll', async () => {
@@ -1394,7 +1398,7 @@ try {
       signIns.codex.complete = true
       try {
         const polled = page.waitForRequest((request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/provider-plugins/codex/authentication/login/login-1')
-        await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).click()
+        await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).click()
         await polled
         const reads = signIns.codex.accountReads ?? 0
         const cancelled = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === '/api/provider-plugins/codex/authentication/login/login-1')
@@ -1447,10 +1451,10 @@ try {
       assert.equal(requested(/^\/api\/provider-plugins\/codex\/authentication$/).length, 0, 'nothing read it before the sign-in settled')
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
       await authCard.getByRole('alert').filter({ hasText: 'account status is temporarily unavailable' }).waitFor()
-      await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).click()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).click()
       await authCard.getByText('ABCD-1234', { exact: true }).waitFor()
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -1489,7 +1493,7 @@ try {
         assert.equal(await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).count(), 0)
       } finally { release() }
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -1525,7 +1529,7 @@ try {
       assert.equal(await authCard.getByText('ABCD-1234', { exact: true }).count(), 1)
       assert.equal(await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).count(), 0)
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -1661,11 +1665,11 @@ try {
       await authCard.getByRole('button', { name: 'Submit authorization code', exact: true }).click()
       await authCard.getByRole('status').filter({ hasText: 'Authorization code submitted.' }).waitFor()
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Reconnect Claude Code', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Claude Code'), exact: true }).waitFor()
     })
 
     await check('control characters and oversized pasted authorization codes are rejected before transport', async () => {
-      await authCard.getByRole('button', { name: 'Reconnect Claude Code', exact: true }).click()
+      await authCard.getByRole('button', { name: startAgain('Claude Code'), exact: true }).click()
       await codeInput.waitFor()
       const submissions = signIns['claude-code'].codeSubmissions
       for (const text of ['code\nowned-state', 'x'.repeat(4097)]) {
@@ -1679,11 +1683,11 @@ try {
       }
       assert.equal(signIns['claude-code'].codeSubmissions, submissions)
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Reconnect Claude Code', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Claude Code'), exact: true }).waitFor()
     })
 
     await check('pasted browser authorization codes clear when the view changes', async () => {
-      await authCard.getByRole('button', { name: 'Reconnect Claude Code', exact: true }).click()
+      await authCard.getByRole('button', { name: startAgain('Claude Code'), exact: true }).click()
       await codeInput.fill(signIns['claude-code'].expectedCode)
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       await page.locator('[data-view="chat"]').waitFor()
@@ -1712,7 +1716,7 @@ try {
         await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)))
         await deviceCard.getByText('DEVICE-NEW', { exact: true }).waitFor()
         await deviceCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-        await deviceCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
+        await deviceCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
       } finally { release() }
     })
     await check('browser authorization never logs or persists codes through the application request fixture', async () => {
@@ -1746,7 +1750,7 @@ try {
         assert.equal(signIns['claude-code'].codeSubmissions, 1)
       } finally { release() }
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Sign in to Claude Code', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Claude Code'), exact: true }).waitFor()
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -1781,6 +1785,7 @@ try {
       { status: 'cancelled', authenticated: true }, { status: 'succeeded', authenticated: true },
       { status: 'expired', authenticated: false },
     ]
+    let previousStatus = null
     for (const [index, outcome] of outcomes.entries()) {
       await check(`settled cancellation ${index + 1} (${outcome.status}) refreshes native account and provider registry independently`, async () => {
         const beforeIdentifier = signIns.codex.displayIdentifier
@@ -1789,13 +1794,16 @@ try {
         signIns.codex.afterCancelAuthenticated = outcome.authenticated
         signIns.codex.afterCancelDisplayIdentifier = `after-${index}@example.invalid`
         signIns.codex.expiresAt = outcome.status === 'expired' ? new Date(0).toISOString() : new Date(Date.now() + 600_000).toISOString()
-        await authCard.getByRole('button', { name: signIns.codex.authenticated ? 'Reconnect Device' : 'Sign in to Device', exact: true }).click()
+        await authCard.getByRole('button', { name: previousStatus === 'cancelled' ? startAgain('Device') : signIns.codex.authenticated ? 'Reconnect Device' : 'Sign in to Device', exact: true }).click()
         await authCard.getByText('ABCD-1234', { exact: true }).waitFor()
         const reads = signIns.codex.accountReads ?? 0
         const registryReads = requested(/^\/api\/account\/providers$/).length
         providers[0].name = `Updated registry entry ${index}`
         await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-        await authCard.getByRole('button', { name: outcome.authenticated ? 'Reconnect Device' : 'Sign in to Device', exact: true }).waitFor()
+        previousStatus = outcome.status
+        await authCard.getByRole('button', { name: outcome.status === 'cancelled' ? startAgain('Device') : outcome.authenticated ? 'Reconnect Device' : 'Sign in to Device', exact: true }).waitFor()
+        assert.equal(await authCard.getByRole('status').filter({ hasText: cancelledNotice('Device') }).count(), outcome.status === 'cancelled' ? 1 : 0,
+          'only a cancelled outcome says the provider stays unavailable')
         await page.locator('.provider-list li').filter({ hasText: providers[0].name }).waitFor()
         assert.ok(signIns.codex.accountReads > reads)
         assert.ok(requested(/^\/api\/account\/providers$/).length > registryReads, 'also refreshes the registry when the account became unauthenticated')
@@ -1854,7 +1862,7 @@ try {
       signIns.codex.pollHttpStatus = 200
       signIns.codex.pollExpiresAt = undefined
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -1909,7 +1917,7 @@ try {
       assert.equal(await authCard.getByRole('button', { name: 'Submit authorization code', exact: true }).count(), 0)
       assert.equal(signIns['claude-code'].codeSubmissions, 1)
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
-      await authCard.getByRole('button', { name: 'Reconnect Claude Code', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Claude Code'), exact: true }).waitFor()
       assert.deepEqual(state.errors, [])
     })
     await context.close()
@@ -1967,13 +1975,15 @@ try {
       await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
       // The list could not be read, so the card keeps its last-known status and says the read failed.
       await page.getByRole('alert').filter({ hasText: 'Controlled registry refresh failure' }).waitFor()
-      await authCard.getByRole('button', { name: 'Reconnect Device', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
+      await authCard.getByText('Signed in when last checked', { exact: true }).waitFor()
       await page.locator('.provider-list li').filter({ hasText: 'Before registry retry' }).waitFor()
       const registryReads = requested(/^\/api\/account\/providers$/).length
       state.providersFail = false
       await authCard.getByRole('button', { name: 'Check now', exact: true }).click()
       await page.locator('.provider-list li').filter({ hasText: 'After explicit registry retry' }).waitFor()
-      await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
+      await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
+      await authCard.getByText('Sign-in required when last checked', { exact: true }).waitFor()
       assert.ok(requested(/^\/api\/account\/providers$/).length > registryReads)
       assert.equal(await page.getByRole('alert').filter({ hasText: 'Controlled registry refresh failure' }).count(), 0)
       assert.equal(await authCard.getByText('Signed in when last checked', { exact: true }).count(), 0)
@@ -2000,8 +2010,8 @@ try {
         const firstRegistry = page.waitForRequest((request) => request.method() === 'GET' && new URL(request.url()).pathname === '/api/account/providers')
         await authCard.getByRole('button', { name: 'Cancel sign-in', exact: true }).click()
         const firstRequest = await firstRegistry
-        await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
-        await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).click()
+        await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
+        await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).click()
         await authCard.getByText('ABCD-1234', { exact: true }).waitFor()
         providers[0].name = 'Second settlement snapshot'
         const cancelPath = '/api/provider-plugins/codex/authentication/login/login-1'
@@ -2026,7 +2036,7 @@ try {
         await page.evaluate(() => window.__releaseReactScheduler())
         await secondRegistry
         await page.locator('.provider-list li').filter({ hasText: 'Second settlement snapshot' }).waitFor()
-        await authCard.getByRole('button', { name: 'Sign in to Device', exact: true }).waitFor()
+        await authCard.getByRole('button', { name: startAgain('Device'), exact: true }).waitFor()
         assert.equal(requested(/^\/api\/account\/providers$/).length, beforeReads + 2)
         assert.equal(await authCard.getByText('Signed in when last checked', { exact: true }).count(), 0)
         assert.deepEqual(state.errors, [])

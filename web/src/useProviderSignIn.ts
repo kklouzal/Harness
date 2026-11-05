@@ -91,6 +91,7 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
     setProviderLoginError(null)
     setProviderLoginStarting(false)
     setProviderLoginCancelling(false)
+    setProviderLoginCancelled(false)
   }, [authenticationPlugin?.type])
 
   useLayoutEffect(() => {
@@ -310,12 +311,13 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
     setProviderLoginCancelling(true)
     setProviderLoginError(null)
     try {
-      await requestProviderLoginCancellation(providerLogin)
+      const outcome = await requestProviderLoginCancellation(providerLogin)
       if (generation !== providerCancelGenerationRef.current || !providerAuthenticationMountedRef.current) return
       refreshSettledProviderAuthentication(providerLogin)
       providerLoginRef.current = null
       setProviderLogin(null)
-      setProviderLoginCancelled(true)
+      // Only a cancelled outcome is a cancellation: a sign-in that finished, failed or expired first is read from the refreshed account.
+      setProviderLoginCancelled(outcome === 'cancelled')
     } catch {
       if (generation === providerCancelGenerationRef.current && providerAuthenticationMountedRef.current) setProviderLoginError(
         `${providerLogin.providerName} sign-in could not be cancelled. Please retry cancellation before starting another sign-in.`)
