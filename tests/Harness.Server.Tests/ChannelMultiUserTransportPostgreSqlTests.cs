@@ -35,7 +35,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var bindingId = Guid.NewGuid();
             await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId,
                 conversation.AgentId, conversation.Id, multiUser: true);
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "greet.md", "Greet $1 warmly.");
+            WriteTemplate(root, owner.Id, conversation.AgentId, ".harness/commands", "greet.md", "Greet $1 warmly.");
             var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
             var worker = CreateInboxWorker(factory, inbox);
             var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,

@@ -196,7 +196,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 (oldStaged, "old.txt"), (recentStaged, "recent.txt"), (attached, "attached.txt")
             })
             {
-                var directory = Path.Combine(workspaceRoot, agent.ToString("D"), "inbox", id.ToString("D"));
+                var directory = Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), agent.ToString("D"), "inbox", id.ToString("D"));
                 Directory.CreateDirectory(directory);
                 await File.WriteAllTextAsync(Path.Combine(directory, name), name);
             }
@@ -327,11 +327,11 @@ public sealed class StorageGovernancePostgreSqlTests
                 "SELECT count(*) FROM channel_message_mutations WHERE id=@id", recentMutation));
             Assert.Equal(1L, await ScalarAsync(verify,
                 "SELECT count(*) FROM channel_message_mutations WHERE id=@id", failedMutation));
-            Assert.False(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),
+            Assert.False(File.Exists(Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), agent.ToString("D"),
                 "inbox", oldStaged.ToString("D"), "old.txt")));
-            Assert.True(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),
+            Assert.True(File.Exists(Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), agent.ToString("D"),
                 "inbox", recentStaged.ToString("D"), "recent.txt")));
-            Assert.True(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),
+            Assert.True(File.Exists(Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), agent.ToString("D"),
                 "inbox", attached.ToString("D"), "attached.txt")));
         }
         finally

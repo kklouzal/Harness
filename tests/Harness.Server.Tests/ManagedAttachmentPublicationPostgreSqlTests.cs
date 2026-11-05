@@ -320,7 +320,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
                     Assert.Equal(Fixture.Bytes.LongLength, receipt.ByteLength);
                     Assert.Equal(Convert.ToHexString(SHA256.HashData(Fixture.Bytes)).ToLowerInvariant(), receipt.Sha256);
                     Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(System.IO.Path.Combine(
-                        fixture.Workspace, fixture.Identity.AgentId.ToString("D"), receipt.WorkspacePath), deadline.Token));
+                        fixture.Workspace, WorkspaceSettings.UsersDirectory, fixture.Identity.OwnerUserId.ToString("D"), fixture.Identity.AgentId.ToString("D"), receipt.WorkspacePath), deadline.Token));
                 }
             }
             Assert.Equal(0L, await fixture.ConversationAttachmentCountAsync());

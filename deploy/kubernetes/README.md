@@ -75,7 +75,7 @@ before changing those pins. Build/test success is not a live encrypted-audio tes
 
 ## Provisioning owner Pods
 
-Everything runs on one storage node, `k8s-cp-03`: the server, the storage helper and every owner Pod. Hosts paths are provisioned by the operator, and the manifests use hostPath type `Directory`, so a missing store stops a Pod rather than creating an empty tree. On `k8s-cp-03`, as root, once the real filesystem is mounted:
+Everything runs on one storage node, `k8s-cp-03`: the server, the storage helper and every owner Pod. Host paths are provisioned by the operator, and the manifests use hostPath type `Directory`, so a missing store stops a Pod rather than creating an empty tree. On `k8s-cp-03`, as root, once the real filesystem is mounted:
 
 ```bash
 install -d -o root -g 1654 -m 1770 /srv/harness/workspaces /srv/harness/workspaces/users
