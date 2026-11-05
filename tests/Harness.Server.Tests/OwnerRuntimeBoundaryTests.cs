@@ -257,6 +257,8 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             Assert.Contains($"'{volume.GetProperty("name").GetString()}': '{volume.GetProperty("emptyDir").GetProperty("sizeLimit").GetString()}'", policy, StringComparison.Ordinal);
         Assert.Contains($"object.metadata.labels['{OwnerPodTemplate.ManagedByLabel}'] == '{OwnerPodTemplate.ManagedByValue}'", policy, StringComparison.Ordinal);
         Assert.Contains($"name: {KubernetesOwnerPodApi.NamespacePolicyName}\n  namespace: harness-execution", policy, StringComparison.Ordinal);
+        // Without an ingress section Cilium leaves ingress open, whatever enableDefaultDeny says (measured in staging on 1.19).
+        Assert.Matches(@"ingressDeny:\s+- fromEntities:\s+- all", policy);
         // CEL has no key for an empty subresource or a false host namespace field; comparing them denied every real Pod.
         Assert.DoesNotContain("request.subResource ==", policy, StringComparison.Ordinal);
         Assert.DoesNotContain("hostNetwork ==", policy, StringComparison.Ordinal);

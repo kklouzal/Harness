@@ -240,6 +240,11 @@ spec:
   enableDefaultDeny:
     ingress: true
     egress: true
+  # Without an ingress section Cilium leaves ingress enforcement off, whatever enableDefaultDeny says (measured on 1.19: endpoint
+  # "POLICY (ingress) Disabled", another namespace's Pod connected to an owner's listener). Probes are exec, so nothing needs in.
+  ingressDeny:
+    - fromEntities:
+        - all
   egress:
     - toEndpoints:
         - matchLabels:
