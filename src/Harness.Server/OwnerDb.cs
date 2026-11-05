@@ -40,6 +40,12 @@ internal sealed class OwnerTransaction : IAsyncDisposable
             if (!_finished && _commitOnDispose)
                 await Transaction.CommitAsync(CancellationToken.None);
         }
+        catch (ObjectDisposedException)
+        {
+            // The connection broke, which ended the transaction before this commit was sent. The
+            // failure that broke it is the one propagating; replacing it here would hide it from
+            // every caller that filters on NpgsqlException.
+        }
         finally
         {
             await Transaction.DisposeAsync();
