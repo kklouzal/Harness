@@ -23,6 +23,7 @@ import { PaneError, type ProjectSettingsTab } from './CodingBar.tsx'
 import { ConfirmButton, Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
+import { decodeRemoteRoots, remoteRootLine, remoteRootPaths, type RemoteRoot } from './remoteRoots.ts'
 import { Icon } from './icons.tsx'
 
 // Project creation -----------------------------------------------------------------------------
@@ -219,6 +220,31 @@ function CreationProgress({ kind, source }: { kind: RemoteStorageKind; source: P
   </div>
 }
 
+/**
+ * Where this account may create projects on a share (docs/remote-storage.md "Approved roots"). The server refuses any
+ * other location; this only explains it before the request.
+ */
+function ApprovedRoots({ kind }: { kind: RemoteStorageKind }) {
+  const [roots, setRoots] = useState<RemoteRoot[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    const abort = new AbortController()
+    api<unknown>(remoteRootPaths.own, { signal: abort.signal })
+      .then(value => { if (!abort.signal.aborted) setRoots(decodeRemoteRoots(value)) })
+      .catch(failure => { if (!abort.signal.aborted) setError(failureText(failure, 'Your approved share locations could not be read.')) })
+    return () => abort.abort()
+  }, [])
+  const label = kind === 'nfs' ? 'NFS' : 'SMB'
+  if (error) return <p role="status"><Icon name="warning" /><span>{error}</span></p>
+  if (roots === null) return null
+  const matching = roots.filter(root => root.kind === kind)
+  return matching.length === 0
+    ? <p role="status"><Icon name="warning" /><span>No {label} location is approved for your account. An Administrator
+      must assign you one in Settings → Accounts before you can create a project here.</span></p>
+    : <p><Icon name="folder" /><span>Approved for your account (the project must be within one):{' '}
+      {matching.map((root, index) => <span key={remoteRootLine(root)}>{index > 0 && ', '}<code>{remoteRootLine(root)}</code></span>)}</span></p>
+}
+
 /** The Storage choice of a new project and the fields of the chosen share. */
 function StorageChoiceFields({ draft, errors, set, leave }: {
   draft: StorageDraft
@@ -247,6 +273,7 @@ function StorageChoiceFields({ draft, errors, set, leave }: {
         <p><Icon name="warning" /><span>The {kind === 'nfs' ? 'export' : 'share'} (or its subdirectory) <strong>must be empty</strong>: Harness never
           adopts or overwrites existing files, and refuses a share that git cannot use safely.</span></p>
         <p><Icon name="sliders" /><span>Storage is fixed at creation. Deleting the project unmounts the share and leaves its files there.</span></p>
+        <ApprovedRoots kind={kind} />
       </div>
       <div className="dialog-grid">
         {field('server', 'Server', draft.server, value => ({ server: value }),
