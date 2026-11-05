@@ -156,7 +156,10 @@ internal static class AccountRequestGate
                     "This page belongs to an earlier session. Reload to continue.");
                 return;
             }
+            // A User on an Administrator's route is refused by authorization, not asked for a password first.
             if (endpoint?.Metadata.GetMetadata<RequireFreshAuthenticationAttribute>() is not null
+                && (authority.Role == AccountRoles.Administrator
+                    || !endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>().Any(data => data.Policy == AccountPolicies.Administrator))
                 && context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow() - authority.LastAuthenticatedAt > AccountSessionLimits.FreshAuthenticationWindow)
             {
                 await AccountAuthentication.WriteRefusalAsync(context.Response, StatusCodes.Status403Forbidden, "fresh_authentication_required",
@@ -187,6 +190,7 @@ internal static class AccountRequestGate
         // Every in-flight authenticated request, including a stream, ends with its session's authority.
         var registry = context.RequestServices.GetRequiredService<AccountAuthorityRegistry>();
         var handle = registry.Register(authority.SessionId, authority.UserId);
+        context.Items[AccountAuthorityRegistry.HandleItem] = handle;
         var originalAbort = context.RequestAborted;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(originalAbort, handle.Cancellation.Token);
         context.RequestAborted = linked.Token;

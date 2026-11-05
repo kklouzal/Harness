@@ -12,6 +12,9 @@ internal sealed class AccountAuthorityRegistry
 {
     internal sealed record Handle(Guid SessionId, Guid UserId, CancellationTokenSource Cancellation);
 
+    /// <summary>The request's own handle, for a request that ends its session and carries on as a new one (login).</summary>
+    internal const string HandleItem = "Harness.AuthorityHandle";
+
     // Flat on purpose: a set per session has to be removed when empty, which can orphan a handle another request is adding
     // to it, and an orphan is a stream no revocation reaches. Invalidations are rare and live handles few.
     private readonly ConcurrentDictionary<Handle, byte> _handles = new();
@@ -36,7 +39,8 @@ internal sealed class AccountAuthorityRegistry
         handle.Cancellation.Dispose();
     }
 
-    internal void InvalidateSession(Guid sessionId) => Invalidate(handle => handle.SessionId == sessionId);
+    internal void InvalidateSession(Guid sessionId, Handle? except = null) =>
+        Invalidate(handle => handle.SessionId == sessionId && !ReferenceEquals(handle, except));
 
     internal void InvalidateUser(Guid userId, Guid? exceptSession = null) =>
         Invalidate(handle => handle.UserId == userId && handle.SessionId != exceptSession);
@@ -65,7 +69,10 @@ internal sealed class AccountAuthorityMonitor(
     TimeProvider timeProvider,
     ILogger<AccountAuthorityMonitor> logger) : BackgroundService
 {
-    internal static readonly TimeSpan RecheckInterval = TimeSpan.FromSeconds(4);
+    // Spec 16.2: a change made elsewhere is caught, or delivery is fenced, within five seconds. A check starts at most this far
+    // after the last one and is given up at its deadline, so the two together are that bound.
+    internal static readonly TimeSpan RecheckInterval = TimeSpan.FromSeconds(3);
+    internal static readonly TimeSpan RecheckDeadline = TimeSpan.FromSeconds(2);
     private string _connectionString => ConfigurationValue.Required(
         configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
@@ -76,15 +83,19 @@ internal sealed class AccountAuthorityMonitor(
         {
             var live = registry.LiveSessions();
             if (live.Count == 0) continue;
+            Task<IReadOnlyList<Guid>>? check = null;
             try
             {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                deadline.CancelAfter(RecheckInterval / 2);
-                foreach (var ended in await SessionAuthorityCheck.ReadEndedAsync(_connectionString, live, timeProvider.GetUtcNow(), deadline.Token))
+                check = SessionAuthorityCheck.ReadEndedAsync(_connectionString, live, timeProvider.GetUtcNow(), stoppingToken);
+                // The driver does not hear cancellation in every phase of opening a connection, so the deadline bounds the wait
+                // itself. An abandoned read still ends, with its own connection and command timeouts.
+                foreach (var ended in await check.WaitAsync(RecheckDeadline, timeProvider, stoppingToken))
                     registry.InvalidateSession(ended);
             }
             catch (Exception exception) when (exception is NpgsqlException or TimeoutException or OperationCanceledException && !stoppingToken.IsCancellationRequested)
             {
+                _ = check?.ContinueWith(static task => _ = task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                 if (logger.IsEnabled(LogLevel.Warning))
                     logger.LogWarning(exception, "Session authority recheck failed; closing {Count} live session(s).", live.Count);
                 registry.InvalidateAll();

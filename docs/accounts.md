@@ -15,7 +15,8 @@ works and what to do when it does not finish.
 | Delete | As disable, and irreversible. | Settles as disable, then removes everything the account owns. |
 
 Logging out, a password change and a lockout are different: they end browser sessions and the sign-ins those sessions started, and
-leave the account's cron, jobs and devices running.
+leave the account's cron, jobs and devices running. A wrong current password on the Account page counts toward the lockout like a
+failed login.
 
 ## Forgotten passwords
 
@@ -66,7 +67,7 @@ Whatever the blocker, the account stays denied and nothing is reassigned to anyo
 Authority is read live at every boundary, not cached: the run predicate `RunWorker.ExecutionAuthoritySql` includes the account's state,
 so each provider request, tool start and frame reads it. A run or job claim holds the account row until it commits, so a disablement
 either sees the work it must cancel or commits first and nothing is claimed. Acquiring the owner's runtime checks the account under the same gate the
-drain takes. Streams end through `AccountAuthorityRegistry`; a monitor rechecks durable state every four seconds and closes delivery if it cannot.
+drain takes. Streams end through `AccountAuthorityRegistry`; a monitor rechecks durable state every three seconds, gives each check two, and closes delivery if a check fails or is late, so an outside change ends a stream within five seconds.
 
 ## Deletion
 

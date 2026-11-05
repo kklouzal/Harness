@@ -1,13 +1,16 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.Extensions.Options;
 using Npgsql;
 
 /// <summary>
 /// Identity's custom persistence over the deliberate non-content account path. Implements only the
-/// interfaces shipped features use. <see cref="UpdateAsync"/> enforces the concurrency stamp, so a
-/// manager method that lost a race fails instead of overwriting.
+/// interfaces shipped features use. <see cref="UpdateAsync"/> writes only what a manager changed since
+/// the read: account fields under the concurrency stamp, credentials only while they are still the ones
+/// read, so a manager method that lost a race fails instead of writing back a stale copy. Lockout
+/// counters are written at once, in single statements, never from a copy.
 /// </summary>
-internal sealed class HarnessUserStore(IConfiguration configuration) :
+internal sealed class HarnessUserStore(IConfiguration configuration, IOptions<IdentityOptions> identityOptions) :
     IUserPasswordStore<HarnessAccount>,
     IUserSecurityStampStore<HarnessAccount>,
     IUserLockoutStore<HarnessAccount>,
@@ -50,40 +53,60 @@ internal sealed class HarnessUserStore(IConfiguration configuration) :
 
     public async Task<IdentityResult> UpdateAsync(HarnessAccount user, CancellationToken cancellationToken)
     {
+        var stored = user.Stored ?? throw new InvalidOperationException("Only an account this store read can be updated.");
+        var current = user.Values();
+        var credentialsChanged = current.PasswordHash != stored.PasswordHash || current.SecurityStamp != stored.SecurityStamp;
+        var accountChanged = current with { PasswordHash = stored.PasswordHash, SecurityStamp = stored.SecurityStamp } != stored;
+        if (!credentialsChanged && !accountChanged) return IdentityResult.Success;
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using var update = new NpgsqlCommand("""
-            UPDATE users SET username=@username, normalized_username=@normalized, display_name=@display,
-                recovery_email=@email, normalized_recovery_email=@normalized_email,
-                recovery_email_confirmed=@confirmed, concurrency_stamp=@next, updated_at=clock_timestamp()
-            WHERE id=@id AND concurrency_stamp=@expected
-            """, connection, transaction);
-        update.Parameters.AddWithValue("id", user.Id);
-        update.Parameters.AddWithValue("username", user.Username);
-        update.Parameters.AddWithValue("normalized", user.NormalizedUsername);
-        update.Parameters.AddWithValue("display", user.DisplayName);
-        update.Parameters.AddWithValue("email", (object?)user.RecoveryEmail ?? DBNull.Value);
-        update.Parameters.AddWithValue("normalized_email", (object?)user.NormalizedRecoveryEmail ?? DBNull.Value);
-        update.Parameters.AddWithValue("confirmed", user.RecoveryEmailConfirmed);
         var next = Guid.NewGuid().ToString("N");
-        update.Parameters.AddWithValue("next", next);
-        update.Parameters.AddWithValue("expected", user.ConcurrencyStamp);
-        if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
-            return IdentityResult.Failed(new IdentityErrorDescriber().ConcurrencyFailure());
-        await using var credentials = new NpgsqlCommand("""
-            UPDATE user_credentials SET password_hash=@hash, security_stamp=@stamp,
-                access_failed_count=@failed, lockout_end=@lockout
-            WHERE user_id=@id
-            """, connection, transaction);
-        credentials.Parameters.AddWithValue("id", user.Id);
-        credentials.Parameters.AddWithValue("hash", (object?)user.PasswordHash ?? DBNull.Value);
-        credentials.Parameters.AddWithValue("stamp", user.SecurityStamp);
-        credentials.Parameters.AddWithValue("failed", user.AccessFailedCount);
-        credentials.Parameters.AddWithValue("lockout", (object?)user.LockoutEnd ?? DBNull.Value);
-        if (await credentials.ExecuteNonQueryAsync(cancellationToken) != 1)
-            return IdentityResult.Failed(new IdentityErrorDescriber().ConcurrencyFailure());
+        if (accountChanged)
+        {
+            await using var update = new NpgsqlCommand("""
+                UPDATE users SET username=@username, normalized_username=@normalized, display_name=@display,
+                    recovery_email=@email, normalized_recovery_email=@normalized_email,
+                    recovery_email_confirmed=@confirmed, concurrency_stamp=@next, updated_at=clock_timestamp()
+                WHERE id=@id AND concurrency_stamp=@expected
+                """, connection, transaction);
+            update.Parameters.AddWithValue("id", user.Id);
+            update.Parameters.AddWithValue("username", user.Username);
+            update.Parameters.AddWithValue("normalized", user.NormalizedUsername);
+            update.Parameters.AddWithValue("display", user.DisplayName);
+            update.Parameters.AddWithValue("email", (object?)user.RecoveryEmail ?? DBNull.Value);
+            update.Parameters.AddWithValue("normalized_email", (object?)user.NormalizedRecoveryEmail ?? DBNull.Value);
+            update.Parameters.AddWithValue("confirmed", user.RecoveryEmailConfirmed);
+            update.Parameters.AddWithValue("next", next);
+            update.Parameters.AddWithValue("expected", user.ConcurrencyStamp);
+            if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
+                return IdentityResult.Failed(new IdentityErrorDescriber().ConcurrencyFailure());
+        }
+        if (credentialsChanged)
+        {
+            // Only over the credentials this copy read: a reset, recovery or address change since then wins.
+            await using var credentials = new NpgsqlCommand("""
+                UPDATE user_credentials SET password_hash=@hash, security_stamp=@stamp
+                WHERE user_id=@id AND security_stamp=@read_stamp AND password_hash IS NOT DISTINCT FROM @read_hash
+                """, connection, transaction);
+            credentials.Parameters.AddWithValue("id", user.Id);
+            credentials.Parameters.AddWithValue("hash", (object?)user.PasswordHash ?? DBNull.Value);
+            credentials.Parameters.AddWithValue("stamp", user.SecurityStamp);
+            credentials.Parameters.AddWithValue("read_stamp", stored.SecurityStamp);
+            credentials.Parameters.Add(new NpgsqlParameter<string?>("read_hash", NpgsqlTypes.NpgsqlDbType.Text) { TypedValue = stored.PasswordHash });
+            if (await credentials.ExecuteNonQueryAsync(cancellationToken) != 1)
+                return IdentityResult.Failed(new IdentityErrorDescriber().ConcurrencyFailure());
+            // A new stamp ends every session in the same commit (spec 5.3): the rows say so, not only a stamp a later write moves.
+            if (current.SecurityStamp != stored.SecurityStamp)
+            {
+                await using var revoke = new NpgsqlCommand(
+                    "UPDATE user_sessions SET revoked_at=clock_timestamp() WHERE user_id=@id AND revoked_at IS NULL", connection, transaction);
+                revoke.Parameters.AddWithValue("id", user.Id);
+                await revoke.ExecuteNonQueryAsync(cancellationToken);
+            }
+        }
         await transaction.CommitAsync(cancellationToken);
-        user.ConcurrencyStamp = next;
+        if (accountChanged) user.ConcurrencyStamp = next;
+        user.Stored = current;
         return IdentityResult.Success;
     }
 
@@ -105,7 +128,14 @@ internal sealed class HarnessUserStore(IConfiguration configuration) :
         return await reader.ReadAsync(cancellationToken) ? ReadAccount(reader) : null;
     }
 
-    internal static HarnessAccount ReadAccount(NpgsqlDataReader reader) => new()
+    private static HarnessAccount ReadAccount(NpgsqlDataReader reader)
+    {
+        var account = ReadColumns(reader);
+        account.Stored = account.Values();
+        return account;
+    }
+
+    private static HarnessAccount ReadColumns(NpgsqlDataReader reader) => new()
     {
         Id = reader.GetGuid(0),
         Username = reader.GetString(1),
@@ -144,17 +174,48 @@ internal sealed class HarnessUserStore(IConfiguration configuration) :
 
     public Task<DateTimeOffset?> GetLockoutEndDateAsync(HarnessAccount user, CancellationToken cancellationToken) =>
         Task.FromResult(user.LockoutEnd);
-    public Task SetLockoutEndDateAsync(HarnessAccount user, DateTimeOffset? lockoutEnd, CancellationToken cancellationToken)
+    public async Task SetLockoutEndDateAsync(HarnessAccount user, DateTimeOffset? lockoutEnd, CancellationToken cancellationToken)
     {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("UPDATE user_credentials SET lockout_end=@end WHERE user_id=@id", connection);
+        command.Parameters.AddWithValue("id", user.Id);
+        command.Parameters.Add(new NpgsqlParameter<DateTimeOffset?>("end", NpgsqlTypes.NpgsqlDbType.TimestampTz) { TypedValue = lockoutEnd });
+        await command.ExecuteNonQueryAsync(cancellationToken);
         user.LockoutEnd = lockoutEnd;
-        return Task.CompletedTask;
     }
-    public Task<int> IncrementAccessFailedCountAsync(HarnessAccount user, CancellationToken cancellationToken) =>
-        Task.FromResult(++user.AccessFailedCount);
-    public Task ResetAccessFailedCountAsync(HarnessAccount user, CancellationToken cancellationToken)
+
+    // One statement, so concurrent failures all count; the one that reaches the limit starts the lockout and restarts the count
+    // in it (spec 20.3). The count returned is what is stored, so it stays below the limit and the manager does not lock out
+    // again from its copy; its lockout check reads the end set here.
+    public async Task<int> IncrementAccessFailedCountAsync(HarnessAccount user, CancellationToken cancellationToken)
     {
+        var lockout = identityOptions.Value.Lockout;
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE user_credentials SET
+                access_failed_count = CASE WHEN access_failed_count + 1 >= @limit THEN 0 ELSE access_failed_count + 1 END,
+                lockout_end = CASE WHEN access_failed_count + 1 >= @limit THEN @end ELSE lockout_end END
+            WHERE user_id=@id
+            RETURNING access_failed_count, lockout_end
+            """, connection);
+        command.Parameters.AddWithValue("id", user.Id);
+        command.Parameters.AddWithValue("limit", lockout.MaxFailedAccessAttempts);
+        // The wall clock, as the manager's own lockout check reads it.
+        command.Parameters.AddWithValue("end", DateTimeOffset.UtcNow + lockout.DefaultLockoutTimeSpan);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("The account has no credential row.");
+        user.AccessFailedCount = reader.GetInt32(0);
+        user.LockoutEnd = reader.IsDBNull(1) ? null : reader.GetFieldValue<DateTimeOffset>(1);
+        return user.AccessFailedCount;
+    }
+
+    public async Task ResetAccessFailedCountAsync(HarnessAccount user, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("UPDATE user_credentials SET access_failed_count=0 WHERE user_id=@id", connection);
+        command.Parameters.AddWithValue("id", user.Id);
+        await command.ExecuteNonQueryAsync(cancellationToken);
         user.AccessFailedCount = 0;
-        return Task.CompletedTask;
     }
     public Task<int> GetAccessFailedCountAsync(HarnessAccount user, CancellationToken cancellationToken) =>
         Task.FromResult(user.AccessFailedCount);

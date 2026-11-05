@@ -49,12 +49,12 @@ internal static class AccountEndpoints
         app.MapGet("/api/admin/accounts", ListAccountsAsync).RequireAdministrator();
         app.MapPost("/api/admin/accounts", CreateAccountAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPost("/api/admin/accounts/{accountId:guid}/invitation", ReissueInvitationAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
-        app.MapDelete("/api/admin/accounts/{accountId:guid}/invitation", RevokeInvitationAsync).RequireAdministrator();
+        app.MapDelete("/api/admin/accounts/{accountId:guid}/invitation", RevokeInvitationAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPut("/api/admin/accounts/{accountId:guid}/role", ChangeRoleAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPost("/api/admin/accounts/{accountId:guid}/disable", DisableAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPost("/api/admin/accounts/{accountId:guid}/reactivate", ReactivateAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapDelete("/api/admin/accounts/{accountId:guid}", DeleteAccountAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
-        app.MapPost("/api/admin/accounts/{accountId:guid}/sessions/revoke", AdminRevokeSessionsAsync).RequireAdministrator();
+        app.MapPost("/api/admin/accounts/{accountId:guid}/sessions/revoke", AdminRevokeSessionsAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapPut("/api/admin/accounts/{accountId:guid}/network-allowlist", SetAllowlistAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapGet("/api/admin/audit", ListAuditAsync).RequireAdministrator();
         app.MapGet("/api/admin/mail-settings", GetMailSettingsAsync).RequireAdministrator();
@@ -81,8 +81,8 @@ internal static class AccountEndpoints
 
     private static async Task<IResult> LoginAsync(
         LoginRequest request, HttpContext context, UserManager<HarnessAccount> users, SignInManager<HarnessAccount> signIn,
-        IPasswordHasher<HarnessAccount> hasher, AccountRateLimits limits, AccountStore store, SessionTicketStore sessions,
-        IOptionsMonitor<CookieAuthenticationOptions> cookieOptions, IAntiforgery antiforgery)
+        IPasswordHasher<HarnessAccount> hasher, AccountRateLimits limits, AccountStore store, IAuthenticationSchemeProvider schemes,
+        IOptionsMonitor<CookieAuthenticationOptions> cookieOptions, ILoggerFactory loggers, IAntiforgery antiforgery)
     {
         var username = request.Username ?? "";
         var password = request.Password ?? "";
@@ -105,14 +105,23 @@ internal static class AccountEndpoints
         var result = await signIn.CheckPasswordSignInAsync(account, password, lockoutOnFailure: true);
         if (!result.Succeeded) return LoginFailed();
 
-        // Sign-in processes the request's cookie, and with a session store would renew an existing key.
-        // A new login always retires the old session and gets a fresh key and context.
-        await RetireRequestSessionAsync(context, cookieOptions, sessions);
-        context.Request.Headers.Remove("Cookie");
+        // A new login always retires the request's old session and gets a fresh key and context (spec 6.1, AC77).
+        if (context.Items.TryGetValue(SessionTicketStore.AuthorityItem, out var item) && item is SessionAuthority old)
+        {
+            // Its streams close now; this request, which carries on as the new session, is the one handle left running.
+            await store.RevokeOwnSessionAsync(old.UserId, old.SessionId,
+                context.Items[AccountAuthorityRegistry.HandleItem] as AccountAuthorityRegistry.Handle, context.RequestAborted);
+        }
         var sessionContext = Guid.NewGuid();
         var principal = AccountPrincipal.Create(account, sessionContext);
-        // The cookie handler reads this before the session store runs, so setting it there alone left a cookie that ends with the browser.
-        await context.SignInAsync(AccountAuthentication.Scheme, principal, new AuthenticationProperties { IsPersistent = true });
+        try
+        {
+            await SignInNewSessionAsync(context, principal, schemes, cookieOptions, loggers);
+        }
+        catch (AccountSessionRefusedException)
+        {
+            return LoginFailed();
+        }
         context.User = principal;
         await store.AuditAsync(account.Id, "session.login", account.Id, "session", "applied", null, context.RequestAborted);
         var tokens = antiforgery.GetAndStoreTokens(context);
@@ -138,15 +147,19 @@ internal static class AccountEndpoints
     private static void DummyVerify(IPasswordHasher<HarnessAccount> hasher, string password) =>
         hasher.VerifyHashedPassword(DummyAccount, DummyHash.Value, password.Length > 2048 ? password[..2048] : password);
 
-    private static async Task RetireRequestSessionAsync(
-        HttpContext context, IOptionsMonitor<CookieAuthenticationOptions> cookieOptions, SessionTicketStore sessions)
+    // The request's cookie handler read the old cookie's key when it authenticated, and its sign-in renews that key in place, so the
+    // new login would carry a key whose row was just retired. A handler of its own, with the old cookie gone from the request,
+    // stores a new session. Persistent, so the cookie lasts to the absolute deadline instead of ending with the browser.
+    private static async Task SignInNewSessionAsync(
+        HttpContext context, System.Security.Claims.ClaimsPrincipal principal, IAuthenticationSchemeProvider schemes,
+        IOptionsMonitor<CookieAuthenticationOptions> cookieOptions, ILoggerFactory loggers)
     {
-        var options = cookieOptions.Get(AccountAuthentication.Scheme);
-        var cookie = options.CookieManager.GetRequestCookie(context, AccountAuthentication.CookieName);
-        if (string.IsNullOrEmpty(cookie)) return;
-        var ticket = options.TicketDataFormat.Unprotect(cookie);
-        var key = ticket?.Principal.Claims.FirstOrDefault(claim => claim.Type == "Microsoft.AspNetCore.Authentication.Cookies-SessionId")?.Value;
-        if (key is not null) await sessions.RemoveAsync(key, context, context.RequestAborted);
+        context.Request.Headers.Remove("Cookie");
+        var scheme = await schemes.GetSchemeAsync(AccountAuthentication.Scheme)
+            ?? throw new InvalidOperationException("The session scheme is not registered.");
+        var handler = new CookieAuthenticationHandler(cookieOptions, loggers, System.Text.Encodings.Web.UrlEncoder.Default);
+        await handler.InitializeAsync(scheme, context);
+        await handler.SignInAsync(principal, new AuthenticationProperties { IsPersistent = true });
     }
 
     private static async Task<IResult> LogoutAsync(HttpContext context, AccountAuthorityRegistry registry)
@@ -195,7 +208,7 @@ internal static class AccountEndpoints
 
     private static async Task<IResult> CompleteResetAsync(
         ResetCompleteRequest request, HttpContext context, AccountRateLimits limits, UserManager<HarnessAccount> users,
-        AccountResetStore resets, AccountAuthorityRegistry registry)
+        IPasswordHasher<HarnessAccount> hasher, AccountMailService mail, AccountResetStore resets, AccountAuthorityRegistry registry)
     {
         if (!limits.TryAcquire(context, "reset-complete", null)) return RateLimited();
         var invalid = Results.Json(new { error = "This link is invalid or has expired.", code = "capability_invalid" }, statusCode: StatusCodes.Status400BadRequest);
@@ -206,16 +219,16 @@ internal static class AccountEndpoints
         try { token = Base64UrlDecode(request.Capability[(separator + 1)..]); }
         catch (FormatException) { return invalid; }
         var account = await users.FindByIdAsync(userId.ToString("D"));
-        if (account is null || account.State != AccountStates.Active) return invalid;
+        // Only what self-service recovery serves: the operator's recovery is an activation link, never this token.
+        if (account is not { State: AccountStates.Active, RecoveryEmailConfirmed: true, RecoveryEmail: not null }
+            || !await mail.IsConfiguredAsync(context.RequestAborted)) return invalid;
+        // The framework validates purpose, expiry and the security stamp.
         if (!await users.VerifyUserTokenAsync(account, users.Options.Tokens.PasswordResetTokenProvider, UserManager<HarnessAccount>.ResetPasswordTokenPurpose, token)) return invalid;
         // Before the link is spent: a password the policy refuses must not cost the person their link.
         foreach (var validator in users.PasswordValidators)
             if (await validator.ValidateAsync(users, account, request.Password) is { Succeeded: false } refused) return IdentityErrors(refused.Errors);
-        if (!await resets.TryConsumeAsync(userId, token, context.RequestAborted)) return invalid;
-        // The framework validates purpose, expiry and the security stamp; the update rotates that stamp.
-        var result = await users.ResetPasswordAsync(account, token, request.Password);
-        if (!result.Succeeded) return IdentityErrors(result.Errors);
-        await resets.AfterCredentialChangeAsync(userId, context.RequestAborted);
+        if (!await resets.CompleteResetAsync(userId, token, account.SecurityStamp, hasher.HashPassword(account, request.Password), context.RequestAborted))
+            return invalid;
         registry.InvalidateUser(userId);
         return Results.NoContent();
     }
@@ -277,9 +290,16 @@ internal static class AccountEndpoints
         if (!limits.TryAcquire(context, "password", identity.User.Id.ToString("N"))) return RateLimited();
         var account = await users.FindByIdAsync(identity.User.Id.ToString("D"));
         if (account is null) return Results.Unauthorized();
+        // The current password is a password check like a login's, so it honours and feeds the same lockout (spec 20.3).
+        if (await users.IsLockedOutAsync(account))
+            return Results.Json(new { error = "Too many wrong passwords. Try again later.", code = "locked_out" }, statusCode: StatusCodes.Status400BadRequest);
         var result = await users.ChangePasswordAsync(account, request.CurrentPassword ?? "", request.NewPassword ?? "");
-        if (!result.Succeeded) return IdentityErrors(result.Errors);
-        // The stamp changed, so every session ended, this one included: the page signs in again.
+        if (!result.Succeeded)
+        {
+            if (result.Errors.Any(error => error.Code == nameof(IdentityErrorDescriber.PasswordMismatch))) await users.AccessFailedAsync(account);
+            return IdentityErrors(result.Errors);
+        }
+        // The stamp changed and every session's row was revoked with it, this one included: the page signs in again.
         await context.SignOutAsync(AccountAuthentication.Scheme);
         registry.InvalidateUser(identity.User.Id);
         return Results.NoContent();
@@ -292,7 +312,7 @@ internal static class AccountEndpoints
     }
 
     private static async Task<IResult> RevokeSessionAsync(Guid sessionId, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken) =>
-        await store.RevokeOwnSessionAsync(identity.User.Id, sessionId, cancellationToken) ? Results.NoContent() : Results.NotFound();
+        await store.RevokeOwnSessionAsync(identity.User.Id, sessionId, null, cancellationToken) ? Results.NoContent() : Results.NotFound();
 
     private static async Task<IResult> RevokeOtherSessionsAsync(HttpContext context, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken)
     {
@@ -301,8 +321,11 @@ internal static class AccountEndpoints
     }
 
     private static async Task<IResult> SetRecoveryEmailAsync(
-        RecoveryEmailRequest request, CurrentIdentity identity, AccountResetStore resets, AccountMailService mail, CancellationToken cancellationToken)
+        RecoveryEmailRequest request, HttpContext context, CurrentIdentity identity, AccountRateLimits limits, AccountResetStore resets,
+        AccountMailService mail, CancellationToken cancellationToken)
     {
+        // Each one queues a mail, and the queue is shared with reset mail.
+        if (!limits.TryAcquire(context, "recovery-email", identity.User.Id.ToString("N"))) return RateLimited();
         if (string.IsNullOrWhiteSpace(request.Email) || request.Email.Length > 254 || !System.Net.Mail.MailAddress.TryCreate(request.Email, out _))
             return Results.BadRequest(new { error = "Enter a valid email address." });
         if (!await mail.IsConfiguredAsync(cancellationToken))

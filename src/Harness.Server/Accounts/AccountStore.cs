@@ -195,7 +195,9 @@ internal sealed class AccountStore(
 
     /// <summary>
     /// Consumes an activation capability and establishes credentials in one transaction. A disabled
-    /// account stays disabled: only a pending account becomes active here.
+    /// account stays disabled: only a pending account becomes active here. Locks the account row before
+    /// the invitation, as every administrative writer does, so a concurrent reissue or revoke is waited
+    /// for, then seen, instead of deadlocking (AC02).
     /// </summary>
     internal async Task<RedeemResult> RedeemAsync(
         string capability, string password, UserManager<HarnessAccount> users, CancellationToken cancellationToken)
@@ -204,21 +206,26 @@ internal sealed class AccountStore(
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         Guid userId;
+        await using (var find = new NpgsqlCommand("SELECT user_id FROM account_invitations WHERE secret_hash=@hash", connection, transaction))
+        {
+            find.Parameters.AddWithValue("hash", AccountCapability.Hash(capability));
+            if (await find.ExecuteScalarAsync(cancellationToken) is not Guid found) return InvalidCapability();
+            userId = found;
+        }
+        var row = await LockAccountAsync(connection, transaction, userId, cancellationToken);
         string purpose;
-        await using (var find = new NpgsqlCommand("""
-            SELECT user_id, purpose FROM account_invitations
-            WHERE secret_hash=@hash AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>@now
+        await using (var claim = new NpgsqlCommand("""
+            SELECT purpose FROM account_invitations
+            WHERE secret_hash=@hash AND user_id=@user AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at>@now
             FOR UPDATE
             """, connection, transaction))
         {
-            find.Parameters.AddWithValue("hash", AccountCapability.Hash(capability));
-            find.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
-            await using var reader = await find.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return InvalidCapability();
-            userId = reader.GetGuid(0);
-            purpose = reader.GetString(1);
+            claim.Parameters.AddWithValue("hash", AccountCapability.Hash(capability));
+            claim.Parameters.AddWithValue("user", userId);
+            claim.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
+            if (await claim.ExecuteScalarAsync(cancellationToken) is not string current) return InvalidCapability();
+            purpose = current;
         }
-        var row = await LockAccountAsync(connection, transaction, userId, cancellationToken);
         if (row is null || row.Value.State == AccountStates.Deleting) return InvalidCapability();
         if (purpose != "operator_recovery" && row.Value.State != AccountStates.Pending) return InvalidCapability();
         var account = await users.FindByIdAsync(userId.ToString("D"));
@@ -451,7 +458,8 @@ internal sealed class AccountStore(
     }
 
     /// <summary>The account owner's own session list; another owner's session id is simply absent.</summary>
-    internal async Task<bool> RevokeOwnSessionAsync(Guid owner, Guid sessionId, CancellationToken cancellationToken)
+    internal async Task<bool> RevokeOwnSessionAsync(
+        Guid owner, Guid sessionId, AccountAuthorityRegistry.Handle? keepHandle, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(
@@ -459,7 +467,7 @@ internal sealed class AccountStore(
         command.Parameters.AddWithValue("id", sessionId);
         command.Parameters.AddWithValue("owner", owner);
         var revoked = await command.ExecuteNonQueryAsync(cancellationToken) == 1;
-        if (revoked) authorityRegistry.InvalidateSession(sessionId);
+        if (revoked) authorityRegistry.InvalidateSession(sessionId, keepHandle);
         return revoked;
     }
 
@@ -467,9 +475,12 @@ internal sealed class AccountStore(
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT id, created_at, last_interactive_at, absolute_expires_at, client_label FROM user_sessions
-            WHERE user_id=@owner AND revoked_at IS NULL AND absolute_expires_at>@now AND last_interactive_at>@idle
-            ORDER BY last_interactive_at DESC LIMIT 100
+            SELECT s.id, s.created_at, s.last_interactive_at, s.absolute_expires_at, s.client_label FROM user_sessions s
+            JOIN users u ON u.id = s.user_id
+            JOIN user_credentials c ON c.user_id = u.id
+            WHERE s.user_id=@owner AND s.revoked_at IS NULL AND s.absolute_expires_at>@now AND s.last_interactive_at>@idle
+              AND s.security_stamp = c.security_stamp AND s.authorization_revision = u.authorization_revision
+            ORDER BY s.last_interactive_at DESC LIMIT 100
             """, connection);
         var now = timeProvider.GetUtcNow();
         command.Parameters.AddWithValue("owner", owner);
@@ -532,10 +543,12 @@ internal sealed class AccountStore(
         var row = await LockAccountAsync(connection, transaction, target, cancellationToken);
         if (row is null || row.Value.State != AccountStates.Pending || row.Value.Origin != "bootstrap") return null;
         await using (var name = new NpgsqlCommand("""
-            UPDATE users SET username=@username, normalized_username=@normalized, display_name=COALESCE(@display, display_name), role='Administrator', updated_at=@now
+            UPDATE users SET username=@username, normalized_username=@normalized, display_name=COALESCE(@display, display_name), role='Administrator',
+                concurrency_stamp=@next, updated_at=@now
             WHERE id=@id
             """, connection, transaction))
         {
+            name.Parameters.AddWithValue("next", Guid.NewGuid().ToString("N"));
             name.Parameters.AddWithValue("username", username);
             name.Parameters.AddWithValue("normalized", AccountNames.NormalizeUsername(username));
             // An existing owner keeps the name it already has unless the operator names a new one.

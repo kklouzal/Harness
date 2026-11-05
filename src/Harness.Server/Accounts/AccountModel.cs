@@ -29,6 +29,11 @@ internal static class AccountStates
 internal static class AccountClaims
 {
     internal const string SessionContext = "harness:session_context";
+
+    // What a login verified the password against. The session store creates a session only while both are still current, and
+    // removes them before the ticket is stored.
+    internal const string VerifiedSecurityStamp = "harness:verified_security_stamp";
+    internal const string VerifiedAuthorizationRevision = "harness:verified_authorization_revision";
 }
 
 /// <summary>Named authorization policies. The fallback policy is <see cref="ActiveAccount"/>.</summary>
@@ -60,7 +65,21 @@ internal sealed class HarnessAccount
     public string SecurityStamp { get; set; } = Guid.NewGuid().ToString("N");
     public int AccessFailedCount { get; set; }
     public DateTimeOffset? LockoutEnd { get; set; }
+
+    /// <summary>The written fields as the store last read or wrote them; an update writes only what changed since.</summary>
+    internal HarnessAccountValues? Stored { get; set; }
+
+    internal HarnessAccountValues Values() => new(Username, NormalizedUsername, DisplayName, RecoveryEmail, NormalizedRecoveryEmail,
+        RecoveryEmailConfirmed, PasswordHash, SecurityStamp);
 }
+
+/// <summary>
+/// The fields a manager may change and the store writes back. Lockout counters are not among them: the store writes those at
+/// once, atomically, so concurrent failures all count.
+/// </summary>
+internal sealed record HarnessAccountValues(
+    string Username, string NormalizedUsername, string DisplayName, string? RecoveryEmail, string? NormalizedRecoveryEmail,
+    bool RecoveryEmailConfirmed, string? PasswordHash, string SecurityStamp);
 
 /// <summary>Administrative metadata for one account. Holds no credential or private-content field.</summary>
 internal sealed record AccountSummary(
@@ -119,6 +138,8 @@ internal static class AccountPrincipal
         var identity = new ClaimsIdentity(AccountAuthentication.Scheme, ClaimTypes.NameIdentifier, ClaimTypes.Role);
         identity.AddClaim(new Claim(ClaimTypes.NameIdentifier, account.Id.ToString("D", CultureInfo.InvariantCulture)));
         identity.AddClaim(new Claim(AccountClaims.SessionContext, sessionContext.ToString("D", CultureInfo.InvariantCulture)));
+        identity.AddClaim(new Claim(AccountClaims.VerifiedSecurityStamp, account.SecurityStamp));
+        identity.AddClaim(new Claim(AccountClaims.VerifiedAuthorizationRevision, account.AuthorizationRevision.ToString(CultureInfo.InvariantCulture)));
         return new ClaimsPrincipal(identity);
     }
 }

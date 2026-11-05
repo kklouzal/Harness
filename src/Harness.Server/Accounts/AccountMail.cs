@@ -54,13 +54,14 @@ internal sealed class AccountMailService(
             protectedPassword = protector.Protect(System.Text.Encoding.UTF8.GetBytes(password), PasswordContext);
         }
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
             INSERT INTO account_mail_settings (singleton, host, port, username, protected_password, from_address, updated_by, updated_at)
             VALUES (TRUE, @host, @port, @username, @password, @from, @actor, clock_timestamp())
             ON CONFLICT (singleton) DO UPDATE SET host=EXCLUDED.host, port=EXCLUDED.port, username=EXCLUDED.username,
                 protected_password=COALESCE(EXCLUDED.protected_password, account_mail_settings.protected_password),
                 from_address=EXCLUDED.from_address, updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at
-            """, connection);
+            """, connection, transaction);
         command.Parameters.AddWithValue("host", host);
         command.Parameters.AddWithValue("port", port);
         command.Parameters.Add("username", NpgsqlDbType.Text).Value = string.IsNullOrWhiteSpace(username) ? DBNull.Value : username;
@@ -68,14 +69,20 @@ internal sealed class AccountMailService(
         command.Parameters.AddWithValue("from", fromAddress);
         command.Parameters.AddWithValue("actor", actor);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        // Spec 20.1 audits service changes; the record names the change, never a setting's value.
+        await AccountStore.AuditAsync(connection, transaction, actor, "mail.settings.save", null, "mail", "applied",
+            new { passwordReplaced = protectedPassword is not null }, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
     }
 
     internal async Task ClearSettingsAsync(Guid actor, CancellationToken cancellationToken)
     {
-        _ = actor;
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand("DELETE FROM account_mail_settings", connection);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("DELETE FROM account_mail_settings", connection, transaction);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        await AccountStore.AuditAsync(connection, transaction, actor, "mail.settings.clear", null, "mail", "applied", null, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
     }
 
     internal void QueuePasswordReset(string to, string capability) => Queue(new PasswordResetMail(to, capability));
@@ -147,27 +154,47 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
     private string _connectionString => ConfigurationValue.Required(
         configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
-    internal async Task<bool> TryConsumeAsync(Guid userId, string token, CancellationToken cancellationToken)
+    /// <summary>
+    /// Spends a verified reset token, sets the new password and ends every session, in one transaction under the account's row
+    /// (spec 5.3, AC06): an abort or failure anywhere leaves the link unspent and the password unchanged. Only for the credentials
+    /// the token was verified against, so a change since then refuses it.
+    /// </summary>
+    internal async Task<bool> CompleteResetAsync(Guid userId, string token, string verifiedStamp, string passwordHash, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var account = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@user AND state='active' FOR UPDATE", connection, transaction))
+        {
+            account.Parameters.AddWithValue("user", userId);
+            if (await account.ExecuteScalarAsync(cancellationToken) is null) return false;
+        }
+        await using (var consume = new NpgsqlCommand("""
             INSERT INTO password_reset_consumptions (token_hash, user_id) VALUES (@hash, @user)
             ON CONFLICT (token_hash) DO NOTHING
-            """, connection);
-        command.Parameters.AddWithValue("hash", AccountCapability.Hash(token));
-        command.Parameters.AddWithValue("user", userId);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
-    }
-
-    // The framework already rotated the stamp, which fails every session's revision check. Revoking
-    // the rows too keeps session lists honest and settles any pending native sign-in with them.
-    internal async Task AfterCredentialChangeAsync(Guid userId, CancellationToken cancellationToken)
-    {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "UPDATE user_sessions SET revoked_at=clock_timestamp() WHERE user_id=@user AND revoked_at IS NULL", connection);
-        command.Parameters.AddWithValue("user", userId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+            """, connection, transaction))
+        {
+            consume.Parameters.AddWithValue("hash", AccountCapability.Hash(token));
+            consume.Parameters.AddWithValue("user", userId);
+            if (await consume.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        await using (var credentials = new NpgsqlCommand("""
+            UPDATE user_credentials SET password_hash=@password, security_stamp=@next WHERE user_id=@user AND security_stamp=@verified
+            """, connection, transaction))
+        {
+            credentials.Parameters.AddWithValue("password", passwordHash);
+            credentials.Parameters.AddWithValue("next", Guid.NewGuid().ToString("N"));
+            credentials.Parameters.AddWithValue("user", userId);
+            credentials.Parameters.AddWithValue("verified", verifiedStamp);
+            if (await credentials.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        await using (var revoke = new NpgsqlCommand(
+            "UPDATE user_sessions SET revoked_at=clock_timestamp() WHERE user_id=@user AND revoked_at IS NULL", connection, transaction))
+        {
+            revoke.Parameters.AddWithValue("user", userId);
+            await revoke.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
     }
 
     internal async Task<string> BeginEmailChangeAsync(Guid userId, string email, CancellationToken cancellationToken)
@@ -196,7 +223,8 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
         return capability;
     }
 
-    // Changing the address rotates the security stamp, which invalidates reset tokens sent to the old address.
+    // Changing the address rotates the security stamp, which invalidates reset tokens sent to the old address. Sessions that were
+    // current move to the new stamp; a session an earlier change fenced stays fenced.
     internal async Task<bool> CompleteEmailChangeAsync(string capability, CancellationToken cancellationToken)
     {
         if (!AccountCapability.IsWellFormed(capability)) return false;
@@ -217,20 +245,33 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
             userId = reader.GetGuid(0);
             email = reader.GetString(1);
         }
+        // A new concurrency stamp, so an account update read before this fails rather than writing the old address back.
         await using (var update = new NpgsqlCommand("""
-            UPDATE users SET recovery_email=@email, normalized_recovery_email=lower(@email), recovery_email_confirmed=TRUE, updated_at=clock_timestamp()
+            UPDATE users SET recovery_email=@email, normalized_recovery_email=lower(@email), recovery_email_confirmed=TRUE,
+                concurrency_stamp=@next, updated_at=clock_timestamp()
             WHERE id=@user AND state NOT IN ('deleting')
             """, connection, transaction))
         {
             update.Parameters.AddWithValue("email", email);
+            update.Parameters.AddWithValue("next", Guid.NewGuid().ToString("N"));
             update.Parameters.AddWithValue("user", userId);
             if (await update.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
         }
-        await using (var rotate = new NpgsqlCommand(
-            "UPDATE user_sessions SET security_stamp=@stamp WHERE user_id=@user AND revoked_at IS NULL; UPDATE user_credentials SET security_stamp=@stamp WHERE user_id=@user", connection, transaction))
+        string current;
+        await using (var credentials = new NpgsqlCommand(
+            "SELECT security_stamp FROM user_credentials WHERE user_id=@user FOR UPDATE", connection, transaction))
+        {
+            credentials.Parameters.AddWithValue("user", userId);
+            current = (string)(await credentials.ExecuteScalarAsync(cancellationToken))!;
+        }
+        await using (var rotate = new NpgsqlCommand("""
+            UPDATE user_sessions SET security_stamp=@stamp WHERE user_id=@user AND revoked_at IS NULL AND security_stamp=@current;
+            UPDATE user_credentials SET security_stamp=@stamp WHERE user_id=@user
+            """, connection, transaction))
         {
             rotate.Parameters.AddWithValue("stamp", Guid.NewGuid().ToString("N"));
             rotate.Parameters.AddWithValue("user", userId);
+            rotate.Parameters.AddWithValue("current", current);
             await rotate.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);

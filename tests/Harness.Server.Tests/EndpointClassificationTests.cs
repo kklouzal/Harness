@@ -195,7 +195,6 @@ public sealed class EndpointClassificationTests
         "POST /api/skills/{skillId}/activate",
         "POST /api/skills/{skillId}/retire",
         "PUT /api/account/profile",
-        "PUT /api/account/recovery-email",
         "PUT /api/agents/{agentId}",
         "PUT /api/conversations/{conversationId}",
         "PUT /api/conversations/{conversationId}/coding/mode",
@@ -209,6 +208,12 @@ public sealed class EndpointClassificationTests
         "PUT /api/projects/{projectId}/upstream",
         "PUT /api/providers/default-chat/{providerId}",
         "PUT /api/skills/settings",
+    ];
+
+    // The account owner's own, with a fresh password check: a recovery address is a way back into the account (spec 5.3).
+    private static readonly string[] UserFresh =
+    [
+        "PUT /api/account/recovery-email",
     ];
 
     // Split by the provider's fixed kind in the handler: a shared record needs Administrator, a native one its owner, and a foreign one reads as absent.
@@ -243,8 +248,6 @@ public sealed class EndpointClassificationTests
     // Instance configuration and administrative metadata.
     private static readonly string[] Administrator =
     [
-        "DELETE /api/admin/accounts/{accountId}",
-        "DELETE /api/admin/accounts/{accountId}/invitation",
         "DELETE /api/admin/providers/default-chat",
         "DELETE /api/command-templates/{templateId}",
         "DELETE /api/language-packs/{id}",
@@ -270,7 +273,6 @@ public sealed class EndpointClassificationTests
         "GET /api/runtime",
         "GET /api/settings",
         "GET /api/web-search/settings",
-        "POST /api/admin/accounts/{accountId}/sessions/revoke",
         "POST /api/command-templates",
         "POST /api/language-packs/{id}/install",
         "POST /api/rules",
@@ -291,15 +293,19 @@ public sealed class EndpointClassificationTests
         "PUT /api/web-search/settings",
     ];
 
-    // The same, with a fresh password check.
+    // The same, with a fresh password check: every administrative account, invitation, role and state operation (spec 18), and
+    // the HTTPS and recovery-mail services.
     private static readonly string[] AdministratorFresh =
     [
+        "DELETE /api/admin/accounts/{accountId}",
+        "DELETE /api/admin/accounts/{accountId}/invitation",
         "DELETE /api/admin/mail-settings",
         "DELETE /api/https",
         "POST /api/admin/accounts",
         "POST /api/admin/accounts/{accountId}/disable",
         "POST /api/admin/accounts/{accountId}/invitation",
         "POST /api/admin/accounts/{accountId}/reactivate",
+        "POST /api/admin/accounts/{accountId}/sessions/revoke",
         "PUT /api/admin/accounts/{accountId}/network-allowlist",
         "PUT /api/admin/accounts/{accountId}/role",
         "PUT /api/admin/mail-settings",
@@ -387,7 +393,7 @@ public sealed class EndpointClassificationTests
     {
         using var factory = Factory(AccountRoles.Administrator);
         var routes = Registered(factory.Services);
-        string[][] all = [Health, Public, Machine, User, SharedOrOwnNative, OwnNative, OwnNativeFresh, Administrator, AdministratorFresh,
+        string[][] all = [Health, Public, Machine, User, UserFresh, SharedOrOwnNative, OwnNative, OwnNativeFresh, Administrator, AdministratorFresh,
             CloakConnections, CloakBindings, McpConfiguration];
         var classified = all.SelectMany(list => list).ToArray();
         Assert.Equal(classified.Length, classified.Distinct(StringComparer.Ordinal).Count());
@@ -405,10 +411,12 @@ public sealed class EndpointClassificationTests
 
         foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings).Concat(McpConfiguration))
             Assert.True(HasPolicy(routes[route], AccountPolicies.Administrator), route);
-        foreach (var route in User.Concat(SharedOrOwnNative).Concat(OwnNative).Concat(OwnNativeFresh))
+        foreach (var route in User.Concat(UserFresh).Concat(SharedOrOwnNative).Concat(OwnNative).Concat(OwnNativeFresh))
             Assert.False(HasPolicy(routes[route], AccountPolicies.Administrator), route);
-        foreach (var route in AdministratorFresh.Concat(OwnNativeFresh))
-            Assert.True(IsFresh(routes[route]), route);
+        // Both ways, so a gate lost from a route or added to one is noticed.
+        string[] fresh = [.. UserFresh, .. OwnNativeFresh, .. AdministratorFresh];
+        foreach (var route in classified)
+            Assert.True(IsFresh(routes[route]) == fresh.Contains(route, StringComparer.Ordinal), route);
     }
 
     [PostgreSqlFact]

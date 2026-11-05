@@ -9,6 +9,9 @@ internal sealed record SessionAuthority(
     Guid SessionId, Guid UserId, string Username, string DisplayName, string Role,
     long AuthorizationRevision, DateTimeOffset LastAuthenticatedAt, long InvalidationSequence);
 
+/// <summary>The credentials or authorization a login verified changed before its session was stored: the login gets nothing.</summary>
+internal sealed class AccountSessionRefusedException() : Exception("The account changed while it signed in.");
+
 internal static class AccountSessionLimits
 {
     internal static readonly TimeSpan IdleLifetime = TimeSpan.FromHours(12);
@@ -45,6 +48,10 @@ internal sealed class SessionTicketStore(
     {
         var userId = Guid.Parse(ticket.Principal.FindFirstValue(ClaimTypes.NameIdentifier)!);
         var sessionId = Guid.Parse(ticket.Principal.FindFirstValue(AccountClaims.SessionContext)!);
+        // The values the password was verified against, never what the rows hold now: a reset or role change committing during
+        // the login must leave it without a session, not with one carrying the new values (AC77).
+        var stamp = TakeClaim(ticket.Principal, AccountClaims.VerifiedSecurityStamp);
+        var revision = long.Parse(TakeClaim(ticket.Principal, AccountClaims.VerifiedAuthorizationRevision), System.Globalization.CultureInfo.InvariantCulture);
         var key = AccountCapability.Create();
         var now = timeProvider.GetUtcNow();
         var absolute = now + AccountSessionLimits.AbsoluteLifetime;
@@ -57,18 +64,31 @@ internal sealed class SessionTicketStore(
                 created_at, absolute_expires_at, last_interactive_at, last_authenticated_at, client_label)
             SELECT @id, @key_hash, u.id, @ticket, c.security_stamp, u.authorization_revision, @now, @absolute, @now, @now, @label
             FROM users u JOIN user_credentials c ON c.user_id = u.id
-            WHERE u.id = @user AND u.state = 'active'
+            WHERE u.id = @user AND u.state = 'active' AND c.security_stamp = @stamp AND u.authorization_revision = @revision
             """, connection);
         command.Parameters.AddWithValue("id", sessionId);
+        command.Parameters.AddWithValue("stamp", stamp);
+        command.Parameters.AddWithValue("revision", revision);
         command.Parameters.AddWithValue("key_hash", AccountCapability.Hash(key));
         command.Parameters.AddWithValue("user", userId);
         command.Parameters.AddWithValue("ticket", _protector.Protect(Serializer.Serialize(ticket)));
         command.Parameters.AddWithValue("now", now);
         command.Parameters.AddWithValue("absolute", absolute);
         command.Parameters.AddWithValue("label", (object?)ClientLabel(httpContext) ?? DBNull.Value);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException("The account is not active.");
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1) throw new AccountSessionRefusedException();
         return key;
+    }
+
+    // Removed before the ticket is serialized, so the stored ticket never holds the stamp.
+    private static string TakeClaim(ClaimsPrincipal principal, string type)
+    {
+        foreach (var identity in principal.Identities)
+            if (identity.FindFirst(type) is { } claim)
+            {
+                identity.RemoveClaim(claim);
+                return claim.Value;
+            }
+        throw new AccountSessionRefusedException();
     }
 
     public Task RenewAsync(string key, AuthenticationTicket ticket) => RenewAsync(key, ticket, CancellationToken.None);
@@ -76,19 +96,20 @@ internal sealed class SessionTicketStore(
     public Task RenewAsync(string key, AuthenticationTicket ticket, CancellationToken cancellationToken) =>
         RenewAsync(key, ticket, null!, cancellationToken);
 
-    // A conditional update of a live row: a response finishing after logout or a security change finds
-    // nothing to update. The absolute deadline is a separate column this statement never writes.
+    // A conditional update of a live row of the ticket's own account: a response finishing after logout or a
+    // security change finds nothing to update. The absolute deadline is a separate column this statement never writes.
     public async Task RenewAsync(string key, AuthenticationTicket ticket, HttpContext httpContext, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             UPDATE user_sessions s SET ticket = @ticket
             FROM users u JOIN user_credentials c ON c.user_id = u.id
-            WHERE s.key_hash = @key_hash AND s.user_id = u.id AND s.revoked_at IS NULL
+            WHERE s.key_hash = @key_hash AND s.user_id = u.id AND s.user_id = @ticket_user AND s.revoked_at IS NULL
               AND s.absolute_expires_at > @now
               AND s.security_stamp = c.security_stamp AND s.authorization_revision = u.authorization_revision
             """, connection);
         command.Parameters.AddWithValue("key_hash", AccountCapability.Hash(key));
+        command.Parameters.AddWithValue("ticket_user", Guid.Parse(ticket.Principal.FindFirstValue(ClaimTypes.NameIdentifier)!));
         command.Parameters.AddWithValue("ticket", _protector.Protect(Serializer.Serialize(ticket)));
         command.Parameters.AddWithValue("now", timeProvider.GetUtcNow());
         await command.ExecuteNonQueryAsync(cancellationToken);

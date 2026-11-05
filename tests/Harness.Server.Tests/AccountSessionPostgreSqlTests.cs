@@ -17,7 +17,7 @@ namespace Harness.Server.Tests;
 
 // Real logins, cookies, antiforgery and PostgreSQL sessions (spec 5-7, AC02-AC12, AC77, AC78).
 // Unlike every other endpoint test, nothing here stands in for authentication.
-public sealed class AccountSessionPostgreSqlTests
+public sealed partial class AccountSessionPostgreSqlTests
 {
     private const string Password = "correct horse battery staple";
 
@@ -137,10 +137,10 @@ public sealed class AccountSessionPostgreSqlTests
             return (user.Id, username);
         }
 
-        internal async Task<Browser> LoggedInAsync(string username)
+        internal async Task<Browser> LoggedInAsync(string username, string password = Password)
         {
             var browser = Factory.NewBrowser();
-            using var response = await browser.LoginAsync(username, Password);
+            using var response = await browser.LoginAsync(username, password);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             return browser;
         }
@@ -152,7 +152,7 @@ public sealed class AccountSessionPostgreSqlTests
         }
     }
 
-    private static async Task<Fixture> StartAsync()
+    private static async Task<Fixture> StartAsync(Action<IServiceCollection>? configureServices = null)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         await TestDatabase.EnsureMigratedAsync(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -164,7 +164,7 @@ public sealed class AccountSessionPostgreSqlTests
             ["Embeddings:Model"] = "test-embedding-model",
             ["Embeddings:Dimensions"] = "3"
         }).Build());
-        return new Fixture { ConnectionString = connectionString, Factory = new RealSessionFactory(connectionString) };
+        return new Fixture { ConnectionString = connectionString, Factory = new RealSessionFactory(connectionString, configureServices) };
     }
 
     [PostgreSqlFact]
@@ -320,9 +320,14 @@ public sealed class AccountSessionPostgreSqlTests
         Assert.NotEqual(oldContext, browser.Context);
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync();
-        await using var command = new NpgsqlCommand("SELECT revoked_at IS NOT NULL FROM user_sessions WHERE id=@id", connection);
+        await using var command = new NpgsqlCommand("SELECT revoked_at IS NULL FROM user_sessions WHERE id=@id", connection);
         command.Parameters.AddWithValue("id", Guid.Parse(oldContext));
+        Assert.Equal(false, await command.ExecuteScalarAsync());
+        // The new login is a session of its own: the old key, renewed in place, would be refused here.
+        command.Parameters["id"].Value = Guid.Parse(browser.Context!);
         Assert.Equal(true, await command.ExecuteScalarAsync());
+        using var me = await browser.SendAsync(HttpMethod.Get, "/api/me");
+        Assert.Equal(HttpStatusCode.OK, me.StatusCode);
     }
 
     [PostgreSqlFact]
@@ -694,16 +699,13 @@ public sealed class AccountSessionPostgreSqlTests
     [PostgreSqlFact]
     public async Task APasswordResetCompletesOnceEndsSessionsAndNeverRevivesADisabledAccount()
     {
-        await using var fixture = await StartAsync();
+        var (schema, fixture) = await StartWithMailAsync();
+        await using var schemaScope = schema;
+        await using var fixtureScope = fixture;
         var (id, username) = await fixture.AccountAsync();
+        await VerifyRecoveryAddressAsync(fixture.ConnectionString, id);
         using var session = await fixture.LoggedInAsync(username);
-        async Task<string> CapabilityAsync()
-        {
-            using var scope = fixture.Factory.Services.CreateScope();
-            var users = scope.ServiceProvider.GetRequiredService<UserManager<HarnessAccount>>();
-            var token = await users.GeneratePasswordResetTokenAsync((await users.FindByIdAsync(id.ToString("D")))!);
-            return $"{id:D}.{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(token)).TrimEnd('=').Replace('+', '-').Replace('/', '_')}";
-        }
+        Task<string> CapabilityAsync() => ResetCapabilityAsync(fixture.Factory, id);
         using var browser = fixture.Factory.NewBrowser();
         await browser.StateAsync();
         var capability = await CapabilityAsync();
@@ -726,6 +728,7 @@ public sealed class AccountSessionPostgreSqlTests
 
         using (var ended = await session.SendAsync(HttpMethod.Get, "/api/me"))
             Assert.Equal(HttpStatusCode.Unauthorized, ended.StatusCode);
+        Assert.Equal(true, await ScalarAsync(fixture.ConnectionString, "SELECT revoked_at IS NOT NULL FROM user_sessions WHERE id=@id", Guid.Parse(session.Context!)));
         using (var oldPassword = await fixture.Factory.NewBrowser().LoginAsync(username, Password))
             Assert.Equal(HttpStatusCode.Unauthorized, oldPassword.StatusCode);
         using (var newPassword = await fixture.Factory.NewBrowser().LoginAsync(username, next))
@@ -1093,22 +1096,19 @@ public sealed class AccountSessionPostgreSqlTests
     [PostgreSqlFact]
     public async Task AC06_AnExpiredResetCapabilityIsRefusedAndTheShippedLifetimeIsThirtyMinutes()
     {
-        await using var shipped = await StartAsync();
-        Assert.Equal(TimeSpan.FromMinutes(30), shipped.Factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<DataProtectionTokenProviderOptions>>().Value.TokenLifespan);
-        await using var fixture = new Fixture
-        {
-            ConnectionString = shipped.ConnectionString,
-            Factory = new RealSessionFactory(shipped.ConnectionString, services =>
-                services.Configure<DataProtectionTokenProviderOptions>(options => options.TokenLifespan = TimeSpan.FromMilliseconds(1)))
-        };
+        await using (var shipped = await StartAsync())
+            Assert.Equal(TimeSpan.FromMinutes(30), shipped.Factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<DataProtectionTokenProviderOptions>>().Value.TokenLifespan);
+        // Mail and a verified address, so the only thing wrong with this token is its age.
+        var (schema, fixture) = await StartWithMailAsync(services =>
+            services.Configure<DataProtectionTokenProviderOptions>(options => options.TokenLifespan = TimeSpan.FromMilliseconds(1)));
+        await using var schemaScope = schema;
+        await using var fixtureScope = fixture;
         var (id, _) = await fixture.AccountAsync();
-        using var scope = fixture.Factory.Services.CreateScope();
-        var users = scope.ServiceProvider.GetRequiredService<UserManager<HarnessAccount>>();
-        var token = await users.GeneratePasswordResetTokenAsync((await users.FindByIdAsync(id.ToString("D")))!);
+        await VerifyRecoveryAddressAsync(fixture.ConnectionString, id);
+        var capability = await ResetCapabilityAsync(fixture.Factory, id);
         await Task.Delay(50);
         using var browser = fixture.Factory.NewBrowser();
         await browser.StateAsync();
-        var capability = $"{id:D}.{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(token)).TrimEnd('=').Replace('+', '-').Replace('/', '_')}";
         using var refused = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = "a different horse battery staple" });
         Assert.Equal("capability_invalid", (await refused.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
     }
