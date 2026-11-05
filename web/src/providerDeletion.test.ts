@@ -5,6 +5,7 @@ import { providerDeletionBlocker, providerDeletionConsequences, providerDeletion
 const consequences = (value: ProviderDeletionPreview) => providerDeletionConsequences(value).join('\n')
 
 const preview = (overrides: Partial<ProviderDeletionPreview> = {}): ProviderDeletionPreview => ({
+  scope: 'personal', affectedOwners: 0, projectCount: 0, personalPreferenceCount: 0, retiring: false, ownersPending: 0,
   providerId: 'old', providerName: 'Old provider', conversationCount: 2, defaultRoles: [], activeWork: false,
   replacementProviderId: 'default', replacementProviderName: 'Default provider', replacementModel: 'new-model', blocker: null,
   ...overrides,
@@ -61,4 +62,19 @@ test('a removal preview must describe the requested provider with exact field ty
     { ...preview(), conversationCount: -1 }, { ...preview(), defaultRoles: 'chat' }, { ...preview(), activeWork: 'no' },
     { ...preview(), replacementModel: '' }, { ...preview(), blocker: 3 }])
     assert.throws(() => decodeProviderDeletionPreview(invalid, 'old'), /preview is invalid/)
+})
+
+test('another account\'s running work delays a shared removal instead of blocking it, and only counts are shown', () => {
+  const shared = preview({ scope: 'instance', activeWork: true, affectedOwners: 3, projectCount: 1, personalPreferenceCount: 2,
+    blocker: 'Some accounts have queued or running work on this provider.' })
+  assert.equal(providerDeletionBlocker(shared), null)
+  const text = consequences(shared)
+  assert.match(text, /3 accounts use this shared service/)
+  assert.match(text, /1 project default and 2 personal Chat preferences/)
+  assert.match(text, /New work stops now/)
+  // What the Administrator can settle still blocks.
+  assert.match(providerDeletionBlocker({ ...shared, defaultRoles: ['Chat'], blocker: null })!, /Chat/)
+  assert.ok(providerDeletionBlocker({ ...shared, replacementProviderId: null, blocker: 'Choose a default' }))
+  // A personal provider's active work remains the owner's to finish.
+  assert.ok(providerDeletionBlocker(preview({ activeWork: true })))
 })

@@ -507,7 +507,10 @@ test('a stale provider status completion cannot clear current loading state', ()
 
 test('default-role routes come from one builder for every registered role', async () => {
   const { defaultProviderPath } = await import('./providerRegistry.ts')
-  for (const role of ['chat', 'compaction', 'embedding', 'goal-ledger', 'image-generation', 'memory-curator',
+  // The instance's Chat default has an administrative route; a person's preference is Account's.
+  assert.equal(defaultProviderPath('chat'), '/api/admin/providers/default-chat')
+  assert.equal(defaultProviderPath('chat', 'a/b?c'), '/api/admin/providers/default-chat/a%2Fb%3Fc')
+  for (const role of ['compaction', 'embedding', 'goal-ledger', 'image-generation', 'memory-curator',
     'skill-learning', 'speech-to-text', 'text-to-speech'] as const) {
     assert.equal(defaultProviderPath(role), `/api/providers/default-${role}`)
     assert.equal(defaultProviderPath(role, 'a/b?c'), `/api/providers/default-${role}/a%2Fb%3Fc`)
@@ -559,4 +562,24 @@ test('the TensorFold runtime view is optional, typed and never coerced', () => {
     'available'])
     assert.throws(() => decodeProviderStatus({ ...globalStatus, providerRuntime: invalid }),
       /invalid runtime view/)
+})
+
+test('the visible union decodes without any shared endpoint or configuration', async () => {
+  const { decodeVisibleProviders, decodeSharedProviderCatalog } = await import('./providerRegistry.ts')
+  const visible = (overrides: Record<string, unknown>) => ({
+    id: 'p1', scope: 'instance', name: 'Shared', type: 'vllm', model: 'm', requestTimeoutSeconds: 120, enabled: true, displayOrder: 0,
+    embeddingDimensions: null, configuration: null, isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false,
+    isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
+    isDefaultGoalLedger: false, isDefaultSkillLearning: false, isPersonalDefaultChat: false, ...overrides,
+  })
+  const [shared, native] = decodeVisibleProviders([visible({}), visible({ id: 'p2', scope: 'personal', type: 'codex', configuration: {} })], plugins)
+  assert.equal(shared!.scope, 'instance')
+  assert.equal(shared!.baseUrl, null)
+  assert.deepEqual(shared!.configuration, {})
+  assert.equal(native!.scope, 'personal')
+  assert.throws(() => decodeVisibleProviders([visible({ scope: 'mine' })], plugins), /scope is invalid/)
+  assert.throws(() => decodeVisibleProviders([visible({ type: 'plugin' })], plugins), /unsupported type/)
+  assert.throws(() => decodeVisibleProviders([visible({}), visible({})], plugins), /duplicate IDs/)
+  assert.deepEqual(decodeSharedProviderCatalog({ providers: [], unavailableDefaultRoles: ['compaction'] }, plugins).unavailableDefaultRoles, ['compaction'])
+  assert.throws(() => decodeSharedProviderCatalog([], plugins), /invalid response/)
 })

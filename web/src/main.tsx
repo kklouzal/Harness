@@ -5,17 +5,26 @@ import '@fontsource-variable/jetbrains-mono'
 import { AccountSessionBoundary } from './AccountSessionBoundary'
 import { createBrowserSessionController, retireLegacyBrowserState } from './accountSessionBrowser.ts'
 import { captureCapabilityFragment } from './capabilityFragment.ts'
+import { retireWithClearSiteData } from './clientUpgrade.ts'
 import './styles.css'
 
 // Before anything else can observe the address or storage.
 const capability = captureCapabilityFragment(window)
 retireLegacyBrowserState()
 
-const controller = createBrowserSessionController(capability)
-void controller.start()
+// No account is admitted until the upgrade entry has run; a replaced document never starts one at all.
+void retireWithClearSiteData({
+  storage: () => window.localStorage,
+  fetch: (path, init) => window.fetch(path, init),
+  reload: () => window.location.reload(),
+}).then((replaced) => {
+  if (replaced) return
+  const controller = createBrowserSessionController(capability)
+  void controller.start()
 
-createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <AccountSessionBoundary controller={controller} />
-  </StrictMode>,
-)
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <AccountSessionBoundary controller={controller} />
+    </StrictMode>,
+  )
+})

@@ -78,6 +78,12 @@ export function decodeMailSettings(value: unknown): MailSettings {
   return { configured: value.configured, host: value.host, port: value.port as number | null, username: value.username, hasPassword: value.hasPassword, fromAddress: value.fromAddress }
 }
 
+export const accountProviderPaths = {
+  list: '/api/account/providers',
+  refresh: (kind: string) => `/api/account/providers/${encodeURIComponent(kind)}/refresh`,
+  defaultChat: (providerId?: string) => providerId ? `/api/providers/default-chat/${encodeURIComponent(providerId)}` : '/api/providers/default-chat',
+}
+
 export const accountPaths = {
   account: (id: string, action: string) => `/api/admin/accounts/${encodeURIComponent(id)}/${action}`,
   session: (id: string) => `/api/account/sessions/${encodeURIComponent(id)}`,
@@ -85,3 +91,63 @@ export const accountPaths = {
 
 /** One CIDR range a line; the server validates and canonicalizes each. */
 export const allowlistRanges = (text: string): string[] => text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0)
+
+// Account → Providers (AccountProviderEndpoints.cs): Codex and Claude Code only, from last-known metadata.
+export type NativeProviderState = 'unknown' | 'signed_in' | 'signed_out'
+export type NativeProviderModel = { id: string; displayName: string | null }
+export type NativeProviderConfiguration = { id: string; name: string; model: string; requestTimeoutSeconds: number; enabled: boolean; displayOrder: number; isPersonalDefaultChat: boolean }
+export type NativeProviderKind = {
+  kind: 'codex' | 'claude-code'
+  displayName: string
+  status: { state: NativeProviderState; accountType: string | null; displayIdentifier: string | null; planType: string | null; refreshFailed: boolean; verifiedAt: string | null }
+  models: NativeProviderModel[]
+  configurations: NativeProviderConfiguration[]
+}
+export type ChatOption = { id: string; name: string; type: string; model: string; scope: 'instance' | 'personal' }
+export type AccountProviders = {
+  kinds: NativeProviderKind[]
+  defaultChat: { personalProviderId: string | null; instanceDefault: ChatOption | null; options: ChatOption[] }
+}
+
+const invalidProviders = 'Your providers returned an invalid response.'
+
+function decodeChatOption(value: unknown): ChatOption {
+  if (!isRecord(value) || !text(value.id) || !text(value.name) || !text(value.type) || !text(value.model)
+      || (value.scope !== 'instance' && value.scope !== 'personal')) throw new Error(invalidProviders)
+  return { id: value.id, name: value.name, type: value.type, model: value.model, scope: value.scope }
+}
+
+export function decodeAccountProviders(value: unknown): AccountProviders {
+  if (!isRecord(value) || !Array.isArray(value.kinds) || !isRecord(value.defaultChat) || !Array.isArray(value.defaultChat.options)
+      || !nullableText(value.defaultChat.personalProviderId)) throw new Error(invalidProviders)
+  const kinds = value.kinds.map((item): NativeProviderKind => {
+    if (!isRecord(item) || (item.kind !== 'codex' && item.kind !== 'claude-code') || !text(item.displayName) || !isRecord(item.status)
+        || !Array.isArray(item.models) || !Array.isArray(item.configurations)) throw new Error(invalidProviders)
+    const status = item.status
+    if ((status.state !== 'unknown' && status.state !== 'signed_in' && status.state !== 'signed_out') || !nullableText(status.accountType)
+        || !nullableText(status.displayIdentifier) || !nullableText(status.planType) || typeof status.refreshFailed !== 'boolean'
+        || !nullableDate(status.verifiedAt)) throw new Error(invalidProviders)
+    return {
+      kind: item.kind,
+      displayName: item.displayName,
+      status: { state: status.state, accountType: status.accountType, displayIdentifier: status.displayIdentifier, planType: status.planType, refreshFailed: status.refreshFailed, verifiedAt: status.verifiedAt },
+      models: item.models.slice(0, 100).map((model): NativeProviderModel => {
+        if (!isRecord(model) || !text(model.id)) throw new Error(invalidProviders)
+        return { id: model.id, displayName: text(model.displayName) ? model.displayName : null }
+      }),
+      configurations: item.configurations.map((row): NativeProviderConfiguration => {
+        if (!isRecord(row) || !text(row.id) || !text(row.name) || !text(row.model) || !Number.isInteger(row.requestTimeoutSeconds)
+            || typeof row.enabled !== 'boolean' || !Number.isInteger(row.displayOrder) || typeof row.isPersonalDefaultChat !== 'boolean') throw new Error(invalidProviders)
+        return { id: row.id, name: row.name, model: row.model, requestTimeoutSeconds: row.requestTimeoutSeconds as number, enabled: row.enabled, displayOrder: row.displayOrder as number, isPersonalDefaultChat: row.isPersonalDefaultChat }
+      }),
+    }
+  })
+  return {
+    kinds,
+    defaultChat: {
+      personalProviderId: value.defaultChat.personalProviderId,
+      instanceDefault: value.defaultChat.instanceDefault === null ? null : decodeChatOption(value.defaultChat.instanceDefault),
+      options: value.defaultChat.options.map(decodeChatOption),
+    },
+  }
+}
