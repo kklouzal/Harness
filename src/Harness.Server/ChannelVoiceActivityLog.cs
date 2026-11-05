@@ -100,20 +100,29 @@ internal sealed class ChannelVoiceActivityLog(IConfiguration configuration, Time
         }
     }
 
-    /// <summary>Deletes rows older than the retention, in bounded batches. Returns the rows deleted.</summary>
+    /// <summary>
+    /// Deletes rows older than the retention, a bounded batch from each owner in any account state
+    /// (retention, spec 8.3). Returns the rows deleted.
+    /// </summary>
     internal async Task<int> PruneAsync(CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            DELETE FROM channel_voice_activity
-            WHERE id IN (SELECT id FROM channel_voice_activity
-                         WHERE created_at < clock_timestamp() - make_interval(days => @days)
-                         ORDER BY created_at LIMIT @batch);
-            """, connection);
-        command.Parameters.AddWithValue("days", RetentionDays);
-        command.Parameters.AddWithValue("batch", PruneBatch);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        var deleted = 0;
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(_connectionString, cancellationToken))
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand("""
+                DELETE FROM channel_voice_activity
+                WHERE id IN (SELECT id FROM channel_voice_activity
+                             WHERE owner_user_id=@owner
+                               AND created_at < clock_timestamp() - make_interval(days => @days)
+                             ORDER BY created_at LIMIT @batch);
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("days", RetentionDays);
+            command.Parameters.AddWithValue("batch", PruneBatch);
+            deleted += await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        return deleted;
     }
 
     private static object Bound(string? value) => value is null ? DBNull.Value : value.Length <= 500 ? value : value[..500];

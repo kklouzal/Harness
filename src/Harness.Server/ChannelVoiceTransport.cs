@@ -442,6 +442,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly ChannelOwnerRotation _rotation = new();
 
     internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken)
     {
@@ -465,20 +466,28 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                 WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
                 ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1
             ) terminal ON TRUE
-            WHERE e.status='admitted' AND e.kind='message' AND e.channel_mode='voice'
+            WHERE r.owner_user_id=@owner
+              AND e.status='admitted' AND e.kind='message' AND e.channel_mode='voice'
               AND r.status IN ('succeeded','failed')
               AND (r.status <> 'succeeded' OR terminal.content IS NOT NULL)
             ON CONFLICT DO NOTHING;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        foreach (var owner in await ChannelOwners.ActiveAsync(_connectionString, cancellationToken))
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
     }
+
+    internal Task<ChannelVoiceOutboxItem?> ClaimAsync(CancellationToken cancellationToken) =>
+        _rotation.ClaimAsync(_connectionString, owner => ClaimAsync(owner, cancellationToken), cancellationToken);
 
     // A visible older queued head remains ordered even while an administrative
     // delete locks it and may roll back. Independent account heads stay eligible.
-    internal async Task<ChannelVoiceOutboxItem?> ClaimAsync(
+    private async Task<ChannelVoiceOutboxItem?> ClaimAsync(
+        Guid owner,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -492,7 +501,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                         THEN 'Harness restarted before voice playback began; the response was not played.'
                         ELSE 'Harness restarted while voice playback was in progress; playback completion is unknown.' END,
                     updated_at=clock_timestamp()
-                WHERE status='playing' AND lease_until < clock_timestamp()
+                WHERE owner_user_id=@owner AND status='playing' AND lease_until < clock_timestamp()
             ), candidate AS (
                 SELECT o.id,
                        a.type='cloak'
@@ -510,7 +519,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                   ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
                 INNER JOIN channel_bindings b
                   ON b.id=o.binding_id AND b.owner_user_id=o.owner_user_id
-                WHERE o.status='queued'
+                WHERE o.owner_user_id=@owner AND o.status='queued'
                   AND NOT EXISTS (
                       SELECT 1 FROM channel_voice_outbox earlier
                       WHERE earlier.account_id=o.account_id AND earlier.owner_user_id=o.owner_user_id
@@ -531,9 +540,9 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                       o.native_scope_id, o.native_conversation_id, o.content,
                       candidate.binding_active;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
@@ -553,12 +562,12 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         const string sql = """
             UPDATE channel_voice_outbox
             SET first_audio_at=clock_timestamp(), updated_at=clock_timestamp()
-            WHERE id=@id AND status='playing' AND attempt_count=@attempt AND first_audio_at IS NULL;
+            WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt AND first_audio_at IS NULL;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", item.Id);
+        command.Parameters.AddWithValue("owner", item.OwnerUserId);
         command.Parameters.AddWithValue("attempt", item.AttemptNumber);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
@@ -575,12 +584,12 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             UPDATE channel_voice_outbox
             SET status=@status, lease_until=NULL, last_error=@error,
                 completed_at=clock_timestamp(), updated_at=clock_timestamp()
-            WHERE id=@id AND status='playing' AND attempt_count=@attempt;
+            WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", item.Id);
+        command.Parameters.AddWithValue("owner", item.OwnerUserId);
         command.Parameters.AddWithValue("attempt", item.AttemptNumber);
         command.Parameters.AddWithValue("status", status);
         ChannelInboxStore.AddNullableText(command, "error", error is null

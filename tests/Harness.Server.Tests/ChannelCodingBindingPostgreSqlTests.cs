@@ -458,7 +458,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         await CompleteRunAsync(fixture, first.Run, conversation, "I wrote the files.");
 
         // The final reply waits for the turn commit instead of being sent without its summary.
-        Assert.False(await fixture.Outbox.PrepareNextPresentationAsync(Token));
+        Assert.False(await fixture.Outbox.PrepareNextPresentationAsync(fixture.Owner.Id, Token));
         Assert.Null(await fixture.Outbox.ClaimAsync(Token));
         // While held it wakes no outbox pass (the worker would otherwise spin until the settlement).
         var outboxWake = fixture.Factory.Services.GetRequiredService<ChannelTransportWakeSignal>();

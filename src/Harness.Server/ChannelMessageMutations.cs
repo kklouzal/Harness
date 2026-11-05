@@ -303,6 +303,8 @@ internal sealed class ChannelMessageMutationService(
         await FinishAsync(connection, transaction, mutationId, mutationStatus,
             disposition, null, source.Id, source.RunId, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        // Provider steering and file cleanup follow: no connection stays open across them.
+        await ownerDb.DisposeAsync();
 
         if (stateChanged && source.ConversationId is { } changedConversation)
             goalLedgerObserver?.NotifyEvidence(account.OwnerUserId, changedConversation, invalidatesProjection: true);
@@ -750,7 +752,7 @@ internal sealed class ChannelMessageMutationService(
 
     private async Task<bool> IsCurrentGenerationAsync(ChannelSourceGeneration generation, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, token);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, generation.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var current = await generation.TryLockAsync(connection, transaction, token);

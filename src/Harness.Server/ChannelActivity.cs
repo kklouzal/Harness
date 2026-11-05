@@ -160,6 +160,7 @@ internal sealed class ChannelActivityWorker(
     private readonly TimeSpan _providerDelay = ReadProviderDelay(configuration);
     private readonly Dictionary<Guid, ChannelTurnActivity> _applied = [];
     private readonly Dictionary<Guid, ActivityRetry> _retries = [];
+    private readonly ChannelOwnerRotation _rotation = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -197,7 +198,7 @@ internal sealed class ChannelActivityWorker(
                     projection.Account.Type, out var capability)
                 || capability is null)
             {
-                await MarkCleanAsync(projection.EventId, cancellationToken);
+                await MarkCleanAsync(projection, cancellationToken);
                 _applied.Remove(projection.EventId);
                 _retries.Remove(projection.EventId);
                 continue;
@@ -212,7 +213,7 @@ internal sealed class ChannelActivityWorker(
 
             if (desired.Phase is not null || desired.IsProviderDelayed
                 || desired.ActiveSubagentCount > 0)
-                await MarkCleanupRequiredAsync(projection.EventId, cancellationToken);
+                await MarkCleanupRequiredAsync(projection, cancellationToken);
 
             try
             {
@@ -222,7 +223,7 @@ internal sealed class ChannelActivityWorker(
                 _applied[projection.EventId] = desired;
                 if (desired == ChannelTurnActivity.None)
                 {
-                    await MarkCleanAsync(projection.EventId, cancellationToken);
+                    await MarkCleanAsync(projection, cancellationToken);
                     _applied.Remove(projection.EventId);
                 }
             }
@@ -232,7 +233,7 @@ internal sealed class ChannelActivityWorker(
                 _applied[projection.EventId] = desired;
                 if (desired == ChannelTurnActivity.None)
                 {
-                    await MarkCleanAsync(projection.EventId, cancellationToken);
+                    await MarkCleanAsync(projection, cancellationToken);
                     _applied.Remove(projection.EventId);
                 }
                 if (logger.IsEnabled(LogLevel.Information))
@@ -336,7 +337,8 @@ internal sealed class ChannelActivityWorker(
                          r.created_at DESC, r.id DESC
                 LIMIT 1
             ) projection ON TRUE
-            WHERE e.kind='message' AND e.channel_mode='text'
+            WHERE e.owner_user_id=@owner
+              AND e.kind='message' AND e.channel_mode='text'
               AND ((e.status='admitted' AND projection.id IS NOT NULL
                     AND (projection.status IN ('queued','running')
                          OR e.activity_reaction_cleanup_required
@@ -349,40 +351,43 @@ internal sealed class ChannelActivityWorker(
               AND a.authentication_state IN ('not_required','authenticated')
             ORDER BY e.created_at, e.id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var result = new List<ChannelActivityProjection>();
-        while (await reader.ReadAsync(cancellationToken))
+        foreach (var owner in await _rotation.ScanAsync(_connectionString, cancellationToken))
         {
-            var eventId = reader.GetGuid(0);
-            var account = new ChannelAccountContext(
-                reader.GetGuid(2), reader.GetGuid(3), reader.GetString(4),
-                ChannelConfiguration.Parse(reader.GetString(5)));
-            var target = new ChannelActivityTarget(
-                reader.GetString(6),
-                new(reader.IsDBNull(7) ? null : reader.GetString(7),
-                    reader.GetString(8),
-                    reader.IsDBNull(9) ? null : reader.GetString(9)),
-                reader.GetString(10), reader.GetString(11),
-                reader.IsDBNull(12) ? null : reader.GetString(12),
-                reader.IsDBNull(13) ? null : reader.GetDateTime(13));
-            result.Add(new(eventId, reader.IsDBNull(1) ? null : reader.GetGuid(1), account, target,
-                reader.GetString(14), reader.GetBoolean(15), reader.GetBoolean(16),
-                reader.IsDBNull(17) ? null : reader.GetString(17)));
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var eventId = reader.GetGuid(0);
+                var account = new ChannelAccountContext(
+                    reader.GetGuid(2), reader.GetGuid(3), reader.GetString(4),
+                    ChannelConfiguration.Parse(reader.GetString(5)));
+                var target = new ChannelActivityTarget(
+                    reader.GetString(6),
+                    new(reader.IsDBNull(7) ? null : reader.GetString(7),
+                        reader.GetString(8),
+                        reader.IsDBNull(9) ? null : reader.GetString(9)),
+                    reader.GetString(10), reader.GetString(11),
+                    reader.IsDBNull(12) ? null : reader.GetString(12),
+                    reader.IsDBNull(13) ? null : reader.GetDateTime(13));
+                result.Add(new(eventId, reader.IsDBNull(1) ? null : reader.GetGuid(1), account, target,
+                    reader.GetString(14), reader.GetBoolean(15), reader.GetBoolean(16),
+                    reader.IsDBNull(17) ? null : reader.GetString(17)));
+            }
         }
         return result;
     }
 
-    private async Task MarkCleanupRequiredAsync(Guid eventId, CancellationToken cancellationToken) =>
-        await SetCleanupRequiredAsync(eventId, true, cancellationToken);
+    private async Task MarkCleanupRequiredAsync(ChannelActivityProjection projection, CancellationToken cancellationToken) =>
+        await SetCleanupRequiredAsync(projection, true, cancellationToken);
 
-    private async Task MarkCleanAsync(Guid eventId, CancellationToken cancellationToken) =>
-        await SetCleanupRequiredAsync(eventId, false, cancellationToken);
+    private async Task MarkCleanAsync(ChannelActivityProjection projection, CancellationToken cancellationToken) =>
+        await SetCleanupRequiredAsync(projection, false, cancellationToken);
 
     private async Task SetCleanupRequiredAsync(
-        Guid eventId,
+        ChannelActivityProjection projection,
         bool required,
         CancellationToken cancellationToken)
     {
@@ -390,13 +395,14 @@ internal sealed class ChannelActivityWorker(
             UPDATE channel_inbound_events
             SET activity_reaction_cleanup_required=@required,
                 updated_at=clock_timestamp()
-            WHERE id=@id
+            WHERE id=@id AND owner_user_id=@owner
               AND activity_reaction_cleanup_required IS DISTINCT FROM @required;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", eventId);
+        var owner = projection.Account.OwnerUserId;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", projection.EventId);
+        command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("required", required);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }

@@ -89,9 +89,8 @@ internal static class ChannelDirectoryEndpoints
     private sealed record Account(ChannelAccountContext Context, bool Enabled, ChannelAuthenticationState Authentication, long Revision);
     private static async Task<Account?> ReadAccountAsync(IConfiguration configuration, Guid owner, Guid account, CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")
-            ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."));
-        await connection.OpenAsync(token);
+        await using var connection = await SystemDb.OpenAsync(configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."), token);
         await using var command = new NpgsqlCommand("""
             SELECT id, owner_user_id, type, configuration::text, enabled, authentication_state, revision
             FROM channel_accounts WHERE id=@account AND owner_user_id=@owner;

@@ -41,6 +41,7 @@ internal sealed class ChannelVoiceActivityWorker(
     // Key -> GetTimestamp() of the last successful "thinking" write.
     private readonly Dictionary<Target, long> _shown = [];
     private readonly Dictionary<Target, Retry> _retries = [];
+    private readonly ChannelOwnerRotation _rotation = new();
 
     internal sealed record Target(Guid AccountId, string ScopeId);
     private sealed record Retry(bool Thinking, int Failures, long FailedAt, TimeSpan Delay);
@@ -120,14 +121,14 @@ internal sealed class ChannelVoiceActivityWorker(
                 FROM runs r
                 INNER JOIN channel_inbound_events e
                   ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
-                WHERE r.status IN ('queued','running')
+                WHERE r.owner_user_id=@owner AND r.status IN ('queued','running')
                   AND e.channel_mode='voice' AND e.native_scope_id IS NOT NULL
                 UNION
                 SELECT e.owner_user_id, e.account_id, e.native_scope_id
                 FROM runs r
                 INNER JOIN channel_inbound_events e
                   ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
-                WHERE r.status IN ('succeeded','failed')
+                WHERE r.owner_user_id=@owner AND r.status IN ('succeeded','failed')
                   AND r.completed_at > clock_timestamp() - make_interval(secs => @pending_reply_seconds)
                   AND r.transcript_hidden_by IS NULL
                   AND e.channel_mode='voice' AND e.status='admitted' AND e.native_scope_id IS NOT NULL
@@ -135,7 +136,7 @@ internal sealed class ChannelVoiceActivityWorker(
                 UNION
                 SELECT o.owner_user_id, o.account_id, o.native_scope_id
                 FROM channel_voice_outbox o
-                WHERE o.status IN ('queued','playing') AND o.native_scope_id IS NOT NULL
+                WHERE o.owner_user_id=@owner AND o.status IN ('queued','playing') AND o.native_scope_id IS NOT NULL
             )
             SELECT DISTINCT b.account_id, b.native_scope_id
             FROM busy b
@@ -144,14 +145,17 @@ internal sealed class ChannelVoiceActivityWorker(
             WHERE a.type='cloak' AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated');
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("pending_reply_seconds", PendingReplySeconds);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var result = new HashSet<Target>();
-        while (await reader.ReadAsync(cancellationToken))
-            result.Add(new(reader.GetGuid(0), reader.GetString(1)));
+        foreach (var owner in await _rotation.ScanAsync(_connectionString, cancellationToken))
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("pending_reply_seconds", PendingReplySeconds);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                result.Add(new(reader.GetGuid(0), reader.GetString(1)));
+        }
         return result;
     }
 }

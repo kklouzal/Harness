@@ -86,8 +86,8 @@ internal static partial class ChannelManagementEndpoints
               ON r.account_id=a.id AND r.owner_user_id=a.owner_user_id
             WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id;
             """;
-        await using var connection = await OpenAsync(configuration, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("account_id", accountId);
         command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -129,8 +129,8 @@ internal static partial class ChannelManagementEndpoints
             ORDER BY a.name, a.id;
             """;
         var accounts = new List<ChannelAccountResponse>();
-        await using var connection = await OpenAsync(configuration, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) accounts.Add(ReadAccount(reader));
@@ -174,8 +174,8 @@ internal static partial class ChannelManagementEndpoints
                       authentication_display_name, enabled, revision,
                       created_at, updated_at, 0, voice_follow_target_user_id;
             """;
-        await using var connection = await OpenAsync(configuration, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", accountId);
         command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
         command.Parameters.AddWithValue("name", name);
@@ -209,9 +209,8 @@ internal static partial class ChannelManagementEndpoints
             return Invalid(exception.Message);
         }
 
-        await using var connection = await OpenAsync(configuration, cancellationToken);
         var current = await ReadAccountContextAsync(
-            connection, null, identity.User.Id, accountId, false, cancellationToken);
+            configuration, identity.User.Id, accountId, cancellationToken);
         if (current is null) return Results.NotFound();
         if (current.Revision != request.ExpectedRevision)
             return Conflict("Channel account changed since it was loaded. Refresh and try again.");
@@ -235,55 +234,60 @@ internal static partial class ChannelManagementEndpoints
             {
                 // Acquire native ownership before the account row lock: a reader's
                 // final status callback must be able to complete during physical stop.
-                await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-                var locked = await ReadAccountContextAsync(
-                connection, transaction, identity.User.Id, accountId, true, cancellationToken);
-                if (locked is null) return Results.NotFound();
-                if (locked.Revision != request.ExpectedRevision)
-                    return Conflict("Channel account changed since it was loaded. Refresh and try again.");
-                current = locked;
-                const string sql = """
-            UPDATE channel_accounts
-            SET name = @name,
-                configuration = @configuration::jsonb,
-                authentication_state = CASE
-                    WHEN @invalidate_authentication THEN 'unconfigured'
-                    ELSE authentication_state
-                END,
-                authentication_display_name = CASE
-                    WHEN @invalidate_authentication THEN NULL
-                    ELSE authentication_display_name
-                END,
-                enabled = CASE
-                    WHEN @invalidate_authentication THEN FALSE
-                    ELSE @enabled
-                END,
-                revision = revision + 1,
-                updated_at = clock_timestamp()
-            WHERE id = @id AND owner_user_id = @owner_user_id
-            RETURNING id, name, type, configuration::text, authentication_state,
-                      authentication_display_name, enabled, revision,
-                      created_at, updated_at,
-                      (SELECT count(*)::integer FROM channel_bindings
-                       WHERE account_id = channel_accounts.id
-                         AND owner_user_id = channel_accounts.owner_user_id),
-                      voice_follow_target_user_id;
-            """;
-                await using var command = new NpgsqlCommand(sql, connection, transaction);
-                command.Parameters.AddWithValue("id", accountId);
-                command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
-                command.Parameters.AddWithValue("name", name);
-                command.Parameters.AddWithValue("configuration", normalized!.Json);
-                command.Parameters.AddWithValue("enabled", request.Enabled);
-                command.Parameters.AddWithValue(
-                "invalidate_authentication",
-                configurationChanged
-                && descriptor.Supports(ChannelCapabilities.Authentication));
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                await reader.ReadAsync(cancellationToken);
-                var response = ReadAccount(reader);
-                await reader.DisposeAsync();
-                await transaction.CommitAsync(cancellationToken);
+                ChannelAccountResponse response;
+                await using (var ownerDb = await BeginOwnerAsync(configuration, identity.User.Id, cancellationToken))
+                {
+                    var connection = ownerDb.Connection;
+                    var transaction = ownerDb.Transaction;
+                    var locked = await ReadAccountContextAsync(
+                    connection, transaction, identity.User.Id, accountId, true, cancellationToken);
+                    if (locked is null) return Results.NotFound();
+                    if (locked.Revision != request.ExpectedRevision)
+                        return Conflict("Channel account changed since it was loaded. Refresh and try again.");
+                    current = locked;
+                    const string sql = """
+                UPDATE channel_accounts
+                SET name = @name,
+                    configuration = @configuration::jsonb,
+                    authentication_state = CASE
+                        WHEN @invalidate_authentication THEN 'unconfigured'
+                        ELSE authentication_state
+                    END,
+                    authentication_display_name = CASE
+                        WHEN @invalidate_authentication THEN NULL
+                        ELSE authentication_display_name
+                    END,
+                    enabled = CASE
+                        WHEN @invalidate_authentication THEN FALSE
+                        ELSE @enabled
+                    END,
+                    revision = revision + 1,
+                    updated_at = clock_timestamp()
+                WHERE id = @id AND owner_user_id = @owner_user_id
+                RETURNING id, name, type, configuration::text, authentication_state,
+                          authentication_display_name, enabled, revision,
+                          created_at, updated_at,
+                          (SELECT count(*)::integer FROM channel_bindings
+                           WHERE account_id = channel_accounts.id
+                             AND owner_user_id = channel_accounts.owner_user_id),
+                          voice_follow_target_user_id;
+                """;
+                    await using var command = new NpgsqlCommand(sql, connection, transaction);
+                    command.Parameters.AddWithValue("id", accountId);
+                    command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
+                    command.Parameters.AddWithValue("name", name);
+                    command.Parameters.AddWithValue("configuration", normalized!.Json);
+                    command.Parameters.AddWithValue("enabled", request.Enabled);
+                    command.Parameters.AddWithValue(
+                    "invalidate_authentication",
+                    configurationChanged
+                    && descriptor.Supports(ChannelCapabilities.Authentication));
+                    await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                    await reader.ReadAsync(cancellationToken);
+                    response = ReadAccount(reader);
+                    await reader.DisposeAsync();
+                    await transaction.CommitAsync(cancellationToken);
+                }
                 if (configurationChanged
                 && descriptor.Supports(ChannelCapabilities.Authentication))
                 {
@@ -330,9 +334,10 @@ internal static partial class ChannelManagementEndpoints
             return Invalid(exception.Message);
         }
 
-        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var ownerDb = await BeginOwnerAsync(configuration, identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
         var current = await ReadAccountContextAsync(
-            connection, null, identity.User.Id, accountId, false, cancellationToken);
+            connection, ownerDb.Transaction, identity.User.Id, accountId, false, cancellationToken);
         if (current is null) return Results.NotFound();
         if (current.Type != CloakChannelAdapter.Type)
             return Invalid("Voice following is available only for Cloak accounts.");
@@ -363,6 +368,7 @@ internal static partial class ChannelManagementEndpoints
             return Conflict("Channel account changed since it was loaded. Refresh and try again.");
         var response = ReadAccount(reader);
         await reader.DisposeAsync();
+        await ownerDb.Transaction.CommitAsync(cancellationToken);
         channelRuntime.Signal();
         return Results.Ok(response);
     }
@@ -374,25 +380,21 @@ internal static partial class ChannelManagementEndpoints
         ChannelAdapterCatalog adapters,
         CancellationToken cancellationToken)
     {
-        ChannelAccountRecord? current;
-        await using (var connection = await OpenAsync(configuration, cancellationToken))
-        {
-            current = await ReadAccountContextAsync(
-                connection, null, identity.User.Id, accountId, false, cancellationToken);
-            if (current is null) return Results.NotFound();
-        }
+        var current = await ReadAccountContextAsync(
+            configuration, identity.User.Id, accountId, cancellationToken);
+        if (current is null) return Results.NotFound();
         try
         {
             return await WithAuthenticationSuspensionAsync(adapters, current.Context, async () =>
             {
-                await using (var connection = await OpenAsync(configuration, cancellationToken))
+                await using (var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken))
                 {
                     await using var disable = new NpgsqlCommand("""
                 UPDATE channel_accounts
                 SET enabled = FALSE, revision = revision + 1,
                     updated_at = clock_timestamp()
                 WHERE id = @id AND owner_user_id = @owner_user_id;
-                """, connection);
+                """, ownerDb.Connection);
                     disable.Parameters.AddWithValue("id", accountId);
                     disable.Parameters.AddWithValue("owner_user_id", identity.User.Id);
                     await disable.ExecuteNonQueryAsync(cancellationToken);
@@ -414,11 +416,11 @@ internal static partial class ChannelManagementEndpoints
                     current.Context, cancellationToken);
                 }
 
-                await using (var connection = await OpenAsync(configuration, cancellationToken))
+                await using (var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken))
                 await using (var command = new NpgsqlCommand("""
             DELETE FROM channel_accounts
             WHERE id = @id AND owner_user_id = @owner_user_id;
-            """, connection))
+            """, ownerDb.Connection))
                 {
                     command.Parameters.AddWithValue("id", accountId);
                     command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
@@ -440,10 +442,8 @@ internal static partial class ChannelManagementEndpoints
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
-        ChannelAccountRecord? account;
-        await using (var connection = await OpenAsync(configuration, cancellationToken))
-            account = await ReadAccountContextAsync(
-                connection, null, identity.User.Id, accountId, false, cancellationToken);
+        var account = await ReadAccountContextAsync(
+            configuration, identity.User.Id, accountId, cancellationToken);
         if (account is null) return Results.NotFound();
         if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
                 account.Type, out var authentication))
@@ -482,10 +482,8 @@ internal static partial class ChannelManagementEndpoints
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
-        ChannelAccountRecord? account;
-        await using (var connection = await OpenAsync(configuration, cancellationToken))
-            account = await ReadAccountContextAsync(
-                connection, null, identity.User.Id, accountId, false, cancellationToken);
+        var account = await ReadAccountContextAsync(
+            configuration, identity.User.Id, accountId, cancellationToken);
         if (account is null) return Results.NotFound();
         if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
                 account.Type, out var authentication))
@@ -502,14 +500,11 @@ internal static partial class ChannelManagementEndpoints
         {
             return await WithAuthenticationSuspensionAsync(adapters, account.Context, async () =>
             {
-                await using (var connection = await OpenAsync(configuration, cancellationToken))
-                {
-                    var current = await ReadAccountContextAsync(connection, null, identity.User.Id,
-                        accountId, false, cancellationToken);
-                    if (current is null) return Results.NotFound();
-                    if (current.Enabled || current.Revision != account.Revision)
-                        return Conflict("Channel account changed before authentication could start. Refresh and disable it before replacing credentials.");
-                }
+                var current = await ReadAccountContextAsync(
+                    configuration, identity.User.Id, accountId, cancellationToken);
+                if (current is null) return Results.NotFound();
+                if (current.Enabled || current.Revision != account.Revision)
+                    return Conflict("Channel account changed before authentication could start. Refresh and disable it before replacing credentials.");
                 var status = ChannelAuthenticationContract.Validate(
                     await authentication!.ConfigureAuthenticationAsync(
                         account.Context, credentials!, cancellationToken));
@@ -537,10 +532,8 @@ internal static partial class ChannelManagementEndpoints
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
-        ChannelAccountRecord? account;
-        await using (var readConnection = await OpenAsync(configuration, cancellationToken))
-            account = await ReadAccountContextAsync(
-                readConnection, null, identity.User.Id, accountId, false, cancellationToken);
+        var account = await ReadAccountContextAsync(
+            configuration, identity.User.Id, accountId, cancellationToken);
         if (account is null) return Results.NotFound();
         if (!adapters.TryResolveCapability<IChannelAuthenticationCapability>(
                 account.Type, out var authentication))
@@ -562,8 +555,8 @@ internal static partial class ChannelManagementEndpoints
                 updated_at = clock_timestamp()
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
-                await using (var connection = await OpenAsync(configuration, cancellationToken))
-                await using (var command = new NpgsqlCommand(sql, connection))
+                await using (var ownerDb = await OwnerScopeAsync(configuration, identity.User.Id, cancellationToken))
+                await using (var command = new NpgsqlCommand(sql, ownerDb.Connection))
                 {
                     command.Parameters.AddWithValue("id", accountId);
                     command.Parameters.AddWithValue("owner_user_id", identity.User.Id);
@@ -601,8 +594,8 @@ internal static partial class ChannelManagementEndpoints
 
     private static async Task<Guid?> CurrentBindingNodeAsync(IConfiguration configuration, Guid owner, Guid bindingId, CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(configuration, cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT node_id FROM channel_bindings WHERE id=@id AND owner_user_id=@owner;", connection);
+        await using var ownerDb = await OwnerScopeAsync(configuration, owner, cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT node_id FROM channel_bindings WHERE id=@id AND owner_user_id=@owner;", ownerDb.Connection);
         command.Parameters.AddWithValue("id", bindingId);
         command.Parameters.AddWithValue("owner", owner);
         return await command.ExecuteScalarAsync(cancellationToken) as Guid?;
@@ -628,10 +621,8 @@ internal static partial class ChannelManagementEndpoints
             identity.User.Id, cancellationToken);
         if (providerValidation.Error is not null) return providerValidation.Error;
 
-        await using var connection = await OpenAsync(configuration, cancellationToken);
         var observedAccount = await ReadAccountContextAsync(
-            connection, null, identity.User.Id, request.AccountId, false,
-            cancellationToken);
+            configuration, identity.User.Id, request.AccountId, cancellationToken);
         if (observedAccount is null) return Results.NotFound();
         if (!observedAccount.Enabled || !observedAccount.AuthenticationState.IsReady())
             return Conflict("Enable and authenticate the channel account before adding a binding.");
@@ -648,7 +639,9 @@ internal static partial class ChannelManagementEndpoints
                 ? "This channel adapter does not support voice channels."
                 : "This channel adapter does not support inbound text for that conversation kind.");
 
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await BeginOwnerAsync(configuration, identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
             return Results.NotFound();
         var account = await ReadAccountContextAsync(
@@ -730,10 +723,8 @@ internal static partial class ChannelManagementEndpoints
             identity.User.Id, cancellationToken);
         if (providerValidation.Error is not null) return providerValidation.Error;
 
-        await using var connection = await OpenAsync(configuration, cancellationToken);
         var observedAccount = await ReadAccountContextAsync(
-            connection, null, identity.User.Id, request.AccountId, false,
-            cancellationToken);
+            configuration, identity.User.Id, request.AccountId, cancellationToken);
         if (observedAccount is null) return Results.NotFound();
         if (!observedAccount.Enabled || !observedAccount.AuthenticationState.IsReady())
             return Conflict("The channel account is not enabled and authenticated.");
@@ -750,7 +741,76 @@ internal static partial class ChannelManagementEndpoints
                 ? "This channel adapter does not support voice channels."
                 : "This channel adapter does not support inbound text for that conversation kind.");
 
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Leaving a voice session waits on the channel bridge, which no transaction may span (spec 8.3).
+        // A pass that would leave one validates everything, rolls back and asks for it; the session is
+        // left with no locks held; a second pass validates everything again under its locks, starting
+        // with the request's expected revision, and commits. A change in between is a conflict.
+        VoiceSessionToLeave? toLeave = null;
+        var refused = await ApplyBindingUpdateAsync(bindingId, request, configuration, identity, adapters,
+            observedAccount, descriptor, input!, providerValidation, voiceLeft: false, leave => toLeave = leave, cancellationToken);
+        if (refused is not null) return refused;
+        if (toLeave is { } session)
+        {
+            if (await LeaveVoiceSessionIfCurrentAsync(session, cancellationToken) is { } failure) return failure;
+            refused = await ApplyBindingUpdateAsync(bindingId, request, configuration, identity, adapters,
+                observedAccount, descriptor, input!, providerValidation, voiceLeft: true, _ => { }, cancellationToken);
+            if (refused is not null) return refused;
+        }
+
+        var updated = await ReadBindingsAsync(
+            configuration, identity.User.Id, bindingId, cancellationToken);
+        return Results.Ok((await WithNodesAsync(identity.User.Id, updated, nodes, cancellationToken)).Single());
+    }
+
+    // A voice session this update or deletion must leave first: the binding's channel when it was read.
+    private sealed record VoiceSessionToLeave(IChannelVoiceControlCapability Voice, ChannelAccountContext Account,
+        string? ScopeId, string ConversationId);
+
+    // Waits on the channel bridge: callers hold no transaction. Null when the binding may go on.
+    private static async Task<IResult?> LeaveVoiceSessionIfCurrentAsync(VoiceSessionToLeave target, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var session = ChannelVoiceContract.Validate(
+                await target.Voice.ReadVoiceSessionAsync(target.Account, cancellationToken));
+            if (session.Status == "connected"
+                && session.ScopeId == target.ScopeId
+                && session.ConversationId == target.ConversationId)
+                await target.Voice.LeaveVoiceAsync(target.Account, cancellationToken);
+            return null;
+        }
+        catch (Exception exception) when (
+            exception is ChannelAuthenticationUnavailableException
+                or ChannelProtocolException
+            || exception is OperationCanceledException
+                && !cancellationToken.IsCancellationRequested)
+        {
+            return Results.Json(new
+            {
+                error = "The active voice session could not be left; the binding was preserved."
+            }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+
+    // One update attempt in one transaction. Null when it committed or asked for a voice session to be
+    // left (rolled back; UpdateBindingAsync); otherwise the refusal.
+    private static async Task<IResult?> ApplyBindingUpdateAsync(
+        Guid bindingId,
+        SaveChannelBindingRequest request,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelAdapterCatalog adapters,
+        ChannelAccountRecord observedAccount,
+        ChannelPluginDescriptor descriptor,
+        NormalizedBinding input,
+        ProviderSelectionValidationResult providerValidation,
+        bool voiceLeft,
+        Action<VoiceSessionToLeave> leaveVoice,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await BeginOwnerAsync(configuration, identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         // Native fact writers and routing use account→binding ordering. Pin the
         // same account before the binding row, including permission recovery.
         if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
@@ -928,31 +988,13 @@ internal static partial class ChannelManagementEndpoints
             && (!input.Enabled || input.ChannelMode != "voice"
                 || currentScopeId != input.Address.ScopeId
                 || currentNativeConversationId != input.Address.ConversationId);
-        if (leavesCurrentVoice)
+        if (leavesCurrentVoice && !voiceLeft)
         {
             if (!adapters.TryResolveCapability<IChannelVoiceControlCapability>(
                     accountType, out var voice))
                 return Conflict("The channel adapter does not provide voice control.");
-            try
-            {
-                var session = ChannelVoiceContract.Validate(
-                    await voice!.ReadVoiceSessionAsync(currentAccount, cancellationToken));
-                if (session.Status == "connected"
-                    && session.ScopeId == currentScopeId
-                    && session.ConversationId == currentNativeConversationId)
-                    await voice.LeaveVoiceAsync(currentAccount, cancellationToken);
-            }
-            catch (Exception exception) when (
-                exception is ChannelAuthenticationUnavailableException
-                    or ChannelProtocolException
-                || exception is OperationCanceledException
-                    && !cancellationToken.IsCancellationRequested)
-            {
-                return Results.Json(new
-                {
-                    error = "The active voice session could not be left; the binding was preserved."
-                }, statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
+            leaveVoice(new(voice!, currentAccount, currentScopeId, currentNativeConversationId));
+            return null;
         }
 
         const string updateSql = """
@@ -1036,10 +1078,7 @@ internal static partial class ChannelManagementEndpoints
         {
             return Conflict("That external conversation is already bound for this channel account.");
         }
-
-        var updated = await ReadBindingsAsync(
-            configuration, identity.User.Id, bindingId, cancellationToken);
-        return Results.Ok((await WithNodesAsync(identity.User.Id, updated, nodes, cancellationToken)).Single());
+        return null;
     }
 
     private static async Task<IResult> StartFreshConversationAsync(
@@ -1195,7 +1234,7 @@ internal static partial class ChannelManagementEndpoints
         Guid bindingId,
         CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(configuration, cancellationToken);
+        await using var ownerDb = await OwnerScopeAsync(configuration, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT a.id, a.owner_user_id, a.type, a.configuration::text,
                    a.enabled, a.authentication_state, b.enabled, b.native_available,
@@ -1205,7 +1244,7 @@ internal static partial class ChannelManagementEndpoints
             INNER JOIN channel_accounts a
               ON a.id=b.account_id AND a.owner_user_id=b.owner_user_id
             WHERE b.id=@binding_id AND b.owner_user_id=@owner_user_id;
-            """, connection);
+            """, ownerDb.Connection);
         command.Parameters.AddWithValue("binding_id", bindingId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -1226,14 +1265,22 @@ internal static partial class ChannelManagementEndpoints
         ChannelAdapterCatalog adapters,
         CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(configuration, cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        VoiceBindingControl binding;
+        // Claim, work, revalidate: the session is left with no locks held (spec 8.3), and the deletion
+        // goes on only while the binding still names the channel that was left.
+        var binding = await ReadVoiceBindingAsync(configuration, identity.User.Id, bindingId, cancellationToken);
+        if (binding is null) return Results.NotFound();
+        if (binding.ChannelMode == "voice"
+            && adapters.TryResolveCapability<IChannelVoiceControlCapability>(
+                binding.Account.Type, out var voice)
+            && await LeaveVoiceSessionIfCurrentAsync(
+                new(voice!, binding.Account, binding.ScopeId, binding.ConversationId), cancellationToken) is { } failure)
+            return failure;
+
+        await using var ownerDb = await BeginOwnerAsync(configuration, identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         await using (var read = new NpgsqlCommand("""
-            SELECT a.id, a.owner_user_id, a.type, a.configuration::text,
-                   a.enabled, a.authentication_state, b.enabled, b.native_available,
-                   b.channel_mode,
-                   b.native_scope_id, b.native_conversation_id
+            SELECT b.channel_mode, b.native_scope_id, b.native_conversation_id
             FROM channel_bindings b
             INNER JOIN channel_accounts a
               ON a.id=b.account_id AND a.owner_user_id=b.owner_user_id
@@ -1245,39 +1292,10 @@ internal static partial class ChannelManagementEndpoints
             read.Parameters.AddWithValue("owner_user_id", identity.User.Id);
             await using var reader = await read.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-            var account = new ChannelAccountContext(
-                reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
-                ChannelConfiguration.Parse(reader.GetString(3)));
-            binding = new(account, reader.GetBoolean(4),
-                ChannelAuthenticationStates.Parse(reader.GetString(5)), reader.GetBoolean(6),
-                reader.GetBoolean(7), reader.GetString(8),
-                reader.IsDBNull(9) ? null : reader.GetString(9), reader.GetString(10));
-        }
-        if (binding.ChannelMode == "voice"
-            && adapters.TryResolveCapability<IChannelVoiceControlCapability>(
-                binding.Account.Type, out var voice))
-        {
-            try
-            {
-                var session = ChannelVoiceContract.Validate(
-                    await voice!.ReadVoiceSessionAsync(
-                        binding.Account, cancellationToken));
-                if (session.Status == "connected"
-                    && session.ScopeId == binding.ScopeId
-                    && session.ConversationId == binding.ConversationId)
-                    await voice.LeaveVoiceAsync(binding.Account, cancellationToken);
-            }
-            catch (Exception exception) when (
-                exception is ChannelAuthenticationUnavailableException
-                    or ChannelProtocolException
-                || exception is OperationCanceledException
-                    && !cancellationToken.IsCancellationRequested)
-            {
-                return Results.Json(new
-                {
-                    error = "The active voice session could not be left; the binding was preserved."
-                }, statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
+            if (reader.GetString(0) != binding.ChannelMode
+                || (reader.IsDBNull(1) ? null : reader.GetString(1)) != binding.ScopeId
+                || reader.GetString(2) != binding.ConversationId)
+                return Conflict("Channel binding changed while it was being deleted. Refresh and try again.");
         }
         await using var command = new NpgsqlCommand("""
             DELETE FROM channel_bindings
@@ -2030,8 +2048,8 @@ internal static partial class ChannelManagementEndpoints
             """;
         var rows = new List<BindingRow>();
         var users = new Dictionary<Guid, List<ChannelAllowedUserResponse>>();
-        await using var connection = await OpenAsync(configuration, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerScopeAsync(configuration, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.Add("binding_id", NpgsqlDbType.Uuid).Value =
             (object?)bindingId ?? DBNull.Value;
@@ -2094,9 +2112,21 @@ internal static partial class ChannelManagementEndpoints
             reader.GetInt32(10), reader.IsDBNull(11) ? null : reader.GetString(11));
     }
 
+    // The account now, in a scope closed before the caller goes on to native work.
+    private static async Task<ChannelAccountRecord?> ReadAccountContextAsync(
+        IConfiguration configuration,
+        Guid ownerUserId,
+        Guid accountId,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerScopeAsync(configuration, ownerUserId, cancellationToken);
+        return await ReadAccountContextAsync(
+            ownerDb.Connection, ownerDb.Transaction, ownerUserId, accountId, false, cancellationToken);
+    }
+
     private static async Task<ChannelAccountRecord?> ReadAccountContextAsync(
         NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
+        NpgsqlTransaction transaction,
         Guid ownerUserId,
         Guid accountId,
         bool forUpdate,
@@ -2185,8 +2215,8 @@ internal static partial class ChannelManagementEndpoints
               AND revision = @expected_revision
             RETURNING enabled, revision;
             """;
-        await using var connection = await OpenAsync(configuration, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerScopeAsync(configuration, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", account.Context.Id);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("expected_revision", account.Revision);
@@ -2202,7 +2232,7 @@ internal static partial class ChannelManagementEndpoints
                 throw new ChannelAuthenticationUnavailableException(
                     "Channel account changed while authentication was being updated.");
             var current = await ReadAccountContextAsync(
-                connection, null, ownerUserId, account.Context.Id, false,
+                ownerDb.Connection, ownerDb.Transaction, ownerUserId, account.Context.Id, false,
                 cancellationToken);
             return current is null
                 ? throw new ChannelAuthenticationUnavailableException(
@@ -2230,17 +2260,16 @@ internal static partial class ChannelManagementEndpoints
             account.Revision
         };
 
-    private static async Task<NpgsqlConnection> OpenAsync(
-        IConfiguration configuration,
-        CancellationToken cancellationToken)
-    {
-        var connectionString = configuration.GetConnectionString("Postgres")
+    private static Task<OwnerTransaction> OwnerScopeAsync(IConfiguration configuration, Guid ownerUserId, CancellationToken cancellationToken) =>
+        OwnerDb.ScopeAsync(ConnectionString(configuration), ownerUserId, cancellationToken);
+
+    private static Task<OwnerTransaction> BeginOwnerAsync(IConfiguration configuration, Guid ownerUserId, CancellationToken cancellationToken) =>
+        OwnerDb.BeginAsync(ConnectionString(configuration), ownerUserId, cancellationToken);
+
+    private static string ConnectionString(IConfiguration configuration) =>
+        configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException(
                 "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-        var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        return connection;
-    }
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
     private static IResult Conflict(string error) =>
