@@ -192,8 +192,7 @@ public sealed class WebSearchPersistenceTests
     {
         private readonly string container = Directory.CreateTempSubdirectory("harness-web-search-persistence-").FullName;
         internal string Root => Path.Combine(container, "settings");
-        internal Guid Owner { get; } = Guid.NewGuid();
-        internal string FilePath => Path.Combine(Root, Owner.ToString("N") + ".json");
+        internal string FilePath => Path.Combine(Root, "instance.json");
         internal WebSearchSettingsStore Store(Action<string, bool> sync,
             Action<string, string> publish, Action<string>? remove = null) => new(Root, sync, publish, remove ?? File.Delete);
         public void Dispose() => Directory.Delete(container, recursive: true);

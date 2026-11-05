@@ -11,7 +11,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     [PostgreSqlFact]
     public async Task MultiUserBlockFollowsTheBindingForEstimatesAndTheRunSnapshotForMaintenance()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"conversation-multi-user-{Guid.NewGuid():N}", "Compaction owner");
         var owner = await TestDatabase.InitializeAsync(configuration);

@@ -130,6 +130,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync(token);
             await Change("UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id IS NULL");
+            await PostgresTestSupport.RunProviderMaintenanceAsync(config, token);
             await Change("""
                 UPDATE goal_ledgers SET observed_generation=dirty_generation,failed_generation=-1
                 WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@clean);
@@ -137,14 +138,21 @@ public sealed class PersistentGoalStorePostgreSqlTests
             var before = await Generations();
             Assert.True(before.Pending > 0);
             await Change("UPDATE providers SET name=name||' renamed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)");
+            await PostgresTestSupport.RunProviderMaintenanceAsync(config, token);
             Assert.Equal(before, await Generations());
             await Change("UPDATE providers SET model=model||'-changed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)");
+            // A shared service's change reaches each owner through the durable maintenance request, not its trigger.
+            Assert.Equal(before, await Generations());
+            await PostgresTestSupport.RunProviderMaintenanceAsync(config, token);
             Assert.Equal((before.Pending + 1, before.Clean), await Generations());
             await Change("UPDATE providers SET enabled=NOT enabled WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)");
+            await PostgresTestSupport.RunProviderMaintenanceAsync(config, token);
             Assert.Equal((before.Pending + 2, before.Clean), await Generations());
             await Change("UPDATE provider_defaults SET default_goal_ledger_provider_id=NULL WHERE owner_user_id IS NULL");
+            await PostgresTestSupport.RunProviderMaintenanceAsync(config, token);
             Assert.Equal((before.Pending + 3, before.Clean), await Generations());
             await Change("UPDATE provider_defaults SET default_compaction_provider_id=NULL WHERE owner_user_id IS NULL");
+            await PostgresTestSupport.RunProviderMaintenanceAsync(config, token);
             Assert.Equal((before.Pending + 4, before.Clean), await Generations());
             await Change("""
                 UPDATE conversations SET selected_model=COALESCE(selected_model,'test-model')||'-changed'

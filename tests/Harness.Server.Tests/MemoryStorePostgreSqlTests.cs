@@ -112,7 +112,7 @@ public sealed partial class MemoryStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task DefaultProviderIdentityChange_QueuesOnlyOwnerMemory_AndExcludesItUntilRegenerated()
+    public async Task DefaultProviderIdentityChange_QueuesEveryOwnersMemory_AndExcludesItUntilRegenerated()
     {
         var fixture = await Fixture.CreateAsync();
         try
@@ -134,8 +134,9 @@ public sealed partial class MemoryStorePostgreSqlTests
             await replacementStore.EnqueueBackfillAsync(CancellationToken.None);
 
             Assert.Equal(0, replacementHandler.CallCount);
+            // One shared embedding service: its change affects both owners, and each only ever sees its own memories.
             Assert.True(await fixture.JobExistsAsync(sourceId));
-            Assert.False(await fixture.JobExistsAsync(otherSourceId));
+            Assert.True(await fixture.JobExistsAsync(otherSourceId));
             Assert.Empty(await replacementStore.SearchAsync(
                 fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
             Assert.Equal(1, replacementHandler.CallCount);
@@ -145,8 +146,8 @@ public sealed partial class MemoryStorePostgreSqlTests
             var regenerated = await fixture.ReadMemoryMetadataAsync(sourceId);
             Assert.NotEqual(original.Provider, regenerated.Provider);
             Assert.Equal(replacementProviderId.ToString("D"), regenerated.Provider);
-            Assert.Single(await replacementStore.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
+            Assert.Equal("owner alpha", Assert.Single(await replacementStore.SearchAsync(
+                fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None)).Content);
         }
         finally
         {
@@ -853,7 +854,7 @@ public sealed partial class MemoryStorePostgreSqlTests
                 INSERT INTO providers (
                     id, owner_user_id, name, type, base_url, model,
                     request_timeout_seconds, enabled, display_order, embedding_dimensions)
-                SELECT @id, owner_user_id, 'Replacement embeddings', type, base_url, model,
+                SELECT @id, NULL, 'Replacement embeddings', type, base_url, model,
                        request_timeout_seconds, TRUE, display_order + 100, embedding_dimensions
                 FROM providers
                 WHERE id = (SELECT default_embedding_provider_id FROM provider_defaults WHERE owner_user_id IS NULL);
@@ -863,7 +864,6 @@ public sealed partial class MemoryStorePostgreSqlTests
                 """, command =>
             {
                 command.Parameters.AddWithValue("id", providerId);
-                command.Parameters.AddWithValue("owner_id", OwnerA);
             });
             return providerId;
         }
@@ -874,10 +874,8 @@ public sealed partial class MemoryStorePostgreSqlTests
             FROM provider_defaults d
             WHERE d.owner_user_id IS NULL
               AND p.id = d.default_embedding_provider_id
-              AND p.owner_user_id = d.owner_user_id
             """, command =>
         {
-            command.Parameters.AddWithValue("owner_id", OwnerA);
             command.Parameters.AddWithValue("model", model);
             command.Parameters.AddWithValue("dimensions", dimensions);
         });

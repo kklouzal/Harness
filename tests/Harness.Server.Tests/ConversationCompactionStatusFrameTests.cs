@@ -12,7 +12,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task RetainedStatusFramesAreMeasuredButNeverSummarizedAndAdoptionRetiresThem(bool systemRole)
     {
         const string status = "[Harness context status]\nRuntime: retained run-start snapshot.\n[/Harness context status]";
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"conversation-status-frame-{Guid.NewGuid():N}", "Compaction owner");
         var owner = await TestDatabase.InitializeAsync(configuration);

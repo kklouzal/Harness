@@ -56,10 +56,9 @@ public sealed class SkillLearningCallPostgreSqlTests
                 if (await waiting.ExecuteScalarAsync(deadline.Token) is true) break;
                 await Task.Delay(TimeSpan.FromMilliseconds(10), deadline.Token);
             }
-            await using (var deletion = new NpgsqlCommand("DELETE FROM providers WHERE id=@id AND owner_user_id=@owner", ownerConnection, transaction))
+            await using (var deletion = new NpgsqlCommand("DELETE FROM providers WHERE id=@id AND owner_user_id IS NULL", ownerConnection, transaction))
             {
                 deletion.Parameters.AddWithValue("id", fixture.Provider);
-                deletion.Parameters.AddWithValue("owner", fixture.Owner.Id);
                 Assert.Equal(1, await deletion.ExecuteNonQueryAsync(deadline.Token));
             }
             await transaction.CommitAsync(deadline.Token);

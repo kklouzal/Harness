@@ -2045,7 +2045,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await interrupt.ExecuteNonQueryAsync();
             }
 
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
 
             await using var verifyConnection = new NpgsqlConnection(connectionString);
             await verifyConnection.OpenAsync();
@@ -2317,18 +2317,15 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     FROM provider_defaults defaults
                     JOIN providers provider
                       ON provider.id=defaults.default_embedding_provider_id
-                     AND provider.owner_user_id=defaults.owner_user_id
                     WHERE state.page_id=@page_id
-                      AND defaults.owner_user_id=@owner;
+                      AND defaults.owner_user_id IS NULL;
                     UPDATE providers provider
                     SET embedding_dimensions=4,
                         configuration=provider.configuration || jsonb_build_object('embeddingDimensions', 4)
                     FROM provider_defaults defaults
                     WHERE provider.id=defaults.default_embedding_provider_id
-                      AND provider.owner_user_id=defaults.owner_user_id
-                      AND defaults.owner_user_id=@owner;
+                      AND defaults.owner_user_id IS NULL;
                     """, connection);
-                seed.Parameters.AddWithValue("owner", owner.Id);
                 seed.Parameters.AddWithValue("page_id", page.Id);
                 seed.Parameters.AddWithValue("revision", page.Revision);
                 Assert.Equal(2, await seed.ExecuteNonQueryAsync());
@@ -2456,7 +2453,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(2, await seed.ExecuteNonQueryAsync());
             }
 
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
 
             await using var verifyConnection = new NpgsqlConnection(connectionString);
             await verifyConnection.OpenAsync();

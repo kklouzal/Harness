@@ -357,8 +357,8 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             }
             for (var index = 0; index < messages.Length; index++)
             {
-                await using var insert = new NpgsqlCommand("INSERT INTO messages(id,conversation_id,role,content) VALUES(@id,@conversation,'user',@content)", connection);
-                insert.Parameters.AddWithValue("id", ids[index]); insert.Parameters.AddWithValue("conversation", conversation);
+                await using var insert = new NpgsqlCommand("INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@id,@owner,@conversation,'user',@content)", connection);
+                insert.Parameters.AddWithValue("id", ids[index]); insert.Parameters.AddWithValue("owner", owner.Id); insert.Parameters.AddWithValue("conversation", conversation);
                 insert.Parameters.AddWithValue("content", messages[index]);
                 await insert.ExecuteNonQueryAsync(ct);
             }
@@ -427,7 +427,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill loop','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill loop');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','The archive member validation and extraction passed an independent readback.');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
@@ -623,7 +623,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill load','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill load');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','The archive member validation and extraction passed an independent readback.');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
@@ -801,7 +801,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill publish','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill publish');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','The archive member validation and extraction passed an independent readback.');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);

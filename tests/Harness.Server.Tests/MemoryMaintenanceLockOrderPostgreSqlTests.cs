@@ -18,7 +18,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [InlineData(true)]
     public async Task DreamProgressAndConcurrentConversationDeletionDoNotDeadlock(bool messagesFirst)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-progress-delete-{Guid.NewGuid():N}",
             "Maintenance Progress Delete"));
@@ -94,7 +94,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DreamPageCreationAndConcurrentConversationDeletionDoNotDeadlock()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-page-delete-{Guid.NewGuid():N}",
             "Maintenance Page Delete"));
@@ -157,7 +157,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [InlineData(true)]
     public async Task ConsolidationAndConcurrentAgentDeletionDoNotDeadlock(bool pagesFirst)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-consolidate-delete-{Guid.NewGuid():N}", "Consolidate Delete"));
         var agent = Guid.NewGuid();

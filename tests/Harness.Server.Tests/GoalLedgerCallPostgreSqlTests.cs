@@ -76,10 +76,9 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
                 await Task.Delay(TimeSpan.FromMilliseconds(10), deadline.Token);
             }
             await using (var deletion = new NpgsqlCommand(
-                "DELETE FROM providers WHERE id=@provider AND owner_user_id=@owner", ownerConnection, transaction))
+                "DELETE FROM providers WHERE id=@provider AND owner_user_id IS NULL", ownerConnection, transaction))
             {
                 deletion.Parameters.AddWithValue("provider", fixture.Provider.Id);
-                deletion.Parameters.AddWithValue("owner", fixture.Owner.Id);
                 Assert.Equal(1, await deletion.ExecuteNonQueryAsync(deadline.Token));
             }
             await transaction.CommitAsync(deadline.Token);

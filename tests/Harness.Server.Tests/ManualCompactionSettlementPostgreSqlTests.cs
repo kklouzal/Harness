@@ -11,7 +11,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     [InlineData(true)]
     public async Task RequiredManualSettlementPreservesTheActualRejectedWriteAndPrimaryFailureWithoutReplay(bool cancel)
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(cs, "manual-settlement-" + Guid.NewGuid().ToString("N"), "Settlement owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
         var artifact = "test_compaction_settlement_" + Guid.NewGuid().ToString("N");

@@ -136,7 +136,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         }
         Assert.Equal(true, await QueryAsync("""
             SELECT bool_and(m.embedding_provider_fingerprint=harness_embedding_profile_fingerprint(p))
-            FROM agent_memories m JOIN provider_defaults d ON d.owner_user_id=m.owner_user_id
+            FROM agent_memories m JOIN provider_defaults d ON d.owner_user_id IS NULL
             JOIN providers p ON p.id=d.default_embedding_provider_id WHERE m.owner_user_id=@owner
             """, fixture.OwnerA));
         await store.EnqueueBackfillAsync(CancellationToken.None);
