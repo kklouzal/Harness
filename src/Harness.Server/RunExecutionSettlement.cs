@@ -449,11 +449,15 @@ internal sealed class RunExecutionSettlement
             ended = [.. _quarantined.Where(item => item.OwnerUserId == ownerUserId && item.Generation == generation)];
             _quarantined.RemoveAll(item => item.OwnerUserId == ownerUserId && item.Generation == generation);
         }
+        List<Exception>? failures = null;
         foreach (var item in ended)
         {
-            if (item.Settled is { } settled) await settled();
+            // The proof stands whatever a diagnostic does, and every conversation it releases is owed that release.
+            try { if (item.Settled is { } settled) await settled(); }
+            catch (Exception failure) { (failures ??= []).Add(failure); }
             item.Execution.ReleaseAfterGenerationEnded();
         }
+        if (failures is not null) throw new AggregateException("Settling released runs failed.", failures);
         return ended.Length;
     }
 

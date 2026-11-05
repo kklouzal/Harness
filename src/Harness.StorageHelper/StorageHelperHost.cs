@@ -13,7 +13,8 @@ namespace Harness.StorageHelper;
 /// Entry point of the storage-mount helper container (docs/remote-storage.md). It listens only on
 /// a Unix socket in a host directory shared with the Harness server (no network listener),
 /// authenticates every request with a bearer token it generates at start, and performs only
-/// validated mounts at <c>&lt;workspace root&gt;/users/&lt;owner-id&gt;/projects/&lt;project-id&gt;</c>.
+/// validated mounts at <c>&lt;workspace root&gt;/users/&lt;owner-id&gt;/projects/&lt;project-id&gt;</c>,
+/// and the rmdir of a purged owner's empty root-owned directories.
 /// </summary>
 internal static class StorageHelperHost
 {

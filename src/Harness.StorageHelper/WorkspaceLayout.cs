@@ -132,7 +132,8 @@ internal static class WorkspaceLayout
             if (Native.TryGetMetadataAt(owner, ProjectsName) is not null)
             {
                 using var projects = OpenChild(owner, ProjectsName, "The owner's projects directory");
-                foreach (var entry in System.IO.Directory.EnumerateFileSystemEntries(Path.Combine(options.UsersDirectory, ownerName, ProjectsName)))
+                // Listed through the pinned descriptor: by path, a workspace-owned parent swapped for a link would have root list somewhere else.
+                foreach (var entry in System.IO.Directory.EnumerateFileSystemEntries($"/proc/self/fd/{(int)projects.DangerousGetHandle()}"))
                 {
                     Native.RemoveDirectoryAt(projects, Path.GetFileName(entry));
                     removed++;
