@@ -461,7 +461,7 @@ public sealed class AccountSessionPostgreSqlTests
     [InlineData("😀😀😀😀😀😀😀😀😀😀😀😀😀😀", false)] // 14 scalars, 28 UTF-16 units.
     [InlineData("😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀", true)] // 15 scalars.
     [InlineData("  spaces are fine here  ", true)]
-    [InlineData("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", false)] // 129.
+    [InlineData("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", false)] // 129.
     public void ThePasswordPolicyCountsScalars(string password, bool valid) =>
         Assert.Equal(valid, HarnessPasswordValidator.Validate(password, "someone").Succeeded);
 
@@ -518,7 +518,7 @@ public sealed class AccountSessionPostgreSqlTests
     public void MalformedUnicodeAndCommonPasswordsAreRefused()
     {
         Assert.False(HarnessPasswordValidator.Validate("abcdefghijklmnop\ud800", "someone").Succeeded);
-        var common = HarnessPasswordValidator.Validate("administrator1234", "someone");
+        var common = HarnessPasswordValidator.Validate("000WebhostPassword", "someone");
         Assert.False(common.Succeeded);
         Assert.Equal("password_common", common.Errors.Single().Code);
     }

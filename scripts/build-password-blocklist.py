@@ -21,7 +21,7 @@ def main(download_dir, output):
             sys.exit(f"{name}: digest mismatch")
         for line in data.decode("utf-8", "ignore").splitlines():
             line = line.rstrip("\r")
-            if len(line) >= 15 and not line.startswith("$hex[") and not line.startswith("!s!"):
+            if len(line) >= 15 and not line.lower().startswith(("$hex[", "!s!")):
                 entries.add(line.lower())
     with open(output, "w", encoding="utf-8", newline="\n") as out:
         out.write(f"# danielmiessler/SecLists {COMMIT} Passwords/Common-Credentials, at least 15 scalars. scripts/build-password-blocklist.py\n")
