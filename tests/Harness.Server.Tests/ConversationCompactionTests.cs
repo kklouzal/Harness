@@ -667,10 +667,10 @@ public sealed class ConversationCompactionPostgreSqlTests
                 await insertCommand.ExecuteNonQueryAsync();
             }
 
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
             Assert.Equal(summarizedAt, await Scalar<DateTime>(connection,
                 "SELECT provider_pair_compacted_at FROM tool_executions WHERE id = @id", tool));
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
             Assert.Equal(summarizedAt, await Scalar<DateTime>(connection,
                 "SELECT provider_pair_compacted_at FROM tool_executions WHERE id = @id", tool));
 
@@ -890,9 +890,13 @@ public sealed class ConversationCompactionPostgreSqlTests
             INSERT INTO conversation_compactions (
                 id, owner_user_id, conversation_id, parent_compaction_id, trigger_run_id, status,
                 cutoff_kind, cutoff_source_id, cutoff_created_at, source_unit_count,
-                source_rendered_tokens, source_digest, model)
-            VALUES (@id, @owner, @conversation, @parent, @trigger_run, 'pending',
-                    'ordinary_turn', @cutoff, clock_timestamp(), 2, 100, @digest, 'summary-model');
+                source_rendered_tokens, source_digest, model,
+                provider_id, provider_name, provider_type, provider_base_url, provider_model,
+                provider_request_timeout_seconds, provider_configuration)
+            SELECT @id, @owner, @conversation, @parent, @trigger_run, 'pending',
+                    'ordinary_turn', @cutoff, clock_timestamp(), 2, 100, @digest, 'summary-model',
+                    p.id, p.name, p.type, p.base_url, 'summary-model', p.request_timeout_seconds, p.configuration
+            FROM providers p WHERE p.id=harness_effective_chat_provider(@owner);
             """;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", id);
