@@ -136,6 +136,7 @@ internal static class StorageHelperHost
             Results.Json(await manager.CompatibilityAsync(Canonical(ownerId, "ownerId"), Canonical(projectId, "projectId"), cancellationToken), Json));
         app.MapDelete("/v1/owners/{ownerId}/mounts/{projectId}", async (string ownerId, string projectId, bool? force, bool? removeMountPoint, CancellationToken cancellationToken) =>
             Results.Json(await manager.UnmountAsync(Canonical(ownerId, "ownerId"), Canonical(projectId, "projectId"), force ?? false, removeMountPoint ?? false, cancellationToken), Json));
+        app.MapPost("/v1/owners/{ownerId}/retire", (string ownerId) => Results.Json(manager.RetireOwner(Canonical(ownerId, "ownerId")), Json));
         return app;
     }
 

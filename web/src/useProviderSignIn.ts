@@ -53,6 +53,8 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
   const [providerLogin, setProviderLogin] = useState<WorkspaceProviderLogin | null>(null)
   const [providerLoginStarting, setProviderLoginStarting] = useState(false)
   const [providerLoginCancelling, setProviderLoginCancelling] = useState(false)
+  // Cancelling cannot promise the old credentials still stand (spec 9.2.3), so the card says what it left behind until the next attempt.
+  const [providerLoginCancelled, setProviderLoginCancelled] = useState(false)
   const [providerLoginError, setProviderLoginError] = useState<string | null>(null)
   const [providerAuthorizationCode, setProviderAuthorizationCode] = useState('')
   const [providerCodeSubmission, setProviderCodeSubmission] = useState<'idle' | 'submitting' | 'accepted' | 'uncertain'>('idle')
@@ -242,6 +244,7 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
     const generation = ++providerStartGenerationRef.current
     let acknowledged = false
     setProviderLoginStarting(true)
+    setProviderLoginCancelled(false)
     setProviderLoginError(null)
     try {
       const login = decodeProviderAuthenticationChallenge(await requestProviderAuthentication(
@@ -312,6 +315,7 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
       refreshSettledProviderAuthentication(providerLogin)
       providerLoginRef.current = null
       setProviderLogin(null)
+      setProviderLoginCancelled(true)
     } catch {
       if (generation === providerCancelGenerationRef.current && providerAuthenticationMountedRef.current) setProviderLoginError(
         `${providerLogin.providerName} sign-in could not be cancelled. Please retry cancellation before starting another sign-in.`)
@@ -389,7 +393,7 @@ export function useProviderSignIn({ active, authenticationPlugin, loadProviders,
 
   // The owner asked for a live check, which may start their environment. Reading the account afterward stays passive.
   return {
-    providerAccountError, providerLogin, providerLoginCancelling, providerLoginError, providerLoginStarting,
+    providerAccountError, providerLogin, providerLoginCancelled, providerLoginCancelling, providerLoginError, providerLoginStarting,
     cancelProviderLogin, providerAuthorizationCode, providerAuthorizationCodeError, providerAuthorizationCodeInputRef, providerCodeSubmission,
     pasteProviderAuthorizationCode, setProviderAuthorizationCode, startProviderLogin, submitProviderAuthorizationCode,
   }

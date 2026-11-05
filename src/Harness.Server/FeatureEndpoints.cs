@@ -1428,13 +1428,25 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("title", title);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken))
+        try
         {
-            return Results.NotFound();
-        }
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return Results.NotFound();
+            }
 
-        return Results.Json(ReadConversationResponse(reader), statusCode: StatusCodes.Status201Created);
+            return Results.Json(ReadConversationResponse(reader), statusCode: StatusCodes.Status201Created);
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.NotNullViolation && exception.ColumnName == "provider_id")
+        {
+            // No personal or instance default exists yet, as on a new installation (spec AC21). The person can act on this; a 500 says nothing.
+            return Results.Conflict(new
+            {
+                error = "No chat service is available yet. Sign in to a personal provider under Account, or ask an Administrator to add one.",
+                code = "no_chat_provider"
+            });
+        }
     }
 
     private static async Task<IResult> ListMessagesAsync(

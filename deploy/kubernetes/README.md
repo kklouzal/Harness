@@ -32,9 +32,7 @@ The images use .NET 10 LTS (runtime/ASP.NET 10.0.14, SDK 10.0.403); the
 
 Each owner's native accounts and sessions live beneath `/srv/harness/native/<owner>` (`codex/`, `claude/`), mounted
 only in that owner's native-worker container ([Native worker](../../docs/execution.md#owner-pods)). The earlier
-`harness-codex-home` and `harness-claude-home` volumes are gone from these manifests. Their Retain PVs and the
-data at `/srv/harness/codex` and `/srv/harness/claude` are not read by anything and are not migrated: every owner signs in
-again. Removing them is an operator step, after the cutover has been accepted.
+`harness-codex-home` and `harness-claude-home` volumes are gone from these manifests. At cutover the original owner's homes move into that owner's leaf, unread: `/srv/harness/codex` to `/srv/harness/native/<owner>/codex`, and `/srv/harness/claude` to `/srv/harness/native/<owner>/claude` (spec 19.3); every other owner signs in. Everything must be owned by `1654:1654`, and `<owner>`, `codex`, `claude`, `claude/config`, `claude/tmp` and, where they exist, `codex/work`, `claude/work` and either home's `.harness` must be exactly mode `0700`: otherwise the worker exits at start, failing the start of the owner's Pod, or Claude refuses to run, until it is corrected (rehearsed in `review/multi-user-20261105/staging/evidence/08-native-home-*.txt`). Old session files stay. Resuming one natively is unproved (they were recorded under another working directory); a conversation that cannot resume rebuilds from settled history. The old volumes stay until the owner deletes them.
 
 When the native runtime reports its generic permanent refresh failure, that owner's Codex account needs a fresh sign-in:
 open Harness provider authentication and use Codex **Connect/Reconnect**. Removing a saved provider does not reset the
@@ -83,6 +81,8 @@ touch /srv/harness/workspaces/.harness-backing /srv/harness/native/.harness-back
 The marker files say the store is really there: the server and the storage helper create nothing beneath a root without one, so an unmounted disk reads as unavailable and never as an owner with no files. Do not create them anywhere but on the backing filesystem. `/run/hc` (the short control root, so every socket path fits in 107 bytes) is tmpfs and is created for the server.
 
 Two new Secrets in `harness`, each with keys `host`, `port`, `database`, `username`, `password`: `harness-postgres-migration` for the `migrate-schema` init container (owns the schema, used for nothing else), and `harness-postgres-runtime` for the serving connection (a login for `Database__RuntimeRole`, `harness_runtime`, which row-level security applies to; it must not own tables or bypass RLS). `Accounts__PublicOrigin` must be the origin browsers use.
+
+The storage helper is required, not optional, wherever owner Pods run: an owner's root-owned directories can only be removed through it, so an account purge stays blocked with `storage_unavailable` until the helper of the same release is running. Apply `storage-helper.yaml` with each release, even when the helper's own files look unchanged.
 
 Image selection is the same as for every other image: `execution.yaml`'s admission policy and `Execution__ExecutionImage`/`Execution__NativeImage` in `server.yaml` name `harness-exec-runtime:<tag>` and `harness-native-worker:<tag>` literally, and the release step rewrites every `harness-*:<tag>` across `*.yaml`, so build `--target native-worker` with the others and import both on `k8s-cp-03`. The node name appears in `Execution__Node`, the admission policy, the storage PVs and the helper; `DeploymentConfigurationTests` fails if they disagree.
 

@@ -249,6 +249,57 @@ public sealed class StorageHelperTests : IDisposable
         Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
     }
 
+    // Found in staging: a purge left the owner's root-owned directories forever, and with them the whole tree (AC66).
+    [Fact]
+    public void RetiringAnOwnerRemovesOnlyTheEmptySkeletonAndNeverAFile()
+    {
+        var owner = Path.Combine(Options.UsersDirectory, _owner.ToString("D"));
+        var projects = Path.Combine(owner, "projects");
+        var sentinel = Path.Combine(projects, _project.ToString("D"));
+        WorkspaceLayout.OpenOwnerProjects(Options, _owner).Dispose();
+        Directory.CreateDirectory(sentinel);
+        var file = Path.Combine(owner, "still-here");
+        File.WriteAllText(file, "x");
+
+        // A share mounted beneath the owner stops it before anything changes.
+        _mounts.AddAt(sentinel, "nfs4", "nas.lan:/exports/code");
+        Assert.Equal(StorageHelperProtocol.MountConflict, Assert.Throws<StorageOperationException>(() => Manager().RetireOwner(_owner)).Code);
+        Assert.True(Directory.Exists(sentinel));
+        _mounts.RemoveAt(sentinel);
+
+        // So does content: rmdir is the only operation, whoever owns what remains.
+        Assert.Equal(StorageHelperProtocol.MountConflict, Assert.Throws<StorageOperationException>(() => Manager().RetireOwner(_owner)).Code);
+        Assert.True(File.Exists(file));
+
+        // The empty parts went, so a retry has only the rest to do.
+        Assert.False(Directory.Exists(projects));
+        File.Delete(file);
+        Assert.Equal(new StorageOwnerRetirement(_owner, 0), Manager().RetireOwner(_owner));
+        Assert.False(Directory.Exists(owner));
+        // Safe to repeat, and an unrelated owner's directory is not its concern.
+        Assert.Equal(new StorageOwnerRetirement(_owner, 0), Manager().RetireOwner(_owner));
+    }
+
+    [Fact]
+    public void RetiringAnOwnerRefusesAnUnmountedStoreAndALink()
+    {
+        var owner = Path.Combine(Options.UsersDirectory, _owner.ToString("D"));
+        var marker = Path.Combine(Options.WorkspaceRoot, WorkspaceLayout.BackingMarkerName);
+        File.Delete(marker);
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, Assert.Throws<StorageOperationException>(() => Manager().RetireOwner(_owner)).Code);
+        Assert.True(Directory.Exists(owner));
+        File.WriteAllText(marker, "");
+
+        // A link standing in for the owner's directory is not followed.
+        var elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        Directory.Delete(owner);
+        File.CreateSymbolicLink(owner, elsewhere);
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, Assert.Throws<StorageOperationException>(() => Manager().RetireOwner(_owner)).Code);
+        Assert.True(Directory.Exists(elsewhere));
+        File.Delete(owner);
+        Directory.CreateDirectory(owner);
+    }
+
     [Fact]
     public async Task SmbCredentialFileExistsOnlyForTheMountAttemptWhateverItsOutcome()
     {
@@ -798,6 +849,8 @@ public sealed class StorageHelperTests : IDisposable
         internal static ChildProcessResult Ok(string output = "") => new(0, false, true, output, "", 3);
 
         internal IReadOnlyList<MountEntry> Read() => _table.Values.ToArray();
+
+        internal void RemoveAt(string target) => _table.TryRemove(target, out _);
 
         internal void AddAt(string target, string type, string source) =>
             _table[target] = new(_table.Count + 100, 1, target, type, source, "rw");

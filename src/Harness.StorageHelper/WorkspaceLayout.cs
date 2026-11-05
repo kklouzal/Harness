@@ -109,6 +109,46 @@ internal static class WorkspaceLayout
         Native.SetOwnerAndMode(point, options.GuardUserId, options.GuardGroupId, (uint)options.GuardMode);
     }
 
+    /// <summary>
+    /// A purged account's root-owned skeleton (its directory, <c>projects</c> and any unmounted mount points), which the workspace
+    /// user cannot remove and which only exist so it cannot rename them. Removal is rmdir alone, on descriptors: anything still
+    /// holding content refuses, so this can never delete a file, and the caller has checked nothing is mounted. Safe to repeat.
+    /// </summary>
+    internal static int RemoveOwnerSkeleton(StorageHelperOptions options, Guid ownerId)
+    {
+        using var root = OpenRoot(options);
+        if (Native.TryGetMetadataAt(root, BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
+            throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.WorkspaceUnsafe, 503,
+                $"{options.WorkspaceRoot} has no {BackingMarkerName} marker, so the workspace store is not mounted here; nothing was removed.");
+        RequireSecured(options, Native.GetMetadata(root), options.WorkspaceRoot);
+        using var users = OpenChild(root, UsersName, "The workspace users directory");
+        RequireSecured(options, Native.GetMetadata(users), options.UsersDirectory);
+        var ownerName = ownerId.ToString("D");
+        if (Native.TryGetMetadataAt(users, ownerName) is null) return 0;
+        using var owner = OpenChild(users, ownerName, "The owner's workspace directory");
+        var removed = 0;
+        try
+        {
+            if (Native.TryGetMetadataAt(owner, ProjectsName) is not null)
+            {
+                using var projects = OpenChild(owner, ProjectsName, "The owner's projects directory");
+                foreach (var entry in System.IO.Directory.EnumerateFileSystemEntries(Path.Combine(options.UsersDirectory, ownerName, ProjectsName)))
+                {
+                    Native.RemoveDirectoryAt(projects, Path.GetFileName(entry));
+                    removed++;
+                }
+                Native.RemoveDirectoryAt(owner, ProjectsName);
+            }
+            Native.RemoveDirectoryAt(users, ownerName);
+        }
+        catch (IOException failure)
+        {
+            throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.MountConflict, 409,
+                $"The owner's directory still holds content, so it was left in place: {failure.Message}");
+        }
+        return removed;
+    }
+
     private const string UsersName = "users";
     private const string ProjectsName = "projects";
     // Creation mode until the final owner and mode are set on the open directory.

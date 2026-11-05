@@ -198,6 +198,31 @@ public sealed class AccountSessionPostgreSqlTests
         Assert.Contains("samesite=lax", cookie, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("path=/", cookie, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("domain=", cookie, StringComparison.OrdinalIgnoreCase);
+        // Persistent until the absolute deadline: a real browser showed a session cookie, which a browser restart ended.
+        Assert.Contains("expires=", cookie, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Found in staging: TLS ends at NGINX, so the server's connection is plain, and antiforgery refused every session route with a 500.
+    // Every other test here uses an https base address, which hid it.
+    [PostgreSqlFact]
+    public async Task APlainConnectionFromTheProxyServesTheProxysHttpsScheme()
+    {
+        await using var fixture = await StartAsync();
+        using var client = fixture.Factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("http://harness.example.test"),
+            HandleCookies = false,
+            AllowAutoRedirect = false
+        });
+        client.DefaultRequestHeaders.Add(ApiProxyKeyGate.HeaderName, HarnessWebApplicationFactory.ProxyKey);
+        using var refused = await client.GetAsync("/api/auth/state");
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+
+        client.DefaultRequestHeaders.Add(OwnerOriginGate.ForwardedProtoHeader, "https");
+        using var response = await client.GetAsync("/api/auth/state");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var cookie = Assert.Single(response.Headers.GetValues("Set-Cookie"), value => value.StartsWith(AccountAuthentication.AntiforgeryCookieName, StringComparison.Ordinal));
+        Assert.Contains("secure", cookie, StringComparison.OrdinalIgnoreCase);
     }
 
     [PostgreSqlFact]

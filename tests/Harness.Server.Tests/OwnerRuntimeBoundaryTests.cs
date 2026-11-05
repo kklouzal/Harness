@@ -244,6 +244,73 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             Assert.True(Container(name).GetProperty("resources").GetProperty("limits").TryGetProperty("memory", out _));
         }
         Assert.Equal("/workspaces", spec.GetProperty("initContainers")[0].GetProperty("volumeMounts")[0].GetProperty("mountPath").GetString());
+
+        // Each pinned value the policy names exactly. A real API server is the proof that the expressions work (staging records), not this.
+        foreach (var name in new[] { "exec", "native" })
+        {
+            var container = Container(name);
+            var limits = container.GetProperty("resources").GetProperty("limits");
+            var pinnedLimits = $"variables.{name}Container[0].resources.limits['cpu'] == '{limits.GetProperty("cpu").GetString()}' && variables.{name}Container[0].resources.limits['memory'] == '{limits.GetProperty("memory").GetString()}'";
+            Assert.Contains(pinnedLimits, policy, StringComparison.Ordinal);
+        }
+        foreach (var volume in volumes.Values.Where(volume => volume.TryGetProperty("emptyDir", out _)))
+            Assert.Contains($"'{volume.GetProperty("name").GetString()}': '{volume.GetProperty("emptyDir").GetProperty("sizeLimit").GetString()}'", policy, StringComparison.Ordinal);
+        Assert.Contains($"object.metadata.labels['{OwnerPodTemplate.ManagedByLabel}'] == '{OwnerPodTemplate.ManagedByValue}'", policy, StringComparison.Ordinal);
+        Assert.Contains($"name: {KubernetesOwnerPodApi.NamespacePolicyName}\n  namespace: harness-execution", policy, StringComparison.Ordinal);
+        // Without an ingress section Cilium leaves ingress open, whatever enableDefaultDeny says (measured in staging on 1.19).
+        Assert.Matches(@"ingressDeny:\s+- fromEntities:\s+- all", policy);
+        // CEL has no key for an empty subresource or a false host namespace field; comparing them denied every real Pod.
+        Assert.DoesNotContain("request.subResource ==", policy, StringComparison.Ordinal);
+        Assert.DoesNotContain("hostNetwork ==", policy, StringComparison.Ordinal);
+    }
+
+    private sealed class PolicyApi(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
+    {
+        internal List<string> Calls { get; } = [];
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls.Add($"{request.Method} {request.RequestUri!.AbsolutePath.Split('/')[^1]}");
+            return Task.FromResult(respond(request));
+        }
+    }
+
+    private static HttpResponseMessage PolicyReply(string? validStatus) => new(System.Net.HttpStatusCode.OK)
+    {
+        Content = new StringContent(validStatus is null ? "{}" : "{\"status\":{\"conditions\":[{\"type\":\"Valid\",\"status\":\"" + validStatus + "\"}]}}", System.Text.Encoding.UTF8, "application/json")
+    };
+
+    private (KubernetesOwnerPodApi Api, PolicyApi Handler) PolicyRig(Func<HttpRequestMessage, HttpResponseMessage> respond)
+    {
+        var handler = new PolicyApi(respond);
+        var token = Path.Combine(_root, "api-token");
+        File.WriteAllText(token, new string('t', 32));
+        var settings = new OwnerRuntimeSettings("harness-execution", "node", "e", "n", "/h/w", "/h/n", "/h/c", "/h/t", _root, _root, _root,
+            1, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        return (new KubernetesOwnerPodApi(settings, new KubernetesApiClient(new Uri("https://api.invalid/"), token, token, "test", new HttpClient(handler) { BaseAddress = new Uri("https://api.invalid/") })), handler);
+    }
+
+    // Found in staging: Cilium marks a rule with an empty egress invalid, and nothing read its verdict (spec 14.5).
+    [Fact]
+    public async Task AnEmptyAllowlistHasNoPolicyObjectAndARefusedPolicyBlocksAdmission()
+    {
+        var owner = Guid.NewGuid();
+        var name = $"harness-owner-{owner:N}";
+        var (empty, emptyCalls) = PolicyRig(_ => PolicyReply("True"));
+        await empty.ApplyNetworkAllowlistAsync(owner, [], CancellationToken.None);
+        Assert.Equal([$"GET {KubernetesOwnerPodApi.NamespacePolicyName}", $"DELETE {name}"], emptyCalls.Calls);
+
+        var (accepted, acceptedCalls) = PolicyRig(_ => PolicyReply("True"));
+        await accepted.ApplyNetworkAllowlistAsync(owner, ["192.168.0.0/16"], CancellationToken.None);
+        Assert.Equal([$"GET {KubernetesOwnerPodApi.NamespacePolicyName}", $"PATCH {name}", $"GET {name}"], acceptedCalls.Calls);
+
+        var (refused, _) = PolicyRig(request => PolicyReply(request.RequestUri!.AbsolutePath.EndsWith(name, StringComparison.Ordinal) ? "False" : "True"));
+        Assert.Equal(OwnerRuntimeUnavailableException.NetworkPolicy,
+            (await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => refused.ApplyNetworkAllowlistAsync(owner, ["192.168.0.0/16"], CancellationToken.None))).Code);
+
+        // Without the namespace's rules a Pod has no boundary at all, whatever this owner's list says.
+        var (missing, missingCalls) = PolicyRig(_ => new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => missing.ApplyNetworkAllowlistAsync(owner, [], CancellationToken.None));
+        Assert.Single(missingCalls.Calls);
     }
 
     // Spec 13.1, OD9: the second shape. What is absent is the point: nothing here shares a network namespace with an agent command, or can.

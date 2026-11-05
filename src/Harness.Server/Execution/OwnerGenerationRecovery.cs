@@ -137,7 +137,7 @@ internal sealed class ExecJobRecovery(
 /// its rows settle even if no new generation ever starts. Only this owner is touched, and server readiness
 /// never waits on any of it.
 /// </summary>
-internal sealed class OwnerGenerationRecovery(ExecJobRecovery jobs) : IOwnerRuntimeRecovery
+internal sealed class OwnerGenerationRecovery(ExecJobRecovery jobs, RunExecutionSettlement? runs = null) : IOwnerRuntimeRecovery
 {
     public async Task OnGenerationReadyAsync(Guid owner, Guid generation, IExecRuntime runtime, CancellationToken cancellationToken)
     {
@@ -157,5 +157,6 @@ internal sealed class OwnerGenerationRecovery(ExecJobRecovery jobs) : IOwnerRunt
         var cutoff = await jobs.ReadDatabaseClockAsync(cancellationToken);
         await jobs.SettleOwnerAsync(owner, new ExecJobSelection.InGeneration(generation), cutoff, ExecJobRecovery.GenerationEndedError, cancellationToken);
         await jobs.RemoveTerminalsAsync(owner, cutoff, cancellationToken);
+        if (runs is not null) await runs.ReleaseAfterGenerationEndedAsync(owner, generation);
     }
 }

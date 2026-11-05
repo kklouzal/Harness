@@ -1,7 +1,7 @@
 using System.Text.Json;
 
 /// <summary>What the coordinator observed of a Pod. `Terminated` means every container has a terminated state.</summary>
-internal sealed record OwnerPodObservation(string Name, string Uid, Guid Owner, Guid Generation, string Phase, bool Terminated, bool AllRunning, string? WaitingReason, string Role = OwnerPodTemplate.RoleOwner);
+internal sealed record OwnerPodObservation(string Name, string Uid, Guid Owner, Guid Generation, string Phase, bool Terminated, bool AllRunning, string? WaitingReason, string Role = OwnerPodTemplate.RoleOwner, bool AnyTerminated = false);
 
 /// <summary>The narrow Kubernetes surface of owner Pods. Deletion always names the exact UID.</summary>
 internal interface IOwnerPodApi
@@ -19,6 +19,10 @@ internal interface IOwnerPodApi
 
 internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, KubernetesApiClient kubernetes) : IOwnerPodApi
 {
+    internal const string NamespacePolicyName = "harness-owner-pods";
+    internal static readonly TimeSpan PolicyVerdictWait = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan PolicyPollInterval = TimeSpan.FromMilliseconds(200);
+
     private string Pods => $"/api/v1/namespaces/{settings.Namespace}/pods";
     private string Policies => $"/apis/cilium.io/v2/namespaces/{settings.Namespace}/ciliumnetworkpolicies";
 
@@ -61,14 +65,24 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
     public Task DeletePodAsync(string name, string uid, CancellationToken cancellationToken) =>
         kubernetes.DeleteWithUidAsync($"{Pods}/{name}", uid, cancellationToken);
 
-    public Task ApplyNetworkAllowlistAsync(Guid owner, IReadOnlyList<string> ranges, CancellationToken cancellationToken) =>
-        kubernetes.ApplyAsync($"{Policies}/harness-owner-{owner:N}", new Dictionary<string, object?>
+    // Before any owner Pod is admitted (spec 14.5): the namespace's rules must really be in force, since a Pod is default-allow
+    // without them. An empty list has no object: Cilium refuses a rule with no egress, and the namespace's rule already says all of it.
+    public async Task ApplyNetworkAllowlistAsync(Guid owner, IReadOnlyList<string> ranges, CancellationToken cancellationToken)
+    {
+        await RequireValidPolicyAsync(NamespacePolicyName, cancellationToken);
+        var name = $"harness-owner-{owner:N}";
+        if (ranges.Count == 0)
+        {
+            await kubernetes.DeleteAsync($"{Policies}/{name}", cancellationToken);
+            return;
+        }
+        await kubernetes.ApplyAsync($"{Policies}/{name}", new Dictionary<string, object?>
         {
             ["apiVersion"] = "cilium.io/v2",
             ["kind"] = "CiliumNetworkPolicy",
             ["metadata"] = new
             {
-                name = $"harness-owner-{owner:N}",
+                name,
                 @namespace = settings.Namespace,
                 labels = new Dictionary<string, string> { [OwnerPodTemplate.ManagedByLabel] = OwnerPodTemplate.ManagedByValue }
             },
@@ -77,9 +91,47 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
                 // The owner's Pod only: a sign-in Pod reaches what the namespace's rules allow, and an account's private ranges are nothing it needs.
                 endpointSelector = new { matchLabels = new Dictionary<string, string> { [OwnerPodTemplate.OwnerLabel] = owner.ToString("D"), [OwnerPodTemplate.RoleLabel] = OwnerPodTemplate.RoleOwner } },
                 // The namespace's deny rules outrank this, so a broad range cannot reopen protected destinations.
-                egress = ranges.Count == 0 ? Array.Empty<object>() : [new { toCIDR = ranges }]
+                egress = new object[] { new { toCIDR = ranges } }
             }
         }, cancellationToken);
+        await RequireValidPolicyAsync(name, cancellationToken);
+    }
+
+    // Cilium's operator reports its verdict as a status condition, moments after a write. Anything but a positive verdict blocks admission.
+    private async Task RequireValidPolicyAsync(string name, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(PolicyVerdictWait);
+        try
+        {
+            while (true)
+            {
+                using var document = await kubernetes.GetAsync($"{Policies}/{name}", deadline.Token);
+                if (document is null) throw PolicyRefused($"Network policy {name} does not exist.");
+                if (PolicyVerdict(document.RootElement) is { } valid)
+                {
+                    if (!valid) throw PolicyRefused($"Cilium refused network policy {name}.");
+                    return;
+                }
+                await Task.Delay(PolicyPollInterval, deadline.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw PolicyRefused($"Cilium has not reported on network policy {name}.");
+        }
+    }
+
+    private static bool? PolicyVerdict(JsonElement policy)
+    {
+        if (!policy.TryGetProperty("status", out var status) || !status.TryGetProperty("conditions", out var conditions)) return null;
+        foreach (var condition in conditions.EnumerateArray())
+            if (condition.TryGetProperty("type", out var type) && type.GetString() == "Valid")
+                return condition.TryGetProperty("status", out var value) && value.GetString() == "True";
+        return null;
+    }
+
+    private static OwnerRuntimeUnavailableException PolicyRefused(string message) => new(OwnerRuntimeUnavailableException.NetworkPolicy, message);
 
     public Task DeleteNetworkAllowlistAsync(Guid owner, CancellationToken cancellationToken) =>
         kubernetes.DeleteAsync($"{Policies}/harness-owner-{owner:N}", cancellationToken);
@@ -109,6 +161,6 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
             }
         return new OwnerPodObservation(metadata.GetProperty("name").GetString()!, metadata.GetProperty("uid").GetString()!, owner, generation, phase,
             total > 0 && terminated == total, total > 0 && running == total, waiting,
-            labels.TryGetProperty(OwnerPodTemplate.RoleLabel, out var role) ? role.GetString() ?? OwnerPodTemplate.RoleOwner : OwnerPodTemplate.RoleOwner);
+            labels.TryGetProperty(OwnerPodTemplate.RoleLabel, out var role) ? role.GetString() ?? OwnerPodTemplate.RoleOwner : OwnerPodTemplate.RoleOwner, terminated > 0);
     }
 }

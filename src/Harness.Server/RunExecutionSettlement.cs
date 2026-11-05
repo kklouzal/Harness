@@ -22,6 +22,8 @@ internal sealed class RunExecutionSettlement
     private bool _retirementClosing;
     private TaskCompletionSource? _capacityChanged;
 
+    private readonly List<GenerationQuarantine> _quarantined = [];
+
     internal Task<Exception> RetirementFailure => _retirementFailure.Task;
     internal int PendingRetirementCount { get { lock (_retirementGate) return _retirements.Count; } }
     internal int DeletionAdmissionCount { get { lock (_conversations) return _deletions.Count + _pendingDeletionAdmissions; } }
@@ -427,6 +429,34 @@ internal sealed class RunExecutionSettlement
         }
     }
 
+    private sealed record GenerationQuarantine(Execution Execution, Guid OwnerUserId, Guid Generation, Func<Task>? Settled);
+
+    /// <summary>
+    /// A cleanup that failed on one lifecycle generation has only that generation left to fear: once its processes are proved gone
+    /// (spec 13.5) nothing of the run can still be running, so its conversation can go on without restarting the server for everyone.
+    /// </summary>
+    internal void QuarantineUntilGenerationEnds(Execution execution, Guid ownerUserId, Guid generation, Func<Task>? settled = null)
+    {
+        lock (_quarantined) _quarantined.Add(new(execution, ownerUserId, generation, settled));
+    }
+
+    /// <summary>Called only with the proof. Returns how many conversations this releases.</summary>
+    internal async Task<int> ReleaseAfterGenerationEndedAsync(Guid ownerUserId, Guid generation)
+    {
+        GenerationQuarantine[] ended;
+        lock (_quarantined)
+        {
+            ended = [.. _quarantined.Where(item => item.OwnerUserId == ownerUserId && item.Generation == generation)];
+            _quarantined.RemoveAll(item => item.OwnerUserId == ownerUserId && item.Generation == generation);
+        }
+        foreach (var item in ended)
+        {
+            if (item.Settled is { } settled) await settled();
+            item.Execution.ReleaseAfterGenerationEnded();
+        }
+        return ended.Length;
+    }
+
     private void Release(RunWorker.RunClaim claim, Action released)
     {
         TaskCompletionSource? capacity;
@@ -636,8 +666,21 @@ internal sealed class RunExecutionSettlement
             if (release) owner.Release(Claim, released);
         }
 
-        // Only successful startup close_all clears this quarantine by constructing
+        // Cleared by proof that the generation's processes ended, or by a successful startup close_all in
         // a fresh worker. Releasing it on a timeout could overlap live processes.
+        internal void ReleaseAfterGenerationEnded()
+        {
+            bool release;
+            lock (_gate)
+            {
+                _cleanupFailed = false;
+                _cleanupPending = true;
+                _cleanupConfirmed = true;
+                release = ReleaseReadyLocked();
+            }
+            if (release) owner.Release(Claim, released);
+        }
+
         internal void RetainAfterCleanupFailure()
         {
             lock (_gate)

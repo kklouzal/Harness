@@ -23,7 +23,8 @@ internal sealed class AccountPurge(
     CodingService coding,
     IOwnerNativeStateRetirement nativeState,
     ILogger<AccountPurge> logger,
-    OwnerRuntimeSettings? runtimeSettings = null)
+    OwnerRuntimeSettings? runtimeSettings = null,
+    IStorageHelper? storageHelper = null)
 {
     private const int ConversationsPerTransaction = 25;
     private const int RetirementBatch = 200;
@@ -183,10 +184,12 @@ internal sealed class AccountPurge(
         await nativeState.RetireNativeStateAsync(owner, cancellationToken);
         try
         {
-            WorkspaceFileSystem.DeleteTreeAt(ownerRoot);
+            // What remains is the root-owned skeleton only owner Pods leave, which this server has no authority to remove.
+            if (!WorkspaceFileSystem.DeleteOwnTreeAt(ownerRoot))
+                await (storageHelper ?? throw new AccountPurgeBlockedException("storage_unavailable")).RetireOwnerAsync(owner, cancellationToken);
             if (runtimeSettings is not null) WorkspaceFileSystem.DeleteTreeAt(Path.Combine(runtimeSettings.ServerControlRoot, owner.ToString("D")));
         }
-        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or StorageHelperException)
         {
             throw new AccountPurgeBlockedException("storage_unavailable", failure);
         }

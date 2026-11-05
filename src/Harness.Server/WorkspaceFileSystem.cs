@@ -29,6 +29,7 @@ internal static class WorkspaceFileSystem
     private const uint StatxModificationTime = 0x0040;
     private const ushort FileTypeMask = 0xf000;
     private const ushort RegularFileType = 0x8000;
+    private const int ErrorNotPermitted = 1;
     private const int ErrorNotFound = 2;
     private const int ErrorNotDirectory = 20;
     private const int ErrorCrossDevice = 18;
@@ -124,6 +125,21 @@ internal static class WorkspaceFileSystem
         try { parent = new DirectoryHandle(OpenHandle(parentPath, OPath | ODirectory | OCloexec), "."); }
         catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return; }
         using (parent) parent.DeleteTree(Path.GetFileName(full));
+    }
+
+    /// <summary>
+    /// Deletes everything beneath <paramref name="path"/> this user may delete. False means directories it does not own remain, as an
+    /// owner's root-owned skeleton does (docs/remote-storage.md "Workspace layout"), and nothing else: any other failure throws.
+    /// </summary>
+    internal static bool DeleteOwnTreeAt(string path)
+    {
+        RequireLinux();
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var parentPath = Path.GetDirectoryName(full) ?? throw new IOException("A tree to delete has no parent directory.");
+        DirectoryHandle parent;
+        try { parent = new DirectoryHandle(OpenHandle(parentPath, OPath | ODirectory | OCloexec), "."); }
+        catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return true; }
+        using (parent) return parent.DeleteOwnTree(Path.GetFileName(full));
     }
 
     private static SafeFileHandle OpenOrCreateDirectory(SafeFileHandle parent, string name)
@@ -556,6 +572,34 @@ internal static class WorkspaceFileSystem
             if (UnlinkAt(_handle, name, AtRemoveDirectory) == 0) return;
             var error = Marshal.GetLastPInvokeError();
             if (error != ErrorNotFound) throw NativeIOException("Could not delete workspace directory", error);
+        }
+
+        internal bool DeleteOwnTree(string name, int depth = 0)
+        {
+            var info = Inspect(name);
+            if (info.Kind == EntryKind.Missing) return true;
+            if (info.Kind != EntryKind.Directory)
+            {
+                DeleteTree(name, depth);
+                return true;
+            }
+            if (depth > MaximumTreeDepth) throw new IOException("Directory tree exceeds the supported depth.");
+            using (var child = OpenExistingDirectory(name))
+            {
+                // Only a directory's owner can change its mode, so this is also the test of whose it is.
+                if (Chmod(DescriptorPath(child._handle), 0x1c0) == 0)
+                {
+                    DeleteTree(name, depth);
+                    return true;
+                }
+                if (Marshal.GetLastPInvokeError() != ErrorNotPermitted) throw NativeIOException("Could not make workspace directory writable for deletion", Marshal.GetLastPInvokeError());
+                string[] names;
+                // A share's unmounted mount point is root's, mode 0000: nothing in it, and nothing this user could list.
+                try { names = child.EnumerateEntryNames().ToArray(); }
+                catch (UnauthorizedAccessException) { return false; }
+                foreach (var entry in names) child.DeleteOwnTree(entry, depth + 1);
+                return false;
+            }
         }
 
         // Adds owner read/write/execute to this pinned directory (via its /proc/self/fd entry, so the

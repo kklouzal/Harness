@@ -546,6 +546,9 @@ public sealed class DeploymentConfigurationTests
         // A small worker stage, and the server image stays the file's default target.
         var worker = dockerfile.Split(" AS native-worker", StringSplitOptions.None)[1].Split("\nFROM ", StringSplitOptions.None)[0];
         Assert.Contains("--harness-native-worker", worker, StringComparison.Ordinal);
+        // AC43: code sharing either container cannot reach its PID 1 through the runtime's diagnostics socket.
+        Assert.Contains("ENV DOTNET_EnableDiagnostics=0", worker, StringComparison.Ordinal);
+        Assert.Contains("ENV DOTNET_EnableDiagnostics=0", dockerfile.Split(" AS exec-runtime", StringSplitOptions.None)[1].Split("\nFROM ", StringSplitOptions.None)[0], StringComparison.Ordinal);
         Assert.Contains("COPY --from=codex /usr/local/bin/codex ", worker, StringComparison.Ordinal);
         Assert.Contains("COPY --from=claude-code /usr/local/bin/claude ", worker, StringComparison.Ordinal);
         Assert.DoesNotContain("cloak", worker, StringComparison.OrdinalIgnoreCase);

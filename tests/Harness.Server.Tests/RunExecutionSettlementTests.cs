@@ -1289,6 +1289,60 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // Found in staging: a Pod lost during a run blocked that conversation until the whole server restarted, for every owner (spec 13.5).
+    [PostgreSqlFact]
+    public async Task ACleanupThatFailedOnAGenerationIsReleasedByProofThatGenerationEnded()
+    {
+        var fixture = await CreateFixture();
+        var settlement = new RunExecutionSettlement();
+        try
+        {
+            var releases = 0;
+            var settled = 0;
+            var generation = Guid.NewGuid();
+            var execution = Assert.IsType<RunExecutionSettlement.Execution>(
+                await settlement.ClaimAsync(fixture.ConnectionString, () => releases++));
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using (var command = new NpgsqlCommand("""
+                UPDATE runs SET status = 'failed', completed_at = clock_timestamp() WHERE id = @run;
+                INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (gen_random_uuid(), @owner, @conversation, 'queued');
+                """, connection))
+            {
+                command.Parameters.AddWithValue("run", fixture.RunId);
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                await command.ExecuteNonQueryAsync();
+            }
+            await settlement.RetireAsync(execution, _ => Task.FromException(new ObjectDisposedException("client")), TimeSpan.Zero, CancellationToken.None,
+                () => throw new InvalidOperationException("Not pending."), () => throw new InvalidOperationException("Not proof."), _ =>
+                {
+                    settlement.QuarantineUntilGenerationEnds(execution, fixture.UserId, generation, () => { settled++; return Task.CompletedTask; });
+                    return Task.CompletedTask;
+                });
+            execution.Dispose();
+            Assert.Null(await settlement.ClaimAsync(fixture.ConnectionString, () => { }));
+
+            // Another generation or another owner proves nothing about this one.
+            Assert.Equal(0, await settlement.ReleaseAfterGenerationEndedAsync(fixture.UserId, Guid.NewGuid()));
+            Assert.Equal(0, await settlement.ReleaseAfterGenerationEndedAsync(Guid.NewGuid(), generation));
+            Assert.Null(await settlement.ClaimAsync(fixture.ConnectionString, () => { }));
+            Assert.Equal(0, releases);
+
+            Assert.Equal(1, await settlement.ReleaseAfterGenerationEndedAsync(fixture.UserId, generation));
+            Assert.Equal(1, releases);
+            Assert.Equal(1, settled);
+            // The next turn, which waited in the queue, runs.
+            using var next = Assert.IsType<RunExecutionSettlement.Execution>(await settlement.ClaimAsync(fixture.ConnectionString, () => { }));
+            Assert.Equal(fixture.ConversationId, next.Claim.ConversationId);
+            Assert.Equal(0, await settlement.ReleaseAfterGenerationEndedAsync(fixture.UserId, generation));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task SettlementFailedCleanupQuarantinesConversationAndPreservesTerminalStatus()
     {
@@ -1324,7 +1378,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var reader = await inspect.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             Assert.Equal("cancelled", reader.GetString(0));
-            Assert.Contains("server restarts", reader.GetString(1), StringComparison.Ordinal);
+            Assert.Contains("proved stopped", reader.GetString(1), StringComparison.Ordinal);
         }
         finally
         {

@@ -19,8 +19,10 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         internal readonly List<string> Deletes = [];
         internal readonly List<(Guid Owner, IReadOnlyList<string> Ranges)> Policies = [];
         internal bool AllRunningOnCreate = true;
+        internal bool ExitOneComponentOnCreate;
         internal TaskCompletionSource? CreateGate;
         internal readonly List<Guid> PoliciesDeleted = [];
+        internal bool FailPolicy;
         // The API is down for this Pod, or its delete fails, or the delete is accepted and the Pod takes its time.
         internal string? UnreachablePod;
         internal int FailDeletes;
@@ -32,7 +34,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
             if (CreateGate is { } gate) await gate.Task.WaitAsync(cancellationToken);
             var name = OwnerRuntimeSettings.PodName(owner, generation);
             var uid = Guid.NewGuid().ToString();
-            lock (Pods) Pods[name] = new(name, uid, owner, generation, "Running", false, AllRunningOnCreate, null);
+            lock (Pods) Pods[name] = new(name, uid, owner, generation, "Running", false, AllRunningOnCreate, null, AnyTerminated: ExitOneComponentOnCreate);
             return uid;
         }
         public Task<string> CreateSignInPodAsync(Guid owner, Guid signIn, CancellationToken cancellationToken)
@@ -64,6 +66,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         }
         public Task ApplyNetworkAllowlistAsync(Guid owner, IReadOnlyList<string> ranges, CancellationToken cancellationToken)
         {
+            if (FailPolicy) throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NetworkPolicy, "Cilium refused it.");
             lock (Policies) Policies.Add((owner, ranges));
             return Task.CompletedTask;
         }
@@ -1013,6 +1016,35 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     }
 
     // AC102: spec 14.5's change while the Pod runs, widening and narrowing, with no restart and no API call when nothing changed.
+    // Found in staging: a native worker that refused its home left the request waiting out the whole deadline, past the web proxy's timeout.
+    [PostgreSqlFact]
+    public async Task AComponentExitingDuringStartupFailsTheStartAtOnce()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        fixture.Pods.AllRunningOnCreate = false;
+        fixture.Pods.ExitOneComponentOnCreate = true;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.StartFailed, refused.Code);
+        Assert.True(started.Elapsed < fixture.Settings.StartupDeadline);
+        Assert.Equal(OwnerRuntimeStates.Unavailable, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+    }
+
+    // Spec 14.5: an unverified policy blocks admission for that owner.
+    [PostgreSqlFact]
+    public async Task APolicyThatCannotBeVerifiedRefusesTheStartAndCreatesNoPod()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        fixture.Pods.FailPolicy = true;
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.NetworkPolicy, refused.Code);
+        Assert.Equal(0, fixture.Pods.Creates);
+    }
+
     [PostgreSqlFact]
     public async Task AChangedAllowlistReachesARunningPodWithoutARestart()
     {
