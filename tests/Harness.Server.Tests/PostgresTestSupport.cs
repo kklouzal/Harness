@@ -14,6 +14,15 @@ namespace Harness.Server.Tests;
 
 internal static class PostgresTestSupport
 {
+    /// <summary>
+    /// A seeded compaction's provider snapshot. The insert trigger's fallback reads instance defaults, which the
+    /// shared schema does not have, and a snapshot has no foreign key: it records what a historical summary used.
+    /// </summary>
+    internal const string CompactionProviderColumns =
+        "provider_id,provider_name,provider_type,provider_base_url,provider_model,provider_request_timeout_seconds";
+    internal const string CompactionProviderValues =
+        "gen_random_uuid(),'Compaction','llama.cpp','http://provider.invalid/','summary-model',120";
+
     internal static IConfiguration Configuration(
         string connectionString,
         string identityKey,

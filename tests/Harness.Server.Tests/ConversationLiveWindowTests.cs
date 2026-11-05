@@ -334,7 +334,7 @@ public sealed partial class ConversationEventsTests
             var message = Guid.NewGuid(); var run = Guid.NewGuid();
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync();
-            await using var seed = new NpgsqlCommand("""
+            await using var seed = new NpgsqlCommand($"""
                 INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
                 VALUES(@message,@owner,@conversation,'user',repeat(chr(1),1048576),'2026-01-01');
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,completed_at)
@@ -349,11 +349,12 @@ public sealed partial class ConversationEventsTests
                 INSERT INTO conversation_compactions(id,owner_user_id,conversation_id,status,
                     cutoff_kind,cutoff_source_id,cutoff_created_at,source_unit_count,source_rendered_tokens,
                     source_digest,output_rendered_tokens,context_tokens_before,context_tokens_after,
-                    context_maximum_tokens,context_usage_unit,model,content,recent_content,created_at,completed_at)
+                    context_maximum_tokens,context_usage_unit,model,content,recent_content,created_at,completed_at,
+                    {PostgresTestSupport.CompactionProviderColumns})
                 SELECT gen_random_uuid(),@owner,@conversation,'succeeded','ordinary_turn',@message,'2026-01-01',
                     1,100,repeat('a',64),20,150,70,200,'tokens','fixture-model',repeat(chr(1),100000),
                     repeat(chr(1),100000),statement_timestamp()+n*interval '1 microsecond',
-                    statement_timestamp()+n*interval '1 microsecond'
+                    statement_timestamp()+n*interval '1 microsecond',{PostgresTestSupport.CompactionProviderValues}
                 FROM generate_series(1,3) n;
                 """, connection);
             seed.Parameters.AddWithValue("owner", owner.Id); seed.Parameters.AddWithValue("conversation", conversation.Id);

@@ -25,15 +25,17 @@ public sealed partial class ConversationEventsTests
             var latest = Guid.NewGuid();
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync();
-            await using (var insert = new NpgsqlCommand("""
+            await using (var insert = new NpgsqlCommand($"""
                 INSERT INTO conversation_compactions(id,owner_user_id,conversation_id,status,
                     cutoff_kind,cutoff_source_id,cutoff_created_at,source_unit_count,source_rendered_tokens,
                     source_digest,output_rendered_tokens,context_tokens_before,context_tokens_after,
-                    context_maximum_tokens,context_usage_unit,model,content,recent_content,created_at,completed_at)
+                    context_maximum_tokens,context_usage_unit,model,content,recent_content,created_at,completed_at,
+                    {PostgresTestSupport.CompactionProviderColumns})
                 SELECT @latest,owner_user_id,conversation_id,status,cutoff_kind,cutoff_source_id,cutoff_created_at,
                     source_unit_count,source_rendered_tokens,source_digest,output_rendered_tokens,
                     context_tokens_before,context_tokens_after,context_maximum_tokens,context_usage_unit,
-                    model,content,recent_content,created_at+interval '1 minute',completed_at+interval '1 minute'
+                    model,content,recent_content,created_at+interval '1 minute',completed_at+interval '1 minute',
+                    {PostgresTestSupport.CompactionProviderValues}
                 FROM conversation_compactions WHERE id=@oldest;
                 ANALYZE conversation_compactions;
                 """, connection))
