@@ -11,14 +11,53 @@ internal static class ProviderAuthenticationEndpoints
         this IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet("/api/provider-plugins/{providerType}/authentication", ReadAsync);
-        endpoints.MapPost("/api/provider-plugins/{providerType}/authentication/login", StartAsync);
+        endpoints.MapPost("/api/provider-plugins/{providerType}/authentication/refresh", RefreshAsync);
+        // Starting or replacing a sign-in needs a recently confirmed password, for every role alike (spec 9.2.3).
+        endpoints.MapPost("/api/provider-plugins/{providerType}/authentication/login", StartAsync)
+            .WithMetadata(new RequireFreshAuthenticationAttribute());
         endpoints.MapGet("/api/provider-plugins/{providerType}/authentication/login/{loginId}", PollAsync);
         endpoints.MapDelete("/api/provider-plugins/{providerType}/authentication/login/{loginId}", CancelAsync);
         endpoints.MapPost("/api/provider-plugins/{providerType}/authentication/login/{loginId}/code", SubmitCodeAsync);
         return endpoints;
     }
 
+    private static ProviderAuthenticationActor Actor(HttpContext context, CurrentIdentity identity) => new(
+        identity.User.Id, (context.Items.TryGetValue(SessionTicketStore.AuthorityItem, out var item) ? item as SessionAuthority : null)?.SessionId);
+
+    private static IResult Status(ProviderAuthenticationStatus status) => Results.Ok(new
+    {
+        authenticated = status.Authenticated,
+        known = status.Known,
+        unresolved = status.Unresolved,
+        accountType = status.AccountType,
+        displayIdentifier = status.DisplayIdentifier,
+        planType = status.PlanType,
+        verifiedAt = status.VerifiedAt,
+        runtimeState = status.RuntimeState
+    });
+
+    // Passive: polled by open pages, so it reads what is known and starts nothing (spec 9.2.4).
     private static async Task<IResult> ReadAsync(
+        string providerType,
+        HttpContext context,
+        ProviderAdapterCatalog adapters,
+        CurrentIdentity identity,
+        CancellationToken cancellationToken)
+    {
+        PreventCaching(context);
+        if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
+                providerType, out var authentication))
+            return Unsupported();
+        try
+        {
+            return Status(ProviderResultContract.Validate(
+                await authentication!.GetAuthenticationStatusAsync(Actor(context, identity), cancellationToken)));
+        }
+        catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
+    }
+
+    // The owner asked for current facts: this may start the owner's runtime.
+    private static async Task<IResult> RefreshAsync(
         string providerType,
         HttpContext context,
         ProviderAdapterCatalog adapters,
@@ -33,16 +72,10 @@ internal static class ProviderAuthenticationEndpoints
         try
         {
             var status = ProviderResultContract.Validate(
-                await authentication!.GetAuthenticationStatusAsync(cancellationToken));
+                await authentication!.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
             if (status.Authenticated)
                 await reconcilers.ReconcileAsync(providerType, identity.User.Id, cancellationToken);
-            return Results.Ok(new
-            {
-                authenticated = status.Authenticated,
-                accountType = status.AccountType,
-                displayIdentifier = status.DisplayIdentifier,
-                planType = status.PlanType
-            });
+            return Status(status);
         }
         catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
     }
@@ -51,6 +84,7 @@ internal static class ProviderAuthenticationEndpoints
         string providerType,
         HttpContext context,
         ProviderAdapterCatalog adapters,
+        CurrentIdentity identity,
         TimeProvider timeProvider,
         CancellationToken cancellationToken)
     {
@@ -61,7 +95,7 @@ internal static class ProviderAuthenticationEndpoints
         try
         {
             var challenge = ProviderResultContract.Validate(
-                await authentication!.StartAuthenticationAsync(cancellationToken),
+                await authentication!.StartAuthenticationAsync(Actor(context, identity), cancellationToken),
                 timeProvider.GetUtcNow());
             return Results.Json(new
             {
@@ -105,11 +139,11 @@ internal static class ProviderAuthenticationEndpoints
         {
             var completion = ProviderResultContract.Validate(
                 await authentication!.PollAuthenticationAsync(
-                    loginId, TimeSpan.FromSeconds(boundedWait), cancellationToken));
+                    Actor(context, identity), loginId, TimeSpan.FromSeconds(boundedWait), cancellationToken));
             if (IsSettled(completion.State))
             {
                 var status = ProviderResultContract.Validate(
-                    await authentication.GetAuthenticationStatusAsync(cancellationToken));
+                    await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
                 if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
                     return Unavailable();
                 if (status.Authenticated)
@@ -147,11 +181,11 @@ internal static class ProviderAuthenticationEndpoints
         try
         {
             var completion = ProviderResultContract.Validate(
-                await authentication!.CancelAuthenticationAsync(loginId, cancellationToken));
+                await authentication!.CancelAuthenticationAsync(Actor(context, identity), loginId, cancellationToken));
             if (IsSettled(completion.State))
             {
                 var status = ProviderResultContract.Validate(
-                    await authentication.GetAuthenticationStatusAsync(cancellationToken));
+                    await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
                 if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
                     return Unavailable();
                 if (status.Authenticated)
@@ -212,11 +246,11 @@ internal static class ProviderAuthenticationEndpoints
                 || !TextBounds.IsPersistable(code) || code != code.Trim() || code.Any(char.IsControl))
                 return InvalidCode();
             var completion = ProviderResultContract.Validate(
-                await authentication!.SubmitAuthenticationCodeAsync(loginId, code, cancellationToken));
+                await authentication!.SubmitAuthenticationCodeAsync(Actor(context, identity), loginId, code, cancellationToken));
             if (IsSettled(completion.State))
             {
                 var status = ProviderResultContract.Validate(
-                    await authentication.GetAuthenticationStatusAsync(cancellationToken));
+                    await authentication.RefreshAuthenticationStatusAsync(Actor(context, identity), cancellationToken));
                 if (completion.State == ProviderAuthenticationCompletionState.Succeeded && !status.Authenticated)
                     return Unavailable();
                 if (status.Authenticated)

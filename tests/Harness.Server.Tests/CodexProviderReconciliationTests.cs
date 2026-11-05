@@ -25,8 +25,8 @@ public sealed class CodexProviderReconciliationTests
             using var client = factory.CreateClient();
 
             var responses = await Task.WhenAll(Enumerable.Range(0, 8)
-                .Select(_ => client.GetAsync(
-                    "/api/provider-plugins/codex/authentication")));
+                .Select(_ => client.PostAsync(
+                    "/api/provider-plugins/codex/authentication/refresh", null)));
             foreach (var response in responses)
             {
                 using (response) Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -88,8 +88,8 @@ public sealed class CodexProviderReconciliationTests
                 await disable.ExecuteNonQueryAsync();
             }
 
-            using var response = await client.GetAsync(
-                "/api/provider-plugins/codex/authentication");
+            using var response = await client.PostAsync(
+                "/api/provider-plugins/codex/authentication/refresh", null);
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
 
             var codexProviders = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!
@@ -132,8 +132,8 @@ public sealed class CodexProviderReconciliationTests
             await using (var factory = Factory(connectionString, unauthenticatedOwner, new StubAccountService()))
             using (var client = factory.CreateClient())
             {
-                using var response = await client.GetAsync(
-                    "/api/provider-plugins/codex/authentication");
+                using var response = await client.PostAsync(
+                    "/api/provider-plugins/codex/authentication/refresh", null);
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
                 Assert.DoesNotContain(
                     (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
@@ -164,8 +164,8 @@ public sealed class CodexProviderReconciliationTests
     {
         await using var factory = Factory(connectionString, owner, accountService);
         using var client = factory.CreateClient();
-        using var response = await client.GetAsync(
-            "/api/provider-plugins/codex/authentication");
+        using var response = await client.PostAsync(
+            "/api/provider-plugins/codex/authentication/refresh", null);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.DoesNotContain(
             (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
@@ -178,8 +178,7 @@ public sealed class CodexProviderReconciliationTests
         ICodexAccountService accountService) =>
         new(connectionString, owner, configureServices: services =>
         {
-            services.RemoveAll<ICodexAccountService>();
-            services.AddSingleton(accountService);
+            NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(accountService), durableMetadata: true);
             services.RemoveAll<LlamaCppSettings>();
             services.AddSingleton(new LlamaCppSettings(
                 new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(30)));

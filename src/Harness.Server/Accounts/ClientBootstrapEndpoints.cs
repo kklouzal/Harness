@@ -54,7 +54,7 @@ internal static class ClientBootstrapEndpoints
         }
         return Results.Ok(new
         {
-            instanceId = await ReadInstanceIdAsync(connectionString, cancellationToken),
+            instanceId = await HarnessInstance.ReadIdAsync(connectionString, cancellationToken),
             contextSettings = new ContextSettingsView(current.Revision, goalLedger.Resolve(current).WireMode),
             languagePacks = languagePacks.Catalog.Packs
                 .Where(pack => languagePacks.Installed.Any(installed => installed.Id == pack.Manifest.Id))
@@ -75,14 +75,6 @@ internal static class ClientBootstrapEndpoints
             trust.Generation, trust.Phase, trust.TransitionGeneration, trust.TransitionCutoverAt, trust.RootNotAfter,
             trust.DownloadableGenerations, administrator ? trust.Failure : null),
         roots);
-
-    private static async Task<Guid> ReadInstanceIdAsync(string connectionString, CancellationToken cancellationToken)
-    {
-        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT instance_id FROM harness_instance", connection);
-        return (Guid)(await command.ExecuteScalarAsync(cancellationToken)
-            ?? throw new InvalidOperationException("The Harness instance record is missing."));
-    }
 
     private static async Task<DevicesView> ReadOwnDevicesAsync(
         string connectionString, Guid owner, int? transitionGeneration, CancellationToken cancellationToken)

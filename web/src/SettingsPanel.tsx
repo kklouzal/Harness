@@ -232,29 +232,33 @@ function ProviderAuthCard({ settings }: { settings: SettingsController }) {
     providerAccountLoading, providerLogin, providerLoginCancelling, providerLoginError, providerLoginStarting, cancelProviderLogin,
     providerAuthorizationCode, providerAuthorizationCodeError, providerAuthorizationCodeInputRef, providerCodeSubmission,
     pasteProviderAuthorizationCode, setProviderAuthorizationCode, submitProviderAuthorizationCode,
-    setAuthenticationPluginType, setProviderAccountRevision, startProviderLogin } = settings
+    setAuthenticationPluginType, verifyProviderAccount, startProviderLogin } = settings
   if (!authenticationPlugin) return null
   return (
     <section className={`${workspaceClasses.surface} provider-auth-card`} aria-labelledby="provider-auth-title">
       <WorkspaceSurfaceHeader
         actions={<div className="provider-auth-actions">
           {!authenticationScopedToProvider && authenticationPlugins.length > 1 && <label>Authentication provider<select value={authenticationPlugin.type} onChange={(event) => setAuthenticationPluginType(event.target.value)}>{authenticationPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>}
-          <button className="secondary-button" disabled={providerAccountLoading || providerLoginStarting} onClick={() => setProviderAccountRevision((current) => current + 1)} type="button">Refresh</button>
+          <button className="secondary-button" disabled={providerAccountLoading || providerLoginStarting} onClick={verifyProviderAccount} type="button">Refresh</button>
         </div>}
-        description={`This account is shared by all ${authenticationPlugin.displayName} providers in this workspace.`}
+        description={`This account is yours, and shared by all your ${authenticationPlugin.displayName} providers.`}
         title={`${authenticationPlugin.displayName} account`}
         titleId="provider-auth-title"
       />
       <div aria-live="polite">
         {providerAccountLoading && <p className="muted" role="status">Checking {authenticationPlugin.displayName} account…</p>}
-        {!providerAccountLoading && providerAccountError && <div className="provider-auth-error" role="alert"><p>{providerAccountError}</p><button onClick={() => setProviderAccountRevision((current) => current + 1)} type="button">Retry</button></div>}
+        {!providerAccountLoading && providerAccountError && <div className="provider-auth-error" role="alert"><p>{providerAccountError}</p><button onClick={verifyProviderAccount} type="button">Retry</button></div>}
         {!providerAccountLoading && !providerAccountError && providerAccount?.authenticated && <>
-          <p className="provider-auth-connected"><strong>Connected</strong><span>{authenticationPlugin.displayName} authentication is active for this workspace.</span></p>
+          <p className="provider-auth-connected"><strong>Connected</strong><span>{providerAccount.verifiedAt ? `Last checked ${formatProviderAuthenticationExpiry(providerAccount.verifiedAt)}.` : `${authenticationPlugin.displayName} authentication is active.`}</span></p>
           {providerAccountDetails(providerAccount).length > 0 && <dl className="provider-detail-grid provider-auth-details">
             {providerAccountDetails(providerAccount).map((detail) => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.value}</dd></div>)}
           </dl>}
         </>}
-        {!providerAccountLoading && !providerAccountError && providerAccount && !providerAccount.authenticated && !providerLogin &&
+        {!providerAccountLoading && !providerAccountError && providerAccount?.unresolved && !providerLogin &&
+          <p className="muted">The last {authenticationPlugin.displayName} sign-in did not finish cleanly. Sign in again to use this account.</p>}
+        {!providerAccountLoading && !providerAccountError && providerAccount && !providerAccount.known && !providerLogin &&
+          <p className="muted">This {authenticationPlugin.displayName} account has not been checked yet. Refresh to check it, which may start your environment.</p>}
+        {!providerAccountLoading && !providerAccountError && providerAccount?.known && !providerAccount.authenticated && !providerLogin &&
           <p className="muted">No {authenticationPlugin.displayName} account is connected. Connect it here.</p>}
         {providerLoginError && <p className="provider-auth-login-error" role="alert">{providerLoginError}</p>}
         {!providerAccountLoading && !providerLogin &&

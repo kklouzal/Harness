@@ -12,8 +12,8 @@ The manifests define one Harness server Pod and one web replica in namespace `ha
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
 - Compaction uses its own `Compaction__*` settings even when their current values match `LlamaCpp__*`. `Compaction__BaseUrl` must point to a generation-capable llama.cpp endpoint (currently port `18080`), never the embeddings endpoint on port `18081`.
 - This site selects `active` goal-ledger mode unless a saved runtime override takes precedence. Settings → Runtime can switch between Disabled, Shadow and Active without a restart. Its explicit `GoalLedger__*` provider points to the generation-capable Gemma endpoint on port `18080`; observations are persisted and inspectable, and active mode supplies goal guidance at the awaited observation boundaries. Goal failures produce visible run warnings instead of stopping main work. Rollout and canary semantics are documented in [Goal ledger](../../docs/goals-and-skills.md#observer-lifecycle-and-modes) and should be assessed using live results.
-- Node `k8s-cp-03` has at least 10 GiB available beneath `/srv/harness/workspaces`, 1 GiB each beneath `/srv/harness/codex`, `/srv/harness/claude`, `/srv/harness/channels`, and `/srv/harness/web-search`, and 10 GiB beneath `/srv/harness/tools` for language packs (all four packs use about 1 GiB installed; an upgrade needs room for two versions of a pack while it is published). The static hostPath PVs pin the server there and retain data after PVC deletion.
-- Codex CLI is pinned in the server image to `0.164.0`. `CODEX_HOME=/var/lib/harness/codex` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; Codex writes file-backed credentials there (including `auth.json` mode `0600`). Agent commands run only in the separate execution container, which does not mount the Codex PVC or receive server secrets. Each command additionally enters a fail-closed Landlock domain for its one agent workspace. Workspace file reads also reject symlinks atomically. The node kernel must expose Landlock (Linux 5.13 or newer; the deployed node is expected to be newer). Do not place Codex tokens in Kubernetes Secrets, environment variables, ConfigMaps, database rows, images, or logs. Codex app-server startup verifies the exact executable version, home path, and that its sibling `codex-code-mode-host` launches successfully; it does not require an authenticated account. The CLI, code-mode host and paired `codex-resources/bwrap` resource and their release archives are SHA-256 pinned in the image. The paired bubblewrap resource follows the native resource search and does not enable native shell tools. The helper executes native dynamic tools and must come from the same Codex release. After building the server image, run `python3 scripts/test-codex-code-mode-host.py docker run --rm -i --network none --entrypoint /usr/local/bin/codex-code-mode-host IMAGE` to verify actual JavaScript execution, dynamic-tool callback/result delivery, and shutdown without a model call. This smoke supplements provider integration tests; it does not prove model-side tool selection.
+- Node `k8s-cp-03` has at least 10 GiB available beneath `/srv/harness/workspaces`, 1 GiB beneath `/srv/harness/channels`, and `/srv/harness/web-search`, and 10 GiB beneath `/srv/harness/tools` for language packs (all four packs use about 1 GiB installed; an upgrade needs room for two versions of a pack while it is published). The static hostPath PVs pin the server there and retain data after PVC deletion.
+- Codex CLI `0.164.0` and Claude Code `2.1.311` are pinned in the native-worker image only. Each owner's worker mounts its own `/srv/harness/native/<owner>` at `/var/lib/harness/native`, created by the server with mode `0700`, UID/GID `1654`; the server image has neither CLI.
 - Cloak's official Bot SDK is pinned in the server image and runs under the bundled Node runtime. `/var/lib/harness/channels` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; it contains write-only bot tokens and SDK E2EE identity/conversation keys. The execution sidecar does not mount it. Treat `/srv/harness/channels` as credential-bearing backup material, allow server egress to the hosted or configured self-hosted Cloak WebSocket endpoint, and keep the server Deployment at one replica until cross-instance account leases are implemented.
 - `172.16.8.18` is either free in the Cilium LB pool or already assigned only to the canonical `harness/harness-web-lan` Service immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
@@ -25,46 +25,43 @@ The manifests define one Harness server Pod and one web replica in namespace `ha
 - This site's manifest explicitly selects the API origin of the server's node, `https://172.16.0.12:6443/` (k8s-cp-03; a Pod here reaches only its own node's API address), for managed HTTPS. The October 6 audit verified that the server Pod could make a CA-verified, service-account-authorized Certificate read there, while `kubernetes.default.svc` / `10.96.0.1:443` timed out even without a proxy. This is an explicit existing configuration setting, not an automatic fallback or disabled TLS check. Other deployments retain the generic in-cluster default unless they configure their own verified HTTPS API origin. Update the site value if the administrative endpoint changes; the underlying service-VIP routing issue still requires cluster-network investigation. Historical October 6 evidence is in the [release report](../../review/end-to-end-release-20261006/REPORT.md). Current rollout receipts are in the [subscription release receipt](../../review/subscription-provider-auth-20261011/release-receipt.json).
 - The interactive server container mounts `/tmp` from its own `1Gi` memory-backed `emptyDir`. Each owner's execution container separately mounts two `1Gi` memory-backed `emptyDir` volumes at `/tmp` and `/dev/shm`. The server retains its `2Gi` memory limit and the execution container has a `3Gi` limit, preserving command headroom because memory-backed volume use counts against the writing container. These volumes survive a restart of their respective container within the same Pod, but Kubernetes removes them when the Pod is removed or replaced. Agent commands cannot access the server's `/tmp`; execution `/tmp` is volatile and shared by commands in that sidecar, so `TMPDIR` and `TMUX_TMPDIR` remain the private, persistent `<workspace>/.tmp` defaults (`<workspace>` is documentation notation, not an exported variable). Native exec output beyond each 65,536-byte inline stream preview is preserved beneath that workspace PVC. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
 
-## Native Claude Code state
+## Native provider state
 
 The images use .NET 10 LTS (runtime/ASP.NET 10.0.14, SDK 10.0.403); the
 [server Dockerfile](../../src/Harness.Server/Dockerfile) is authoritative.
 
-When the native runtime reports its generic permanent refresh failure, the Codex
-account needs a fresh sign-in: open Harness provider authentication and use Codex
-**Connect/Reconnect**. Removing a saved provider does not reset the shared native
-account. The runtime does not report whether the refresh token expired, was
-reused or was revoked; do not infer it. The explicit
-read-only `/api/provider-plugins/codex/authentication/diagnostics` operation uses
-the real idle/exclusive native fence and completes only after qualified
-retirement, or reports unavailable/quarantine. Never run a competing app-server
-against that credential volume for diagnosis.
+Each owner's native accounts and sessions live beneath `/srv/harness/native/<owner>` (`codex/`, `claude/`), mounted
+only in that owner's native-worker container ([Native worker](../../docs/execution.md#owner-pods)). The earlier
+`harness-codex-home` and `harness-claude-home` volumes are gone from these manifests. Their Retain PVs and the
+data at `/srv/harness/codex` and `/srv/harness/claude` are not read by anything and are not migrated: every owner signs in
+again. Removing them is an operator step, after the cutover has been accepted.
 
-The server also contains the unmodified official Claude Code CLI `2.1.311`, checked
-against pinned archive and binary SHA-256 hashes during the image build. Its native
-account and session state uses the dedicated `harness-claude-home` Retain PV/PVC at
-`/srv/harness/claude`, mounted at `/var/lib/harness/claude` only in the server and
-permissions init container. The init sets UID/GID 1654 and mode 0700. The execution
-sidecar and web container receive no Claude credential mount. Do not copy another
-host's credentials into provider configuration.
+When the native runtime reports its generic permanent refresh failure, that owner's Codex account needs a fresh sign-in:
+open Harness provider authentication and use Codex **Connect/Reconnect**. Removing a saved provider does not reset the
+owner's native account. The runtime does not report whether the refresh token expired, was reused or was revoked; do not
+infer it. The explicit read-only `/api/provider-plugins/codex/authentication/diagnostics` operation runs in the caller's own
+worker, uses the real idle/exclusive native fence and completes only after qualified retirement, or reports
+unavailable/quarantine. Never run a competing app-server against a native home for diagnosis.
 
-Provider settings exposes connect/reconnect without removing a configured provider.
-Claude's browser authorization flow accepts its complete code through the temporary
-UI field and forwards it to the owned native CLI. Removing provider configuration
-keeps the workspace's native account. Both native providers expose explicit login
-cancellation and contain uncertain cleanup before another login can be admitted.
+Both CLIs are the unmodified official releases, checked against pinned archive and binary SHA-256 hashes during the image
+build. Do not copy another host's credentials into provider configuration.
+
+Provider settings exposes connect/reconnect without removing a configured provider. Claude's browser authorization flow
+accepts its complete code through the temporary UI field and forwards it to the owned native CLI. Removing provider
+configuration keeps the owner's native account. Both native providers expose explicit login cancellation and contain
+uncertain cleanup before another login can be admitted.
 
 ## Provider authentication API
 
 The provider-neutral [authentication API](../../docs/api.md#providers-and-defaults)
-provides read-only status, challenge creation, bounded polling, code submission
+provides passive status, an explicit live refresh, challenge creation, bounded polling, code submission
 where supported, and explicit cancellation. Codex uses a device code; Claude Code
 uses a browser authorization code. Polling reports `pending`, `succeeded`, or
 `failed`; settled `cancelled` and `expired` polling/code responses use HTTP 410
 with an explicit status. Unknown sessions use 404 and uncertain cleanup uses 503.
 Settled outcomes refresh actual native account status before reconciliation.
 Responses use `no-store` and never expose credentials or protocol diagnostics.
-Native account files stay beneath the respective server-only private PVCs.
+Native account files stay in the owner's native home, which only that owner's worker mounts.
 
 The server's Cloak bridge pins Bot SDK 0.7.1, LiveKit rtc-node 1.2.1, and
 rtc-ffi-bindings 0.13.1. Package installation does not patch vendor files.

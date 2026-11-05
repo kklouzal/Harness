@@ -654,4 +654,7 @@ internal sealed class UnsupportedProviderTypeException(string providerType)
     : InvalidOperationException($"Provider type '{providerType}' is not supported.");
 
 internal sealed class UnsupportedProviderCapabilityException(string providerType, string capability)
-    : InvalidOperationException($"Provider type '{providerType}' does not support capability '{capability}'.");
+    : InvalidOperationException($"Provider type '{providerType}' does not support capability '{capability}'.")
+{
+    internal string Capability { get; } = capability;
+}

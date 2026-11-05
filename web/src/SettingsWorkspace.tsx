@@ -261,6 +261,11 @@ function useSettingsController({
   const [authenticationPluginType, setAuthenticationPluginType] = useState<string | null>(null)
   const providerAccountGenerationRef = useRef(0)
   const providerAccountRegistryRefreshRef = useRef<Readonly<{ providerType: string }> | null>(null)
+  const providerAccountVerifyRef = useRef(false)
+  const verifyProviderAccount = () => {
+    providerAccountVerifyRef.current = true
+    setProviderAccountRevision((revision) => revision + 1)
+  }
   const providerLoginGenerationRef = useRef(0)
   const providerStartGenerationRef = useRef(0)
   const providerCancelGenerationRef = useRef(0)
@@ -511,7 +516,11 @@ function useSettingsController({
         }
       })
     }
-    void api<unknown>(`/api/provider-plugins/${encodeURIComponent(authenticationPlugin.type)}/authentication`, { signal: controller.signal })
+    // Opening the page reads what is known. Only the owner's own Refresh checks live, which may start their environment.
+    const verify = providerAccountVerifyRef.current
+    providerAccountVerifyRef.current = false
+    const accountPath = `/api/provider-plugins/${encodeURIComponent(authenticationPlugin.type)}/authentication`
+    void (verify ? api<unknown>(`${accountPath}/refresh`, { method: 'POST', signal: controller.signal }) : api<unknown>(accountPath, { signal: controller.signal }))
       .then((response) => {
         if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerAccountGenerationRef.current)) {
           const account = decodeProviderAccount(response)
@@ -1053,7 +1062,7 @@ function useSettingsController({
     setHttpsCompanionHostname,
     setHttpsHostname,
     setHttpsNotice,
-    setProviderAccountRevision,
+    verifyProviderAccount,
     setProviderAuthorizationCode,
     pasteProviderAuthorizationCode,
     submitProviderAuthorizationCode,

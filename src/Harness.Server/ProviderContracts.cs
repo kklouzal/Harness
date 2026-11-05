@@ -86,7 +86,9 @@ internal static class ProviderTurnRequestContract
 internal enum ProviderHealthState
 {
     Reachable,
-    Unavailable
+    Unavailable,
+    // Nothing was checked: reading it would have had to start something a passive read may not start.
+    Unverified
 }
 
 internal sealed record ProviderHealthStatus(
@@ -96,6 +98,7 @@ internal sealed record ProviderHealthStatus(
     {
         ProviderHealthState.Reachable => "reachable",
         ProviderHealthState.Unavailable => "unavailable",
+        ProviderHealthState.Unverified => "unverified",
         _ => throw new ProviderProtocolException("Provider returned an unknown health state.")
     };
 }

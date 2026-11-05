@@ -57,10 +57,17 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(Work);
     }
 
-    private sealed class FakeNative : INativeWorkerClient
+    private sealed class FakeNative : UnusedNativeWorker
     {
         internal NativeWorkerState State { get; set; } = new(0, 0, 0, false);
-        public Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken) => Task.FromResult(State);
+        internal bool HostsRetired { get; set; }
+        public override Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken) => Task.FromResult(State);
+        public override Task<NativeSettlement> RetireIdleHostsAsync(CancellationToken cancellationToken)
+        {
+            HostsRetired = true;
+            return Task.FromResult(new NativeSettlement(!State.HasLiveWork, State.HasLiveWork));
+        }
+        public override Task AbandonLoginsAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class FakeConnector : IOwnerRuntimeConnector
@@ -293,13 +300,20 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
 
         fixture.Connector.Runtime.Work = new(0, 0, 0);
-        fixture.Connector.Native.State = new(0, 1, 0, false);
-        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
-        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        // A live native operation, a pending sign-in, a credential writer and a possibly live writer each pin the Pod (spec 13.3).
+        foreach (var pinned in new NativeWorkerState[] { new(1, 0, 0, false), new(0, 1, 0, false), new(0, 0, 1, false), new(0, 0, 0, true) })
+        {
+            fixture.Connector.Native.State = pinned;
+            await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+            Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+            Assert.False(fixture.Connector.Native.HostsRetired);
+        }
 
         fixture.Connector.Native.State = new(0, 0, 0, false);
         await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
         Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        // Idle native hosts close first, so their processes settle within the grace period instead of being killed by it.
+        Assert.True(fixture.Connector.Native.HostsRetired);
         Assert.Single(fixture.Pods.Deletes);
         Assert.Null(fixture.Coordinator.TryRunning(owner));
 

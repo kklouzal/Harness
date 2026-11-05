@@ -24,7 +24,12 @@ internal static class OwnerRuntimeRegistration
         services.AddSingleton<OwnerRuntimeStore>();
         services.AddSingleton<OwnerRuntimeFiles>();
         services.AddSingleton<IOwnerPodApi, KubernetesOwnerPodApi>();
-        services.AddSingleton<IOwnerRuntimeConnector, OwnerRuntimeConnector>();
+        services.AddSingleton<IOwnerRuntimeConnector>(provider =>
+        {
+            var configuration = provider.GetRequiredService<IConfiguration>();
+            return new OwnerRuntimeConnector(settings, provider.GetRequiredService<TimeProvider>(),
+                token => HarnessInstance.ReadIdAsync(ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres"), token));
+        });
         services.AddSingleton<IOwnerRuntimeRecovery, OwnerGenerationRecovery>();
         services.AddSingleton<OwnerRuntimeCoordinator>();
         services.AddSingleton<IOwnerRuntimes>(provider => provider.GetRequiredService<OwnerRuntimeCoordinator>());

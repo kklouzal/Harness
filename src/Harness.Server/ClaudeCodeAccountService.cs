@@ -74,6 +74,11 @@ internal sealed class ClaudeCodeAccountService(
     // interleave with it (both need the gate and the exclusive account admission).
     private Task<ProviderAuthenticationStatus>? _statusRead;
 
+    /// <summary>Sign-ins still open, each of which pins the Pod (spec 13.3) until it settles or expires.</summary>
+    internal int PendingLoginCount { get { lock (_stateGate) return _sessions.Values.Count(session => !session.Completion.Task.IsCompleted); } }
+    /// <summary>Login processes whose retirement is not yet proved: possibly live credential writers.</summary>
+    internal int UnsettledWriterCount { get { lock (_stateGate) return _unsettled.Count; } }
+
     public async Task<ProviderAuthenticationStatus> ReadAuthenticationAsync(CancellationToken cancellationToken = default)
     {
         CheckAvailable();

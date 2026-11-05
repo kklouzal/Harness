@@ -117,16 +117,10 @@ Inside its Pod, an execution container always uses `/workspaces` and `/run/harne
 
 The sidecar accepts `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, defaulting to `en_US.UTF-8` and `America/Phoenix`. The locale and IANA zone must exist in its image. Host clock synchronization does not choose either value. Per-agent `$HOME`, `$TMPDIR` and `.tools` are persistent workspace directories; global `/tmp` and `/dev/shm` are bounded volatile mounts.
 
-Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and required CLI identity (`codex-cli 0.164.0`) through the server image/configuration. The Cloak bridge uses `Channels:Cloak:StatePath`, `NodeExecutablePath`, and `BridgeScriptPath`. These settings are implementation paths, not model-visible credentials. The [Dockerfile](../src/Harness.Server/Dockerfile) and package lockfiles are authoritative for shipped tool versions.
+Native CLIs run only in each owner's native worker, at fixed image paths with versions pinned in code and checked at image build ([Native worker](execution.md#owner-pods)); the server has no native configuration, and Compose reports native providers unavailable. The Cloak bridge uses `Channels:Cloak:StatePath`, `NodeExecutablePath`, and `BridgeScriptPath`. These settings are implementation paths, not model-visible credentials. The [Dockerfile](../src/Harness.Server/Dockerfile) and package lockfiles are authoritative for shipped tool versions.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `Codex:ExecutablePath` | `/usr/local/bin/codex` | absolute path of the native Codex CLI; its sibling `codex-code-mode-host` must start |
-| `Codex:HomePath` | `/var/lib/harness/codex` | absolute private Codex home; the effective `CODEX_HOME` must equal it exactly |
-| `Codex:RequiredVersion` | `codex-cli 0.164.0` | exact `--version` output the executable must report before the app-server starts |
-| `ClaudeCode:ExecutablePath` | `/usr/local/bin/claude` | absolute path of the native Claude Code CLI |
-| `ClaudeCode:HomePath` | `/var/lib/harness/claude` | absolute private Claude Code home |
-| `ClaudeCode:RequiredVersion` | `2.1.311 (Claude Code)` | must equal the release this build supports; any other value leaves the provider unavailable |
 | `Channels:Cloak:StatePath` | `/var/lib/harness/channels/cloak` | private per-account bot tokens, identities and keystores |
 | `Channels:Cloak:NodeExecutablePath` | `node` | Node runtime that runs the bridge |
 | `Channels:Cloak:BridgeScriptPath` | `CloakAdapter/bridge.mjs` beside the server | bridge entry point |

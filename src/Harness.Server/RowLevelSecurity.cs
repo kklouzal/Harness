@@ -27,6 +27,7 @@ internal static class RowLevelSecurity
         "side_question_calls", "skill_revision_tombstones", "skill_source_tombstones", "skills", "subagent_tasks",
         "tool_executions", "user_notification_events", "user_skill_settings", "web_push_deliveries", "web_push_subscriptions",
         "managed_attachment_retirements", "channel_inbound_events", "channel_message_mutations", "channel_topology_events",
+        "native_provider_metadata",
     ];
 
     // Table, its foreign key column, parent table, parent key column.

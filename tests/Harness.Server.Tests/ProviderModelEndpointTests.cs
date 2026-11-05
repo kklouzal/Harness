@@ -129,6 +129,12 @@ public sealed class ProviderModelEndpointTests
         }
     }
 
+    // A native catalog is last-known (spec 9.2.4): an explicit refresh verifies it, and the read answers from that.
+    private static async Task RefreshAsync(HttpClient client, ProviderConfig provider)
+    {
+        using var refresh = await client.PostAsync($"/api/providers/{provider.Id}/refresh", null);
+    }
+
     [Fact]
     public async Task Codex_ReturnsParsedCapabilitiesWithExplicitlyNullContext()
     {
@@ -146,6 +152,7 @@ public sealed class ProviderModelEndpointTests
         await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account);
         using var client = factory.CreateClient();
 
+        await RefreshAsync(client, provider);
         using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
@@ -188,6 +195,7 @@ public sealed class ProviderModelEndpointTests
         await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account);
         using var client = factory.CreateClient();
 
+        await RefreshAsync(client, provider);
         using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
@@ -264,6 +272,7 @@ public sealed class ProviderModelEndpointTests
         await using var factory = new CatalogFactory(provider, new StubHandler(_ => Json("{}")), account);
         using var client = factory.CreateClient();
 
+        await RefreshAsync(client, provider);
         using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
         var text = await response.Content.ReadAsStringAsync();
         using var body = JsonDocument.Parse(text);
@@ -287,6 +296,7 @@ public sealed class ProviderModelEndpointTests
             provider, new StubHandler(_ => Json("{}")), account);
         using var client = factory.CreateClient();
 
+        await RefreshAsync(client, provider);
         using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
@@ -318,6 +328,8 @@ public sealed class ProviderModelEndpointTests
         using var client = factory.CreateClient();
         var started = DateTime.UtcNow;
 
+        // HTTP discovery reads live. A native kind's bound applies to the refresh that reads live for it.
+        if (providerType == ProviderTypes.Codex) await RefreshAsync(client, provider);
         using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
 
@@ -404,16 +416,13 @@ public sealed class ProviderModelEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
-                services.RemoveAll<ICodexStartupAdmission>();
-                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<CurrentIdentity>();
                 services.RemoveAll<IProviderRegistryReader>();
-                services.RemoveAll<ICodexAccountService>();
+                NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(accountService));
                 services.RemoveAll<IRuntimeSettingsAccessor>();
                 services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
                 services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(provider));
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
-                services.AddSingleton(accountService);
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
             });
@@ -458,7 +467,7 @@ public sealed class ProviderModelEndpointTests
             throw new NotSupportedException();
 
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false));
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
         public Task<CodexLoginCompletion> PollLoginCompletionAsync(

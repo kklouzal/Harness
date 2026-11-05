@@ -75,6 +75,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapPost("/api/providers/model-catalog", DiscoverProviderModelsAsync);
+        app.MapPost("/api/providers/{providerId:guid}/refresh", RefreshProviderAsync);
         app.MapGet("/api/providers/{providerId:guid}/authentication", GetProviderAuthenticationAsync);
         app.MapGet("/api/providers/{providerId:guid}/capabilities", GetProviderCapabilitiesAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
@@ -542,6 +543,23 @@ internal static class FeatureEndpoints
             TimeSpan.FromSeconds(input.RequestTimeoutSeconds), true, 0, input.EmbeddingDimensions, input.ConfigurationJson);
         try
         {
+            // Discovery is an explicit request, so a native kind wakes its owner's runtime to answer it.
+            if (providerAdapters.TryResolveCapability<IProviderLiveRefreshCapability>(provider.Type, out var live))
+            {
+                var refreshed = await live!.RefreshAsync(provider, cancellationToken);
+                if (refreshed.Models is null)
+                    return Results.Ok(new ProviderModelsResponse(Guid.Empty, provider.Type, "unavailable", "Provider model catalog is unavailable.", []));
+                return Results.Ok(new
+                {
+                    providerId = Guid.Empty,
+                    providerType = provider.Type,
+                    availability = "available",
+                    error = (string?)null,
+                    models = refreshed.Models.Select(ProviderModelResponse.FromProviderModel).ToArray(),
+                    connectionStatus = new ProviderHealthStatus(refreshed.Authentication.Authenticated
+                        ? ProviderHealthState.Reachable : ProviderHealthState.Unavailable).Status
+                });
+            }
             var models = (await providerAdapters.ListModelsAsync(provider, cancellationToken)).Select(ProviderModelResponse.FromProviderModel).ToArray();
             string? connectionStatus = null;
             if (providerAdapters.TryResolveCapability<IProviderHealthCapability>(provider.Type, out var health))
@@ -569,6 +587,36 @@ internal static class FeatureEndpoints
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
             return Results.Ok(new ProviderModelsResponse(Guid.Empty, provider.Type, "unavailable", "Provider model catalog is unavailable.", []));
+        }
+    }
+
+    // The owner asked for current facts about a native provider: this may start the owner's runtime.
+    private static async Task<IResult> RefreshProviderAsync(
+        Guid providerId,
+        IProviderRegistryReader store,
+        ProviderAdapterCatalog providerAdapters,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
+        if (provider is null) return Results.NotFound();
+        if (!providerAdapters.TryResolveCapability<IProviderLiveRefreshCapability>(provider.Type, out var live))
+            return Results.Json(new { error = "This provider has nothing to refresh." }, statusCode: StatusCodes.Status404NotFound);
+        try
+        {
+            var refreshed = await live!.RefreshAsync(provider, cancellationToken);
+            return Results.Ok(new
+            {
+                providerId,
+                status = new ProviderHealthStatus(refreshed.Authentication.Authenticated ? ProviderHealthState.Reachable : ProviderHealthState.Unavailable).Status,
+                authentication = refreshed.Authentication,
+                availability = refreshed.Models is null ? "unavailable" : "available",
+                models = (refreshed.Models ?? []).Select(model => ProviderModelResponse.FromProviderModel(model, provider.ConfigurationJson)).ToArray()
+            });
+        }
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+        {
+            return Results.Json(new { error = "The provider could not be refreshed." }, statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }
 
@@ -628,6 +676,8 @@ internal static class FeatureEndpoints
                         await health.GetHealthAsync(provider, cancellationToken));
                     if (status.State == ProviderHealthState.Reachable)
                         verified |= ProviderCapabilities.Health;
+                    else if (status.State == ProviderHealthState.Unverified)
+                        notes.Add("Health: not checked. Refresh to verify.");
                     else
                     {
                         unavailable |= ProviderCapabilities.Health;
@@ -689,7 +739,9 @@ internal static class FeatureEndpoints
                     var status = ProviderResultContract.Validate(
                         await authentication.GetAuthenticationStatusAsync(
                             provider, cancellationToken));
-                    if (status.Authenticated)
+                    if (!status.Known)
+                        notes.Add("Authentication: not checked. Refresh to verify.");
+                    else if (status.Authenticated)
                         verified |= ProviderCapabilities.Authentication;
                     else
                     {

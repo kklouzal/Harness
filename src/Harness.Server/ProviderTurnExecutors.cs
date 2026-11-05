@@ -24,24 +24,19 @@ internal static class CodexFailureBoundary
     }
 }
 
+// The native worker's side (Execution/NativeWorkerHost.cs): this launches the CLI, so it runs only in an owner's
+// Pod. The server speaks to it through CodexWorkerProviderAdapter, which declares the descriptor below.
 internal sealed class CodexProviderAdapter(
     ICodexAppServerRuntime runtime,
     CodexSettings settings,
     ICodexAuthenticationScopeStore authenticationScope,
     ICodexAccountService? accountService = null) :
     IProviderTurnExecutor,
-    IProviderPlugin,
-    IProviderChatCapability,
     IProviderHealthCapability,
     IProviderModelCatalogCapability,
-    IProviderStreamingChatCapability,
-    IProviderReasoningEffortSelectionCapability,
     IProviderNativeContinuationCapability,
-    IProviderInlineToolExecutionCapability,
-    IProviderPromptCachingCapability,
-    IProviderRunSteeringCapability,
     IProviderAuthenticationCapability,
-    IProviderInteractiveAuthenticationCapability
+    INativeAccountOperations
 {
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
@@ -60,8 +55,6 @@ internal sealed class CodexProviderAdapter(
 
     public string ProviderType => ProviderTypes.Codex;
     public bool SupportsGoalGuidance => true;
-    public ProviderPluginDescriptor Descriptor => PluginDescriptor;
-    public IProviderTurnExecutor TurnExecutor => this;
     public bool SupportsImageToolResults => true;
 
     public async Task<HarnessProviderModelSupport> GetModelSupportAsync(

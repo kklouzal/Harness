@@ -106,10 +106,6 @@ spec:
               # the storage helper's root-owned projects directory or mount points.
               chown 0:1654 /var/lib/harness/workspaces
               chmod 1770 /var/lib/harness/workspaces
-              chown 1654:1654 /var/lib/harness/codex
-              chmod 0700 /var/lib/harness/codex
-              chown 1654:1654 /var/lib/harness/claude
-              chmod 0700 /var/lib/harness/claude
               chown 1654:1654 /var/lib/harness/channels
               chmod 0700 /var/lib/harness/channels
               chown 1654:1654 /var/lib/harness/web-search
@@ -149,10 +145,6 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
-            - name: codex-home
-              mountPath: /var/lib/harness/codex
-            - name: claude-home
-              mountPath: /var/lib/harness/claude
             - name: channel-state
               mountPath: /var/lib/harness/channels
             - name: web-search-state
@@ -352,20 +344,6 @@ spec:
             # helper derives its own node's addresses at mount time and is authoritative.
             - name: ProjectStorage__NodeAddresses
               value: 172.16.0.10,172.16.0.11,172.16.0.12
-            - name: CODEX_HOME
-              value: /var/lib/harness/codex
-            - name: Codex__ExecutablePath
-              value: /usr/local/bin/codex
-            - name: Codex__HomePath
-              value: /var/lib/harness/codex
-            - name: Codex__RequiredVersion
-              value: codex-cli 0.164.0
-            - name: ClaudeCode__ExecutablePath
-              value: /usr/local/bin/claude
-            - name: ClaudeCode__HomePath
-              value: /var/lib/harness/claude
-            - name: ClaudeCode__RequiredVersion
-              value: 2.1.311 (Claude Code)
             - name: Channels__Cloak__VoiceTurnDetection
               value: live
             - name: Channels__Cloak__StatePath
@@ -418,10 +396,6 @@ spec:
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
               mountPropagation: HostToContainer
-            - name: codex-home
-              mountPath: /var/lib/harness/codex
-            - name: claude-home
-              mountPath: /var/lib/harness/claude
             - name: channel-state
               mountPath: /var/lib/harness/channels
             - name: web-search-state
@@ -460,12 +434,6 @@ spec:
         - name: workspaces
           persistentVolumeClaim:
             claimName: harness-workspaces
-        - name: codex-home
-          persistentVolumeClaim:
-            claimName: harness-codex-home
-        - name: claude-home
-          persistentVolumeClaim:
-            claimName: harness-claude-home
         - name: channel-state
           persistentVolumeClaim:
             claimName: harness-channel-state

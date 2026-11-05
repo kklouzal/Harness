@@ -252,7 +252,8 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         const string podUid = "pod-uid";
         await using var execution = await ComponentAsync(settings, owner, generation, OwnerRuntimeSettings.ComponentExecution, podUid, ExecRuntimeClient.ControlProtocolVersion);
         await using var native = await ComponentAsync(settings, owner, generation, OwnerRuntimeSettings.ComponentNative, podUid, NativeWorkerClient.ProtocolVersion);
-        var connector = new OwnerRuntimeConnector(settings, TimeProvider.System);
+        var instance = Guid.NewGuid();
+        var connector = new OwnerRuntimeConnector(settings, TimeProvider.System, _ => Task.FromResult(instance));
         await using var connection = await connector.ConnectAsync(owner, generation, podUid, Token);
         Assert.False(await connector.BothComponentsGoneAsync(owner, generation, Token));
 
@@ -268,7 +269,15 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseKestrel(options => options.ListenUnixSocket(settings.ControlSocketPath(owner, generation, component)));
         var app = builder.Build();
+        // Execution proves its identity by a read; the native worker by a handshake, which also binds the instance it is told.
         app.MapGet("/v1/identity", () => Results.Ok(new { owner, generation, podUid, protocol, runtime = RuntimeIdentity.Current }));
+        app.MapPost("/v1/handshake", async (HttpContext context) =>
+        {
+            var request = await JsonSerializer.DeserializeAsync<NativeHandshakeRequest>(context.Request.Body, NativeBridgeJson.Options, context.RequestAborted);
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync(JsonSerializer.Serialize(
+                new NativeWorkerIdentity(request!.InstanceId, owner, generation, podUid, protocol, RuntimeIdentity.Current, "codex", "claude"), NativeBridgeJson.Options));
+        });
         await app.StartAsync();
         return app;
     }

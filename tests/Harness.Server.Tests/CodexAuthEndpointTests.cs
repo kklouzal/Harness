@@ -14,6 +14,19 @@ public sealed class CodexAuthEndpointTests
     private static readonly DateTimeOffset ExpiresAt =
         DateTimeOffset.UtcNow.AddHours(1);
 
+    private const string AuthenticationPath = "/api/provider-plugins/codex/authentication";
+    private const string RefreshPath = AuthenticationPath + "/refresh";
+    private const string LoginPath = AuthenticationPath + "/login";
+    private static readonly string[] StatusFields =
+        ["accountType", "authenticated", "displayIdentifier", "known", "planType", "runtimeState", "unresolved", "verifiedAt"];
+
+    // Every follow-up names a sign-in this owner and session started (spec 9.2.3), so the test starts one.
+    private static async Task StartLoginAsync(HttpClient client)
+    {
+        using var started = await client.PostAsync(LoginPath, null);
+        Assert.Equal(HttpStatusCode.Created, started.StatusCode);
+    }
+
     [Fact]
     public async Task Account_UnauthenticatedIsNormalBoundedStatus()
     {
@@ -25,16 +38,14 @@ public sealed class CodexAuthEndpointTests
         await using var factory = new CodexAuthFactory(service);
         using var client = factory.CreateClient();
 
-        using var response = await client.GetAsync(
-            "/api/provider-plugins/codex/authentication");
+        using var response = await client.PostAsync(RefreshPath, null);
         var text = await response.Content.ReadAsStringAsync();
         using var body = JsonDocument.Parse(text);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(
-            ["accountType", "authenticated", "displayIdentifier", "planType"],
-            body.RootElement.EnumerateObject().Select(property => property.Name).Order());
+        Assert.Equal(StatusFields, body.RootElement.EnumerateObject().Select(property => property.Name).Order());
         Assert.False(body.RootElement.GetProperty("authenticated").GetBoolean());
+        Assert.True(body.RootElement.GetProperty("known").GetBoolean());
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
         Assert.DoesNotContain("token", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("auth.json", text, StringComparison.OrdinalIgnoreCase);
@@ -52,16 +63,15 @@ public sealed class CodexAuthEndpointTests
         await using var factory = new CodexAuthFactory(service);
         using var client = factory.CreateClient();
 
-        using var response = await client.GetAsync(
-            "/api/provider-plugins/codex/authentication");
+        using var refresh = await client.PostAsync(RefreshPath, null);
+        Assert.Equal(HttpStatusCode.OK, refresh.StatusCode);
+        using var response = await client.GetAsync(AuthenticationPath);
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         using var unsupported = await client.GetAsync(
             "/api/provider-plugins/not-installed/authentication");
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(
-            ["accountType", "authenticated", "displayIdentifier", "planType"],
-            body.RootElement.EnumerateObject().Select(property => property.Name).Order());
+        Assert.Equal(StatusFields, body.RootElement.EnumerateObject().Select(property => property.Name).Order());
         Assert.Equal("owner@example.test",
             body.RootElement.GetProperty("displayIdentifier").GetString());
         Assert.False(body.RootElement.TryGetProperty("email", out _));
@@ -82,13 +92,17 @@ public sealed class CodexAuthEndpointTests
         await using var factory = new CodexAuthFactory(service, reconciler);
         using var client = factory.CreateClient();
 
-        using var response = await client.GetAsync(
-            "/api/provider-plugins/codex/authentication");
+        // A passive read reconciles nothing: it changes no state and starts no Pod.
+        using (var passive = await client.GetAsync(AuthenticationPath))
+            Assert.Equal(HttpStatusCode.OK, passive.StatusCode);
+        Assert.Equal(0, reconciler.CallCount);
+
+        using var response = await client.PostAsync(RefreshPath, null);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(1, reconciler.CallCount);
         Assert.Equal(CodexAuthFactory.User.Id, reconciler.OwnerUserId);
-        Assert.Same(service, reconciler.AccountService);
+        Assert.NotNull(reconciler.VisibleModels);
     }
 
     [Fact]
@@ -165,6 +179,7 @@ public sealed class CodexAuthEndpointTests
         };
         await using var factory = new CodexAuthFactory(service);
         using var client = factory.CreateClient();
+        await StartLoginAsync(client);
 
         using var response = await client.GetAsync(
             "/api/provider-plugins/codex/authentication/login/opaque-login-id?waitSeconds=25");
@@ -193,6 +208,7 @@ public sealed class CodexAuthEndpointTests
         var reconciler = new StubProviderReconciler();
         await using var factory = new CodexAuthFactory(service, reconciler);
         using var client = factory.CreateClient();
+        await StartLoginAsync(client);
 
         using var response = await client.GetAsync(
             "/api/provider-plugins/codex/authentication/login/opaque-login-id");
@@ -264,8 +280,7 @@ public sealed class CodexAuthEndpointTests
         };
         await using var unavailableFactory = new CodexAuthFactory(unavailable);
         using var unavailableClient = unavailableFactory.CreateClient();
-        using var read = await unavailableClient.GetAsync(
-            "/api/provider-plugins/codex/authentication");
+        using var read = await unavailableClient.PostAsync(RefreshPath, null);
         using var start = await unavailableClient.PostAsync(
             "/api/provider-plugins/codex/authentication/login", null);
 
@@ -297,6 +312,7 @@ public sealed class CodexAuthEndpointTests
         };
         await using var factory = new CodexAuthFactory(service);
         using var client = factory.CreateClient();
+        await StartLoginAsync(client);
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.GetAsync(
@@ -327,6 +343,7 @@ public sealed class CodexAuthEndpointTests
         };
         await using var factory = new CodexAuthFactory(service);
         using var client = factory.CreateClient();
+        await StartLoginAsync(client);
         using var response = await client.DeleteAsync(
             "/api/provider-plugins/codex/authentication/login/opaque-login-id");
         var text = await response.Content.ReadAsStringAsync();
@@ -368,6 +385,7 @@ public sealed class CodexAuthEndpointTests
                 "sensitive raw protocol /var/lib/harness/codex")
         });
         using var client = factory.CreateClient();
+        await StartLoginAsync(client);
         using var response = await client.DeleteAsync(
             "/api/provider-plugins/codex/authentication/login/opaque-login-id");
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
@@ -388,16 +406,16 @@ public sealed class CodexAuthEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
-                services.RemoveAll<ICodexStartupAdmission>();
-                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
                 services.AddSingleton<IRuntimeSettingsAccessor>(
                     new StaticRuntimeSettingsAccessor(
                         RuntimeSettingsDefaults.DefaultReservedCompletionTokens));
                 services.RemoveAll<CurrentIdentity>();
                 services.AddSingleton(new CurrentIdentity(User));
-                services.RemoveAll<ICodexAccountService>();
-                services.AddSingleton(accountService);
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(native: new InProcessNativeWorker(accountService)));
+                services.RemoveAll<INativeProviderMetadata>();
+                services.AddSingleton<INativeProviderMetadata>(new InMemoryNativeMetadata());
                 services.RemoveAll<ICodexProviderReconciler>();
                 services.AddSingleton(providerReconciler ?? new StubProviderReconciler());
                 if (timeProvider is not null)
@@ -418,18 +436,18 @@ public sealed class CodexAuthEndpointTests
     {
         internal int CallCount { get; private set; }
         internal Guid? OwnerUserId { get; private set; }
-        internal ICodexAccountService? AccountService { get; private set; }
+        internal IReadOnlyList<ProviderModel>? VisibleModels { get; private set; }
         internal Exception? Failure { get; init; }
 
         public Task ReconcileAsync(
             Guid ownerUserId,
-            ICodexAccountService accountService,
+            IReadOnlyList<ProviderModel> visibleModels,
             CancellationToken cancellationToken = default)
         {
             if (Failure is not null) throw Failure;
             CallCount++;
             OwnerUserId = ownerUserId;
-            AccountService = accountService;
+            VisibleModels = visibleModels;
             return Task.CompletedTask;
         }
     }

@@ -183,8 +183,6 @@ public sealed class ProviderSelectedModelEndpointTests
         protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureServices(services =>
         {
             services.RemoveAll<IHostedService>();
-            services.RemoveAll<ICodexStartupAdmission>();
-            services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
             services.RemoveAll<CurrentIdentity>();
             services.RemoveAll<IProviderRegistryReader>();
             services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));

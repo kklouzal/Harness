@@ -188,6 +188,9 @@ internal sealed class CodexAccountService(
     private Exception? _loginLifecycleFailure;
     private bool _disposed;
 
+    /// <summary>Sign-ins still open, each of which pins the Pod (spec 13.3) until it settles or expires.</summary>
+    internal int PendingLoginCount => _loginSessions.Values.Count(session => !session.Completion.Task.IsCompleted);
+
     public async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();

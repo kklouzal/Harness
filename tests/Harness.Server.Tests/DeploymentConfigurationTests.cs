@@ -243,11 +243,11 @@ public sealed class DeploymentConfigurationTests
             RepositoryRoot, "deploy/kubernetes/workspace-storage.yaml"));
         var resources = yaml.Split("---", StringSplitOptions.TrimEntries);
 
-        Assert.Equal(12, resources.Length);
+        Assert.Equal(8, resources.Length);
+        // Native homes are per owner, provisioned beneath /srv/harness/native (server.yaml's native-state mount).
         var expectedVolumes = new[]
         {
-            "harness-workspaces", "harness-codex-home", "harness-channel-state",
-            "harness-web-search-state", "harness-claude-home", "harness-tools"
+            "harness-workspaces", "harness-channel-state", "harness-web-search-state", "harness-tools"
         };
         var expectedResources = expectedVolumes.SelectMany(name => new[]
         {
@@ -370,15 +370,8 @@ public sealed class DeploymentConfigurationTests
     {
         var dockerfile = File.ReadAllText(Path.Combine(
             RepositoryRoot, "src/Harness.Server/Dockerfile"));
-        var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
-        var kubernetes = File.ReadAllText(Path.Combine(
-            RepositoryRoot, "deploy/kubernetes/server.yaml"));
         string Argument(string name) => Assert.Single(Regex.Matches(
             dockerfile, $@"(?m)^ARG {name}=(\S+)$")).Groups[1].Value;
-        string ComposeValue(string name) => Assert.Single(Regex.Matches(
-            compose, $@"(?m)^\s+{name}: (.+)$")).Groups[1].Value.TrimEnd();
-        string KubernetesValue(string name) => Assert.Single(Regex.Matches(
-            kubernetes, $@"(?m)^\s+- name: {name}\r?\n\s+value: (.+)$")).Groups[1].Value.TrimEnd();
 
         // The image build checks each binary's --version output in these exact forms.
         Assert.Contains("--version)\" = \"codex-cli ${CODEX_VERSION}\"", dockerfile,
@@ -389,15 +382,26 @@ public sealed class DeploymentConfigurationTests
         Assert.Equal(ClaudeCodeSettings.NativeVersion, Argument("CLAUDE_CODE_VERSION"));
         Assert.Equal(ClaudeCodeSettings.NativeVersion + " (Claude Code)",
             ClaudeCodeSettings.DefaultRequiredVersion);
-        foreach (var (name, admitted) in new[]
+    }
+
+    // Spec 9.2.2: every native launch is in an owner's Pod. The server image has no CLI to launch and the deployments
+    // give it no home to launch one in, so this cannot quietly come back as a fallback.
+    [Fact]
+    public void TheServerImageAndDeploymentsHaveNoNativeProviderProcessOrState()
+    {
+        var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var server = dockerfile.Split(" AS final", StringSplitOptions.None)[1];
+        foreach (var gone in new[] { "/usr/local/bin/codex", "/usr/local/bin/claude", "CODEX_HOME", "var/lib/harness/codex", "var/lib/harness/claude" })
+            Assert.DoesNotContain(gone, server, StringComparison.Ordinal);
+        foreach (var file in new[] { "compose.yaml", "deploy/kubernetes/server.yaml", "deploy/kubernetes/workspace-storage.yaml" })
         {
-            ("Codex__RequiredVersion", CodexSettings.DefaultRequiredVersion),
-            ("ClaudeCode__RequiredVersion", ClaudeCodeSettings.DefaultRequiredVersion),
-        })
-        {
-            Assert.Equal(admitted, ComposeValue(name));
-            Assert.Equal(admitted, KubernetesValue(name));
+            var text = File.ReadAllText(Path.Combine(RepositoryRoot, file));
+            foreach (var gone in new[] { "CODEX_HOME", "Codex__", "ClaudeCode__", "codex-home", "claude-home", "codex-data", "claude-data", "/srv/harness/codex", "/srv/harness/claude" })
+                Assert.DoesNotContain(gone, text, StringComparison.Ordinal);
         }
+        var worker = dockerfile.Split(" AS native-worker", StringSplitOptions.None)[1].Split("\nFROM ", StringSplitOptions.None)[0];
+        foreach (var gone in new[] { "/opt/harness-tools", "/workspaces", "harness-exec-launcher", "libharness_bash", "yt-dlp" })
+            Assert.DoesNotContain(gone, worker, StringComparison.Ordinal);
     }
 
     [Fact]

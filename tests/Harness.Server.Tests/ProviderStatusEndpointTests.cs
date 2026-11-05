@@ -40,7 +40,9 @@ public sealed class ProviderStatusEndpointTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(ProviderTypes.Codex, body.RootElement.GetProperty("provider").GetString());
         Assert.Equal("gpt-codex", body.RootElement.GetProperty("model").GetString());
-        Assert.Equal("reachable", body.RootElement.GetProperty("status").GetString());
+        // A passive read checked nothing, so it says so: it neither starts the Pod nor claims a signed-in or signed-out account.
+        Assert.Equal("unverified", body.RootElement.GetProperty("status").GetString());
+        Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
         Assert.Equal("unavailable", body.RootElement.GetProperty("contextCapabilityStatus").GetString());
         Assert.Equal("unavailable", body.RootElement.GetProperty("compatibilityStatus").GetString());
         Assert.Empty(handler.Requests);
@@ -68,6 +70,26 @@ public sealed class ProviderStatusEndpointTests
                 "chatgpt", "owner@example.invalid", "pro", true, true)));
         using var client = factory.CreateClient();
 
+        // The capabilities read is passive: before anything is verified, none of this can be known.
+        using (var passive = await client.GetAsync($"/api/providers/{provider.Id}/capabilities"))
+        {
+            using var before = JsonDocument.Parse(await passive.Content.ReadAsStringAsync());
+            var names = before.RootElement.GetProperty("unverifiedCapabilityNames").EnumerateArray().Select(item => item.GetString()).ToArray();
+            Assert.Contains("health", names);
+            Assert.Contains("authentication", names);
+            Assert.Contains("modelCatalog", before.RootElement.GetProperty("unavailableCapabilityNames").EnumerateArray().Select(item => item.GetString()));
+        }
+        Assert.Equal(0, ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
+
+        // An explicit refresh verifies what it can, and the next passive read reports its result.
+        using (var refresh = await client.PostAsync($"/api/providers/{provider.Id}/refresh", null))
+        {
+            Assert.Equal(HttpStatusCode.OK, refresh.StatusCode);
+            using var refreshed = JsonDocument.Parse(await refresh.Content.ReadAsStringAsync());
+            Assert.Equal("reachable", refreshed.RootElement.GetProperty("status").GetString());
+        }
+        Assert.Contains(((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).Acquired, item => item.Purpose == OwnerRuntimePurpose.Native);
+
         using var response = await client.GetAsync(
             $"/api/providers/{provider.Id}/capabilities");
         using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
@@ -79,12 +101,12 @@ public sealed class ProviderStatusEndpointTests
             .GetProperty("unverifiedCapabilities").GetInt32();
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.True(verified.HasFlag(ProviderCapabilities.Health));
+        Assert.True(unverified.HasFlag(ProviderCapabilities.Health));
         Assert.True(verified.HasFlag(ProviderCapabilities.Authentication));
         Assert.True(unavailable.HasFlag(ProviderCapabilities.ModelCatalog));
         Assert.True(unverified.HasFlag(ProviderCapabilities.Chat));
         Assert.True(unverified.HasFlag(ProviderCapabilities.InlineToolExecution));
-        Assert.Contains("health", body.RootElement
+        Assert.Contains("authentication", body.RootElement
             .GetProperty("verifiedCapabilityNames").EnumerateArray()
             .Select(item => item.GetString()));
         Assert.Contains("modelCatalog", body.RootElement
@@ -309,8 +331,6 @@ public sealed class ProviderStatusEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
-                services.RemoveAll<ICodexStartupAdmission>();
-                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<CurrentIdentity>();
                 services.RemoveAll<IProviderRegistryReader>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
@@ -327,10 +347,7 @@ public sealed class ProviderStatusEndpointTests
                         true,
                         0)));
                 if (codexAccountService is not null)
-                {
-                    services.RemoveAll<ICodexAccountService>();
-                    services.AddSingleton(codexAccountService);
-                }
+                    NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(codexAccountService));
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);

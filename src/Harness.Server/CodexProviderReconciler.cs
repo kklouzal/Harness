@@ -2,9 +2,11 @@ using Npgsql;
 
 internal interface ICodexProviderReconciler
 {
+    // Takes the catalog rather than a way to read one: model truth is resolved before any
+    // database transaction, so native latency can never hold registry locks.
     Task ReconcileAsync(
         Guid ownerUserId,
-        ICodexAccountService accountService,
+        IReadOnlyList<ProviderModel> visibleModels,
         CancellationToken cancellationToken = default);
 }
 
@@ -12,20 +14,15 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
 {
     internal const string ManagedProviderName = "Codex subscription";
     internal const int ManagedProviderTimeoutSeconds = 120;
-    private static readonly TimeSpan DiscoveryTimeout = TimeSpan.FromSeconds(30);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
     public async Task ReconcileAsync(
         Guid ownerUserId,
-        ICodexAccountService accountService,
+        IReadOnlyList<ProviderModel> visibleModels,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(accountService);
-
-        // Model truth is resolved before opening a database transaction so app-server
-        // latency can never hold registry locks.
-        var visibleModels = await ListVisibleTextModelsAsync(accountService, cancellationToken);
+        ArgumentNullException.ThrowIfNull(visibleModels);
         if (visibleModels.Count == 0)
             throw new CodexAppServerProtocolException("Codex app-server returned no visible text-capable models.");
 
@@ -125,30 +122,14 @@ internal sealed class CodexProviderReconciler(IConfiguration configuration) : IC
 
         await transaction.CommitAsync(cancellationToken);
     }
-
-    private static async Task<IReadOnlyList<ProviderModel>> ListVisibleTextModelsAsync(
-        ICodexAccountService accountService,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            return ProviderModelCatalogContract.Normalize(
-                await CodexProviderAdapter.ListVisibleTextModelsAsync(
-                    accountService, DiscoveryTimeout, cancellationToken));
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException(
-                "Codex model discovery exceeded its configured timeout.");
-        }
-    }
 }
+
 internal sealed class CodexAuthenticationReconciler(
     ICodexProviderReconciler reconciler,
-    ICodexAccountService accountService) : IProviderAuthenticationReconciler
+    CodexWorkerProviderAdapter adapter) : IProviderAuthenticationReconciler
 {
     public string ProviderType => ProviderTypes.Codex;
 
-    public Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
-        reconciler.ReconcileAsync(ownerUserId, accountService, cancellationToken);
+    public async Task ReconcileAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+        await reconciler.ReconcileAsync(ownerUserId, await adapter.ReadVerifiedModelsAsync(ownerUserId, cancellationToken), cancellationToken);
 }

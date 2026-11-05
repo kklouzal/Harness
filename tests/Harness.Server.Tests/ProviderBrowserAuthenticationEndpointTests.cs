@@ -564,8 +564,6 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
-                services.RemoveAll<ICodexStartupAdmission>();
-                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<IRuntimeSettingsAccessor>();
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(
                     RuntimeSettingsDefaults.DefaultReservedCompletionTokens));
@@ -611,22 +609,22 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
 
         public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
             ProviderConfig provider, CancellationToken cancellationToken) =>
-            GetAuthenticationStatusAsync(cancellationToken);
+            GetAuthenticationStatusAsync(new ProviderAuthenticationActor(provider.OwnerUserId, null), cancellationToken);
 
-        public virtual Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(CancellationToken cancellationToken) =>
+        public virtual Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken) =>
             Task.FromResult(new ProviderAuthenticationStatus(true, "subscription"));
 
-        public Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(CancellationToken cancellationToken) =>
+        public Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken) =>
             Task.FromResult(new ProviderAuthenticationChallenge(
                 "opaque-session", "https://auth.example.test/authorize", null, ExpiresAt,
                 ProviderAuthenticationFlowKind.BrowserAuthorizationCode));
 
         public virtual Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(
-            string loginId, TimeSpan wait, CancellationToken cancellationToken) =>
+            ProviderAuthenticationActor actor, string loginId, TimeSpan wait, CancellationToken cancellationToken) =>
             throw new NotSupportedException();
 
         public virtual Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(
-            string loginId, CancellationToken cancellationToken) => throw new NotSupportedException();
+            ProviderAuthenticationActor actor, string loginId, CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
     private sealed class BrowserPlugin : DefaultUnsupportedPlugin, IProviderInteractiveAuthenticationCapability
@@ -648,7 +646,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
         internal string? LastCode { get; private set; }
 
         public Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(
-            string loginId, string authorizationCode, CancellationToken cancellationToken)
+            ProviderAuthenticationActor actor, string loginId, string authorizationCode, CancellationToken cancellationToken)
         {
             SubmitCalls++;
             LastLoginId = loginId;
@@ -656,17 +654,17 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
             return Submit(loginId, authorizationCode, cancellationToken);
         }
 
-        public override Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(CancellationToken cancellationToken)
+        public override Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken)
         {
             StatusCalls++;
             return ReadStatus(cancellationToken);
         }
 
         public override Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(
-            string loginId, TimeSpan wait, CancellationToken cancellationToken) => Poll(loginId, wait, cancellationToken);
+            ProviderAuthenticationActor actor, string loginId, TimeSpan wait, CancellationToken cancellationToken) => Poll(loginId, wait, cancellationToken);
 
         public override Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(
-            string loginId, CancellationToken cancellationToken) => Cancel(loginId, cancellationToken);
+            ProviderAuthenticationActor actor, string loginId, CancellationToken cancellationToken) => Cancel(loginId, cancellationToken);
     }
 
     private sealed class FragmentedReadStream(byte[] bytes, int fragmentSize) : Stream

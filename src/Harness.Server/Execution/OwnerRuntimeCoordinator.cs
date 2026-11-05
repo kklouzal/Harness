@@ -347,6 +347,8 @@ internal sealed class OwnerRuntimeCoordinator(
                         var connection = await connector.ConnectAsync(row.OwnerUserId, generation, uid, cancellationToken);
                         foreach (var recovery in recoveries)
                             await recovery.OnGenerationReadyAsync(row.OwnerUserId, generation, connection.Execution, cancellationToken);
+                        // This server lost every sign-in's session binding, so none can be followed up. Pending ones would only pin the Pod.
+                        await connection.Native.AbandonLoginsAsync(cancellationToken);
                         entry.Generation = generation;
                         entry.PodUid = uid;
                         entry.Connection = connection;
@@ -410,6 +412,8 @@ internal sealed class OwnerRuntimeCoordinator(
         {
             if (Volatile.Read(ref entry.Leases) > 0) return;
             if (!await IsSettledForDrainAsync(entry.Connection!, cancellationToken)) return;
+            // Idle native hosts close before the Pod is deleted, so their processes settle under the grace period rather than be killed by it.
+            if (!(await entry.Connection!.Native.RetireIdleHostsAsync(cancellationToken)).SettlementConfirmed) return;
             var drainDeadline = timeProvider.GetUtcNow() + settings.TerminationGrace;
             if (!await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Draining, null, null, drainDeadline, cancellationToken)) return;
             await DropConnectionAsync(entry, generation);

@@ -2104,7 +2104,7 @@ internal sealed class RunWorker(
                         },
                             MaxCompletionTokens: maxCompletionTokens,
                             ThinkingTokenBudget: -1,
-                            WorkingDirectory: executionRoot.ServerPath,
+                            RunId: claim.Id,
                             ToolCallStartedCallback: call =>
                             {
                                 ProviderResultContract.ValidateToolCallStart(call);
