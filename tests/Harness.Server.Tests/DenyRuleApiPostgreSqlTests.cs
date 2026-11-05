@@ -185,6 +185,9 @@ public sealed class DenyRuleApiPostgreSqlTests
             }, TestContext.Current.CancellationToken);
             Assert.Equal(HttpStatusCode.OK, moved.StatusCode);
             Assert.Equal(DenyRuleDefaults.Global.Count + 1, (await Json(moved)).GetProperty("position").GetInt32());
+            // A global rule belongs to the instance, so the other Administrator now sees and governs it too.
+            Assert.Equal(DenyRuleDefaults.Global.Count + 1, (await Json(await otherClient.GetAsync("/api/rules", TestContext.Current.CancellationToken)))
+                .GetProperty("rules").GetArrayLength());
 
             using (var deleted = await client.DeleteAsync($"/api/rules/{id}", TestContext.Current.CancellationToken))
                 Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);

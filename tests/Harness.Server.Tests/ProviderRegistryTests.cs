@@ -266,7 +266,7 @@ public sealed class ProviderRegistryTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            await TestDatabase.InitializeAsync(configuration);
+            var owner = await TestDatabase.InitializeAsync(configuration);
             await using var connection = await OpenAsync(schemaConnectionString);
             await using (var installLegacyAndOperatorChecks = new NpgsqlCommand("""
                 ALTER TABLE providers DROP CONSTRAINT providers_type_check;
@@ -280,20 +280,16 @@ public sealed class ProviderRegistryTests
                 """, connection))
                 await installLegacyAndOperatorChecks.ExecuteNonQueryAsync();
 
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
             var afterMigration = await ReadProviderCheckStructureAsync(connection);
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
             var afterRestart = await ReadProviderCheckStructureAsync(connection);
 
             Assert.Equal(afterMigration, afterRestart);
             Assert.Single(afterRestart, check => check.Name == "providers_transport_check");
             Assert.Single(afterRestart, check => check.Name == "operator_providers_base_url_policy");
+            Assert.Single(afterRestart, check => check.Name == "providers_scope_by_kind");
             Assert.DoesNotContain(afterRestart, check => check.Name.StartsWith("providers_base_url_check", StringComparison.Ordinal));
-
-            var ownerId = await ScalarGuidAsync(connection, """
-                SELECT id FROM users
-                WHERE trusted_lan_identity_key = 'provider-transport-migration'
-                """);
 
             async Task InsertProvider(string type, string? baseUrl)
             {
@@ -303,7 +299,8 @@ public sealed class ProviderRegistryTests
                         request_timeout_seconds, enabled, display_order)
                     VALUES (gen_random_uuid(), @owner, @name, @type, @base_url, 'migration-model', 30, TRUE, 10)
                     """, connection);
-                command.Parameters.AddWithValue("owner", ownerId);
+                command.Parameters.Add("owner", NpgsqlTypes.NpgsqlDbType.Uuid).Value =
+                    ProviderScope.IsNative(type) ? owner.Id : DBNull.Value;
                 command.Parameters.AddWithValue("name", $"{type} migration fixture");
                 command.Parameters.AddWithValue("type", type);
                 command.Parameters.Add("base_url", NpgsqlTypes.NpgsqlDbType.Text).Value =
@@ -389,7 +386,7 @@ public sealed class ProviderRegistryTests
             Assert.All(await ReadBoundedChecksAsync(), check =>
                 Assert.Contains(legacyBound, check.Definition, StringComparison.Ordinal));
 
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
             var afterMigration = await ReadBoundedChecksAsync();
             var providerChecksAfterMigration = await ReadProviderCheckStructureAsync(connection);
             Assert.Equal(current, afterMigration);
@@ -397,23 +394,18 @@ public sealed class ProviderRegistryTests
             Assert.DoesNotContain(providerChecksAfterMigration,
                 check => check.Name.StartsWith("__harness_expected", StringComparison.Ordinal));
 
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
             Assert.Equal(afterMigration, await ReadBoundedChecksAsync());
             Assert.Equal(providerChecksAfterMigration, await ReadProviderCheckStructureAsync(connection));
 
-            var ownerId = await ScalarGuidAsync(connection, """
-                SELECT id FROM users
-                WHERE trusted_lan_identity_key = 'provider-timeout-migration'
-                """);
             async Task InsertProvider(int timeoutSeconds)
             {
                 await using var command = new NpgsqlCommand("""
                     INSERT INTO providers (
                         id, owner_user_id, name, type, base_url, model,
                         request_timeout_seconds, enabled, display_order)
-                    VALUES (gen_random_uuid(), @owner, @name, 'vllm', 'https://timeout.invalid/', 'm', @timeout, TRUE, 10)
+                    VALUES (gen_random_uuid(), NULL, @name, 'vllm', 'https://timeout.invalid/', 'm', @timeout, TRUE, 10)
                     """, connection);
-                command.Parameters.AddWithValue("owner", ownerId);
                 command.Parameters.AddWithValue("name", $"timeout {timeoutSeconds}");
                 command.Parameters.AddWithValue("timeout", timeoutSeconds);
                 await command.ExecuteNonQueryAsync();
@@ -441,7 +433,7 @@ public sealed class ProviderRegistryTests
         try
         {
             await using var connection = await OpenAsync(connectionString);
-            var llamaProvider = Assert.Single(await ReadProvidersAsync(connection, owner.Id));
+            var llamaProvider = Assert.Single(await ReadSharedProvidersAsync(connection));
 
             async Task<Guid> InsertProvider(string type, string? baseUrl)
             {
@@ -450,10 +442,9 @@ public sealed class ProviderRegistryTests
                     INSERT INTO providers (
                         id, owner_user_id, name, type, base_url, model,
                         request_timeout_seconds, enabled, display_order)
-                    VALUES (@id, @owner, @name, @type, @base_url, 'snapshot-model', 30, TRUE, 10)
+                    VALUES (@id, NULL, @name, @type, @base_url, 'snapshot-model', 30, TRUE, 10)
                     """, connection);
                 command.Parameters.AddWithValue("id", id);
-                command.Parameters.AddWithValue("owner", owner.Id);
                 command.Parameters.AddWithValue("name", $"{type} constraint fixture");
                 command.Parameters.AddWithValue("type", type);
                 command.Parameters.Add("base_url", NpgsqlTypes.NpgsqlDbType.Text).Value =
@@ -581,13 +572,17 @@ public sealed class ProviderRegistryTests
 
             await using (var connection = await OpenAsync(connectionString))
             {
+                Assert.Empty(await ReadSharedProvidersAsync(connection));
                 Assert.Equal(0L, await ScalarLongAsync(connection,
                     "SELECT count(*) FROM providers WHERE owner_user_id=@owner", empty.Id));
+                // The instance row always exists and starts empty; an account gets no row of its own.
+                Assert.Equal(1L, await ScalarLongAsync(connection,
+                    "SELECT count(*) FROM provider_defaults WHERE owner_user_id IS NULL AND default_chat_provider_id IS NULL"));
                 Assert.Equal(0L, await ScalarLongAsync(connection,
-                    "SELECT count(*) FROM provider_defaults WHERE owner_user_id IS NULL", empty.Id));
+                    "SELECT count(*) FROM provider_defaults WHERE owner_user_id=@owner", empty.Id));
                 Assert.Equal(1L, await ScalarLongAsync(connection, "SELECT count(*) FROM runtime_settings"));
                 Assert.Equal(3L, await ScalarLongAsync(connection,
-                    "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('providers','provider_defaults','provider_registry_imports')"));
+                    "SELECT count(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('providers','provider_defaults','provider_registry_imports')"));
             }
 
             var chatConfiguration = Configuration(
@@ -600,14 +595,16 @@ public sealed class ProviderRegistryTests
             var chat = await TestDatabase.InitializeAsync(chatConfiguration);
             users.Add(chat.Id);
 
+            Guid importedId;
             await using (var connection = await OpenAsync(connectionString))
             {
-                var imported = await ReadProvidersAsync(connection, chat.Id);
+                var imported = await ReadSharedProvidersAsync(connection);
                 var provider = Assert.Single(imported);
+                importedId = provider.Id;
                 Assert.Equal("http://chat.invalid/root/", provider.BaseUrl);
                 Assert.Equal("chat-model", provider.Model);
                 Assert.Equal(17, provider.RequestTimeoutSeconds);
-                var defaults = await ReadDefaultsAsync(connection, chat.Id);
+                var defaults = await ReadDefaultsAsync(connection);
                 Assert.Equal(provider.Id, defaults.Chat);
                 Assert.Equal(provider.Id, defaults.Compaction);
 
@@ -617,41 +614,82 @@ public sealed class ProviderRegistryTests
                 await edit.ExecuteNonQueryAsync();
             }
 
+            // The flags hold through the import and the whole migration, so the operator's edit stands.
             await TestDatabase.InitializeAsync(chatConfiguration);
+            await DatabaseInitializer.MigrateAsync(chatConfiguration);
             await using (var connection = await OpenAsync(connectionString))
             {
-                var provider = Assert.Single(await ReadProvidersAsync(connection, chat.Id));
+                var provider = Assert.Single(await ReadSharedProvidersAsync(connection));
                 Assert.Equal("Edited provider", provider.Name);
                 Assert.Equal("edited-model", provider.Model);
                 Assert.False(provider.Enabled);
+                Assert.Equal(1L, await ScalarLongAsync(connection,
+                    "SELECT count(*) FROM provider_registry_imports WHERE singleton AND chat_imported AND compaction_imported"));
             }
 
-            var distinctConfiguration = Configuration(
+            // A later account, even with different configuration in front of it, imports nothing.
+            var later = await TestDatabase.InitializeAsync(Configuration(
                 connectionString,
-                $"provider-distinct-{Guid.NewGuid():N}",
-                "Distinct",
-                ("LlamaCpp:BaseUrl", "https://chat.invalid/v1/"),
-                ("LlamaCpp:Model", "chat"),
+                $"provider-later-{Guid.NewGuid():N}",
+                "Later",
+                ("LlamaCpp:BaseUrl", "https://later.invalid/v1/"),
+                ("LlamaCpp:Model", "later"),
                 ("LlamaCpp:RequestTimeoutSeconds", "20"),
-                ("Compaction:BaseUrl", "https://compact.invalid/v1"),
-                ("Compaction:Model", "compact"),
-                ("Compaction:RequestTimeoutSeconds", "21"));
-            var distinct = await TestDatabase.InitializeAsync(distinctConfiguration);
-            users.Add(distinct.Id);
-
+                ("Compaction:BaseUrl", "https://later-compact.invalid/v1"),
+                ("Compaction:Model", "later-compact"),
+                ("Compaction:RequestTimeoutSeconds", "21")));
+            users.Add(later.Id);
             await using (var connection = await OpenAsync(connectionString))
             {
-                var providers = await ReadProvidersAsync(connection, distinct.Id);
-                Assert.Equal(2, providers.Count);
-                Assert.Equal(new[] { 0, 1 }, providers.Select(provider => provider.DisplayOrder));
-                var defaults = await ReadDefaultsAsync(connection, distinct.Id);
-                Assert.Equal(providers[0].Id, defaults.Chat);
-                Assert.Equal(providers[1].Id, defaults.Compaction);
+                Assert.Equal(importedId, Assert.Single(await ReadSharedProvidersAsync(connection)).Id);
+                Assert.Equal(importedId, (await ReadDefaultsAsync(connection)).Compaction);
+                Assert.Equal(0L, await ScalarLongAsync(connection,
+                    "SELECT count(*) FROM provider_defaults WHERE owner_user_id=@owner", later.Id));
+
+                // Neither does a removal bring the import back.
+                await using var remove = new NpgsqlCommand("""
+                    UPDATE provider_defaults SET default_chat_provider_id=NULL, default_compaction_provider_id=NULL WHERE owner_user_id IS NULL;
+                    DELETE FROM providers WHERE owner_user_id IS NULL;
+                    """, connection);
+                await remove.ExecuteNonQueryAsync();
             }
+            await TestDatabase.InitializeAsync(chatConfiguration);
+            await using (var connection = await OpenAsync(connectionString))
+                Assert.Empty(await ReadSharedProvidersAsync(connection));
         }
         finally
         {
             await PostgresTestSupport.DeleteUsers(connectionString, users.ToArray());
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task Bootstrap_ImportsDistinctChatAndCompactionSectionsInDisplayOrder()
+    {
+        var connectionString = InstanceScope.ConnectionString!;
+        var distinct = await TestDatabase.InitializeAsync(Configuration(
+            connectionString,
+            $"provider-distinct-{Guid.NewGuid():N}",
+            "Distinct",
+            ("LlamaCpp:BaseUrl", "https://chat.invalid/v1/"),
+            ("LlamaCpp:Model", "chat"),
+            ("LlamaCpp:RequestTimeoutSeconds", "20"),
+            ("Compaction:BaseUrl", "https://compact.invalid/v1"),
+            ("Compaction:Model", "compact"),
+            ("Compaction:RequestTimeoutSeconds", "21")));
+        try
+        {
+            await using var connection = await OpenAsync(connectionString);
+            var providers = await ReadSharedProvidersAsync(connection);
+            Assert.Equal(2, providers.Count);
+            Assert.Equal(new[] { 0, 1 }, providers.Select(provider => provider.DisplayOrder));
+            var defaults = await ReadDefaultsAsync(connection);
+            Assert.Equal(providers[0].Id, defaults.Chat);
+            Assert.Equal(providers[1].Id, defaults.Compaction);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, distinct.Id);
         }
     }
 
@@ -695,10 +733,13 @@ public sealed class ProviderRegistryTests
 
             await using (var connection = await OpenAsync(connectionString))
             {
-                var providers = await ReadProvidersAsync(connection, owner.Id);
-                Assert.Equal(2, providers.Count);
-                var defaults = await ReadDefaultsAsync(connection, owner.Id);
-                Assert.Equal(codexId, defaults.Chat);
+                var providers = await ReadSharedProvidersAsync(connection);
+                Assert.Single(providers);
+                Assert.Single(await ReadNativeProvidersAsync(connection, owner.Id));
+                var defaults = await ReadDefaultsAsync(connection);
+                Assert.Null(defaults.Chat);
+                Assert.Equal(codexId, await EffectiveChatAsync(connection, owner.Id));
+                Assert.NotNull(defaults.Compaction);
                 Assert.Equal(defaults.Compaction, defaults.Embedding);
                 Assert.Equal(7, providers.Single(item => item.Id == defaults.Embedding).EmbeddingDimensions);
             }
@@ -719,18 +760,22 @@ public sealed class ProviderRegistryTests
 
             await using (var connection = await OpenAsync(connectionString))
             {
-                Assert.Equal(3, (await ReadProvidersAsync(connection, owner.Id)).Count);
-                Assert.Equal(codexId, (await ReadDefaultsAsync(connection, owner.Id)).Chat);
+                var providers = await ReadSharedProvidersAsync(connection);
+                Assert.Equal(2, providers.Count);
+                // The import fills the instance's empty Chat default; this account's preference stays in force.
+                var instanceChat = (await ReadDefaultsAsync(connection)).Chat;
+                Assert.Equal("imported-chat-model", providers.Single(item => item.Id == instanceChat).Model);
+                Assert.Equal(codexId, await EffectiveChatAsync(connection, owner.Id));
                 await using var marker = new NpgsqlCommand("""
                     SELECT chat_imported, compaction_imported, embedding_imported
-                    FROM provider_registry_imports WHERE owner_user_id=@owner
+                    FROM provider_registry_imports
                     """, connection);
-                marker.Parameters.AddWithValue("owner", owner.Id);
                 await using var reader = await marker.ExecuteReaderAsync();
                 Assert.True(await reader.ReadAsync());
                 Assert.True(reader.GetBoolean(0));
                 Assert.True(reader.GetBoolean(1));
                 Assert.True(reader.GetBoolean(2));
+                Assert.False(await reader.ReadAsync());
             }
         }
         finally
@@ -766,9 +811,9 @@ public sealed class ProviderRegistryTests
 
             await using (var connection = await OpenAsync(connectionString))
             {
-                var providers = await ReadProvidersAsync(connection, owner.Id);
+                var providers = await ReadSharedProvidersAsync(connection);
                 Assert.Equal(2, providers.Count);
-                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                var defaults = await ReadDefaultsAsync(connection);
                 Assert.NotNull(defaults.Compaction);
                 Assert.Equal(defaults.Compaction, defaults.Embedding);
                 Assert.NotEqual(defaults.Chat, defaults.Embedding);
@@ -779,8 +824,8 @@ public sealed class ProviderRegistryTests
             await TestDatabase.InitializeAsync(configuration);
             await using (var connection = await OpenAsync(connectionString))
             {
-                Assert.Equal(2, (await ReadProvidersAsync(connection, owner.Id)).Count);
-                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                Assert.Equal(2, (await ReadSharedProvidersAsync(connection)).Count);
+                var defaults = await ReadDefaultsAsync(connection);
                 Assert.Equal(defaults.Compaction, defaults.Embedding);
             }
         }
@@ -803,11 +848,10 @@ public sealed class ProviderRegistryTests
             Guid chatId;
             await using (var connection = await OpenAsync(connectionString))
             {
-                chatId = (await ReadDefaultsAsync(connection, owner.Id)).Chat;
+                chatId = (await ReadDefaultsAsync(connection)).Chat!.Value;
                 await using var edit = new NpgsqlCommand(
-                    "UPDATE providers SET type='tensorfold', name='User-selected TensorFold' WHERE id=@id AND owner_user_id=@owner", connection);
+                    "UPDATE providers SET type='tensorfold', name='User-selected TensorFold' WHERE id=@id AND owner_user_id IS NULL", connection);
                 edit.Parameters.AddWithValue("id", chatId);
-                edit.Parameters.AddWithValue("owner", owner.Id);
                 Assert.Equal(1, await edit.ExecuteNonQueryAsync());
             }
             var startup = Configuration(connectionString, identityKey, "TensorFold reuse isolation",
@@ -816,8 +860,8 @@ public sealed class ProviderRegistryTests
             await TestDatabase.InitializeAsync(startup);
             await TestDatabase.InitializeAsync(startup);
             await using var verified = await OpenAsync(connectionString);
-            var defaults = await ReadDefaultsAsync(verified, owner.Id);
-            var providers = await ReadProvidersAsync(verified, owner.Id);
+            var defaults = await ReadDefaultsAsync(verified);
+            var providers = await ReadSharedProvidersAsync(verified);
             Assert.Equal(2, providers.Count);
             Assert.Equal(chatId, defaults.Chat);
             Assert.NotEqual(chatId, defaults.Embedding);
@@ -858,7 +902,7 @@ public sealed class ProviderRegistryTests
             Guid managedDefault;
             await using (var connection = await OpenAsync(connectionString))
             {
-                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                var defaults = await ReadDefaultsAsync(connection);
                 managedDefault = defaults.Embedding!.Value;
                 await using var edit = new NpgsqlCommand(
                     "UPDATE providers SET name='User managed embedding' WHERE id=@id", connection);
@@ -881,9 +925,9 @@ public sealed class ProviderRegistryTests
 
             await using (var connection = await OpenAsync(connectionString))
             {
-                var providers = await ReadProvidersAsync(connection, owner.Id);
+                var providers = await ReadSharedProvidersAsync(connection);
                 Assert.Equal(2, providers.Count);
-                var defaults = await ReadDefaultsAsync(connection, owner.Id);
+                var defaults = await ReadDefaultsAsync(connection);
                 Assert.Equal(managedDefault, defaults.Embedding);
                 Assert.Equal("User managed embedding", providers.Single(provider => provider.Id == managedDefault).Name);
                 Assert.Equal(3, providers.Single(provider => provider.Id == managedDefault).EmbeddingDimensions);
@@ -940,20 +984,18 @@ public sealed class ProviderRegistryTests
                     configuration = new { baseUrl = "http://192.168.1.50:8888" }
                 }));
 
-            var updated = Assert.Single(
-                (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
-                provider => provider.Id == created.Id);
+            var updated = Assert.Single(await ListSharedAsync(client), provider => provider.Id == created.Id);
             Assert.Equal("TensorFold updated", updated.Name);
             Assert.Equal("http://192.168.1.50:8888/", updated.BaseUrl);
             Assert.Equal(300, updated.RequestTimeoutSeconds);
             Assert.Equal(updated.BaseUrl, updated.Configuration.GetProperty("baseUrl").GetString());
 
-            foreach (var purpose in new[] { "chat", "compaction", "memory-curator", "goal-ledger", "skill-learning" })
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsync($"/api/admin/providers/default-chat/{created.Id}", null));
+            foreach (var purpose in new[] { "compaction", "memory-curator", "goal-ledger", "skill-learning" })
                 await AssertStatusAsync(HttpStatusCode.NoContent,
                     client.PutAsync($"/api/providers/default-{purpose}/{created.Id}", null));
-            var selected = Assert.Single(
-                (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
-                provider => provider.Id == created.Id);
+            var selected = Assert.Single(await ListSharedAsync(client), provider => provider.Id == created.Id);
             Assert.True(selected.IsDefaultChat);
             Assert.True(selected.IsDefaultCompaction);
             Assert.True(selected.IsDefaultMemoryCurator);
@@ -965,9 +1007,7 @@ public sealed class ProviderRegistryTests
             foreach (var purpose in new[] { "speech-to-text", "text-to-speech", "image-generation" })
                 await AssertStatusAsync(HttpStatusCode.Conflict,
                     client.PutAsync($"/api/providers/default-{purpose}/{created.Id}", null));
-            Assert.DoesNotContain(
-                (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
-                provider => provider.IsDefaultEmbedding);
+            Assert.DoesNotContain(await ListSharedAsync(client), provider => provider.IsDefaultEmbedding);
         }
         finally
         {
@@ -1020,8 +1060,9 @@ public sealed class ProviderRegistryTests
                     StringComparison.Ordinal);
             }
 
-            var providers = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            var providers = await ListSharedAsync(client);
             Assert.Equal(2, providers.Length);
+            Assert.All(providers, provider => Assert.Null(provider.OwnerUserId));
             Assert.Equal(created.Id, providers[0].Id);
             Assert.Equal(new[] { 0, 1 }, providers.Select(provider => provider.DisplayOrder));
 
@@ -1055,11 +1096,12 @@ public sealed class ProviderRegistryTests
             Assert.Equal(HttpStatusCode.Created, codexResponse.StatusCode);
             var codex = (await codexResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
             Assert.Equal("codex", codex.Type);
+            Assert.Equal(owner.Id, codex.OwnerUserId);
             Assert.Null(codex.BaseUrl);
             Assert.Null(codex.EmbeddingDimensions);
             await using (var connection = await OpenAsync(connectionString))
             {
-                var storedCodex = (await ReadProvidersAsync(connection, owner.Id))
+                var storedCodex = (await ReadNativeProvidersAsync(connection, owner.Id))
                     .Single(provider => provider.Id == codex.Id);
                 Assert.Null(storedCodex.BaseUrl);
             }
@@ -1096,7 +1138,19 @@ public sealed class ProviderRegistryTests
                 displayOrder = 2
             });
             Assert.Equal(HttpStatusCode.Created, sameEndpoint.StatusCode);
-            Assert.Equal(5, (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!.Length);
+            Assert.Equal(4, (await ListSharedAsync(client)).Length);
+            // The consumer's union holds enabled shared services, without their endpoints, and this account's native rows.
+            var visible = await ListVisibleAsync(client);
+            Assert.Equal(4, visible.Length);
+            Assert.DoesNotContain(visible, provider => provider.Id == created.Id);
+            Assert.All(visible.Where(provider => provider.Id != codex.Id), provider =>
+            {
+                Assert.Equal(ProviderScope.Instance, provider.Scope);
+                Assert.Null(provider.BaseUrl);
+                Assert.Equal(JsonValueKind.Null, provider.Configuration.ValueKind);
+                Assert.Null(provider.OwnerUserId);
+            });
+            Assert.Equal(ProviderScope.Personal, visible.Single(provider => provider.Id == codex.Id).Scope);
         }
         finally
         {
@@ -1116,17 +1170,22 @@ public sealed class ProviderRegistryTests
             await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
             using var client = ownerFactory.CreateClient();
             using var otherClient = otherFactory.CreateClient();
-            var original = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
-            var foreign = Assert.Single((await otherClient.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
-            Assert.DoesNotContain((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!, p => p.Id == foreign.Id);
+            var original = Assert.Single(await ListSharedAsync(client));
+            // What belongs to another account now is a native provider, which even an Administrator cannot reach.
+            var foreign = await CreateProviderAsync(otherClient, "Foreign native", null, "foreign", true, 0, type: "codex");
+            Assert.DoesNotContain(await ListVisibleAsync(client), p => p.Id == foreign.Id);
+            Assert.Contains(await ListVisibleAsync(otherClient), p => p.Id == foreign.Id);
+            Assert.Contains(await ListVisibleAsync(otherClient), p => p.Id == original.Id);
 
             var second = await CreateProviderAsync(client, "Second", "https://second.invalid", "second", true, 1);
             var third = await CreateProviderAsync(client, "Third", "https://third.invalid", "third", false, 2);
 
-            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-chat/{Guid.NewGuid()}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/admin/providers/default-chat/{Guid.NewGuid()}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/admin/providers/default-chat/{foreign.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/admin/providers/default-chat/{third.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-chat/{foreign.Id}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{third.Id}", null));
-            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-chat/{second.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/admin/providers/default-chat/{second.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-compaction/{second.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-goal-ledger/{second.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-memory-curator/{Guid.NewGuid()}", null));
@@ -1134,7 +1193,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-memory-curator/{third.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-memory-curator/{second.Id}", null));
 
-            var defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            var defaults = await ListSharedAsync(client);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultChat);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultCompaction);
             Assert.True(defaults.Single(p => p.Id == second.Id).IsDefaultGoalLedger);
@@ -1156,13 +1215,14 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{second.Id}"));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.DeleteAsync($"/api/providers/{Guid.NewGuid()}"));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.DeleteAsync($"/api/providers/{foreign.Id}"));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsJsonAsync($"/api/providers/{foreign.Id}", Mutation(foreign, name: "Taken")));
 
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-compaction"));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-goal-ledger"));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-memory-curator"));
-            defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            defaults = await ListSharedAsync(client);
             Assert.DoesNotContain(defaults, provider => provider.IsDefaultMemoryCurator);
-            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-chat/{original.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/admin/providers/default-chat/{original.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)));
 
             using var agentResult = await client.PostAsJsonAsync("/api/agents", new { name = "Provider owner", systemPrompt = "" });
@@ -1176,7 +1236,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsJsonAsync("/api/providers/reorder", new { providerIds = new[] { original.Id, second.Id, foreign.Id } }));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync("/api/providers/reorder", new { providerIds = new[] { third.Id, original.Id, second.Id } }));
 
-            var reordered = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            var reordered = await ListSharedAsync(client);
             Assert.Equal(new[] { third.Id, original.Id, second.Id }, reordered.Select(provider => provider.Id));
             Assert.Equal(new[] { 0, 1, 2 }, reordered.Select(provider => provider.DisplayOrder));
             Assert.Equal(3, reordered.Select(provider => provider.DisplayOrder).Distinct().Count());
@@ -1196,24 +1256,35 @@ public sealed class ProviderRegistryTests
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
             using var client = factory.CreateClient();
-            var original = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var original = Assert.Single(await ListSharedAsync(client));
             var codex = await CreateProviderAsync(
                 client, "Codex", null, "gpt-5.6-codex", true, 1, type: "codex");
+            var image = await CreateProviderAsync(client, "Images", "http://example.invalid:7860",
+                "checkpoint", true, 1, type: ProviderTypes.Automatic1111);
 
+            // A private preference may name the account's own native provider; the instance default never can.
             await AssertStatusAsync(HttpStatusCode.NoContent,
                 client.PutAsync($"/api/providers/default-chat/{codex.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound,
+                client.PutAsync($"/api/admin/providers/default-chat/{codex.Id}", null));
 
             foreach (var purpose in new[] { "compaction", "memory-curator", "goal-ledger", "skill-learning" })
             {
-                using var response = await client.PutAsync($"/api/providers/default-{purpose}/{codex.Id}", null);
+                await AssertStatusAsync(HttpStatusCode.NotFound,
+                    client.PutAsync($"/api/providers/default-{purpose}/{codex.Id}", null));
+                using var response = await client.PutAsync($"/api/providers/default-{purpose}/{image.Id}", null);
                 Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
                 Assert.Equal(
                     "{\"error\":\"Provider type cannot execute the selected default purpose.\"}",
                     await response.Content.ReadAsStringAsync());
             }
 
-            var defaults = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
-            Assert.True(defaults.Single(provider => provider.Id == codex.Id).IsDefaultChat);
+            var visible = await ListVisibleAsync(client);
+            Assert.True(visible.Single(provider => provider.Id == codex.Id).IsDefaultChat);
+            Assert.True(visible.Single(provider => provider.Id == codex.Id).IsPersonalDefaultChat);
+            Assert.False(visible.Single(provider => provider.Id == original.Id).IsDefaultChat);
+            var defaults = await ListSharedAsync(client);
+            Assert.True(defaults.Single(provider => provider.Id == original.Id).IsDefaultChat);
             Assert.True(defaults.Single(provider => provider.Id == original.Id).IsDefaultCompaction);
             Assert.DoesNotContain(defaults, provider => provider.IsDefaultMemoryCurator);
         }
@@ -1224,40 +1295,71 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
-    public async Task SkillDefaultMigrationSeedsOnceAndEnforcesOwner()
+    public async Task SkillDefaultMigrationSeedsOnceAndEnforcesScope()
     {
-        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
+        var connectionString = InstanceScope.ConnectionString!;
+        await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
-        await using var transaction = await connection.BeginTransactionAsync();
-        // Transaction-local tables shadow production names without altering shared test schema.
-        await using var setup = new NpgsqlCommand("""
-            CREATE TEMP TABLE providers(id uuid, owner_user_id uuid, UNIQUE(id, owner_user_id)) ON COMMIT DROP;
-            CREATE TEMP TABLE provider_defaults(owner_user_id uuid PRIMARY KEY, default_goal_ledger_provider_id uuid) ON COMMIT DROP;
-            INSERT INTO providers VALUES(@provider,@owner);
-            INSERT INTO provider_defaults VALUES(@owner,@provider),(@other,NULL);
-            """, connection, transaction);
-        var owner = Guid.NewGuid();
-        var other = Guid.NewGuid();
-        var provider = Guid.NewGuid();
-        setup.Parameters.AddWithValue("owner", owner);
-        setup.Parameters.AddWithValue("other", other);
-        setup.Parameters.AddWithValue("provider", provider);
-        await setup.ExecuteNonQueryAsync();
-        await using var migrate = new NpgsqlCommand(DatabaseInitializer.SkillLearningProviderMigrationSql, connection, transaction);
-        await migrate.ExecuteNonQueryAsync();
-        await using var selected = new NpgsqlCommand("SELECT default_skill_learning_provider_id FROM provider_defaults WHERE owner_user_id IS NULL", connection, transaction);
-        selected.Parameters.AddWithValue("owner", owner);
-        Assert.Equal(provider, await selected.ExecuteScalarAsync());
-        await using var clear = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=NULL", connection, transaction);
-        await clear.ExecuteNonQueryAsync();
-        await migrate.ExecuteNonQueryAsync();
-        Assert.Equal(DBNull.Value, await selected.ExecuteScalarAsync());
-        await using var crossOwner = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=@provider WHERE owner_user_id IS NULL", connection, transaction);
-        crossOwner.Parameters.AddWithValue("provider", provider);
-        crossOwner.Parameters.AddWithValue("other", other);
-        var error = await Assert.ThrowsAsync<PostgresException>(() => crossOwner.ExecuteNonQueryAsync());
-        Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, error.SqlState);
-        await transaction.RollbackAsync();
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            // Transaction-local tables shadow production names without altering shared test schema.
+            await using var setup = new NpgsqlCommand("""
+                CREATE TEMP TABLE providers(id uuid, owner_user_id uuid, UNIQUE(id, owner_user_id)) ON COMMIT DROP;
+                CREATE TEMP TABLE provider_defaults(owner_user_id uuid PRIMARY KEY, default_goal_ledger_provider_id uuid) ON COMMIT DROP;
+                INSERT INTO providers VALUES(@provider,@owner);
+                INSERT INTO provider_defaults VALUES(@owner,@provider),(@other,NULL);
+                """, connection, transaction);
+            var owner = Guid.NewGuid();
+            var other = Guid.NewGuid();
+            var provider = Guid.NewGuid();
+            setup.Parameters.AddWithValue("owner", owner);
+            setup.Parameters.AddWithValue("other", other);
+            setup.Parameters.AddWithValue("provider", provider);
+            await setup.ExecuteNonQueryAsync();
+            await using var migrate = new NpgsqlCommand(DatabaseInitializer.SkillLearningProviderMigrationSql, connection, transaction);
+            await migrate.ExecuteNonQueryAsync();
+            await using var selected = new NpgsqlCommand("SELECT default_skill_learning_provider_id FROM provider_defaults WHERE owner_user_id=@owner", connection, transaction);
+            selected.Parameters.AddWithValue("owner", owner);
+            Assert.Equal(provider, await selected.ExecuteScalarAsync());
+            await using var clear = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=NULL", connection, transaction);
+            await clear.ExecuteNonQueryAsync();
+            await migrate.ExecuteNonQueryAsync();
+            Assert.Equal(DBNull.Value, await selected.ExecuteScalarAsync());
+            await transaction.RollbackAsync();
+        }
+
+        // On the real schema the instance row names shared services only, and a private row holds Chat alone.
+        var account = await InitializeConfiguredAsync(connectionString, "skill-default-scope");
+        try
+        {
+            var native = Guid.NewGuid();
+            await using (var insert = new NpgsqlCommand("""
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order)
+                VALUES (@id, @owner, 'Native', 'codex', NULL, 'native-model', 30, TRUE, 0)
+                """, connection))
+            {
+                insert.Parameters.AddWithValue("id", native);
+                insert.Parameters.AddWithValue("owner", account.Id);
+                await insert.ExecuteNonQueryAsync();
+            }
+            var shared = Assert.Single(await ReadSharedProvidersAsync(connection)).Id;
+            await using var instanceNative = new NpgsqlCommand(
+                "UPDATE provider_defaults SET default_skill_learning_provider_id=@provider WHERE owner_user_id IS NULL", connection);
+            instanceNative.Parameters.AddWithValue("provider", native);
+            var refused = await Assert.ThrowsAsync<PostgresException>(() => instanceNative.ExecuteNonQueryAsync());
+            Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, refused.SqlState);
+            Assert.Equal("provider_defaults_scope_reference", refused.ConstraintName);
+            await using var privateRole = new NpgsqlCommand("""
+                INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id, default_skill_learning_provider_id)
+                VALUES (@owner, @provider, @provider)
+                """, connection);
+            privateRole.Parameters.AddWithValue("owner", account.Id);
+            privateRole.Parameters.AddWithValue("provider", shared);
+            var chatOnly = await Assert.ThrowsAsync<PostgresException>(() => privateRole.ExecuteNonQueryAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, chatOnly.SqlState);
+            Assert.Equal("provider_defaults_private_chat_only", chatOnly.ConstraintName);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, account.Id); }
     }
 
     [PostgreSqlFact]
@@ -1266,7 +1368,8 @@ public sealed class ProviderRegistryTests
         var connectionString = InstanceScope.ConnectionString!;
         var identity = $"skill-provider-{Guid.NewGuid():N}";
         var configuration = Configuration(connectionString, identity, "skill-provider",
-            ("LlamaCpp:BaseUrl", "https://skill-provider.invalid"), ("LlamaCpp:Model", "original"));
+            ("LlamaCpp:BaseUrl", "https://skill-provider.invalid"), ("LlamaCpp:Model", "original"),
+            ("LlamaCpp:RequestTimeoutSeconds", "30"));
         var owner = await TestDatabase.InitializeAsync(configuration);
         var other = await InitializeConfiguredAsync(connectionString, "skill-provider-other");
         try
@@ -1275,8 +1378,8 @@ public sealed class ProviderRegistryTests
             await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
             using var client = factory.CreateClient();
             using var otherClient = otherFactory.CreateClient();
-            var original = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
-            var foreign = Assert.Single((await otherClient.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var original = Assert.Single(await ListSharedAsync(client));
+            var foreign = await CreateProviderAsync(otherClient, "Foreign native", null, "foreign", true, 0, type: "codex");
             var skills = await CreateProviderAsync(client, "Skills", "https://skills.invalid", "skills", true, 1);
             var disabled = await CreateProviderAsync(client, "Disabled", "https://disabled.invalid", "disabled", false, 2);
             await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-skill-learning/{foreign.Id}", null));
@@ -1286,17 +1389,19 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-skill-learning/{skills.Id}", null));
             IProviderRegistryReader registry = new ProviderRegistryStore(configuration);
             Assert.Equal(skills.Id, (await registry.GetDefaultSkillLearningAsync(owner.Id, CancellationToken.None))!.Id);
+            Assert.Equal(skills.Id, (await registry.GetDefaultSkillLearningAsync(other.Id, CancellationToken.None))!.Id);
             Assert.Equal(original.Id, (await registry.GetDefaultGoalLedgerAsync(owner.Id, CancellationToken.None))!.Id);
-            var list = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            var list = await ListSharedAsync(client);
             Assert.True(list.Single(p => p.Id == skills.Id).IsDefaultSkillLearning);
             Assert.False(list.Single(p => p.Id == original.Id).IsDefaultSkillLearning);
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{skills.Id}", Mutation(skills, enabled: false)));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{skills.Id}"));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-skill-learning"));
+            await DatabaseInitializer.MigrateAsync(configuration);
             await TestDatabase.InitializeAsync(configuration);
             Assert.Null(await registry.GetDefaultSkillLearningAsync(owner.Id, CancellationToken.None));
             Assert.Equal(original.Id, (await registry.GetDefaultGoalLedgerAsync(owner.Id, CancellationToken.None))!.Id);
-            Assert.DoesNotContain((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!, p => p.IsDefaultSkillLearning);
+            Assert.DoesNotContain(await ListSharedAsync(client), p => p.IsDefaultSkillLearning);
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{skills.Id}", Mutation(skills, enabled: false)));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync($"/api/providers/{skills.Id}"));
         }
@@ -1356,8 +1461,7 @@ public sealed class ProviderRegistryTests
                 owner.Id, CancellationToken.None))!.Id);
             Assert.Equal(tts.Id, (await registry.GetDefaultTextToSpeechAsync(
                 owner.Id, CancellationToken.None))!.Id);
-            var providers = (await client.GetFromJsonAsync<ProviderResponse[]>(
-                "/api/providers"))!;
+            var providers = await ListVisibleAsync(client);
             Assert.True(providers.Single(provider => provider.Id == stt.Id)
                 .IsDefaultSpeechToText);
             Assert.True(providers.Single(provider => provider.Id == tts.Id)
@@ -1383,7 +1487,7 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
-    public async Task ImageGenerationDefault_IsOptionalOwnerScopedAndCapabilityChecked()
+    public async Task ImageGenerationDefault_IsOptionalInstanceWideAndCapabilityChecked()
     {
         var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "image-default-owner");
@@ -1395,17 +1499,23 @@ public sealed class ProviderRegistryTests
             using var client = factory.CreateClient();
             await using var otherFactory = new DatabaseApplicationFactory(connectionString, otherOwner);
             using var otherClient = otherFactory.CreateClient();
+            await using var plainFactory = new DatabaseApplicationFactory(connectionString,
+                new CurrentUser(otherOwner.Id, otherOwner.DisplayName, AccountRoles.User));
+            using var plainClient = plainFactory.CreateClient();
             var registry = new ProviderRegistryStore(Configuration(connectionString, "unused", "unused"));
             IProviderRegistryReader reader = registry;
             Assert.Null(await reader.GetDefaultImageGenerationAsync(owner.Id, CancellationToken.None));
-            var chat = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var chat = Assert.Single(await ListVisibleAsync(client));
             await AssertStatusAsync(HttpStatusCode.Conflict,
                 client.PutAsync($"/api/providers/default-image-generation/{chat.Id}", null));
 
             var image = await CreateProviderAsync(client, "Images", "http://example.invalid:7860",
                 "checkpoint", true, 1, type: ProviderTypes.Automatic1111);
+            var native = await CreateProviderAsync(otherClient, "Native", null, "native", true, 0, type: "codex");
             await AssertStatusAsync(HttpStatusCode.NotFound,
-                otherClient.PutAsync($"/api/providers/default-image-generation/{image.Id}", null));
+                otherClient.PutAsync($"/api/providers/default-image-generation/{native.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Forbidden,
+                plainClient.PutAsync($"/api/providers/default-image-generation/{image.Id}", null));
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync();
@@ -1413,8 +1523,7 @@ public sealed class ProviderRegistryTests
                     UPDATE provider_defaults SET default_image_generation_provider_id=@provider
                     WHERE owner_user_id IS NULL
                     """, connection);
-                command.Parameters.AddWithValue("provider", image.Id);
-                command.Parameters.AddWithValue("owner", otherOwner.Id);
+                command.Parameters.AddWithValue("provider", native.Id);
                 var failure = await Assert.ThrowsAsync<PostgresException>(async () =>
                     await command.ExecuteNonQueryAsync());
                 Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, failure.SqlState);
@@ -1424,8 +1533,8 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NoContent,
                 client.PutAsync($"/api/providers/default-image-generation/{image.Id}", null));
             Assert.Equal(image.Id, (await reader.GetDefaultImageGenerationAsync(owner.Id, CancellationToken.None))!.Id);
-            Assert.Null(await reader.GetDefaultImageGenerationAsync(otherOwner.Id, CancellationToken.None));
-            var listed = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            Assert.Equal(image.Id, (await reader.GetDefaultImageGenerationAsync(otherOwner.Id, CancellationToken.None))!.Id);
+            var listed = await ListSharedAsync(client);
             Assert.True(listed.Single(provider => provider.Id == image.Id).IsDefaultImageGeneration);
             Assert.True(listed.Single(provider => provider.Id == chat.Id).IsDefaultChat);
             await AssertStatusAsync(HttpStatusCode.Conflict,
@@ -1454,8 +1563,8 @@ public sealed class ProviderRegistryTests
             Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
             Assert.Contains("Image generation", await preview.Content.ReadAsStringAsync(), StringComparison.Ordinal);
             await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{image.Id}"));
-            await AssertStatusAsync(HttpStatusCode.NoContent,
-                otherClient.DeleteAsync("/api/providers/default-image-generation"));
+            await AssertStatusAsync(HttpStatusCode.Forbidden,
+                plainClient.DeleteAsync("/api/providers/default-image-generation"));
             Assert.Equal(image.Id, (await reader.GetDefaultImageGenerationAsync(owner.Id, CancellationToken.None))!.Id);
             await AssertStatusAsync(HttpStatusCode.NoContent,
                 client.DeleteAsync("/api/providers/default-image-generation"));
@@ -1483,7 +1592,7 @@ public sealed class ProviderRegistryTests
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
             using var client = factory.CreateClient();
-            var chat = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var chat = Assert.Single(await ListVisibleAsync(client));
             var compaction = await CreateProviderAsync(client, "Compaction", "https://compaction.invalid", "compact", true, 1);
             var curator = await CreateProviderAsync(client, "Curator", "https://curator.invalid", "curate", true, 2);
             var registry = new ProviderRegistryStore(Configuration(connectionString, "unused", "unused"));
@@ -1532,8 +1641,8 @@ public sealed class ProviderRegistryTests
             await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
             using var client = ownerFactory.CreateClient();
             using var otherClient = otherFactory.CreateClient();
-            var original = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
-            var foreign = Assert.Single((await otherClient.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var original = Assert.Single(await ListVisibleAsync(client));
+            var foreign = await CreateProviderAsync(otherClient, "Foreign native", null, "foreign", true, 0, type: "codex");
             var selected = await CreateProviderAsync(client, "Selected", "https://selected.invalid/root", "selected-v1", true, 1, 31);
             var disabled = await CreateProviderAsync(client, "Disabled", "https://disabled.invalid", "disabled", false, 2);
 
@@ -1627,7 +1736,7 @@ public sealed class ProviderRegistryTests
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
             using var client = factory.CreateClient();
-            var http = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var http = Assert.Single(await ListVisibleAsync(client));
             var codexA = await CreateProviderAsync(client, "Codex A", null, "gpt-5.6-codex", true, 1, type: "codex");
             var codexB = await CreateProviderAsync(client, "Codex B", null, "gpt-5.6-codex", true, 2, type: "codex");
 
@@ -1815,7 +1924,7 @@ public sealed class ProviderRegistryTests
             Guid compactionId;
             await using (var connection = await OpenAsync(connectionString))
             {
-                var provider = Assert.Single(await ReadProvidersAsync(connection, owner.Id));
+                var provider = Assert.Single(await ReadSharedProvidersAsync(connection));
                 var agentId = Guid.NewGuid();
                 conversationId = Guid.NewGuid();
                 runId = Guid.NewGuid();
@@ -1874,8 +1983,8 @@ public sealed class ProviderRegistryTests
                 Assert.NotEqual(Guid.Empty, provider.Id);
             }
 
-            await TestDatabase.InitializeAsync(configuration);
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
 
             await using (var connection = await OpenAsync(connectionString))
             await using (var command = new NpgsqlCommand("""
@@ -2003,10 +2112,17 @@ public sealed class ProviderRegistryTests
         return (long)(await command.ExecuteScalarAsync())!;
     }
 
-    private static async Task<Guid> ScalarGuidAsync(NpgsqlConnection connection, string sql)
+    private static async Task<ProviderResponse[]> ListVisibleAsync(HttpClient client) =>
+        (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+
+    private static async Task<ProviderResponse[]> ListSharedAsync(HttpClient client) =>
+        (await client.GetFromJsonAsync<SharedProvidersResponse>("/api/admin/providers"))!.Providers;
+
+    private static async Task<Guid?> EffectiveChatAsync(NpgsqlConnection connection, Guid owner)
     {
-        await using var command = new NpgsqlCommand(sql, connection);
-        return (Guid)(await command.ExecuteScalarAsync())!;
+        await using var command = new NpgsqlCommand("SELECT harness_effective_chat_provider(@owner)", connection);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync() as Guid?;
     }
 
     private static async Task<string?> ScalarStringAsync(
@@ -2032,13 +2148,19 @@ public sealed class ProviderRegistryTests
         return checks.ToArray();
     }
 
-    private static async Task<List<ProviderRow>> ReadProvidersAsync(NpgsqlConnection connection, Guid owner)
+    private static Task<List<ProviderRow>> ReadSharedProvidersAsync(NpgsqlConnection connection) =>
+        ReadProvidersAsync(connection, null);
+
+    private static Task<List<ProviderRow>> ReadNativeProvidersAsync(NpgsqlConnection connection, Guid owner) =>
+        ReadProvidersAsync(connection, owner);
+
+    private static async Task<List<ProviderRow>> ReadProvidersAsync(NpgsqlConnection connection, Guid? owner)
     {
         await using var command = new NpgsqlCommand("""
             SELECT id, name, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions
-            FROM providers WHERE owner_user_id=@owner ORDER BY display_order, id
+            FROM providers WHERE owner_user_id IS NOT DISTINCT FROM @owner ORDER BY display_order, id
             """, connection);
-        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.Add("owner", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)owner ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync();
         var providers = new List<ProviderRow>();
         while (await reader.ReadAsync())
@@ -2051,17 +2173,16 @@ public sealed class ProviderRegistryTests
         return providers;
     }
 
-    private static async Task<(Guid Chat, Guid? Compaction, Guid? Embedding)> ReadDefaultsAsync(NpgsqlConnection connection, Guid owner)
+    private static async Task<(Guid? Chat, Guid? Compaction, Guid? Embedding)> ReadDefaultsAsync(NpgsqlConnection connection)
     {
         await using var command = new NpgsqlCommand("""
             SELECT default_chat_provider_id, default_compaction_provider_id, default_embedding_provider_id
             FROM provider_defaults WHERE owner_user_id IS NULL
             """, connection);
-        command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync();
         Assert.True(await reader.ReadAsync());
         return (
-            reader.GetGuid(0),
+            reader.IsDBNull(0) ? null : reader.GetGuid(0),
             reader.IsDBNull(1) ? null : reader.GetGuid(1),
             reader.IsDBNull(2) ? null : reader.GetGuid(2));
     }
@@ -2078,9 +2199,10 @@ public sealed class ProviderRegistryTests
         int DisplayOrder,
         int? EmbeddingDimensions);
 
+    // Both projections: the administrative catalog has an owner and transport; the consumer's union has a scope instead.
     private sealed record ProviderResponse(
         Guid Id,
-        Guid OwnerUserId,
+        Guid? OwnerUserId,
         string Name,
         string Type,
         string? BaseUrl,
@@ -2098,7 +2220,11 @@ public sealed class ProviderRegistryTests
         bool IsDefaultTextToSpeech,
         bool IsDefaultGoalLedger,
         bool IsDefaultImageGeneration,
-        bool IsDefaultSkillLearning);
+        bool IsDefaultSkillLearning,
+        string? Scope = null,
+        bool IsPersonalDefaultChat = false);
+
+    private sealed record SharedProvidersResponse(ProviderResponse[] Providers, string[] UnavailableDefaultRoles);
 
     private sealed record ProviderConversationResponse(
         Guid Id,
