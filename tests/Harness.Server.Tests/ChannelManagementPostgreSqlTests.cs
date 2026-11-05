@@ -69,7 +69,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 });
             Assert.Equal(HttpStatusCode.BadRequest, rejectedAuthentication.StatusCode);
             var afterRejection = Assert.Single(
-                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!);
+                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
+                item => item.GetProperty("id").GetGuid() == accountId);
             Assert.Equal("invalid",
                 afterRejection.GetProperty("authenticationState").GetString());
             Assert.False(afterRejection.GetProperty("enabled").GetBoolean());
@@ -168,16 +169,26 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 await ConversationTitle(connectionString, owner.Id, firstConversation));
 
             var router = factory.Services.GetRequiredService<ChannelSubconversationRouter>();
-            Task<ChannelRoutePreparation> PrepareRouteAsync(
+            // A receipt as admission would have written it: the address's current route and connection generation.
+            async Task<ChannelRoutePreparation> PrepareRouteAsync(
                 ChannelNativeAddress address, string nativeUserId,
-                Guid? ownerId = null, Guid? routeAccountId = null) =>
-                router.EnsureAsync(new ChannelInboundReceipt(
+                Guid? ownerId = null, Guid? routeAccountId = null)
+            {
+                var normalized = ChannelManagementValidation.ValidateNativeAddress(address);
+                var route = await ChannelRouteAdmission.ResolveAsync(connectionString, accountId, normalized, CancellationToken.None);
+                await using var generations = new NpgsqlConnection(connectionString);
+                await generations.OpenAsync();
+                await using var generation = new NpgsqlCommand("SELECT connection_generation FROM channel_accounts WHERE id=@id", generations);
+                generation.Parameters.AddWithValue("id", accountId);
+                return await router.EnsureAsync(new ChannelInboundReceipt(
                     Guid.NewGuid(), ownerId ?? owner.Id, routeAccountId ?? accountId,
                     "message:route-fixture", "message", "group",
-                    ChannelManagementValidation.ValidateNativeAddress(address),
+                    normalized,
                     ChannelManagementValidation.ValidateNativeIdentifier(nativeUserId, "Native user ID"),
                     null, "route-fixture", null, "Routing fixture", DateTime.UtcNow,
-                    "text", null, [], [], 1, 0), CancellationToken.None);
+                    "text", null, [], [], 1, 0, BindingId: route?.BindingId, RouteGeneration: route?.Generation,
+                    ConnectionGeneration: (long?)await generation.ExecuteScalarAsync()), CancellationToken.None);
+            }
 
             var allowed = await PrepareRouteAsync(
                 new("guild-1", "channel-9", "thread-4"), "user-7");
@@ -450,8 +461,10 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     "/api/channel-accounts");
                 var otherBindings = await otherClient.GetFromJsonAsync<JsonElement[]>(
                     "/api/channel-bindings");
-                Assert.Empty(otherAccounts!);
-                Assert.Empty(otherBindings!);
+                // The connection is shared configuration; another administrator's bindings are not.
+                var sharedAccount = Assert.Single(otherAccounts!, item => item.GetProperty("id").GetGuid() == accountId);
+                Assert.Equal(0, sharedAccount.GetProperty("bindingCount").GetInt32());
+                Assert.DoesNotContain(otherBindings!, item => item.GetProperty("accountId").GetGuid() == accountId);
                 using var otherDelete = await otherClient.DeleteAsync(
                     $"/api/channel-bindings/{bindingId}");
                 Assert.Equal(HttpStatusCode.NotFound, otherDelete.StatusCode);
@@ -674,7 +687,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 $"/api/channel-accounts/{accountId}/authentication");
             Assert.Equal(HttpStatusCode.ServiceUnavailable, failedClear.StatusCode);
             var failedClosedAccount = Assert.Single(
-                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!);
+                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
+                item => item.GetProperty("id").GetGuid() == accountId);
             Assert.False(failedClosedAccount.GetProperty("enabled").GetBoolean());
             Assert.Equal("unconfigured",
                 failedClosedAccount.GetProperty("authenticationState").GetString());
@@ -739,10 +753,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     UPDATE channel_accounts
                     SET authentication_state='authenticated',
                         authentication_display_name='Cloak bot', enabled=TRUE
-                    WHERE id=@id AND owner_user_id=@owner_user_id;
+                    WHERE id=@id;
                     """, connection);
                 authenticate.Parameters.AddWithValue("id", accountId);
-                authenticate.Parameters.AddWithValue("owner_user_id", owner.Id);
                 Assert.Equal(1, await authenticate.ExecuteNonQueryAsync());
             }
 
@@ -764,10 +777,11 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await using (var otherFactory = new DatabaseApplicationFactory(
                              connectionString, other))
             using (var otherClient = otherFactory.CreateClient())
-            using (var foreign = await otherClient.PutAsJsonAsync(
+            using (var shared = await otherClient.PutAsJsonAsync(
                        $"/api/channel-accounts/{accountId}/voice-follow-target", new
-                       { userId = "intruder", expectedRevision = 1 }))
-                Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+                       { userId = "from-another-administrator", expectedRevision = 0 }))
+                // Another administrator manages the connection too, under the same revision check (spec 10.1).
+                Assert.Equal(HttpStatusCode.Conflict, shared.StatusCode);
 
             using var stale = await client.PutAsJsonAsync(
                 $"/api/channel-accounts/{accountId}/voice-follow-target", new
@@ -775,7 +789,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
 
             var listed = Assert.Single(
-                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!);
+                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
+                item => item.GetProperty("id").GetGuid() == accountId);
             Assert.Equal("cloak-user-id",
                 listed.GetProperty("voiceFollowTargetUserId").GetString());
 

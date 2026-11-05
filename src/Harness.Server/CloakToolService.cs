@@ -38,16 +38,6 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         Scope(await ReadBindingsAsync(_connectionString, ownerUserId, conversationId, cancellationToken));
 
     // A server voice binding is a voice channel the bot can play music in (cloak_music).
-    private static async Task RequireAdministratorAsync(string connectionString, Guid owner, CancellationToken cancellationToken)
-    {
-        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "SELECT state='active' AND role='Administrator' FROM users WHERE id=@owner", connection);
-        command.Parameters.AddWithValue("owner", owner);
-        if (await command.ExecuteScalarAsync(cancellationToken) is not true)
-            throw new CloakToolsDeniedException();
-    }
-
     internal static CloakToolScope Scope(IReadOnlyList<Binding> bindings) =>
         bindings.Count == 0 ? CloakToolScope.None
         : bindings.Any(binding => binding.Mode == "voice" && binding.ScopeId is not null) ? CloakToolScope.Voice
@@ -101,7 +91,8 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
     {
         // Denied at dispatch whatever the run's tool catalog said (spec 7.3, 10.1): the catalog is a snapshot, and
         // this reads the role now. Every later step re-reads it through the binding query before its effect.
-        await RequireAdministratorAsync(_connectionString, claim.OwnerUserId, cancellationToken);
+        if (!await ChannelOwners.IsEligibleAsync(_connectionString, claim.OwnerUserId, cancellationToken))
+            throw new CloakToolsDeniedException();
         await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, cancellationToken))
             await RequireExecutionAsync(ownerDb.Connection, ownerDb.Transaction, claim, agentId, toolExecutionId, toolName, lockRows: false, cancellationToken);
         var bindings = await ReadBindingsAsync(_connectionString, claim.OwnerUserId, claim.ConversationId, cancellationToken);

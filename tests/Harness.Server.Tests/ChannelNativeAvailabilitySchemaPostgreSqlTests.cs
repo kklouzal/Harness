@@ -26,7 +26,7 @@ public sealed class ChannelNativeAvailabilitySchemaPostgreSqlTests
             "fixed_thread" => $"UPDATE channel_bindings SET native_subconversation_observed_at={future} WHERE id=@binding",
             "type" => $"UPDATE channel_bindings SET native_type_observed_at={future} WHERE id=@binding",
             "other_blocker" => $"UPDATE channel_bindings SET native_other_observed_at={future} WHERE id=@binding",
-            "scope_permission" => $"INSERT INTO channel_native_scope_permissions VALUES(@owner,@account,'scope',FALSE,{future})",
+            "scope_permission" => $"INSERT INTO channel_native_scope_permissions VALUES(@account,'scope',FALSE,{future})",
             "exact_child" => $"INSERT INTO channel_native_child_facts(owner_user_id,binding_id,native_subconversation_id,native_available,native_observed_at) VALUES(@owner,@binding,'child',FALSE,{future})",
             "child_blocker" => $"INSERT INTO channel_native_child_facts(owner_user_id,binding_id,native_subconversation_id,native_blocker_reason,native_blocker_observed_at) VALUES(@owner,@binding,'child','view_permission_missing',{future})",
             _ => throw new InvalidOperationException("Unsupported owned observation dimension.")
@@ -37,19 +37,27 @@ public sealed class ChannelNativeAvailabilitySchemaPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task StartupFloorIsOwnedAccountScopedAndRetryReadsNewAuthorityWithoutCacheOrReset()
+    public async Task StartupFloorIsConnectionScopedAcrossItsOwnersAndRetryReadsNewAuthorityWithoutCacheOrReset()
     {
         await using var fixture = await SchemaFixture.CreateAsync();
         await fixture.MigrateAsync();
         await fixture.ExecuteAsync("""
-            INSERT INTO channel_accounts VALUES(@other_account,@owner),(@account,@other_owner);
+            INSERT INTO channel_accounts VALUES(@other_account);
+            INSERT INTO channel_routes VALUES(@owner,@other_account);
             INSERT INTO channel_bindings(id,owner_user_id,account_id,native_conversation_id,native_scope_observed_at)
-                VALUES(@other_binding,@owner,@other_account,'other-account','infinity'),(@negative,@other_owner,@account,'other-owner','infinity');
-            INSERT INTO channel_native_scope_permissions VALUES(@owner,@other_account,'scope',FALSE,'infinity'),(@other_owner,@account,'scope',FALSE,'infinity');
+                VALUES(@other_binding,@owner,@other_account,'other-account','infinity');
+            INSERT INTO channel_native_scope_permissions VALUES(@other_account,'scope',FALSE,'infinity');
             INSERT INTO channel_native_child_facts(owner_user_id,binding_id,native_subconversation_id,native_observed_at)
-                VALUES(@owner,@other_binding,'other-child','infinity'),(@other_owner,@negative,'other-child','infinity');
+                VALUES(@owner,@other_binding,'other-child','infinity');
             """);
         Assert.Equal(new DateTime(2026, 10, 1, 12, 0, 0, DateTimeKind.Utc), await fixture.ObservedFloorAsync());
+        // The bridge serves the whole connection, so another owner's observation there raises its floor.
+        await fixture.ExecuteAsync("""
+            INSERT INTO channel_routes VALUES(@other_owner,@account);
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,native_conversation_id,native_scope_observed_at)
+                VALUES(@negative,@other_owner,@account,'other-owner','2028-01-01');
+            """);
+        Assert.Equal(new DateTime(2028, 1, 1, 0, 0, 0, DateTimeKind.Utc), (await fixture.ObservedFloorAsync())!.Value.ToUniversalTime());
         await fixture.ExecuteAsync("UPDATE channel_bindings SET native_type_observed_at='2050-01-01T00:00:00.000001Z'::timestamptz WHERE id=@binding");
         Assert.Equal(new DateTime(2050, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddTicks(10), await fixture.ObservedFloorAsync());
         await fixture.ExecuteAsync("UPDATE channel_bindings SET native_scope_observed_at='2027-01-01'::timestamptz WHERE id=@binding");
@@ -229,17 +237,19 @@ public sealed class ChannelNativeAvailabilitySchemaPostgreSqlTests
             try
             {
                 await fixture.ExecuteAsync("""
-                    CREATE TABLE channel_accounts(id uuid NOT NULL,owner_user_id uuid NOT NULL,PRIMARY KEY(id,owner_user_id));
+                    CREATE TABLE channel_accounts(id uuid PRIMARY KEY,retired_at timestamptz);
+                    CREATE TABLE channel_routes(owner_user_id uuid NOT NULL,account_id uuid NOT NULL);
                     CREATE TABLE channel_bindings(id uuid NOT NULL,owner_user_id uuid NOT NULL,account_id uuid NOT NULL,
                         native_scope_id text DEFAULT 'scope',native_conversation_id text NOT NULL,native_thread_id text,
                         conversation_kind text NOT NULL DEFAULT 'group',routing_mode text NOT NULL DEFAULT 'single',channel_mode text NOT NULL DEFAULT 'text',
                         native_available boolean NOT NULL DEFAULT TRUE,native_availability_reason text,native_observed_at timestamptz,
-                        PRIMARY KEY(id,owner_user_id),FOREIGN KEY(account_id,owner_user_id) REFERENCES channel_accounts(id,owner_user_id) ON DELETE CASCADE);
+                        PRIMARY KEY(id,owner_user_id),FOREIGN KEY(account_id) REFERENCES channel_accounts(id));
                     CREATE TABLE channel_binding_subconversations(owner_user_id uuid NOT NULL,binding_id uuid NOT NULL,native_subconversation_id text NOT NULL,
                         native_available boolean NOT NULL DEFAULT TRUE,native_availability_reason text,native_observed_at timestamptz,
                         PRIMARY KEY(owner_user_id,binding_id,native_subconversation_id),
                         FOREIGN KEY(binding_id,owner_user_id) REFERENCES channel_bindings(id,owner_user_id) ON DELETE CASCADE);
-                    INSERT INTO channel_accounts VALUES(@account,@owner);
+                    INSERT INTO channel_accounts VALUES(@account);
+                    INSERT INTO channel_routes VALUES(@owner,@account);
                     INSERT INTO channel_bindings(id,owner_user_id,account_id,native_conversation_id,native_observed_at)
                         VALUES(@binding,@owner,@account,'parent',@at);
                     """);
@@ -264,6 +274,12 @@ public sealed class ChannelNativeAvailabilitySchemaPostgreSqlTests
             await using var transaction = await connection.BeginTransactionAsync();
             await using var command = new NpgsqlCommand(ChannelNativeAvailabilitySchema.Sql, connection, transaction);
             await command.ExecuteNonQueryAsync();
+            // This fixture's own schema: the serving role reads it the way it reads the migrated one.
+            await using var grants = new NpgsqlCommand($"""
+                GRANT USAGE ON SCHEMA "{schema}" TO {TestDatabase.RuntimeRole};
+                GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "{schema}" TO {TestDatabase.RuntimeRole};
+                """, connection, transaction);
+            await grants.ExecuteNonQueryAsync();
             await transaction.CommitAsync();
         }
 

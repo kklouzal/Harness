@@ -146,7 +146,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         {
             replyOwners.Add(delivery.OwnerUserId);
             Assert.Equal(delivery.OwnerUserId == fixture.Other.Id ? "other reply" : "creator reply", delivery.Delivery.Content);
-            await fixture.Outbox.CompleteAsync(delivery, new(ChannelSendOutcome.Sent, "native"), CancellationToken.None);
+            await fixture.Outbox.CompleteAsync(delivery, new(ChannelSendOutcome.Sent, ExternalMessageId: "native"), CancellationToken.None);
         }
         Assert.Equal([fixture.Other.Id, fixture.Creator.Id], replyOwners.OrderBy(id => id != fixture.Other.Id));
         Assert.Equal(otherBinding, await fixture.Scalar<Guid>("SELECT binding_id FROM channel_outbox WHERE source_event_id=@id", ("id", otherEvent)));
@@ -309,12 +309,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
         {
             var client = factory.CreateClient();
             var chat = await PostgresTestSupport.CreateConversation(client);
-            var chatRun = Guid.NewGuid();
-            await fixture.Exec("""
-                INSERT INTO runs (id, owner_user_id, conversation_id, status, execution_scope_id)
-                SELECT @run, @owner, @conversation, 'queued', scope.id FROM execution_scopes scope
-                WHERE scope.owner_user_id=@owner AND scope.conversation_id=@conversation ORDER BY scope.created_at LIMIT 1
-                """, ("run", chatRun), ("owner", fixture.Other.Id), ("conversation", chat.Id));
+            var admitted = await factory.Services.GetRequiredService<ConversationTurnAdmissionService>()
+                .AdmitAsync(fixture.Other.Id, chat.Id, "A private question", "private-chat", null, CancellationToken.None);
+            var chatRun = admitted.RunId!.Value;
 
             // Authority is read live: the role change alone fences, before any settlement has run.
             await fixture.Exec("UPDATE users SET role='User' WHERE id=@id", ("id", fixture.Other.Id));
@@ -322,8 +319,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await fixture.Inbox.ReceiveAsync(fixture.Context(), Envelope("after-demotion", "allowed", "hello") with
             { Address = new("server", "room", null) }, CancellationToken.None);
             Assert.Equal("owner_ineligible", await ReceiptDispositionAsync(fixture, "message:after-demotion"));
-            Assert.Null(await RunWorker.ClaimAsync(fixture.Cs, CancellationToken.None, deletingAgents: [], unsettledConversations: [], deletingConversationRoots: [])
-                is { } fencedClaim && fencedClaim.RunId == nextRun ? fencedClaim : null);
+            // The queued channel run stays unclaimed even once the owner counts as active again before settling.
+            await fixture.Exec("UPDATE users SET role='Administrator' WHERE id=@id", ("id", fixture.Other.Id));
+            await fixture.Exec("UPDATE channel_accounts SET connection_generation=connection_generation+1, revision=revision+1 WHERE id=@id", ("id", fixture.Account));
+            Assert.Null(await RunWorker.ClaimForOwnerAsync(fixture.Cs, fixture.Other.Id, CancellationToken.None, [chat.Id], [], []));
+            Assert.Equal("queued", await fixture.Scalar<string>("SELECT status FROM runs WHERE id=@id", ("id", nextRun)));
+            await fixture.Exec("UPDATE users SET role='User' WHERE id=@id", ("id", fixture.Other.Id));
 
             await fixture.Lifecycle.AfterRoleChangedAsync(fixture.Other.Id, AccountRoles.User, CancellationToken.None);
             Assert.False(await fixture.Scalar<bool>("SELECT enabled FROM channel_bindings WHERE id=@id", ("id", binding)));
@@ -340,8 +341,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
             // Ordinary private chat is unaffected.
             Assert.Equal("queued", await fixture.Scalar<string>("SELECT status FROM runs WHERE id=@id", ("id", chatRun)));
-            var claimedChat = await RunWorker.ClaimAsync(fixture.Cs, CancellationToken.None);
-            Assert.Equal(chatRun, Assert.IsType<RunWorker.RunClaim>(claimedChat).RunId);
+            var claimedChat = await RunWorker.ClaimForOwnerAsync(fixture.Cs, fixture.Other.Id, CancellationToken.None, [], [], []);
+            Assert.Equal(chatRun, Assert.IsType<RunWorker.RunClaim>(claimedChat).Id);
             await fixture.Exec("UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", ("id", chatRun));
         }
 

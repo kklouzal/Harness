@@ -37,6 +37,16 @@ internal static class ChannelOwners
             SELECT DISTINCT owner_user_id FROM channel_routes WHERE account_id=@account ORDER BY owner_user_id;
             """, account, cancellationToken);
 
+    /// <summary>Read live each time: only an active Administrator holds channel authority (spec 10.1).</summary>
+    internal static async Task<bool> IsEligibleAsync(string connectionString, Guid owner, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT state='active' AND role='Administrator' FROM users WHERE id=@owner", connection);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
     private static async Task<IReadOnlyList<Guid>> ReadAsync(string connectionString, string sql, Guid? account, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);

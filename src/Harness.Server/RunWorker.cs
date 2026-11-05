@@ -456,7 +456,7 @@ internal sealed class RunWorker(
         return null;
     }
 
-    private static async Task<RunClaim?> ClaimForOwnerAsync(
+    internal static async Task<RunClaim?> ClaimForOwnerAsync(
         string connectionString,
         Guid ownerUserId,
         CancellationToken cancellationToken,

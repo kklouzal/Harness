@@ -233,8 +233,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
         NpgsqlConnection connection, Guid accountId)
     {
         await using var command = new NpgsqlCommand("""
-            UPDATE channel_accounts SET type='cloak' WHERE id=@id
-            RETURNING id,owner_user_id,type,configuration::text;
+            UPDATE channel_accounts SET type='cloak', state_namespace=COALESCE(created_by_user_id, state_namespace) WHERE id=@id
+            RETURNING id,state_namespace,type,configuration::text;
             """, connection);
         command.Parameters.AddWithValue("id", accountId);
         await using var reader = await command.ExecuteReaderAsync();

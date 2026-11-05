@@ -1920,7 +1920,9 @@ internal sealed class CloakRuntimeHost(
         return mutable.ToDictionary(
             item => item.Key,
             item => new CloakForumTargetSet(
-                item.Value.Targets.AsReadOnly(), item.Value.Overflowed));
+                item.Value.Targets.OrderBy(target => target.ScopeId, StringComparer.Ordinal)
+                    .ThenBy(target => target.ConversationId, StringComparer.Ordinal).ToList().AsReadOnly(),
+                item.Value.Overflowed));
     }
 
     internal static async Task<Dictionary<Guid, CloakVoiceConfiguration>>
@@ -1930,15 +1932,14 @@ internal sealed class CloakRuntimeHost(
     {
         const string sql = """
             WITH accounts AS (
-                SELECT id, voice_follow_target_user_id
+                SELECT id
                 FROM channel_accounts
                 WHERE type='cloak' AND enabled AND retired_at IS NULL
                   AND authentication_state='authenticated'
             )
-            SELECT a.id, a.voice_follow_target_user_id,
-                   target.native_scope_id, target.native_conversation_id
+            SELECT a.id, target.native_scope_id, target.native_conversation_id
             FROM accounts a
-            LEFT JOIN LATERAL (
+            CROSS JOIN LATERAL (
                 SELECT binding.id AS binding_id, binding.native_scope_id,
                        binding.native_conversation_id
                 FROM channel_bindings binding
@@ -1951,11 +1952,20 @@ internal sealed class CloakRuntimeHost(
                   AND binding.native_scope_id IS NOT NULL
                   AND binding.native_thread_id IS NULL
                 LIMIT @target_overflow_ordinal
-            ) target ON TRUE
+            ) target
             ORDER BY a.id, target.native_scope_id,
                      target.native_conversation_id, target.binding_id;
             """;
+        // Following is the connection's, known with or without a binding; targets are each owner's bindings.
         var mutable = new Dictionary<Guid, MutableVoiceConfiguration>();
+        await using (var connection = await SystemDb.OpenAsync(connectionString, cancellationToken))
+        await using (var follow = new NpgsqlCommand("""
+            SELECT id, voice_follow_target_user_id FROM channel_accounts
+            WHERE type='cloak' AND enabled AND retired_at IS NULL AND authentication_state='authenticated';
+            """, connection))
+        await using (var reader = await follow.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken))
+                mutable.Add(reader.GetGuid(0), new(reader.IsDBNull(1) ? null : reader.GetString(1)));
         foreach (var owner in await ChannelOwners.ActiveAsync(connectionString, cancellationToken))
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
@@ -1966,25 +1976,21 @@ internal sealed class CloakRuntimeHost(
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
-                var accountId = reader.GetGuid(0);
-                if (!mutable.TryGetValue(accountId, out var item))
-                {
-                    item = new(reader.IsDBNull(1) ? null : reader.GetString(1));
-                    mutable.Add(accountId, item);
-                }
-                if (reader.IsDBNull(2)) continue;
+                if (!mutable.TryGetValue(reader.GetGuid(0), out var item)) continue;
                 if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
                 {
                     item.TargetsOverflowed = true;
                     continue;
                 }
-                item.Targets.Add(new(reader.GetString(2), reader.GetString(3)));
+                item.Targets.Add(new(reader.GetString(1), reader.GetString(2)));
             }
         }
         return mutable.ToDictionary(
             item => item.Key,
             item => new CloakVoiceConfiguration(
-                item.Value.FollowUserId, item.Value.Targets.AsReadOnly(),
+                item.Value.FollowUserId,
+                item.Value.Targets.OrderBy(target => target.ScopeId, StringComparer.Ordinal)
+                    .ThenBy(target => target.ConversationId, StringComparer.Ordinal).ToList().AsReadOnly(),
                 item.Value.TargetsOverflowed));
     }
 
@@ -2048,7 +2054,10 @@ internal sealed class CloakRuntimeHost(
         return mutable.ToDictionary(
             item => item.Key,
             item => new CloakBindingTargetSet(
-                item.Value.Targets.AsReadOnly(), item.Value.Overflowed));
+                item.Value.Targets.OrderBy(target => target.ScopeId ?? "", StringComparer.Ordinal)
+                    .ThenBy(target => target.ConversationId, StringComparer.Ordinal)
+                    .ThenBy(target => target.ThreadId ?? "", StringComparer.Ordinal).ToList().AsReadOnly(),
+                item.Value.Overflowed));
     }
 
     internal static async Task ApplyBindingVisibilityAsync(

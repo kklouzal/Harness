@@ -537,7 +537,7 @@ app.MapGet("/api/provider-plugins", (ProviderPluginDescriptorCatalog descriptors
     Results.Ok(descriptors.All));
 
 app.MapGet("/api/channel-plugins", (ChannelPluginDescriptorCatalog descriptors) =>
-    Results.Ok(descriptors.All));
+    Results.Ok(descriptors.All)).RequireAdministrator();
 
 app.MapGet("/api/settings", async (
     IRuntimeSettingsStore store,

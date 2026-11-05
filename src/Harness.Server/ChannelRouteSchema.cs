@@ -171,6 +171,8 @@ internal static class ChannelRouteSchema
             ON channel_event_receipts (account_id, native_message_id)
             WHERE stream = 'inbound' AND disposition = 'admitted';
         CREATE INDEX IF NOT EXISTS channel_event_receipts_retention_idx ON channel_event_receipts (created_at);
+        CREATE INDEX IF NOT EXISTS channel_event_receipts_owner_idx ON channel_event_receipts (owner_user_id)
+            WHERE owner_user_id IS NOT NULL;
 
         -- Affected owners of a coordinated connection change (spec 9.4), one resumable row each. A row
         -- leaves only when that owner's work of this connection generation has settled.

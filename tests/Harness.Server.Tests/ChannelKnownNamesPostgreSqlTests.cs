@@ -30,6 +30,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal((null, null), await names.ReadAsync(owner.Id, account, "server", "kyle", CancellationToken.None));
 
             // Another server's nickname, then this server's: this server wins, and the latest one there.
+            await AddTestRouteAsync(connectionString, owner.Id, account, "other-server", "channel", allowedUser: "kyle");
             await inbox.ReceiveAsync(context, Envelope("elsewhere", "kyle", "hi") with
             {
                 Address = new("other-server", "channel", null),

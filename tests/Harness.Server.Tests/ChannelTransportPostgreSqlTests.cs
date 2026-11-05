@@ -2039,6 +2039,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var noAuthAccount = new ChannelAccountContext(
                 noAuthAccountId, owner.Id, "no-auth-test",
                 System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+            await AddTestRouteAsync(connectionString, owner.Id, noAuthAccountId, null, "room", allowedUser: "user");
             await inbox.ReceiveAsync(noAuthAccount, new(
                 "message:unscoped", "message", "group", new(null, "room", null),
                 "user", null, "unscoped", null, "hello", DateTime.UtcNow),
@@ -2524,7 +2525,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "inbox")));
 
             await ExecuteAsync(connectionString,
-                "DELETE FROM channel_accounts WHERE id=@id", accountId);
+                "DELETE FROM channel_inbound_events WHERE account_id=@id", accountId);
             Assert.True(await IsNullAsync(connectionString,
                 "SELECT source_channel_event_id FROM message_attachments WHERE id=@id",
                 attachmentId));

@@ -38,7 +38,7 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
         // The room's route names its owner; an address with no route or no eligible owner collects nothing.
         var route = await ChannelRouteAdmission.ResolveAsync(_connectionString, account.Id,
             new(target.ScopeId, target.ConversationId, null), cancellationToken);
-        if (route is null || !route.Enabled || !await IsEligibleAsync(route.OwnerUserId, cancellationToken)) return new(false, false);
+        if (route is null || !route.Enabled || !await ChannelOwners.IsEligibleAsync(_connectionString, route.OwnerUserId, cancellationToken)) return new(false, false);
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, route.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
@@ -49,14 +49,5 @@ internal sealed class ChannelVoiceContextAuthorization(IConfiguration configurat
         command.Parameters.Add("user_id", NpgsqlDbType.Text).Value = (object?)nativeUserId ?? DBNull.Value;
         return await command.ExecuteScalarAsync(cancellationToken) is bool canTrigger
             ? new(true, canTrigger, route.OwnerUserId) : new(false, false);
-    }
-
-    private async Task<bool> IsEligibleAsync(Guid owner, CancellationToken cancellationToken)
-    {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "SELECT state='active' AND role='Administrator' FROM users WHERE id=@owner", connection);
-        command.Parameters.AddWithValue("owner", owner);
-        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 }

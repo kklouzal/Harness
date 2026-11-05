@@ -16,10 +16,10 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [PostgreSqlTheory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DeletedChannelAccountPreservesNativeProvenanceThroughManualOrAgedRetirement(bool aged)
+    public async Task RemovedChannelEventPreservesNativeProvenanceThroughManualOrAgedRetirement(bool aged)
     {
         await using var fixture = await Fixture.CreateAsync("channel");
-        await fixture.ExecuteAsync("DELETE FROM channel_accounts WHERE id=@account");
+        await fixture.ExecuteAsync("DELETE FROM channel_inbound_events WHERE account_id=@account");
         Assert.True(await fixture.ScalarAsync<bool>("SELECT source_channel_event_id IS NULL AND native_source_attachment_id='retirement-native-file' FROM message_attachments WHERE id=@id"));
         if (aged)
         {
