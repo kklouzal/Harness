@@ -24,13 +24,13 @@ public sealed class ExecutionScopesPostgreSqlTests
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync();
             var compaction = Guid.NewGuid();
-            await using var setup = new NpgsqlCommand("""
+            await using var setup = new NpgsqlCommand($"""
                 INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(@run,@owner,@conversation,'succeeded');
                 INSERT INTO conversation_compactions(id,owner_user_id,conversation_id,trigger_run_id,status,
                     cutoff_kind,cutoff_source_id,cutoff_created_at,source_unit_count,source_rendered_tokens,source_digest,
-                    output_rendered_tokens,model,content,recent_content,completed_at)
+                    output_rendered_tokens,model,content,recent_content,completed_at,{PostgresTestSupport.CompactionProviderColumns})
                 VALUES(@compaction,@owner,@conversation,@run,'succeeded','run',@run,clock_timestamp(),
-                    1,100,repeat('b',64),50,'test-model','Summary','',clock_timestamp());
+                    1,100,repeat('b',64),50,'test-model','Summary','',clock_timestamp(),{PostgresTestSupport.CompactionProviderValues});
                 UPDATE execution_scopes SET active_compaction_id=@compaction WHERE conversation_id=@conversation;
                 UPDATE conversations SET active_compaction_id=@compaction WHERE id=@conversation;
                 SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary';

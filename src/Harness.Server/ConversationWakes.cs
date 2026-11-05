@@ -1104,105 +1104,105 @@ internal sealed class ConversationWakeWorker(
     private async Task<bool> SweepOwnerAsync(Guid ownerUserId, HashSet<Guid> blockedConversations, CancellationToken stoppingToken)
     {
         var progressed = false;
-                for (var index = 0; index < MaximumActionsPerOwner; index++)
+        for (var index = 0; index < MaximumActionsPerOwner; index++)
+        {
+            var candidate = await store.PeekDueAsync(
+                ownerUserId,
+                timeProvider.GetUtcNow().UtcDateTime,
+                stoppingToken,
+                blockedConversations);
+            if (candidate is null) break;
+            if (!providerPlugins.TryGet(candidate.ProviderType, out var descriptor)
+                || !descriptor.Supports(ProviderPurpose.Chat))
+            {
+                blockedConversations.Add(candidate.ConversationId);
+                continue;
+            }
+
+            if (candidate.ActiveRunId is Guid activeRunId)
+            {
+                if (candidate.ActiveRunStatus != "running"
+                    || !descriptor.Supports(ProviderCapabilities.RunSteering))
                 {
-                    var candidate = await store.PeekDueAsync(
-                        ownerUserId,
-                        timeProvider.GetUtcNow().UtcDateTime,
-                        stoppingToken,
-                        blockedConversations);
-                    if (candidate is null) break;
-                    if (!providerPlugins.TryGet(candidate.ProviderType, out var descriptor)
-                        || !descriptor.Supports(ProviderPurpose.Chat))
-                    {
-                        blockedConversations.Add(candidate.ConversationId);
-                        continue;
-                    }
-
-                    if (candidate.ActiveRunId is Guid activeRunId)
-                    {
-                        if (candidate.ActiveRunStatus != "running"
-                            || !descriptor.Supports(ProviderCapabilities.RunSteering))
-                        {
-                            blockedConversations.Add(candidate.ConversationId);
-                            continue;
-                        }
-                        // A timer must end its own originating turn before it can wake
-                        // that conversation. Other due events may still steer that run.
-                        var wake = candidate.Wakes.FirstOrDefault(item =>
-                            (item.Kind != "timer" || item.OriginatingRunId != activeRunId)
-                            && candidate.ActiveUserMessageBytes is long bytes
-                            && ConversationWakeStore.FitsActiveUserMessage(bytes, item.Content));
-                        if (wake is null)
-                        {
-                            blockedConversations.Add(candidate.ConversationId);
-                            continue;
-                        }
-                        var reservedContent = await store.ReserveSteeringAsync(ownerUserId, wake.Id, activeRunId, stoppingToken);
-                        if (reservedContent is null)
-                        {
-                            blockedConversations.Add(candidate.ConversationId);
-                            continue;
-                        }
-                        var accepted = false;
-                        using (var handoff = CancellationTokenSource.CreateLinkedTokenSource(
-                                   stoppingToken))
-                        {
-                            handoff.CancelAfter(SteeringHandoffTimeout);
-                            try
-                            {
-                                accepted = await steeringCoordinator.TrySteerAsync(
-                                    activeRunId,
-                                    $"wake:{wake.Id:N}",
-                                    reservedContent,
-                                    handoff.Token);
-                            }
-                            catch (OperationCanceledException)
-                                when (!stoppingToken.IsCancellationRequested)
-                            {
-                                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
-                                    "Conversation wake {WakeId} timed out while steering run {RunId}",
-                                    wake.Id, activeRunId);
-                            }
-                            catch (Exception exception)
-                                when (!stoppingToken.IsCancellationRequested)
-                            {
-                                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
-                                    exception,
-                                    "Conversation wake {WakeId} could not steer run {RunId}",
-                                    wake.Id, activeRunId);
-                            }
-                        }
-                        if (!accepted)
-                        {
-                            blockedConversations.Add(candidate.ConversationId);
-                            continue;
-                        }
-                        await store.MarkSteeredAsync(ownerUserId, wake.Id, activeRunId, stoppingToken);
-                        goalLedgerObserver?.NotifyEvidence(candidate.OwnerUserId, candidate.ConversationId);
-                        deltaBroadcaster.NotifyDurableStateChanged(
-                            candidate.OwnerUserId, candidate.ConversationId);
-                        progressed = true;
-                        continue;
-                    }
-
-                    var queued = await store.TryQueueDueRunAsync(
-                        candidate.OwnerUserId,
-                        candidate.ConversationId,
-                        candidate.ProviderType,
-                        candidate.ChannelOriginEventId,
-                        timeProvider.GetUtcNow().UtcDateTime,
-                        stoppingToken, candidate.ExecutionScopeId);
-                    if (queued is null)
-                    {
-                        blockedConversations.Add(candidate.ConversationId);
-                        continue;
-                    }
-                    runWorkerWakeSignal.Signal();
-                    deltaBroadcaster.NotifyDurableStateChanged(
-                        queued.OwnerUserId, queued.ConversationId);
-                    progressed = true;
+                    blockedConversations.Add(candidate.ConversationId);
+                    continue;
                 }
+                // A timer must end its own originating turn before it can wake
+                // that conversation. Other due events may still steer that run.
+                var wake = candidate.Wakes.FirstOrDefault(item =>
+                    (item.Kind != "timer" || item.OriginatingRunId != activeRunId)
+                    && candidate.ActiveUserMessageBytes is long bytes
+                    && ConversationWakeStore.FitsActiveUserMessage(bytes, item.Content));
+                if (wake is null)
+                {
+                    blockedConversations.Add(candidate.ConversationId);
+                    continue;
+                }
+                var reservedContent = await store.ReserveSteeringAsync(ownerUserId, wake.Id, activeRunId, stoppingToken);
+                if (reservedContent is null)
+                {
+                    blockedConversations.Add(candidate.ConversationId);
+                    continue;
+                }
+                var accepted = false;
+                using (var handoff = CancellationTokenSource.CreateLinkedTokenSource(
+                           stoppingToken))
+                {
+                    handoff.CancelAfter(SteeringHandoffTimeout);
+                    try
+                    {
+                        accepted = await steeringCoordinator.TrySteerAsync(
+                            activeRunId,
+                            $"wake:{wake.Id:N}",
+                            reservedContent,
+                            handoff.Token);
+                    }
+                    catch (OperationCanceledException)
+                        when (!stoppingToken.IsCancellationRequested)
+                    {
+                        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
+                            "Conversation wake {WakeId} timed out while steering run {RunId}",
+                            wake.Id, activeRunId);
+                    }
+                    catch (Exception exception)
+                        when (!stoppingToken.IsCancellationRequested)
+                    {
+                        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
+                            exception,
+                            "Conversation wake {WakeId} could not steer run {RunId}",
+                            wake.Id, activeRunId);
+                    }
+                }
+                if (!accepted)
+                {
+                    blockedConversations.Add(candidate.ConversationId);
+                    continue;
+                }
+                await store.MarkSteeredAsync(ownerUserId, wake.Id, activeRunId, stoppingToken);
+                goalLedgerObserver?.NotifyEvidence(candidate.OwnerUserId, candidate.ConversationId);
+                deltaBroadcaster.NotifyDurableStateChanged(
+                    candidate.OwnerUserId, candidate.ConversationId);
+                progressed = true;
+                continue;
+            }
+
+            var queued = await store.TryQueueDueRunAsync(
+                candidate.OwnerUserId,
+                candidate.ConversationId,
+                candidate.ProviderType,
+                candidate.ChannelOriginEventId,
+                timeProvider.GetUtcNow().UtcDateTime,
+                stoppingToken, candidate.ExecutionScopeId);
+            if (queued is null)
+            {
+                blockedConversations.Add(candidate.ConversationId);
+                continue;
+            }
+            runWorkerWakeSignal.Signal();
+            deltaBroadcaster.NotifyDurableStateChanged(
+                queued.OwnerUserId, queued.ConversationId);
+            progressed = true;
+        }
         return progressed;
     }
 }

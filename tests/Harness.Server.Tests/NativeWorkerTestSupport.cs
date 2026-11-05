@@ -134,8 +134,14 @@ internal sealed class InMemoryNativeMetadata : INativeProviderMetadata
         return Task.CompletedTask;
         NativeAccountMetadata Apply(NativeAccountMetadata row) => row with
         {
-            Authenticated = status.Authenticated, AccountType = status.AccountType, DisplayIdentifier = status.DisplayIdentifier, PlanType = status.PlanType,
-            AuthGeneration = status.AuthGeneration, Unresolved = status.Unresolved, AccountVerifiedAt = verifiedAt, RefreshFailed = false
+            Authenticated = status.Authenticated,
+            AccountType = status.AccountType,
+            DisplayIdentifier = status.DisplayIdentifier,
+            PlanType = status.PlanType,
+            AuthGeneration = status.AuthGeneration,
+            Unresolved = status.Unresolved,
+            AccountVerifiedAt = verifiedAt,
+            RefreshFailed = false
         };
     }
     public Task SaveCatalogAsync(Guid owner, string kind, IReadOnlyList<ProviderModel> models, long? authGeneration, string? image, DateTimeOffset verifiedAt, CancellationToken cancellationToken)
@@ -188,6 +194,7 @@ internal sealed class WorkerFixture : IAsyncDisposable
         WriteExecutable(Path.Combine(binary, "claude"), FakeCliScripts.Claude);
         WriteExecutable(Path.Combine(binary, "codex"), FakeCliScripts.Codex);
         WriteExecutable(Path.Combine(binary, "codex-code-mode-host"), "#!/bin/sh\necho 'Usage: codex-code-mode-host [options]'\n");
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
         var nativeRoot = Path.Combine(root, "native");
         Directory.CreateDirectory(nativeRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var generation = Guid.NewGuid();
@@ -203,6 +210,7 @@ internal sealed class WorkerFixture : IAsyncDisposable
 
     private static void WriteExecutable(string path, string script)
     {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
         File.WriteAllText(path, script);
         File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
@@ -210,9 +218,9 @@ internal sealed class WorkerFixture : IAsyncDisposable
     internal void SetClaudeSignedIn() => File.WriteAllText(Path.Combine(Options.ClaudeHome, "signed-in"), "");
     internal void SetCodexSignedIn() => File.WriteAllText(Path.Combine(Options.CodexHome, "signed-in"), "");
     /// <summary>What the fake Codex calls on a turn that has tools, instead of one `exec` with no arguments.</summary>
-internal void ScriptCodexToolCalls(params (string Tool, object Arguments)[] calls) => File.WriteAllText(Path.Combine(Options.CodexHome, "tool-calls.json"),
-    JsonSerializer.Serialize(calls.Select(call => new { tool = call.Tool, arguments = call.Arguments })));
-internal void FinishCodexLogin() => File.WriteAllText(Path.Combine(Options.CodexHome, "finish-login"), "");
+    internal void ScriptCodexToolCalls(params (string Tool, object Arguments)[] calls) => File.WriteAllText(Path.Combine(Options.CodexHome, "tool-calls.json"),
+        JsonSerializer.Serialize(calls.Select(call => new { tool = call.Tool, arguments = call.Arguments })));
+    internal void FinishCodexLogin() => File.WriteAllText(Path.Combine(Options.CodexHome, "finish-login"), "");
     internal string ClaudeReceived() => File.ReadAllText(Path.Combine(Options.ClaudeHome, "received.jsonl"));
     internal JsonElement[] ClaudeLaunches() => File.ReadAllLines(ClaudeLaunchLog).Select(line => JsonDocument.Parse(line).RootElement.Clone()).ToArray();
     internal int ClaudeLaunchCount() => File.Exists(ClaudeLaunchLog) ? File.ReadAllLines(ClaudeLaunchLog).Length : 0;

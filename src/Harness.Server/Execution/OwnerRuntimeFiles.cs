@@ -31,6 +31,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
 
     internal void PrepareOwner(Guid owner)
     {
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Owner runtimes are Linux Pods.");
         RequireBacking();
         var users = Path.Combine(settings.ServerWorkspaceRoot, WorkspaceSettings.UsersDirectory);
         if (!Directory.Exists(users))
@@ -49,6 +50,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
 
     internal void PrepareGeneration(Guid owner, Guid generation)
     {
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Owner runtimes are Linux Pods.");
         PrepareComponent(owner, generation, OwnerRuntimeSettings.ComponentExecution);
         Directory.CreateDirectory(Path.Combine(settings.ServerControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentExecution), ExecutionTemporaryDirectory), OwnerOnly);
         PrepareComponent(owner, generation, OwnerRuntimeSettings.ComponentNative);
@@ -59,6 +61,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
 
     private void PrepareComponent(Guid owner, Guid generation, string component)
     {
+        if (OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Owner runtimes are Linux Pods.");
         Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, component), OwnerOnly);
         using var stream = new FileStream(settings.ControlTokenPath(owner, generation, component), new FileStreamOptions
         {

@@ -329,10 +329,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 INSERT INTO mcp_servers(id, created_by_user_id, name, url) VALUES (@id, @owner, 'docs', 'https://docs.example/mcp');
                 INSERT INTO mcp_server_tools(server_id, tool_name, harness_name, input_schema,
                     definition_sha256, pinned_definition, read_only, kind)
-                VALUES (@id, 'lookup', 'docs__lookup', '{}', repeat('a', 64), '{}', TRUE, 'tool'),
-                       (@id, 'deploy', 'docs__deploy', '{}', repeat('b', 64), '{}', FALSE, 'tool'),
-                       (@id, 'harness:read_resource', 'docs__harness_read_resource', '{}', repeat('c', 64), '{}', FALSE,
-                        'resource_read');
+                VALUES (@id, 'lookup', 'docs__lookup', '{}', repeat('a', 64), '{"name":"lookup","inputSchema":{}}', TRUE, 'tool'),
+                       (@id, 'deploy', 'docs__deploy', '{}', repeat('b', 64), '{"name":"deploy","inputSchema":{}}', FALSE, 'tool'),
+                       (@id, 'harness:read_resource', 'docs__harness_read_resource', '{}', repeat('c', 64),
+                        '{"name":"harness:read_resource","inputSchema":{}}', FALSE, 'resource_read');
                 """, server, voice.Owner);
             async Task HeardAsync(Guid run, string reply)
             {
@@ -373,6 +373,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await ExecuteAsync(voice.Cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id", waiting);
             await voice.ProcessHeadAsync();
             Assert.Equal("received:waiting_for_active_run", await voice.EventAsync(waiting));
+            // The registry is instance-wide: every conversation on this schema lists this server until it goes.
+            await McpTestServices.RemoveServerAsync(voice.Cs, "docs");
         }, requireAgentName: true);
     }
 

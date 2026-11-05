@@ -17,6 +17,7 @@ namespace Harness.Server.Tests;
 // (NativeWorkerHost.StartAsync) in this process, launching real child processes. Those children are fake CLIs written
 // below: they exercise the worker's launches, cwd, environment, protocol handling and the bridge, but say nothing about
 // the pinned vendor binaries, which only a real Pod can prove (spec 14.4).
+[System.Runtime.Versioning.SupportedOSPlatform("linux")]
 public sealed class NativeWorkerBridgeTests : IAsyncDisposable
 {
     private readonly List<WorkerFixture> _workers = [];
@@ -317,7 +318,9 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         // The same operation twice would be a replay: it never starts.
         Assert.Equal(HttpStatusCode.Conflict, await PostAsync("v1/turns", MinimalStart(provider), envelope with
         {
-            ProviderId = provider.Id, ConfigurationRevision = NativeProviderSnapshot.From(provider).Revision, AuthGeneration = 0
+            ProviderId = provider.Id,
+            ConfigurationRevision = NativeProviderSnapshot.From(provider).Revision,
+            AuthGeneration = 0
         }));
         // A provider snapshot that is not the configuration the envelope names fails the turn before any launch.
         var launches = worker.ClaudeLaunchCount();
@@ -326,7 +329,10 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         {
             request.Headers.TryAddWithoutValidation(NativeBridgeLimits.EnvelopeHeader, (envelope with
             {
-                OperationId = other, ProviderId = provider.Id, ConfigurationRevision = "not-this-revision", AuthGeneration = 0
+                OperationId = other,
+                ProviderId = provider.Id,
+                ConfigurationRevision = "not-this-revision",
+                AuthGeneration = 0
             }).Encode());
             using var response = await raw.SendAsync(request, Token);
             var text = await response.Content.ReadAsStringAsync(Token);

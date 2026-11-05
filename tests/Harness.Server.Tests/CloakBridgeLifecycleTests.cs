@@ -390,7 +390,10 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
     {
         var root = Directory.CreateTempSubdirectory("harness-cloak-persist-fatal-").FullName;
         var repository = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
-        var sdk = JsonSerializer.Serialize(new Uri(Path.Combine(repository, "src/Harness.CloakAdapter/node_modules/@cloak-software/bot-sdk/dist/index.js")).AbsoluteUri);
+        // This drives the actual SDK. Without it the bridge never reaches the blocked owner and the test only times out.
+        var sdkFile = Path.Combine(repository, "src/Harness.CloakAdapter/node_modules/@cloak-software/bot-sdk/dist/index.js");
+        Assert.True(File.Exists(sdkFile), $"Run npm ci in src/Harness.CloakAdapter first: {sdkFile} is missing.");
+        var sdk = JsonSerializer.Serialize(new Uri(sdkFile).AbsoluteUri);
         var checkedModule = JsonSerializer.Serialize(new Uri(Path.Combine(repository, "src/Harness.CloakAdapter/keystore.mjs")).AbsoluteUri);
         var fatal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var script = $$$"""

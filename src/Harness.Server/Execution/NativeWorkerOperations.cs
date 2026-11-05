@@ -56,11 +56,11 @@ internal sealed class NativeWorkerOperations(
 
     private (IProviderTurnExecutor Executor, IProviderNativeContinuationCapability Continuation, IProviderModelCatalogCapability Catalog,
         INativeAccountOperations Account, string ManagedDirectory) For(string? kind) => kind switch
-    {
-        ProviderTypes.Codex => (codex, codex, codex, codex, codexManagedDirectory),
-        ProviderTypes.ClaudeCode => (claude, claude, claude, claude, claudeManagedDirectory),
-        _ => throw new UnsupportedProviderCapabilityException(kind ?? "native", "Native provider kind")
-    };
+        {
+            ProviderTypes.Codex => (codex, codex, codex, codex, codexManagedDirectory),
+            ProviderTypes.ClaudeCode => (claude, claude, claude, claude, claudeManagedDirectory),
+            _ => throw new UnsupportedProviderCapabilityException(kind ?? "native", "Native provider kind")
+        };
 
     private void RequireSnapshot(string kind, NativeProviderSnapshot snapshot, string? revision)
     {

@@ -1462,7 +1462,7 @@ public sealed partial class ConversationEventsTests
         var activeCompactionId = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             INSERT INTO messages (
                 id, owner_user_id, conversation_id, role, content, created_at)
             VALUES (@cutoff, @owner, @conversation, 'user', 'Historical boundary.',
@@ -1474,13 +1474,13 @@ public sealed partial class ConversationEventsTests
                 source_unit_count, source_rendered_tokens, source_digest,
                 output_rendered_tokens, context_tokens_before, context_tokens_after,
                 context_maximum_tokens, context_usage_unit, model, content,
-                recent_content, created_at, completed_at)
+                recent_content, created_at, completed_at, {PostgresTestSupport.CompactionProviderColumns})
             VALUES (@active, @owner, @conversation, 'succeeded',
                     'ordinary_turn', @cutoff, clock_timestamp() - interval '2 hours',
                     1, 100, repeat('a', 64), 20, 150, 70, 200, 'tokens',
                     'summary-model', 'Durable active summary.', '',
                     clock_timestamp() - interval '1 hour',
-                    clock_timestamp() - interval '1 hour');
+                    clock_timestamp() - interval '1 hour', {PostgresTestSupport.CompactionProviderValues});
             UPDATE execution_scopes
             SET active_compaction_id = @active
             WHERE conversation_id = @conversation AND owner_user_id = @owner AND kind='ordinary';
@@ -1490,13 +1490,13 @@ public sealed partial class ConversationEventsTests
                 cutoff_kind, cutoff_source_id, cutoff_created_at,
                 source_unit_count, source_rendered_tokens, source_digest,
                 context_tokens_before, context_maximum_tokens, context_usage_unit,
-                model, error, created_at, completed_at)
+                model, error, created_at, completed_at, {PostgresTestSupport.CompactionProviderColumns})
             SELECT gen_random_uuid(), @owner, @conversation, 'failed',
                    'ordinary_turn', @cutoff, clock_timestamp() - interval '2 hours',
                    1, 100, repeat('b', 64), 150, 200, 'tokens',
                    'summary-model', 'Synthetic compaction failure.',
                    statement_timestamp(),
-                   statement_timestamp()
+                   statement_timestamp(), {PostgresTestSupport.CompactionProviderValues}
             FROM generate_series(1, @failure_count) attempt;
             """, connection);
         command.Parameters.AddWithValue("failure_count", failureCount);

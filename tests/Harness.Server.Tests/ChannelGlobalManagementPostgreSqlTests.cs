@@ -39,7 +39,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var otherClient = otherFactory.CreateClient();
             using var created = await creatorClient.PostAsJsonAsync("/api/channel-accounts", new
             {
-                name = "Shared bot", type = TestChannelPlugin.Type,
+                name = "Shared bot",
+                type = TestChannelPlugin.Type,
                 configuration = new { endpoint = "https://channels.example/api/" }
             });
             Assert.Equal(HttpStatusCode.Created, created.StatusCode);
@@ -54,8 +55,15 @@ public sealed partial class ChannelManagementPostgreSqlTests
             }
             return new()
             {
-                Cs = cs, Creator = creator, Other = other, CreatorFactory = creatorFactory, OtherFactory = otherFactory,
-                CreatorClient = creatorClient, OtherClient = otherClient, Account = account, Plugin = plugin
+                Cs = cs,
+                Creator = creator,
+                Other = other,
+                CreatorFactory = creatorFactory,
+                OtherFactory = otherFactory,
+                CreatorClient = creatorClient,
+                OtherClient = otherClient,
+                Account = account,
+                Plugin = plugin
             };
         }
 
@@ -63,9 +71,16 @@ public sealed partial class ChannelManagementPostgreSqlTests
             string kind = "group", Guid? project = null, Guid? node = null) =>
             await client.PostAsJsonAsync("/api/channel-bindings", new
             {
-                accountId = Account, agentId = agent, displayName = "Route", conversationKind = kind,
-                nativeScopeId = scope, nativeConversationId = conversation, nativeThreadId = thread, projectId = project,
-                nodeId = node, enabled = true,
+                accountId = Account,
+                agentId = agent,
+                displayName = "Route",
+                conversationKind = kind,
+                nativeScopeId = scope,
+                nativeConversationId = conversation,
+                nativeThreadId = thread,
+                projectId = project,
+                nodeId = node,
+                enabled = true,
                 allowedUsers = new[] { new { nativeUserId = "user-7", displayName = "Allowed", enabled = true } }
             });
 
@@ -108,8 +123,14 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var ownBinding = await Json(own);
             using var move = await fixture.OtherClient.PutAsJsonAsync($"/api/channel-bindings/{ownBinding.GetProperty("id").GetGuid()}", new
             {
-                accountId = fixture.Account, agentId = otherAgent, displayName = "Route", conversationKind = kind,
-                nativeScopeId = scope, nativeConversationId = "room", nativeThreadId = thread, enabled = true,
+                accountId = fixture.Account,
+                agentId = otherAgent,
+                displayName = "Route",
+                conversationKind = kind,
+                nativeScopeId = scope,
+                nativeConversationId = "room",
+                nativeThreadId = thread,
+                enabled = true,
                 expectedRevision = ownBinding.GetProperty("revision").GetInt64(),
                 allowedUsers = new[] { new { nativeUserId = "user-7", displayName = "Allowed", enabled = true } }
             });
@@ -186,8 +207,15 @@ public sealed partial class ChannelManagementPostgreSqlTests
         {
             using var foreignNode = await fixture.OtherClient.PostAsJsonAsync("/api/channel-bindings", new
             {
-                accountId = fixture.Account, agentId = ownAgent, displayName = "Route", conversationKind = "group",
-                nativeScopeId = "guild", nativeConversationId = "node-room", nodeId = foreignDevice, nodeRestricted = restricted, enabled = true,
+                accountId = fixture.Account,
+                agentId = ownAgent,
+                displayName = "Route",
+                conversationKind = "group",
+                nativeScopeId = "guild",
+                nativeConversationId = "node-room",
+                nodeId = foreignDevice,
+                nodeRestricted = restricted,
+                enabled = true,
                 allowedUsers = new[] { new { nativeUserId = "user-7", displayName = "Allowed", enabled = true } }
             });
             Assert.False(foreignNode.IsSuccessStatusCode);
@@ -202,8 +230,14 @@ public sealed partial class ChannelManagementPostgreSqlTests
         Assert.True(plainBinding.GetProperty("nodeRestricted").GetBoolean());
         using var unrestricted = await fixture.OtherClient.PostAsJsonAsync("/api/channel-bindings", new
         {
-            accountId = fixture.Account, agentId = ownAgent, displayName = "Route", conversationKind = "group",
-            nativeScopeId = "guild", nativeConversationId = "unrestricted", nodeRestricted = false, enabled = true,
+            accountId = fixture.Account,
+            agentId = ownAgent,
+            displayName = "Route",
+            conversationKind = "group",
+            nativeScopeId = "guild",
+            nativeConversationId = "unrestricted",
+            nodeRestricted = false,
+            enabled = true,
             allowedUsers = new[] { new { nativeUserId = "user-7", displayName = "Allowed", enabled = true } }
         });
         Assert.Equal(HttpStatusCode.Created, unrestricted.StatusCode);
@@ -227,8 +261,13 @@ public sealed partial class ChannelManagementPostgreSqlTests
         // The owner's explicit save resumes it and clears the suspension.
         using var resume = await fixture.OtherClient.PutAsJsonAsync($"/api/channel-bindings/{unrestrictedId}", new
         {
-            accountId = fixture.Account, agentId = ownAgent, displayName = "Route", conversationKind = "group",
-            nativeScopeId = "guild", nativeConversationId = "unrestricted", enabled = true,
+            accountId = fixture.Account,
+            agentId = ownAgent,
+            displayName = "Route",
+            conversationKind = "group",
+            nativeScopeId = "guild",
+            nativeConversationId = "unrestricted",
+            enabled = true,
             expectedRevision = suspended.GetProperty("revision").GetInt64(),
             allowedUsers = new[] { new { nativeUserId = "user-7", displayName = "Allowed", enabled = true } }
         });
@@ -253,7 +292,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
             item => item.GetProperty("id").GetGuid() == fixture.Account);
         using var disable = await fixture.OtherClient.PutAsJsonAsync($"/api/channel-accounts/{fixture.Account}", new
         {
-            name = "Shared bot", configuration = new { endpoint = "https://channels.example/api/" }, enabled = false,
+            name = "Shared bot",
+            configuration = new { endpoint = "https://channels.example/api/" },
+            enabled = false,
             expectedRevision = account.GetProperty("revision").GetInt64()
         });
         Assert.Equal(HttpStatusCode.OK, disable.StatusCode);

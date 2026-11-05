@@ -99,7 +99,7 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
             .Concat(RowLevelSecurity.MixedScopeTables).ToHashSet();
         var unprotected = RowLevelSecurity.UnprotectedTables.ToHashSet();
         Assert.Empty(protectedTables.Intersect(unprotected));
-        Assert.Empty(actual.Keys.Where(table => !protectedTables.Contains(table) && !unprotected.Contains(table)));
+        Assert.DoesNotContain(actual.Keys, table => !protectedTables.Contains(table) && !unprotected.Contains(table));
         foreach (var table in protectedTables)
         {
             Assert.True(actual.TryGetValue(table, out var state), table);

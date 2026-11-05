@@ -241,7 +241,7 @@ public sealed class GoalLedgerCadenceTests
                     "Verification complete.", null, [], new(null, null, null), HarnessFinishReason.Completed,
                     [new(false, "Verification complete.")]);
             });
-            var execution = RunWorker.ExecuteClaimedRunAsync(connectionString, new(root), claim,
+            var execution = RunWorker.ExecuteClaimedRunAsync(connectionString, TestWorkspaces.Create(root), claim,
                 executor, plugin, ProviderCapabilities.InlineToolExecution | ProviderCapabilities.NativeContinuation,
                 deltaBroadcaster: broadcaster, cancellationToken: token,
                 runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(16),
@@ -406,7 +406,7 @@ public sealed class GoalLedgerCadenceTests
                 new(configuration), new Registry(provider), new([plugin]), broadcaster,
                 NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(16));
 
-            var execution = RunWorker.ExecuteClaimedRunAsync(connectionString, new(root), claim,
+            var execution = RunWorker.ExecuteClaimedRunAsync(connectionString, TestWorkspaces.Create(root), claim,
                 plugin, plugin, ProviderCapabilities.DeferredToolExecution,
                 cancellationToken: TestContext.Current.CancellationToken,
                 runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(16),

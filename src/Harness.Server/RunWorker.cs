@@ -4401,6 +4401,10 @@ internal sealed class RunWorker(
         var transaction = ownerDb.Transaction;
         if (continuationId is not null)
         {
+            // NO KEY: this fences writers of these rows and their deletion, and has no quarrel with a foreign-key check.
+            // FOR UPDATE here conflicted with the context injection capture still in flight for this run's last tool:
+            // its insert checks the conversation and then the run, while this locks the run and then the conversation,
+            // so the two deadlocked and the finished run failed with 40P01.
             await using var command = new NpgsqlCommand("""
             SELECT scope.provider_continuation_id, a.system_prompt
             FROM runs r
@@ -4411,7 +4415,7 @@ internal sealed class RunWorker(
             INNER JOIN execution_scopes scope ON scope.id=r.execution_scope_id
             WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id AND r.status = 'running'
-            FOR UPDATE OF r, c, a, scope;
+            FOR NO KEY UPDATE OF r, c, a, scope;
             """, connection, transaction);
             AddActiveRunParameters(command, claim);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);

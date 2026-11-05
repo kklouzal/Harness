@@ -84,12 +84,13 @@ public sealed class SkillEndpointsTests
             }
             if (compacted)
             {
-                await using var rebuild = new NpgsqlCommand("""
+                await using var rebuild = new NpgsqlCommand($"""
                     INSERT INTO conversation_compactions(id,owner_user_id,conversation_id,trigger_run_id,status,
                         cutoff_kind,cutoff_source_id,cutoff_created_at,source_unit_count,source_rendered_tokens,source_digest,
-                        output_rendered_tokens,model,content,recent_content,completed_at)
+                        output_rendered_tokens,model,content,recent_content,completed_at,{PostgresTestSupport.CompactionProviderColumns})
                     VALUES(@compaction,@owner,@conversation,@run,'succeeded','ordinary_turn',@message,clock_timestamp(),
-                        1,100,repeat('b',64),50,'test-model','Earlier work summarized without procedural bodies.','',clock_timestamp());
+                        1,100,repeat('b',64),50,'test-model','Earlier work summarized without procedural bodies.','',clock_timestamp(),
+                        {PostgresTestSupport.CompactionProviderValues});
                     UPDATE execution_scopes SET active_compaction_id=@compaction,provider_continuation_id='post-compaction-thread'
                         WHERE conversation_id=@conversation AND owner_user_id=@owner;
                     DELETE FROM skill_context_deliveries WHERE skill_id=@skill;

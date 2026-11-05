@@ -183,7 +183,7 @@ public sealed class FeatureEndpointTests
 
             var removed = staged[0];
             var managedPath = Path.Combine(
-                workspace, conversation.AgentId.ToString("D"),
+                workspace, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), conversation.AgentId.ToString("D"),
                 removed.WorkspacePath.Replace('/', Path.DirectorySeparatorChar));
             Assert.True(File.Exists(managedPath));
             using var delete = await client.DeleteAsync(
@@ -1287,10 +1287,11 @@ public sealed class FeatureEndpointTests
             var relativePath = ExecJobStore.JobOutputPath(conversation.Id, jobId, "stdout.log");
             await SetExecJobOutput(connectionString, jobId, relativePath);
 
-            var owningPath = Path.Combine(root, conversation.AgentId.ToString("D"), relativePath);
+            var ownerRoot = Path.Combine(root, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"));
+            var owningPath = Path.Combine(ownerRoot, conversation.AgentId.ToString("D"), relativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(owningPath)!);
             await File.WriteAllTextAsync(owningPath, "owning-agent-output");
-            var decoyPath = Path.Combine(root, Guid.NewGuid().ToString("N"), relativePath);
+            var decoyPath = Path.Combine(ownerRoot, Guid.NewGuid().ToString("N"), relativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(decoyPath)!);
             await File.WriteAllTextAsync(decoyPath, "wrong-agent-output");
 
