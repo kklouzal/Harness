@@ -176,6 +176,61 @@ public sealed class WebSearchPersistenceTests
         Assert.Equal(saved.Revision, (await trusted.ReadAsync(default)).Revision);
     }
 
+    // Settings an earlier version kept per account are adopted once, when the server starts, never by a read.
+    [Fact]
+    public async Task EarlierPerAccountSettingsAreAdoptedOnceAtStartAndNeverByARead()
+    {
+        using var fixture = new DirectoryFixture();
+        Directory.CreateDirectory(fixture.Root);
+        var revision = Guid.NewGuid();
+        string Legacy(Guid revisionId) => JsonSerializer.Serialize(new
+        { version = 1, revision = revisionId, enabled = true, safeSearch = "strict", country = "US", language = "en", apiKey = FixtureKey });
+        var single = Path.Combine(fixture.Root, Guid.NewGuid().ToString("N") + ".json");
+        await File.WriteAllTextAsync(single, Legacy(revision));
+        var started = new WebSearchSettingsStore(fixture.Root);
+        started.AdoptLegacyState();
+        Assert.False(File.Exists(single));
+        var adopted = await started.ReadAsync(default);
+        Assert.Equal(revision, adopted.Revision);
+        Assert.Equal("strict", adopted.Preferences.SafeSearch);
+
+        // Once the server is running, a read is a read: what appears beside the instance's file later is never adopted.
+        using var fresh = new DirectoryFixture();
+        Directory.CreateDirectory(fresh.Root);
+        var running = new WebSearchSettingsStore(fresh.Root);
+        running.AdoptLegacyState();
+        var late = Path.Combine(fresh.Root, Guid.NewGuid().ToString("N") + ".json");
+        await File.WriteAllTextAsync(late, Legacy(Guid.NewGuid()));
+        Assert.Equal(Guid.Empty, (await running.ReadAsync(default)).Revision);
+        Assert.True(File.Exists(late));
+        Assert.False(File.Exists(fresh.FilePath));
+    }
+
+    // More than one account's settings is an operator's decision: nothing moves, and Web Search says so rather than reading as
+    // unconfigured, until a restart after the decision.
+    [Fact]
+    public async Task SettingsFromSeveralAccountsWaitForTheOperatorAndAreReportedNotShadowed()
+    {
+        using var fixture = new DirectoryFixture();
+        Directory.CreateDirectory(fixture.Root);
+        var first = Path.Combine(fixture.Root, Guid.NewGuid().ToString("N") + ".json");
+        var second = Path.Combine(fixture.Root, Guid.NewGuid().ToString("N") + ".json");
+        await File.WriteAllTextAsync(first, "{}");
+        await File.WriteAllTextAsync(second, "{}");
+        var store = new WebSearchSettingsStore(fixture.Root);
+        store.AdoptLegacyState();
+        var refused = await Assert.ThrowsAsync<WebSearchException>(() => store.ReadAsync(default));
+        Assert.Equal("configuration_unavailable", refused.Code);
+        Assert.Contains("more than one account", refused.Message, StringComparison.Ordinal);
+        Assert.True(File.Exists(first) && File.Exists(second));
+        Assert.False(File.Exists(fixture.FilePath));
+
+        File.Delete(second);
+        var restarted = new WebSearchSettingsStore(fixture.Root);
+        restarted.AdoptLegacyState();
+        Assert.True(File.Exists(fixture.FilePath));
+    }
+
     private static WebSearchSettingsUpdate Replace() => new(Guid.Empty, true, "moderate", "US", "en", "replace", FixtureKey);
     private static void AssertPrivate(WebSearchException failure)
     {

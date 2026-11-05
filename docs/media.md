@@ -147,7 +147,7 @@ It runs in the execution sidecar under the launcher's media root: a per-job dire
 
 The stored file does not change. The copy lives in `Workspaces:RootPath/.harness-media/derived/`, keyed by the file's digest and the limit, and is verified again on every use. A receipt with `compressed: true` states the original and sent sizes and dimensions. If no attempt is usable, or the deadline passes, the tool fails with `media_unusable_after_compression`, naming the file, the limit and the floor. A failed or unsettled job takes this path, never the stop-the-run path of an agent command's uncertain settlement. Compression does not apply to desktop frames: `desktop_act` coordinates come only from `desktop_view`, which is fitted at capture.
 
-`MediaRetentionService` sweeps derived copies after 7 days and under a 2 GiB quota, oldest first, and abandoned job and transfer directories after a day.
+`MediaRetentionService` sweeps derived copies after 7 days and under a 2 GiB quota, oldest first, and abandoned job and transfer directories after a day, each account's tree on its own: one account's storage failure is logged and the sweep goes on to the others, and device captures (below) expire for every account whatever it found.
 
 ### Device captures
 

@@ -88,10 +88,11 @@ internal sealed class EmbeddingSpaceGuard
     }
 
     /// <summary>
-    /// Verifies the instance's embedding provider against each owner's vectors (or only
-    /// the given owner's) and returns how many served-space changes were adopted. Provider
-    /// unavailability is logged and left for the next pass; storage failures
-    /// propagate to the worker's retry policy.
+    /// Verifies the instance's embedding provider against the owners' vectors (or only the given
+    /// owner's) and returns how many served-space changes were adopted. One provider serves every
+    /// owner, so the first conclusive verdict ends the pass; an owner whose vectors decide nothing
+    /// passes the question to the next. Provider unavailability is logged and left for the next
+    /// pass; storage failures propagate to the worker's retry policy.
     /// </summary>
     internal async Task<int> VerifyAsync(CancellationToken cancellationToken, Guid? ownerUserId = null)
     {
@@ -104,31 +105,42 @@ internal sealed class EmbeddingSpaceGuard
         {
             try
             {
-                if (await VerifyProviderAsync(owner, provider, fingerprint, cancellationToken))
-                {
-                    adopted++;
-                    // The rest of the page holds the fingerprint this adoption just retired.
-                    break;
-                }
+                var outcome = await VerifyProviderAsync(owner, provider, fingerprint, cancellationToken);
+                if (outcome == VerificationOutcome.Adopted) adopted++;
+                // A verdict about the provider holds for every owner's vectors under this fingerprint, and an adoption
+                // just retired it: either way the rest of the page would only ask again.
+                if (outcome != VerificationOutcome.Undecided) break;
             }
-            catch (Exception exception) when (exception is ProviderUnavailableException or ProviderProtocolException
+            // This owner's content, not the provider: another owner's samples may still decide.
+            catch (ProviderProtocolException exception)
+            {
+                if (_logger.IsEnabled(LogLevel.Information))
+                    _logger.LogInformation(
+                        "Embedding space verification for provider {ProviderId} could not use one account's samples ({ExceptionType}); another account's are tried.",
+                        provider.Id, exception.GetType().Name);
+            }
+            catch (Exception exception) when (exception is ProviderUnavailableException
                 or HttpRequestException or IOException or TimeoutException or UnsupportedProviderCapabilityException
                 || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
             {
+                // The one provider is unavailable for every owner alike: asking it again for each would only multiply the wait.
                 if (_logger.IsEnabled(LogLevel.Information))
                     _logger.LogInformation(
                         "Embedding space verification for provider {ProviderId} was unavailable ({ExceptionType}); it will be retried.",
                         provider.Id, exception.GetType().Name);
+                break;
             }
         }
         return adopted;
     }
 
-    private async Task<bool> VerifyProviderAsync(
+    private enum VerificationOutcome { Undecided, Same, Adopted }
+
+    private async Task<VerificationOutcome> VerifyProviderAsync(
         Guid owner, ProviderConfig provider, byte[] fingerprint, CancellationToken cancellationToken)
     {
         if (!_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(provider.Type, out var capability))
-            return false;
+            return VerificationOutcome.Same;
         var configured = provider.EmbeddingDimensions!.Value;
         var samples = await ReadSamplesAsync(owner, fingerprint, configured, cancellationToken);
         var observed = configured;
@@ -153,7 +165,8 @@ internal sealed class EmbeddingSpaceGuard
         var similarities = observed == configured && fresh.Count > 0
             ? await CompareAsync(owner, fingerprint, configured, fresh, cancellationToken) : [];
         var verdict = Classify(configured, observed, similarities);
-        if (verdict == EmbeddingSpaceVerdict.Same) return false;
+        // The width matched, and no stored vector of this owner's could be compared: nothing was learned about the space.
+        if (verdict == EmbeddingSpaceVerdict.Same) return similarities.Count == 0 ? VerificationOutcome.Undecided : VerificationOutcome.Same;
         var evidence = similarities.Count == 0 ? "no comparable vectors"
             : string.Join(", ", similarities.Select(value => value.ToString("F4", CultureInfo.InvariantCulture)));
         if (verdict == EmbeddingSpaceVerdict.Inconclusive)
@@ -162,15 +175,16 @@ internal sealed class EmbeddingSpaceGuard
                 _logger.LogWarning(
                     "Embedding space verification for provider {ProviderId} was inconclusive (similarities {Similarities}); existing vectors are unchanged.",
                     provider.Id, evidence);
-            return false;
+            return VerificationOutcome.Undecided;
         }
         var generation = await AdoptAsync(provider, fingerprint, observed, cancellationToken);
-        if (generation is null) return false;
+        // Another pass adopted it first: the fingerprint this verified is retired either way.
+        if (generation is null) return VerificationOutcome.Same;
         if (_logger.IsEnabled(LogLevel.Warning))
             _logger.LogWarning(
                 "Default embedding provider {ProviderId} now serves a different embedding space ({ConfiguredDimensions} -> {ObservedDimensions} dimensions; similarities {Similarities}). Space generation {Generation} rebuilds every memory and Wiki vector.",
                 provider.Id, configured, observed, evidence, generation);
-        return true;
+        return VerificationOutcome.Adopted;
     }
 
     // The next page of the global pass, over active owners: verification calls the model. A short

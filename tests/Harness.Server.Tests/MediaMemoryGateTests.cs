@@ -221,6 +221,67 @@ public sealed class MediaMemoryGateTests
         }
     }
 
+    // A request waiting its turn holds no database transaction: the size is read in a scope closed before the wait, so 32
+    // waiters do not hold 32 pooled connections idle in a transaction for up to 15 seconds each.
+    [PostgreSqlFact]
+    public async Task ADownloadWaitingForMemoryHoldsNoTransaction()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"media-wait-{Guid.NewGuid():N}", "Media Wait"));
+        var workspace = Directory.CreateTempSubdirectory("harness-media-wait-").FullName;
+        var application = $"media-wait-{Guid.NewGuid():N}";
+        try
+        {
+            var time = new WaitObservingTime();
+            var gate = new MediaMemoryGate(1, maximumWaiters: 4, time);
+            await using var factory = new DatabaseApplicationFactory($"{connectionString};Application Name={application}", owner, workspace,
+                services => services.AddSingleton(gate));
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            using var body = new MultipartFormDataContent();
+            var file = new ByteArrayContent("wait"u8.ToArray());
+            file.Headers.ContentType = new("text/plain");
+            body.Add(file, "file", "notes.txt");
+            using var uploaded = await client.PostAsync($"/api/conversations/{conversation.Id}/attachments", body, Token);
+            var attachment = (await uploaded.Content.ReadFromJsonAsync<JsonElement>(Token)).GetProperty("id").GetGuid();
+            using (var admitted = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
+                new { content = "", requestId = "wait", attachmentIds = new[] { attachment } }, Token))
+                Assert.Equal(HttpStatusCode.Accepted, admitted.StatusCode);
+
+            using var lease = await gate.AcquireAsync(1, Long, Token);
+            var download = client.GetAsync($"/api/attachments/{attachment}/content", Token);
+            await time.Waiting.Task.WaitAsync(TimeSpan.FromSeconds(10), Token);
+            await using (var connection = new Npgsql.NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(Token);
+                await using var open = new Npgsql.NpgsqlCommand(
+                    "SELECT count(*) FROM pg_stat_activity WHERE application_name=@application AND xact_start IS NOT NULL", connection);
+                open.Parameters.AddWithValue("application", application);
+                Assert.Equal(0L, await open.ExecuteScalarAsync(Token));
+            }
+            lease!.Dispose();
+            using var served = await download;
+            Assert.Equal(HttpStatusCode.OK, served.StatusCode);
+            Assert.Equal("wait", await served.Content.ReadAsStringAsync(Token));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    /// <summary>The system clock, telling the test when a wait starts: the gate's bounded wait is the only timer here.</summary>
+    private sealed class WaitObservingTime : TimeProvider
+    {
+        internal TaskCompletionSource Waiting { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Waiting.TrySetResult();
+            return System.CreateTimer(callback, state, dueTime, period);
+        }
+    }
+
     private static RunWorker.RunClaim Claim() => new(Guid.NewGuid(), TestWorkspaces.Owner, Guid.NewGuid(), Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
         null, "model", null, TimeSpan.FromSeconds(30));
 }

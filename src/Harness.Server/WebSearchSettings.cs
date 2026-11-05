@@ -25,13 +25,16 @@ internal sealed class WebSearchConfiguration(Guid revision, WebSearchPreferences
 // settings replace together, avoiding a file/DB partial commit. One short store lock,
 // not a network lock. No copies are put in canonical history, browser storage or
 // workspaces. Searches run for one owner; their results stay private (WebSearchService).
-// Earlier versions kept one file per account: a single one becomes the instance's file,
-// and more than one is an operator decision, reported without reading either key.
+// Earlier versions kept one file per account: at server start (AdoptLegacyState) a single one
+// becomes the instance's file, and more than one is an operator decision, reported without
+// reading either key.
 internal sealed class WebSearchSettingsStore
 {
     private const int MaximumFileBytes = 16 * 1024;
     private readonly string root;
     private readonly SemaphoreSlim gate = new(1, 1);
+    // Why the earlier per-account settings could not become the instance's at start, until a restart adopts them.
+    private string? legacyUnadopted;
     private readonly Action<string, bool> synchronizeDirectory =
         (path, noFollow) => LinuxDirectoryDurability.Synchronize(path, "Web Search settings directory", noFollow);
     private readonly Action<string, string> publishFile =
@@ -170,11 +173,13 @@ internal sealed class WebSearchSettingsStore
         CheckRoot();
         var path = FilePath();
         CheckRegular(path);
-        AdoptLegacyFile(path);
         FileStream stream;
         try { stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous); }
-        catch (FileNotFoundException) { return Defaults(); }
-        catch (DirectoryNotFoundException) { return Defaults(); }
+        catch (Exception missing) when (missing is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // Unconfigured, unless settings an earlier version saved are waiting for an operator: those are not to be shadowed.
+            return legacyUnadopted is null ? Defaults() : throw new WebSearchException("configuration_unavailable", legacyUnadopted);
+        }
         await using (stream)
         {
             if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
@@ -208,18 +213,38 @@ internal sealed class WebSearchSettingsStore
     internal static bool ValidKey(string? key) => key is { Length: > 0 and <= 4096 } && key.All(c => c is >= '!' and <= '~');
     private string FilePath() => Path.Combine(root, "instance.json");
 
-    private void AdoptLegacyFile(string path)
+    /// <summary>
+    /// The migration step for settings an earlier version saved per account, run once as the server starts (Program.cs), never on
+    /// a read. Before anything is served, so nothing it moves can race a save. A failure does not stop the server: Web Search
+    /// reports it in place of being unconfigured until a restart after the operator's fix adopts them.
+    /// </summary>
+    internal void AdoptLegacyState()
     {
-        if (File.Exists(path) || !Directory.Exists(root)) return;
-        var legacy = Directory.EnumerateFiles(root, "*.json")
-            .Where(file => Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out _))
-            .ToArray();
-        if (legacy.Length == 0) return;
-        if (legacy.Length > 1)
-            throw new WebSearchException("configuration_unavailable", "Web Search has settings saved by more than one account. An operator must keep one of them in the Web Search state directory.");
-        CheckRegular(legacy[0]);
-        publishFile(legacy[0], path);
-        ConfirmRootAndAncestors();
+        gate.Wait();
+        try
+        {
+            CheckRoot();
+            var path = FilePath();
+            CheckRegular(path);
+            if (File.Exists(path) || !Directory.Exists(root)) return;
+            var legacy = Directory.EnumerateFiles(root, "*.json")
+                .Where(file => Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out _))
+                .ToArray();
+            if (legacy.Length == 0) return;
+            if (legacy.Length > 1)
+            {
+                legacyUnadopted = "Web Search has settings saved by more than one account. An operator must keep one of them in the Web Search state directory, then restart the server.";
+                return;
+            }
+            CheckRegular(legacy[0]);
+            publishFile(legacy[0], path);
+            ConfirmRootAndAncestors();
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or WebSearchException)
+        {
+            legacyUnadopted = "Web Search settings saved by an earlier version could not be adopted. Check the server-only storage, then restart the server.";
+        }
+        finally { gate.Release(); }
     }
     private void CheckRoot()
     {

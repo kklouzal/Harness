@@ -339,26 +339,38 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
         {
             try { await SweepAsync(stoppingToken); }
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested
-                && exception is NpgsqlException or IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException)
+                && exception is NpgsqlException or IOException or UnauthorizedAccessException or TimeoutException or InvalidOperationException or AggregateException)
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Media retention sweep failed; it will run again");
             }
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }
 
-    // Each owner's tree, so one owner's copies cannot push out another's: the quota below is per owner.
+    // Each owner's tree, so one owner's copies cannot push out another's: the quota below is per owner. One owner's storage
+    // failure is that owner's: it is logged, the others are swept, device outputs expire for everyone, and it is reported after.
     internal async Task SweepAsync(CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
         var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+        var failures = new List<Exception>();
         foreach (var owner in await AccountDirectory.AllOwnersAsync(connectionString, cancellationToken))
         {
-            var root = Path.Combine(workspaces.OwnerRoot(owner), MediaStorage.RootDirectory);
-            SweepDerived(Path.Combine(root, MediaStorage.DerivedDirectory), now);
-            SweepAbandoned(Path.Combine(root, MediaStorage.JobsDirectory), now);
-            SweepAbandoned(Path.Combine(root, MediaStorage.TransfersDirectory), now);
+            try
+            {
+                var root = Path.Combine(workspaces.OwnerRoot(owner), MediaStorage.RootDirectory);
+                SweepDerived(Path.Combine(root, MediaStorage.DerivedDirectory), now);
+                SweepAbandoned(Path.Combine(root, MediaStorage.JobsDirectory), now);
+                SweepAbandoned(Path.Combine(root, MediaStorage.TransfersDirectory), now);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                failures.Add(exception);
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Media retention for account {AccountId} failed; it runs again next sweep", owner);
+            }
         }
-        await ExpireDeviceOutputsAsync(now, cancellationToken);
+        await ExpireDeviceOutputsAsync(now, failures, cancellationToken);
+        if (failures.Count > 0)
+            throw new AggregateException("Media retention swept every account, but some of their storage failed.", failures);
     }
 
     internal static void SweepDerived(string directory, DateTimeOffset now)
@@ -385,7 +397,7 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
 
     // Retention follows every account in any state, one owner's transaction at a time, and holds none
     // across the filesystem work.
-    private async Task ExpireDeviceOutputsAsync(DateTimeOffset now, CancellationToken cancellationToken)
+    private async Task ExpireDeviceOutputsAsync(DateTimeOffset now, List<Exception> failures, CancellationToken cancellationToken)
     {
         var days = settings is null ? RuntimeSettingsDefaults.DefaultDeviceCaptureRetentionDays
             : (await settings.GetAsync(cancellationToken)).DeviceCaptureRetentionDays;
@@ -406,13 +418,20 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
             }
             foreach (var (execution, agent, conversation) in due)
             {
-                // A missing root or directory has nothing left to expire. Anything else retries next sweep.
+                // A missing root or directory has nothing left to expire. Anything else retries next sweep, and the
+                // owner's other outputs and every other owner still expire.
                 try
                 {
                     var root = await roots.ResolveAsync(owner, agent, conversation, cancellationToken);
                     WorkspaceFileSystem.DeleteTreeIfExists(root.ServerPath, MediaStorage.DeviceOutputDirectory(execution));
                 }
                 catch (ProjectStorageOfflineException) { continue; }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    failures.Add(exception);
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Expiring device output {ExecutionId} failed; it runs again next sweep", execution);
+                    continue;
+                }
                 await using var markScope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
                 await using var mark = new NpgsqlCommand("""
                     DELETE FROM tool_media_previews WHERE tool_execution_id=@execution;

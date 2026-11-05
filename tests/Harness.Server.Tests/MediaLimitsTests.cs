@@ -497,6 +497,67 @@ public sealed class MediaLimitsTests
         Assert.Same(small, MediaAdmission.WithPreviewRule(small));
     }
 
+    // One account's storage failure is that account's: every other account is swept, device outputs still expire for everyone,
+    // and the failure is reported after.
+    [PostgreSqlFact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public async Task OneAccountsStorageFailureLeavesEveryOtherAccountSweptAndOutputsExpired()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"media-retention-{Guid.NewGuid():N}", "Media Retention");
+        var owners = new[]
+        {
+            await TestDatabase.InitializeAsync(configuration),
+            await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"media-retention-{Guid.NewGuid():N}", "Media Retention"))
+        };
+        var root = Directory.CreateTempSubdirectory("harness-media-retention-").FullName;
+        var workspaces = TestWorkspaces.Create(root);
+        var now = DateTimeOffset.UtcNow;
+        var blocked = Path.Combine(workspaces.OwnerRoot(owners[0].Id), MediaStorage.RootDirectory, MediaStorage.DerivedDirectory);
+        try
+        {
+            // Both orders: whichever account the sweep reaches first, the other is still swept.
+            Directory.CreateDirectory(blocked);
+            var expired = new List<string>();
+            foreach (var owner in owners)
+            {
+                var directory = Path.Combine(workspaces.OwnerRoot(owner.Id), MediaStorage.RootDirectory, MediaStorage.DerivedDirectory);
+                Directory.CreateDirectory(directory);
+                var copy = Path.Combine(directory, "old.webp");
+                System.IO.File.WriteAllText(copy, "old");
+                System.IO.File.SetLastWriteTimeUtc(copy, (now - TimeSpan.FromDays(8)).UtcDateTime);
+                if (owner != owners[0]) expired.Add(copy);
+                await using var connection = new Npgsql.NpgsqlConnection(connectionString);
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var output = new Npgsql.NpgsqlCommand("""
+                    INSERT INTO companion_device_outputs (tool_execution_id, owner_user_id, agent_id, conversation_id, created_at)
+                    VALUES (gen_random_uuid(), @owner, gen_random_uuid(), gen_random_uuid(), clock_timestamp() - interval '400 days')
+                    """, connection);
+                output.Parameters.AddWithValue("owner", owner.Id);
+                await output.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+            System.IO.File.SetUnixFileMode(blocked, UnixFileMode.None);
+            var retention = new MediaRetentionService(configuration, workspaces, new ExecutionRootResolver(workspaces, NoCodingRootSource.Instance),
+                new DatabaseInitializationReadiness(), TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<MediaRetentionService>.Instance);
+
+            var failure = await Assert.ThrowsAsync<AggregateException>(() => retention.SweepAsync(TestContext.Current.CancellationToken));
+            Assert.IsType<UnauthorizedAccessException>(Assert.Single(failure.InnerExceptions));
+            Assert.All(expired, copy => Assert.False(System.IO.File.Exists(copy)));
+            await using var verify = new Npgsql.NpgsqlConnection(connectionString);
+            await verify.OpenAsync(TestContext.Current.CancellationToken);
+            await using var open = new Npgsql.NpgsqlCommand(
+                "SELECT count(*) FROM companion_device_outputs WHERE owner_user_id = ANY(@owners) AND expired_at IS NULL", verify);
+            open.Parameters.AddWithValue("owners", owners.Select(owner => owner.Id).ToArray());
+            Assert.Equal(0L, await open.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            if (Directory.Exists(blocked)) System.IO.File.SetUnixFileMode(blocked, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            await PostgresTestSupport.DeleteUsers(connectionString, owners.Select(owner => owner.Id).ToArray());
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public void RetentionRemovesOldCopiesAndThenTheOldestOverQuota()
     {
