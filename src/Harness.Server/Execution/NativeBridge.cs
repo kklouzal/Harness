@@ -86,12 +86,12 @@ internal static class NativeBridgeJson
     }
 }
 
-internal sealed record NativeHandshakeRequest(Guid InstanceId, Guid Owner, Guid Generation, string PodUid, int Protocol);
+internal sealed record NativeHandshakeRequest(Guid InstanceId, Guid Owner, Guid Generation, string PodUid, int Protocol, string Role);
 
 /// <summary>The exact identity a native worker proves after authenticating.</summary>
 internal sealed record NativeWorkerIdentity(
     Guid InstanceId, Guid Owner, Guid Generation, string PodUid, int Protocol, RuntimeIdentity Runtime,
-    string CodexVersion, string ClaudeVersion)
+    string CodexVersion, string ClaudeVersion, string Role)
 {
     internal string ContainerId => Runtime.InstanceId.ToString("N");
 }

@@ -313,6 +313,68 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         Assert.Single(missingCalls.Calls);
     }
 
+    // Spec 13.1, OD9: the second shape. What is absent is the point: nothing here shares a network namespace with an agent command, or can.
+    [Fact]
+    public void TheSignInPodTemplateIsTheOtherShapeTheAdmissionPolicyPins()
+    {
+        var settings = new OwnerRuntimeSettings("harness-execution", "k8s-cp-03", "harness-exec-runtime:t", "harness-native-worker:t",
+            "/srv/harness/workspaces", "/srv/harness/native", "/run/hc", "/srv/harness/tools", "/var/lib/harness/workspaces", "/var/lib/harness/native", "/run/hc",
+            6, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1));
+        var (owner, signIn) = (Guid.NewGuid(), Guid.NewGuid());
+        using var pod = JsonDocument.Parse(JsonSerializer.Serialize(OwnerPodTemplate.BuildSignIn(settings, owner, signIn)));
+        using var ownerPod = JsonDocument.Parse(JsonSerializer.Serialize(OwnerPodTemplate.Build(settings, owner, signIn)));
+        var spec = pod.RootElement.GetProperty("spec");
+        var labels = pod.RootElement.GetProperty("metadata").GetProperty("labels");
+        Assert.Equal(OwnerPodTemplate.RoleSignIn, labels.GetProperty(OwnerPodTemplate.RoleLabel).GetString());
+        Assert.Equal(OwnerPodTemplate.RoleOwner, ownerPod.RootElement.GetProperty("metadata").GetProperty("labels").GetProperty(OwnerPodTemplate.RoleLabel).GetString());
+        Assert.Equal(OwnerPodTemplate.ManagedByValue, labels.GetProperty(OwnerPodTemplate.ManagedByLabel).GetString());
+        Assert.Equal(owner.ToString("D"), labels.GetProperty(OwnerPodTemplate.OwnerLabel).GetString());
+        Assert.Equal(signIn.ToString("D"), labels.GetProperty(OwnerPodTemplate.GenerationLabel).GetString());
+
+        var container = Assert.Single(spec.GetProperty("containers").EnumerateArray());
+        Assert.Equal("native", container.GetProperty("name").GetString());
+        Assert.False(spec.TryGetProperty("initContainers", out _));
+        var volumes = spec.GetProperty("volumes").EnumerateArray().ToDictionary(item => item.GetProperty("name").GetString()!);
+        Assert.Equal(["native-control", "native-home", "native-shm", "native-tmp"], volumes.Keys.Order());
+        Assert.Equal($"/srv/harness/native/{owner:D}", volumes["native-home"].GetProperty("hostPath").GetProperty("path").GetString());
+        Assert.Equal($"/run/hc/{owner:D}/{signIn:D}/native", volumes["native-control"].GetProperty("hostPath").GetProperty("path").GetString());
+        // The same container as an owner Pod's in every respect but the role that lets it sign in.
+        var sibling = ownerPod.RootElement.GetProperty("spec").GetProperty("containers").EnumerateArray().Single(item => item.GetProperty("name").GetString() == "native");
+        foreach (var field in new[] { "image", "securityContext", "resources", "startupProbe", "volumeMounts" })
+            Assert.Equal(sibling.GetProperty(field).GetRawText(), container.GetProperty(field).GetRawText());
+        var environment = container.GetProperty("env").EnumerateArray().ToDictionary(item => item.GetProperty("name").GetString()!);
+        Assert.Equal(OwnerPodTemplate.RoleSignIn, environment[OwnerPodTemplate.RoleEnvironmentVariable].GetProperty("value").GetString());
+        Assert.DoesNotContain(sibling.GetProperty("env").EnumerateArray(), item => item.GetProperty("name").GetString() == OwnerPodTemplate.RoleEnvironmentVariable);
+        foreach (var field in new[] { "restartPolicy", "automountServiceAccountToken", "enableServiceLinks", "shareProcessNamespace", "hostNetwork", "hostPID", "hostIPC", "nodeSelector", "terminationGracePeriodSeconds" })
+            Assert.Equal(ownerPod.RootElement.GetProperty("spec").GetProperty(field).GetRawText(), spec.GetProperty(field).GetRawText());
+
+        var policy = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/execution.yaml"));
+        // The two values are the only ones admitted, and each selects its own shape rather than widening the other.
+        Assert.Contains($"'{OwnerPodTemplate.RoleLabel}'", policy, StringComparison.Ordinal);
+        Assert.Contains($"variables.role == '{OwnerPodTemplate.RoleOwner}' || variables.signIn", policy, StringComparison.Ordinal);
+        Assert.Contains($"name: signIn\n      expression: \"variables.role == '{OwnerPodTemplate.RoleSignIn}'\"", policy, StringComparison.Ordinal);
+        Assert.Contains("? object.spec.containers.size() == 1 && variables.nativeContainer.size() == 1", policy, StringComparison.Ordinal);
+        Assert.Contains("!variables.signIn || !has(object.spec.initContainers)", policy, StringComparison.Ordinal);
+        Assert.Contains($"e.name == '{OwnerPodTemplate.RoleEnvironmentVariable}' && e.value == '{OwnerPodTemplate.RoleSignIn}'", policy, StringComparison.Ordinal);
+        Assert.Contains($"!variables.signIn || variables.nativeContainer[0].env.exists(e, e.name == '{OwnerPodTemplate.RoleEnvironmentVariable}')", policy, StringComparison.Ordinal);
+        // Each host path and scratch volume the sign-in shape's own branch admits, and none of the owner shape's.
+        var hostPaths = System.Text.RegularExpressions.Regex.Match(policy, @"- name: expectedHostPaths\s+expression: >-\s+variables\.signIn\s+\? \{(?<signIn>[^}]+)\}").Groups["signIn"].Value;
+        Assert.Contains("'native-home': '/srv/harness/native/' + variables.owner", hostPaths, StringComparison.Ordinal);
+        Assert.Contains("'native-control': '/run/hc/' + variables.owner + '/' + variables.generation + '/native'", hostPaths, StringComparison.Ordinal);
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(hostPaths, "':").Count);
+        var scratch = System.Text.RegularExpressions.Regex.Match(policy, @"- name: memoryVolumes\s+expression: ""variables\.signIn \? \{(?<signIn>[^}]+)\}").Groups["signIn"].Value;
+        foreach (var volume in volumes.Values.Where(volume => volume.TryGetProperty("emptyDir", out _)))
+            Assert.Contains($"'{volume.GetProperty("name").GetString()}': '{volume.GetProperty("emptyDir").GetProperty("sizeLimit").GetString()}'", scratch, StringComparison.Ordinal);
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(scratch, "':").Count);
+        var mounts = System.Text.RegularExpressions.Regex.Match(policy, @"- name: nativeMounts\s+expression: >-\s+\{(?<body>[^}]+)\}").Groups["body"].Value;
+        Assert.All(container.GetProperty("volumeMounts").EnumerateArray(), mount =>
+            Assert.Contains($"'{mount.GetProperty("name").GetString()}': '{mount.GetProperty("mountPath").GetString()}'", mounts, StringComparison.Ordinal));
+        Assert.Contains($"resources.limits['cpu'] == '{container.GetProperty("resources").GetProperty("limits").GetProperty("cpu").GetString()}'", policy, StringComparison.Ordinal);
+        Assert.Contains($"resources.limits['memory'] == '{container.GetProperty("resources").GetProperty("limits").GetProperty("memory").GetString()}'", policy, StringComparison.Ordinal);
+        // The namespace's default deny selects it as it does an owner Pod, and an account's allowlist object selects only the owner Pod.
+        Assert.Contains($"{OwnerPodTemplate.ManagedByLabel}: {OwnerPodTemplate.ManagedByValue}", policy, StringComparison.Ordinal);
+    }
+
     // AC80: the longest component path is exactly the platform's bound, and real connections work at it.
     [Fact]
     public async Task BothComponentsAnswerAtTheLongestSupportedSocketPathAndLongerIsRefused()
@@ -357,7 +419,7 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             var request = await JsonSerializer.DeserializeAsync<NativeHandshakeRequest>(context.Request.Body, NativeBridgeJson.Options, context.RequestAborted);
             context.Response.ContentType = "application/json";
             await context.Response.WriteAsync(JsonSerializer.Serialize(
-                new NativeWorkerIdentity(request!.InstanceId, owner, generation, podUid, protocol, RuntimeIdentity.Current, "codex", "claude"), NativeBridgeJson.Options));
+                new NativeWorkerIdentity(request!.InstanceId, owner, generation, podUid, protocol, RuntimeIdentity.Current, "codex", "claude", OwnerPodTemplate.RoleOwner), NativeBridgeJson.Options));
         });
         await app.StartAsync();
         return app;

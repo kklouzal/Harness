@@ -7,24 +7,25 @@ internal sealed class ClaudeCodeAccountAdmission(ClaudeCodeAuthenticationJournal
     private long _generation;
     private int _scopeState;
     private readonly object _journalGate = new();
-    private bool _loaded = journal is null;
 
     internal bool IsQuarantined => Volatile.Read(ref _quarantined) != 0;
     internal long Generation => Interlocked.Read(ref _generation);
     internal void Quarantine() => Volatile.Write(ref _quarantined, 1);
 
-    // The journal is the one record across Pod replacement (spec 9.2.3). A process that cannot read it knows nothing about
-    // what a prior writer did, so that blocks use like an unresolved outcome does, and recovery needs an operator.
+    // The journal is the one record across Pod replacement and across the Pods sharing this home (spec 9.2.3, 13.1): a sign-in runs in
+    // its own Pod, so it is read on every admission, never remembered. That is how a running worker learns a new generation: one small
+    // read beside a CLI launch, with no message to lose. A process that cannot read it knows nothing about what a prior writer did, so
+    // that blocks use like an unresolved outcome does, and recovery needs an operator. While this process owns a login, its own state stands.
     private void Load()
     {
+        if (journal is null) return;
         lock (_journalGate)
         {
-            if (_loaded) return;
-            var state = journal!.Load();
+            if (Volatile.Read(ref _scopeState) == (int)AuthenticationScopeState.Pending) return;
+            var state = journal.Load();
             Interlocked.Exchange(ref _generation, state.Generation);
             // A process that ended mid-login left its outcome unknown: pending and unresolved are the same fact here.
             Volatile.Write(ref _scopeState, (int)(state.Ready ? AuthenticationScopeState.Ready : AuthenticationScopeState.Unresolved));
-            _loaded = true;
         }
     }
 
@@ -49,6 +50,28 @@ internal sealed class ClaudeCodeAccountAdmission(ClaudeCodeAuthenticationJournal
         if (Volatile.Read(ref _scopeState) != (int)AuthenticationScopeState.Ready)
             throw new ProviderUnavailableException("Claude native authentication scope is unresolved; complete reauthentication before resuming execution.");
         return Generation;
+    }
+
+    // Under the exclusive lease, in a worker that will not run the login itself. An account already unresolved stays so, with nothing to undo.
+    internal long? FenceExternalSignIn()
+    {
+        ThrowIfQuarantined();
+        Load();
+        if (Volatile.Read(ref _scopeState) != (int)AuthenticationScopeState.Ready) return null;
+        var generation = Generation;
+        journal?.Publish(generation, ready: false);
+        Volatile.Write(ref _scopeState, (int)AuthenticationScopeState.Unresolved);
+        return generation;
+    }
+
+    // Only for a sign-in that never launched, and only over the exact mark that fence wrote.
+    internal void ReleaseExternalSignInFence(long generation)
+    {
+        ThrowIfQuarantined();
+        Load();
+        if (Volatile.Read(ref _scopeState) != (int)AuthenticationScopeState.Unresolved || Generation != generation) return;
+        journal?.Publish(generation, ready: true);
+        Volatile.Write(ref _scopeState, (int)AuthenticationScopeState.Ready);
     }
 
     // These transitions occur under the exclusive managed-login lease. A native

@@ -1,12 +1,14 @@
 using System.Text.Json;
 
 /// <summary>What the coordinator observed of a Pod. `Terminated` means every container has a terminated state.</summary>
-internal sealed record OwnerPodObservation(string Name, string Uid, Guid Owner, Guid Generation, string Phase, bool Terminated, bool AllRunning, string? WaitingReason, bool AnyTerminated = false);
+internal sealed record OwnerPodObservation(string Name, string Uid, Guid Owner, Guid Generation, string Phase, bool Terminated, bool AllRunning, string? WaitingReason, string Role = OwnerPodTemplate.RoleOwner, bool AnyTerminated = false);
 
 /// <summary>The narrow Kubernetes surface of owner Pods. Deletion always names the exact UID.</summary>
 internal interface IOwnerPodApi
 {
     Task<string> CreatePodAsync(Guid owner, Guid generation, CancellationToken cancellationToken);
+    /// <summary>The Claude sign-in Pod (spec 13.1). No durable row claims it: a restarted server finds it unclaimed and deletes it.</summary>
+    Task<string> CreateSignInPodAsync(Guid owner, Guid signIn, CancellationToken cancellationToken);
     Task<OwnerPodObservation?> GetPodAsync(string name, CancellationToken cancellationToken);
     Task<IReadOnlyList<OwnerPodObservation>> ListPodsAsync(CancellationToken cancellationToken);
     Task DeletePodAsync(string name, string uid, CancellationToken cancellationToken);
@@ -31,6 +33,15 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
         await kubernetes.CreateAsync(Pods, OwnerPodTemplate.Build(settings, owner, generation), cancellationToken);
         var created = await GetPodAsync(name, cancellationToken)
             ?? throw new InvalidOperationException("The owner Pod disappeared right after creation.");
+        return created.Uid;
+    }
+
+    public async Task<string> CreateSignInPodAsync(Guid owner, Guid signIn, CancellationToken cancellationToken)
+    {
+        var name = OwnerRuntimeSettings.SignInPodName(owner, signIn);
+        await kubernetes.CreateAsync(Pods, OwnerPodTemplate.BuildSignIn(settings, owner, signIn), cancellationToken);
+        var created = await GetPodAsync(name, cancellationToken)
+            ?? throw new InvalidOperationException("The sign-in Pod disappeared right after creation.");
         return created.Uid;
     }
 
@@ -77,7 +88,8 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
             },
             ["spec"] = new
             {
-                endpointSelector = new { matchLabels = new Dictionary<string, string> { [OwnerPodTemplate.OwnerLabel] = owner.ToString("D") } },
+                // The owner's Pod only: a sign-in Pod reaches what the namespace's rules allow, and an account's private ranges are nothing it needs.
+                endpointSelector = new { matchLabels = new Dictionary<string, string> { [OwnerPodTemplate.OwnerLabel] = owner.ToString("D"), [OwnerPodTemplate.RoleLabel] = OwnerPodTemplate.RoleOwner } },
                 // The namespace's deny rules outrank this, so a broad range cannot reopen protected destinations.
                 egress = new object[] { new { toCIDR = ranges } }
             }
@@ -148,6 +160,7 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
                 if (state.TryGetProperty("waiting", out var wait) && wait.TryGetProperty("reason", out var reason)) waiting = reason.GetString();
             }
         return new OwnerPodObservation(metadata.GetProperty("name").GetString()!, metadata.GetProperty("uid").GetString()!, owner, generation, phase,
-            total > 0 && terminated == total, total > 0 && running == total, waiting, terminated > 0);
+            total > 0 && terminated == total, total > 0 && running == total, waiting,
+            labels.TryGetProperty(OwnerPodTemplate.RoleLabel, out var role) ? role.GetString() ?? OwnerPodTemplate.RoleOwner : OwnerPodTemplate.RoleOwner, terminated > 0);
     }
 }

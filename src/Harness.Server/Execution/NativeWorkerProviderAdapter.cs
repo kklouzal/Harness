@@ -164,12 +164,15 @@ internal sealed class NativeLoginRegistry(
     private const int MaximumRecordsPerOwnerKind = 8;
     private static readonly TimeSpan ExpiryGrace = TimeSpan.FromMinutes(1);
 
-    internal sealed class Record(Guid owner, string kind, Guid? session, Guid generation)
+    internal sealed class Record(Guid owner, string kind, Guid? session)
     {
         internal Guid Owner { get; } = owner;
         internal string Kind { get; } = kind;
         internal Guid? Session { get; } = session;
-        internal Guid Generation { get; } = generation;
+        // The Pod it runs in, when that is not the owner's own.
+        internal Guid? SignInPod { get; set; }
+        // Its outcome, readable after its Pod has gone.
+        internal ProviderAuthenticationCompletion? Final { get; set; }
         internal Guid OperationId { get; } = Guid.NewGuid();
         internal string? LoginId { get; set; }
         internal bool Settled { get; set; }
@@ -182,9 +185,9 @@ internal sealed class NativeLoginRegistry(
     private readonly List<Record> _records = [];
 
     /// <summary>Before any native process starts.</summary>
-    internal Record Reserve(Guid owner, string kind, Guid? session, Guid generation)
+    internal Record Reserve(Guid owner, string kind, Guid? session)
     {
-        var record = new Record(owner, kind, session, generation);
+        var record = new Record(owner, kind, session);
         Record? oldestSettled;
         lock (_gate)
         {
@@ -239,11 +242,12 @@ internal sealed class NativeLoginRegistry(
     private async Task EndWithSessionAsync(Record record)
     {
         await Task.Yield();
-        var native = runtimes.TryRunningNative(record.Owner);
+        var native = record.SignInPod is null ? runtimes.TryRunningNative(record.Owner) : runtimes.TryRunningClaudeSignIn(record.Owner);
         try
         {
             if (native is not null && record.LoginId is { } loginId)
                 await native.CancelLoginAsync(new NativeCall(record.Kind, OperationId: record.OperationId, BrowserSessionId: record.Session), loginId, CancellationToken.None);
+            if (record.SignInPod is { } signIn) await runtimes.EndClaudeSignInAsync(record.Owner, signIn, CancellationToken.None);
         }
         catch (Exception exception) when (exception is ProviderUnavailableException or ProviderAuthenticationSessionNotFoundException or ProviderProtocolException
             or HttpRequestException or IOException or OperationCanceledException or ArgumentException)
@@ -295,9 +299,31 @@ internal abstract class NativeWorkerProviderAdapter(
 
     private async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
     {
-        try { return await runtimes.AcquireAsync(owner, purpose, cancellationToken); }
+        RefuseDuringSignIn(owner, purpose);
+        OwnerRuntimeLease lease;
+        try { lease = await runtimes.AcquireAsync(owner, purpose, cancellationToken); }
         catch (OwnerRuntimeUnavailableException exception) { throw new ProviderUnavailableException(exception.Message, exception); }
+        // After, too. A sign-in reserved from here on sees this owner's Pod connected and fences it; one reserved before is refused here.
+        try { RefuseDuringSignIn(owner, purpose); }
+        catch
+        {
+            await lease.DisposeAsync();
+            throw;
+        }
+        return lease;
     }
+
+    // A pending sign-in may be replacing these credentials in another Pod: nothing runs on them, and nothing reads them as current.
+    private void RefuseDuringSignIn(Guid owner, OwnerRuntimePurpose purpose)
+    {
+        if (!UsesSignInPod || !runtimes.IsClaudeSignInPending(owner)) return;
+        if (purpose == OwnerRuntimePurpose.NativeLogin)
+            throw new ProviderAuthenticationCapacityException(new InvalidOperationException("A sign-in is in progress for this account."));
+        throw new ProviderUnavailableException($"A {descriptor.DisplayName} sign-in is in progress. Finish or cancel it to continue.");
+    }
+
+    /// <summary>Whose sign-in runs in its own Pod (spec 13.1). Claude's opens a loopback listener while pending; Codex's device-code flow opens none.</summary>
+    private protected virtual bool UsesSignInPod => false;
 
     private NativeCall Call(ProviderConfig provider, NativeProviderSnapshot snapshot, Guid? run = null, long? authGeneration = null) =>
         new(kind, provider.Id, snapshot.Revision, Guid.NewGuid(), run, null, authGeneration);
@@ -373,8 +399,10 @@ internal abstract class NativeWorkerProviderAdapter(
 
     // ---- Explicit: wakes the Pod, validates, and leaves the result for the next passive read.
 
+    // Only ever follows a sign-in. The sign-in Pod's worker verified the result before it went, so the owner's Pod is not woken to repeat that.
     public async Task<ProviderAuthenticationStatus> RefreshAuthenticationStatusAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken) =>
-        (await RefreshCoreAsync(actor.OwnerUserId, AccountSnapshot(kind), Guid.Empty, cancellationToken)).Authentication;
+        UsesSignInPod ? await LastKnownAsync(actor.OwnerUserId, cancellationToken)
+            : (await RefreshCoreAsync(actor.OwnerUserId, AccountSnapshot(kind), Guid.Empty, cancellationToken)).Authentication;
 
     public Task<ProviderLiveRefresh> RefreshAsync(ProviderConfig provider, CancellationToken cancellationToken)
     {
@@ -384,15 +412,20 @@ internal abstract class NativeWorkerProviderAdapter(
     private async Task<ProviderLiveRefresh> RefreshCoreAsync(Guid owner, NativeProviderSnapshot snapshot, Guid providerId, CancellationToken cancellationToken)
     {
         await using var lease = await AcquireAsync(owner, OwnerRuntimePurpose.Native, cancellationToken);
+        return await VerifyAsync(lease.Native, owner, snapshot, providerId, cancellationToken);
+    }
+
+    private async Task<ProviderLiveRefresh> VerifyAsync(INativeWorkerClient worker, Guid owner, NativeProviderSnapshot snapshot, Guid providerId, CancellationToken cancellationToken)
+    {
         var call = new NativeCall(kind, providerId, snapshot.Revision, Guid.NewGuid());
-        var status = await lease.Native.ReadAuthenticationAsync(call, cancellationToken);
+        var status = await worker.ReadAuthenticationAsync(call, cancellationToken);
         var verifiedAt = timeProvider.GetUtcNow();
         ProviderResultContract.Validate(new ProviderAuthenticationStatus(status.Authenticated, status.AccountType, status.DisplayIdentifier, status.PlanType));
         await metadata.SaveAccountAsync(owner, kind, status, verifiedAt, cancellationToken);
         IReadOnlyList<ProviderModel>? models = null;
         try
         {
-            var catalog = await lease.Native.ListModelsAsync(call with { OperationId = Guid.NewGuid() }, snapshot, cancellationToken);
+            var catalog = await worker.ListModelsAsync(call with { OperationId = Guid.NewGuid() }, snapshot, cancellationToken);
             models = ProviderModelCatalogContract.Normalize(catalog.Models);
             await metadata.SaveCatalogAsync(owner, kind, models, catalog.AuthGeneration, nativeImage, timeProvider.GetUtcNow(), cancellationToken);
         }
@@ -437,13 +470,24 @@ internal abstract class NativeWorkerProviderAdapter(
 
     public async Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(ProviderAuthenticationActor actor, CancellationToken cancellationToken)
     {
-        await using var lease = await AcquireAsync(actor.OwnerUserId, OwnerRuntimePurpose.NativeLogin, cancellationToken);
-        var record = logins.Reserve(actor.OwnerUserId, kind, actor.SessionId, lease.Generation);
+        var record = logins.Reserve(actor.OwnerUserId, kind, actor.SessionId);
         try
         {
             var snapshot = AccountSnapshot(kind);
-            var start = await lease.Native.StartLoginAsync(
-                new(kind, snapshot.Id, snapshot.Revision, record.OperationId, null, actor.SessionId), cancellationToken);
+            var call = new NativeCall(kind, snapshot.Id, snapshot.Revision, record.OperationId, null, actor.SessionId);
+            NativeLoginStart start;
+            if (UsesSignInPod)
+            {
+                start = null!;
+                try { record.SignInPod = await runtimes.StartClaudeSignInAsync(actor.OwnerUserId, async (worker, token) => start = await worker.StartLoginAsync(call, token), cancellationToken); }
+                catch (OwnerRuntimeUnavailableException exception) when (exception.Code == OwnerRuntimeUnavailableException.Capacity) { throw new ProviderAuthenticationCapacityException(exception); }
+                catch (OwnerRuntimeUnavailableException exception) { throw new ProviderUnavailableException(exception.Message, exception); }
+            }
+            else
+            {
+                await using var lease = await AcquireAsync(actor.OwnerUserId, OwnerRuntimePurpose.NativeLogin, cancellationToken);
+                start = await lease.Native.StartLoginAsync(call, cancellationToken);
+            }
             logins.Publish(record, start.LoginId, start.ExpiresAt);
             return new(start.LoginId, start.VerificationUrl, start.UserCode, start.ExpiresAt, start.FlowKind);
         }
@@ -455,34 +499,53 @@ internal abstract class NativeWorkerProviderAdapter(
     }
 
     // Polling never starts a Pod and never extends the sign-in or the Pod's idle window: only a running worker can answer.
-    private INativeWorkerClient RunningWorker(Guid owner) =>
-        runtimes.TryRunningNative(owner) ?? throw new ProviderUnavailableException("The execution environment for this sign-in is no longer running.");
+    private INativeWorkerClient RunningWorker(NativeLoginRegistry.Record record) =>
+        (record.SignInPod is null ? runtimes.TryRunningNative(record.Owner) : runtimes.TryRunningClaudeSignIn(record.Owner))
+            ?? throw new ProviderUnavailableException("The execution environment for this sign-in is no longer running.");
 
-    private ProviderAuthenticationCompletion Completion(NativeLoginRegistry.Record record, NativeLoginCompletion completion)
+    // An ended sign-in Pod leaves nothing behind but what is recorded here, so it is read while the worker is still there to ask. The owner's Pod stays as it was.
+    private async Task<ProviderAuthenticationCompletion> CompletionAsync(NativeLoginRegistry.Record record, INativeWorkerClient worker, NativeLoginCompletion completion, CancellationToken cancellationToken)
     {
         logins.Observe(record, completion.State);
-        return new(completion.State, completion.ExpiresAt);
+        ProviderAuthenticationCompletion result = new(completion.State, completion.ExpiresAt);
+        // Unavailable is the worker failing to say: the sign-in may still be going, so its Pod stays until a pass or the deadline ends it.
+        if (completion.State is ProviderAuthenticationCompletionState.Pending or ProviderAuthenticationCompletionState.Unavailable || record.SignInPod is not { } signIn) return result;
+        record.Final = result;
+        try { await VerifyAsync(worker, record.Owner, AccountSnapshot(kind), Guid.Empty, cancellationToken); }
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+        {
+            // The worker's durable record stands, and the next check reads it. Last-known is older until then.
+            await metadata.MarkRefreshFailedAsync(record.Owner, kind, cancellationToken);
+        }
+        await runtimes.EndClaudeSignInAsync(record.Owner, signIn, cancellationToken);
+        return result;
     }
 
     public async Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(ProviderAuthenticationActor actor, string loginId, TimeSpan wait, CancellationToken cancellationToken)
     {
         var record = logins.Require(actor, kind, loginId);
-        return Completion(record, await RunningWorker(actor.OwnerUserId).PollLoginAsync(
-            new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, wait, cancellationToken));
+        if (record.Final is { } final) return final;
+        var worker = RunningWorker(record);
+        return await CompletionAsync(record, worker, await worker.PollLoginAsync(
+            new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, wait, cancellationToken), cancellationToken);
     }
 
     public async Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(ProviderAuthenticationActor actor, string loginId, CancellationToken cancellationToken)
     {
         var record = logins.Require(actor, kind, loginId);
-        return Completion(record, await RunningWorker(actor.OwnerUserId).CancelLoginAsync(
-            new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, cancellationToken));
+        if (record.Final is { } final) return final;
+        var worker = RunningWorker(record);
+        return await CompletionAsync(record, worker, await worker.CancelLoginAsync(
+            new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, cancellationToken), cancellationToken);
     }
 
     public async Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(ProviderAuthenticationActor actor, string loginId, string authorizationCode, CancellationToken cancellationToken)
     {
         var record = logins.Require(actor, kind, loginId);
-        return Completion(record, await RunningWorker(actor.OwnerUserId).SubmitLoginCodeAsync(
-            new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, authorizationCode, cancellationToken));
+        if (record.Final is { } final) return final;
+        var worker = RunningWorker(record);
+        return await CompletionAsync(record, worker, await worker.SubmitLoginCodeAsync(
+            new(kind, OperationId: record.OperationId, BrowserSessionId: actor.SessionId), loginId, authorizationCode, cancellationToken), cancellationToken);
     }
 
     /// <summary>The reconciler's catalog: what a just-finished refresh left, or a fresh read if the Pod is up and it left none.</summary>
@@ -511,4 +574,7 @@ internal sealed class CodexWorkerProviderAdapter(
 
 internal sealed class ClaudeCodeWorkerProviderAdapter(
     IOwnerRuntimes runtimes, INativeProviderMetadata metadata, NativeLoginRegistry logins, TimeProvider timeProvider, string? nativeImage)
-    : NativeWorkerProviderAdapter(ProviderTypes.ClaudeCode, ClaudeCodeProviderAdapter.PluginDescriptor, runtimes, metadata, logins, timeProvider, nativeImage);
+    : NativeWorkerProviderAdapter(ProviderTypes.ClaudeCode, ClaudeCodeProviderAdapter.PluginDescriptor, runtimes, metadata, logins, timeProvider, nativeImage)
+{
+    private protected override bool UsesSignInPod => true;
+}

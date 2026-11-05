@@ -6,7 +6,7 @@ using System.Text.Json;
 /// <summary>The authenticated, typed bridge to one generation's native-provider worker over its Unix socket.</summary>
 internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
 {
-    internal const int ProtocolVersion = 2;
+    internal const int ProtocolVersion = 3;
     private readonly HttpClient _client;
     private readonly string _tokenPath;
     private string? _token;
@@ -34,14 +34,14 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
         _client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _token);
     }
 
-    internal async Task<NativeWorkerIdentity> HandshakeAsync(Guid instanceId, Guid owner, Guid generation, string podUid, CancellationToken cancellationToken)
+    internal async Task<NativeWorkerIdentity> HandshakeAsync(Guid instanceId, Guid owner, Guid generation, string podUid, CancellationToken cancellationToken, string role = OwnerPodTemplate.RoleOwner)
     {
         await AuthorizeAsync(cancellationToken);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(NativeBridgeLimits.ControlRequest);
         using var request = new HttpRequestMessage(HttpMethod.Post, "v1/handshake")
         {
-            Content = Json(new NativeHandshakeRequest(instanceId, owner, generation, podUid, ProtocolVersion))
+            Content = Json(new NativeHandshakeRequest(instanceId, owner, generation, podUid, ProtocolVersion, role))
         };
         using var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         await RequireSuccessAsync(response, deadline.Token);
@@ -183,6 +183,12 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
         using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         await RequireSuccessAsync(response, deadline.Token);
     }
+
+    public Task<NativeAuthScope> FenceExternalSignInAsync(NativeCall call, CancellationToken cancellationToken) =>
+        CallAsync<NativeAuthScope>("v1/auth/fence", call, null, NativeBridgeLimits.MaxControlBytes, cancellationToken);
+
+    public Task<NativeAuthScope> ReleaseExternalSignInFenceAsync(NativeCall call, CancellationToken cancellationToken) =>
+        CallAsync<NativeAuthScope>("v1/auth/fence/release", call, null, NativeBridgeLimits.MaxControlBytes, cancellationToken);
 
     public Task<NativeAuthScope> EraseAccountAsync(NativeCall call, CancellationToken cancellationToken) =>
         CallAsync<NativeAuthScope>("v1/auth/erase", call, null, NativeBridgeLimits.MaxControlBytes, cancellationToken);
@@ -467,7 +473,11 @@ internal sealed class NativeTurnPump
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
             return result.ToResult();
         }
-        var exception = frame.Failure!.ToException(_provider.Type, _caller, Volatile.Read(ref _callbackFailure));
+        var outcome = frame.Failure!;
+        // The caller asked to stop, and the tool callback that stop ended can reach the worker before the cancel itself does.
+        // The turn then fails on that callback's reply: the same stop, under whichever arrived first.
+        if (_caller.IsCancellationRequested && outcome.Kind == NativeFailure.Unavailable) outcome = outcome with { Kind = NativeFailure.Cancelled };
+        var exception = outcome.ToException(_provider.Type, _caller, Volatile.Read(ref _callbackFailure));
         if (exception is OperationCanceledException && Volatile.Read(ref _callbackFailure) is { } primary)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primary).Throw();
         throw exception;

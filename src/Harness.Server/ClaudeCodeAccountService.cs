@@ -16,6 +16,10 @@ internal interface IClaudeCodeAccountService
         CancellationToken cancellationToken = default);
     Task EraseAccountAsync(CancellationToken cancellationToken = default) =>
         throw new UnsupportedProviderCapabilityException(ClaudeCodeProviderAdapter.ProviderTypeName, "Account erasure");
+    Task<long?> FenceExternalSignInAsync(CancellationToken cancellationToken = default) =>
+        throw new UnsupportedProviderCapabilityException(ClaudeCodeProviderAdapter.ProviderTypeName, "A sign-in fence");
+    void ReleaseExternalSignInFence(long generation) =>
+        throw new UnsupportedProviderCapabilityException(ClaudeCodeProviderAdapter.ProviderTypeName, "A sign-in fence");
 }
 
 internal interface IClaudeCodeAuthenticationProcess : IAsyncDisposable
@@ -158,6 +162,34 @@ internal sealed class ClaudeCodeAccountService(
         }
         finally { _nativeAccountGate.Release(); }
     }
+
+    /// <summary>
+    /// A sign-in is about to run in another Pod on this home (OD9). Every Claude process here holds a shared lease until it settles, so taking the
+    /// exclusive one proves none is left, and the durable mark written under it is what each later admission reads. The lease is not kept: the mark
+    /// is the fence, and it needs no live connection or later call from anyone to hold. Returns the generation it fenced, or null if already unresolved.
+    /// </summary>
+    public async Task<long?> FenceExternalSignInAsync(CancellationToken cancellationToken = default)
+    {
+        CheckAvailable();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+        timeout.CancelAfter(_commandTimeout);
+        try
+        {
+            await _nativeAccountGate.WaitAsync(timeout.Token);
+            try
+            {
+                using var writer = await _accountAdmission.AcquireExclusiveAsync(timeout.Token);
+                return _accountAdmission.FenceExternalSignIn();
+            }
+            finally { _nativeAccountGate.Release(); }
+        }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && !_shutdown.IsCancellationRequested)
+        {
+            throw new ProviderAuthenticationCapacityException(exception);
+        }
+    }
+
+    public void ReleaseExternalSignInFence(long generation) => _accountAdmission.ReleaseExternalSignInFence(generation);
 
     public async Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(CancellationToken cancellationToken = default)
     {

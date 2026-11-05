@@ -17,8 +17,13 @@ internal sealed record OwnerRuntimeSettings(
     int MaximumActivePods,
     TimeSpan IdleTimeout,
     TimeSpan StartupDeadline,
-    TimeSpan TerminationGrace)
+    TimeSpan TerminationGrace,
+    int MaximumSignInPods = OwnerRuntimeSettings.DefaultMaximumSignInPods)
 {
+    // A sign-in Pod is one native container: 1 GiB against an owner Pod's 4. Two fit the 2 GiB that remains of the node's 26 GiB above six owner Pods (MD1, MD31).
+    internal const int DefaultMaximumSignInPods = 2;
+    // A sign-in's own limit in the worker, which the Pod must not outlive by more than its start and stop.
+    internal static readonly TimeSpan SignInLifetime = TimeSpan.FromMinutes(15);
     internal const int MaximumSocketPathBytes = 107;
     internal const string ExecutionControlInPod = "/run/harness-exec";
     internal const string NativeControlInPod = "/run/harness-native";
@@ -51,7 +56,8 @@ internal sealed record OwnerRuntimeSettings(
             section.GetValue("MaximumActivePods", 6),
             TimeSpan.FromSeconds(section.GetValue("IdleTimeoutSeconds", 600)),
             TimeSpan.FromSeconds(section.GetValue("StartupDeadlineSeconds", 120)),
-            TimeSpan.FromSeconds(section.GetValue("TerminationGraceSeconds", 60)));
+            TimeSpan.FromSeconds(section.GetValue("TerminationGraceSeconds", 60)),
+            section.GetValue("MaximumSignInPods", DefaultMaximumSignInPods));
         settings.Validate();
         return settings;
     }
@@ -73,6 +79,7 @@ internal sealed record OwnerRuntimeSettings(
     internal void Validate()
     {
         if (MaximumActivePods < 1) throw new InvalidOperationException("Execution:MaximumActivePods must be at least 1.");
+        if (MaximumSignInPods < 1) throw new InvalidOperationException("Execution:MaximumSignInPods must be at least 1.");
         // Validated at the longest possible value, before any Pod exists: no transport fallback.
         var longest = ControlSocketPath(Guid.Empty, Guid.Empty, ComponentNative);
         if (System.Text.Encoding.UTF8.GetByteCount(longest) > MaximumSocketPathBytes)
@@ -93,4 +100,5 @@ internal sealed record OwnerRuntimeSettings(
     internal string ControlTokenPath(Guid owner, Guid generation, string component) =>
         Path.Combine(ServerControlLeaf(owner, generation, component), TokenFileName);
     internal static string PodName(Guid owner, Guid generation) => $"harness-owner-{owner:N}-{generation.ToString("N")[..12]}";
+    internal static string SignInPodName(Guid owner, Guid signIn) => $"harness-signin-{owner:N}-{signIn.ToString("N")[..12]}";
 }

@@ -46,7 +46,8 @@ internal sealed class NativeWorkerOperations(
     ClaudeCodeAccountAdmission claudeAdmission,
     Func<CancellationToken, Task<CodexAuthenticationDiagnosticResult>>? diagnose = null,
     Func<(int PendingLogins, int CredentialWriters, bool Quarantined)>? accounts = null,
-    Func<CancellationToken, Task<bool>>? retireIdleHosts = null)
+    Func<CancellationToken, Task<bool>>? retireIdleHosts = null,
+    string role = OwnerPodTemplate.RoleOwner)
 {
     internal Guid Owner { get; } = owner;
     internal NativeOperationRegistry Operations { get; } = new();
@@ -94,6 +95,9 @@ internal sealed class NativeWorkerOperations(
 
     internal async Task<NativeLoginStart> StartLoginAsync(string kind, CancellationToken cancellationToken)
     {
+        // While pending, `claude auth login` listens on loopback, which a Pod's containers share: it runs only where no agent command does (OD9, spec 13.1).
+        if (kind == ProviderTypes.ClaudeCode && role != OwnerPodTemplate.RoleSignIn)
+            throw new UnsupportedProviderCapabilityException(kind, "Claude sign-in outside its own Pod");
         var challenge = await For(kind).Account.StartAuthenticationAsync(cancellationToken);
         lock (_logins)
         {
@@ -135,6 +139,26 @@ internal sealed class NativeWorkerOperations(
                 // It already settled and was retired, or its own 15-minute expiry still ends it: it cannot block the reconnect.
             }
         }
+    }
+
+    internal async Task<NativeAuthScope> FenceExternalSignInAsync(string kind, CancellationToken cancellationToken)
+    {
+        RequireClaudeInOwnerPod(kind);
+        var before = await claude.FenceExternalSignInAsync(cancellationToken);
+        return new(before, before is null);
+    }
+
+    internal async Task<NativeAuthScope> ReleaseExternalSignInFenceAsync(string kind, long generation, CancellationToken cancellationToken)
+    {
+        RequireClaudeInOwnerPod(kind);
+        claude.ReleaseExternalSignInFence(generation);
+        return await ReadAuthScopeAsync(kind, cancellationToken);
+    }
+
+    private void RequireClaudeInOwnerPod(string kind)
+    {
+        if (kind != ProviderTypes.ClaudeCode || role != OwnerPodTemplate.RoleOwner)
+            throw new UnsupportedProviderCapabilityException(kind, "A sign-in fence");
     }
 
     internal async Task<NativeAuthScope> EraseAccountAsync(string kind, CancellationToken cancellationToken)
