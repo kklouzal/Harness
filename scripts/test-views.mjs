@@ -354,7 +354,7 @@ try {
       indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
     if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
     if (nameTriggerBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
-      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
     if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
         || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
       const body = raw.postDataJSON()
@@ -488,7 +488,7 @@ try {
       indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
     if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
     if (multiUserBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
-      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
     if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
         || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
       const body = raw.postDataJSON()
@@ -611,7 +611,7 @@ try {
       indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
     if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
     if (rapidBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
-      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
     const rapidEdited = rapidBindings.find((binding) => request.path === `/api/channel-bindings/${binding.id}`)
     if ((rapidEdited && request.method === 'PUT')
         || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
@@ -748,7 +748,7 @@ try {
     if (authentication) return { json: { accountId: authentication[1], authenticated: true, state: 'authenticated', displayName: null, enabled: true,
       revision: authentication[1] === accountA ? 3 : 1 } }
     if (request.path === `/api/channel-bindings/${bindingId}/voice`) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
-      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
     return null
   }, async ({ page, check }) => {
     const prompt = page.getByRole('dialog', { name: 'Discard unsaved changes?' })

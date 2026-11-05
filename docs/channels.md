@@ -44,7 +44,9 @@ Quick writes are disabled while a full binding draft is open.
 Cloak voice details show current participants and mute/deafen/reconnection flags
 for the bot's exact joined room; permission checkboxes control who may trigger
 agent turns, not Cloak membership or whether authorized speech enters live context.
-Other rooms offer **Join voice** rather than an unverified roster. Names are labels
+Other rooms offer **Join voice** rather than an unverified roster. While the bot is in a
+room another Administrator bound, the binding shows only **in use in another Administrator's
+room** and offers **Join voice**, whose notice says when it took the bot from there. Names are labels
 when actually available; stable IDs remain authoritative. A missing/failed roster
 is shown as unavailable, not an empty room. The page polls lightweight participant
 metadata while visible instead of downloading full voice transcripts.
@@ -60,6 +62,8 @@ account checks, native visibility and revision guards.
 Connections are shared; bindings are not. Any Administrator can create, authenticate, disable or delete a connection, and none of that shows them another administrator's bindings: an account's binding count and its inbound and outbound counts are the caller's own. `GET /api/channel-accounts/{id}/routes` is the one view across owners, and it lists routes only by opaque binding ID, generation and status (`enabled`, `disabled`, `owner_ineligible`, `closed`). Every binding operation requires both Administrator and owning that binding, and a binding can select only its owner's agent, project, conversation and device. Each binding's **Restrict to this node only** is unchanged.
 
 One native address has one binding across the instance, whoever owns it: `(account, scope, conversation, thread)` with null-safe equality. A collision answers only "That native address is already occupied."
+
+The connection has one bot, and in a Cloak server it is in at most one voice room at a time, so the voice session is shared. A voice binding's voice endpoints act on and report only that binding's own room (owner decision 2026-11-05). While the bot is there, the binding reads, joins and leaves as before. While it is in a room another Administrator bound, the binding's read reports only status `otherAdministrator` (no room, roster, names or counts), and its leave refuses (`409`, "The bot is in use in another Administrator's voice room…") and changes nothing. In an unbound room, another of the caller's own rooms or none, it reports `disconnected` (not in this room), and leave does nothing. Join into the binding's own room stays allowed, since it is how an Administrator uses their binding: it moves the bot out of whatever room it is in, and its response sets `movedFromAnotherAdministrator` when that room was another Administrator's, without naming it. Live context and participants were already limited to the binding's exact room. The adapter has no conditional leave: a move between the leave's read and its effect (a join or voice-follow at that moment) is not excluded.
 
 An ordinary User has no channel management API and no `cloak_*` tools. A run of theirs never lists those tools, and dispatch refuses them regardless of the catalog, reading the role again before each effect. If that person speaks to a public bot, they are a native participant under the binding owner's authority; a matching name or email never connects them to their Harness account.
 
@@ -226,7 +230,7 @@ You are in a shared conversation where several people talk to you, sometimes at 
 
 ## Voice
 
-Voice is an independent binding mode for a scoped group channel. Text ingress/outbox exclude it. One account can occupy one active voice room; joining another leaves the old membership first. Disabling/deleting/changing a live binding performs the corresponding leave, and account shutdown clears its active connection.
+Voice is an independent binding mode for a scoped group channel. Text ingress/outbox exclude it. One account can occupy one active voice room; joining another leaves the old membership first. A binding sees and leaves only its own room ([Who owns what](#who-owns-what)). Disabling/deleting/changing a live binding performs the corresponding leave, and account shutdown clears its active connection.
 
 ### Agent tools in a bound conversation
 

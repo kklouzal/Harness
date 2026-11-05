@@ -1247,18 +1247,33 @@ internal static partial class ChannelManagementEndpoints
                 "Enable the available voice binding and its authenticated channel account before joining.");
         try
         {
-            var session = ChannelVoiceContract.Validate(operation switch
+            // The connection has one bot and one voice session, shared by every Administrator's bindings. A binding acts on
+            // and reports only its own room: another Administrator's room is reported as only that (no address, roster or
+            // count), and leave refuses it. Join is how a binding directs the bot, so it may move it from there. The adapter
+            // has no conditional leave, so a move between this read and the leave (a join or a follow) is not excluded.
+            var current = ChannelVoiceContract.Validate(
+                await capability!.ReadVoiceSessionAsync(binding.Account, cancellationToken));
+            var room = await LocateVoiceRoomAsync(configuration, identity.User.Id, binding, current, cancellationToken);
+            switch (operation)
             {
-                "read" => await capability!.ReadVoiceSessionAsync(
-                    binding.Account, cancellationToken),
-                "join" => await capability!.JoinVoiceAsync(
-                    binding.Account,
-                    new(binding.ScopeId!, binding.ConversationId), cancellationToken),
-                "leave" => await capability!.LeaveVoiceAsync(
-                    binding.Account, cancellationToken),
-                _ => throw new ArgumentOutOfRangeException(nameof(operation))
-            });
-            return Results.Ok(session);
+                case "read":
+                    return Results.Ok(BindingVoiceSession.For(current, room));
+                case "join":
+                    var joined = ChannelVoiceContract.Validate(await capability.JoinVoiceAsync(
+                        binding.Account, new(binding.ScopeId!, binding.ConversationId), cancellationToken));
+                    return Results.Ok(BindingVoiceSession.For(joined,
+                            await LocateVoiceRoomAsync(configuration, identity.User.Id, binding, joined, cancellationToken))
+                        with { MovedFromAnotherAdministrator = room == VoiceRoom.OtherAdministrator });
+                case "leave":
+                    if (room == VoiceRoom.OtherAdministrator) return Conflict(OtherAdministratorVoiceRoom);
+                    if (room != VoiceRoom.Own) return Results.Ok(BindingVoiceSession.NotInThisRoom);
+                    var left = ChannelVoiceContract.Validate(
+                        await capability.LeaveVoiceAsync(binding.Account, cancellationToken));
+                    return Results.Ok(BindingVoiceSession.For(left,
+                        await LocateVoiceRoomAsync(configuration, identity.User.Id, binding, left, cancellationToken)));
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(operation));
+            }
         }
         catch (Exception exception) when (
             exception is ChannelAuthenticationUnavailableException
@@ -1270,6 +1285,61 @@ internal static partial class ChannelManagementEndpoints
             return Results.Json(new { error = exception.Message },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
+    }
+
+    private const string OtherAdministratorVoiceRoom =
+        "The bot is in use in another Administrator's voice room. Leave acts only on this binding's room; nothing was changed.";
+
+    private enum VoiceRoom { None, Own, OtherAdministrator }
+
+    // Where the session is, seen from this binding: its own room, a room another Administrator bound, or neither (no room, an
+    // unbound room, or another of the caller's rooms). An address has at most one route (channel_routes_address_idx), and
+    // routes are read without an owner (spec 10.2); only the holder's identity is compared, nothing of it is returned.
+    private static async Task<VoiceRoom> LocateVoiceRoomAsync(IConfiguration configuration, Guid ownerUserId,
+        VoiceBindingControl binding, ChannelVoiceSession session, CancellationToken cancellationToken)
+    {
+        if (session.Status != "connected") return VoiceRoom.None;
+        if (session.ScopeId == binding.ScopeId && session.ConversationId == binding.ConversationId) return VoiceRoom.Own;
+        await using var connection = await SystemDb.OpenAsync(ConnectionString(configuration), cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS (SELECT 1 FROM channel_routes
+                WHERE account_id=@account AND native_scope_id=@scope AND native_conversation_id=@conversation
+                  AND native_thread_id IS NULL AND owner_user_id<>@owner);
+            """, connection);
+        command.Parameters.AddWithValue("account", binding.Account.Id);
+        command.Parameters.AddWithValue("scope", session.ScopeId!);
+        command.Parameters.AddWithValue("conversation", session.ConversationId!);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))! ? VoiceRoom.OtherAdministrator : VoiceRoom.None;
+    }
+
+    // A binding's view of the shared voice session: the session itself only in the binding's own room. Status
+    // "otherAdministrator" says only that the bot is in another Administrator's room; "disconnected" that it is not in this
+    // room. MovedFromAnotherAdministrator is set by a join that took the bot out of another Administrator's room.
+    private sealed record BindingVoiceSession(
+        string Status,
+        string? ScopeId,
+        string? ConversationId,
+        DateTime? JoinedAt,
+        IReadOnlyList<ChannelVoiceParticipant> Participants,
+        bool MediaReady,
+        string MediaState,
+        bool CanListen,
+        bool CanSpeak,
+        bool MovedFromAnotherAdministrator = false)
+    {
+        internal static readonly BindingVoiceSession NotInThisRoom = Absent("disconnected");
+
+        internal static BindingVoiceSession For(ChannelVoiceSession session, VoiceRoom room) => room switch
+        {
+            VoiceRoom.Own => new(session.Status, session.ScopeId, session.ConversationId, session.JoinedAt,
+                session.Participants!, session.MediaReady, session.MediaState, session.CanListen, session.CanSpeak),
+            VoiceRoom.OtherAdministrator => Absent("otherAdministrator"),
+            _ => NotInThisRoom
+        };
+
+        private static BindingVoiceSession Absent(string status) =>
+            new(status, null, null, null, [], false, "disconnected", false, false);
     }
 
     private static async Task<VoiceBindingControl?> ReadVoiceBindingAsync(

@@ -1025,6 +1025,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
 
         internal bool WasCleared(Guid accountId) => _cleared.ContainsKey(accountId);
         internal bool IsVoiceConnected(Guid accountId) => _voice.ContainsKey(accountId);
+        internal ChannelVoiceSession? VoiceSession(Guid accountId) => _voice.GetValueOrDefault(accountId);
+        // Where the bot is natively, with its roster, or in a room no binding chose (as a follow or another client puts it).
+        internal void PlaceVoice(Guid accountId, ChannelVoiceSession session) => _voice[accountId] = session;
 
         public Task<ChannelVoiceSession> ReadVoiceSessionAsync(
             ChannelAccountContext account,

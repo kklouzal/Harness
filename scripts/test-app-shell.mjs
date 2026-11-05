@@ -463,11 +463,12 @@ try {
         if (match && request.method() === 'GET' && match[2]) { channels.voiceReads++; return json(channels.voice) }
         if (match && request.method() === 'POST' && match[3]) {
           const joined = match[3] === 'join', binding = channels.bindings.find(item => item.id === match[1])
+          const moved = joined && channels.voice.status === 'otherAdministrator'
           channels.voice = { status: joined ? 'connected' : 'disconnected', scopeId: joined ? binding.nativeScopeId : null,
             conversationId: joined ? binding.nativeConversationId : null, joinedAt: joined ? stamp(1) : null,
             participants: joined ? channels.roster.context?.participants.map(({ displayName, ...user }) => user) ?? [] : [],
-            mediaReady: joined, mediaState: joined ? 'duplexReady' : 'disconnected', canListen: joined, canSpeak: joined }
-          return json(channels.voice)
+            mediaReady: joined, mediaState: joined ? 'duplexReady' : 'disconnected', canListen: joined, canSpeak: joined, movedFromAnotherAdministrator: false }
+          return json({ ...channels.voice, movedFromAnotherAdministrator: moved })
         }
         if (match && request.method() === 'DELETE') {
           channels.bindings = channels.bindings.filter((binding) => binding.id !== match[1])
@@ -2138,7 +2139,7 @@ try {
           subconversations: { label: 'Forum', helpText: 'One conversation per native forum child.' } }, discoverTopology: false } }],
       accounts: [account, { ...account, id: uuid(807), name: 'Second bot', bindingCount: 0 }],
       bindings: [binding, { ...binding, id: uuid(802), displayName: 'Voice room', channelMode: 'voice', nativeConversationId: 'voice-room', requireAgentName: true }],
-      voice: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null, participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false },
+      voice: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null, participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false },
       roster: { context: { sessionId: uuid(900), scopeId: 'server', conversationId: 'voice-room', joinedAt: stamp(1), observedAt: stamp(2),
         participants: [person('speaker', 'Speaker'), person('guest', 'Guest')] } },
       directory: [...Array.from({ length: 205 }, (_, index) => entry('archive-' + index, 'Archive room ' + index, 'text', 0)),
@@ -2338,6 +2339,20 @@ try {
       await page.getByRole('button', { name: 'Edit Edited room', exact: true }).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Channel Bindings', exact: true }).getAttribute('aria-current'), 'page')
       assert.deepEqual(state.errors, [])
+    })
+    await check('the bot in another Administrator\'s room shows only as in use there; joining this room says it moved it', async () => {
+      channels.voice = { status: 'otherAdministrator', scopeId: null, conversationId: null, joinedAt: null, participants: [],
+        mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false }
+      await selectBinding('Voice room')
+      await page.getByText('in use in another Administrator’s room', { exact: true }).waitFor()
+      // Leave acts only on this binding's room, so none is offered for theirs.
+      assert.equal(await page.getByRole('button', { name: /^Leave/ }).count(), 0)
+      await page.getByRole('button', { name: 'Join voice', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Joined the voice channel. The bot left another Administrator’s room to join it.' }).waitFor()
+      await page.getByText('joined · 2 participants · duplex media ready', { exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Leave voice', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Left the voice channel.' }).waitFor()
+      await page.getByText('not joined', { exact: true }).waitFor()
     })
     await check('current voice users change through ACL-only revisioned writes while an independent Chat model remains current', async () => {
       await selectBinding('Voice room')

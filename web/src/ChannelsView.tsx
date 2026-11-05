@@ -6,6 +6,8 @@ import { AcknowledgedResponseError, createRequestId, jsonRequest } from './appAp
 import {
   accountAuthenticationReady,
   applyChannelAuthentication,
+  bindingVoiceJoined,
+  bindingVoiceSummary,
   decodeChannelAuthentication,
   decodeChannelAccounts,
   decodeChannelBindings,
@@ -1024,15 +1026,20 @@ export function ChannelSettings({
   }
 
   function controlVoice(binding: ChannelBinding, operation: 'join' | 'leave') {
+    let moved = false
     void mutate(async () => {
-      const value = await request<unknown>(
+      const value = decodeChannelVoiceSession(await request<unknown>(
         `/api/channel-bindings/${encodeURIComponent(binding.id)}/voice/${operation}`,
         { method: 'POST' },
-      )
-      setVoiceSession(decodeChannelVoiceSession(value))
+      ))
+      moved = value.movedFromAnotherAdministrator
+      setVoiceSession(value)
     }, operation === 'join'
       ? 'Joined the voice channel.'
-      : 'Left the voice channel.')
+      : 'Left the voice channel.').then((done) => {
+      // The connection has one bot: joining here took it out of a room another Administrator bound.
+      if (done && moved) setNotice('Joined the voice channel. The bot left another Administrator’s room to join it.')
+    })
   }
 
   function startFreshConversation(binding: ChannelBinding) {
@@ -1269,15 +1276,15 @@ export function ChannelSettings({
                 ].filter(Boolean).join(' · ')
                 return <article className="channel-binding" key={binding.id}>
                   <div><strong>{binding.displayName}</strong><small>{binding.channelMode === 'voice' ? 'Voice channel' : binding.routingMode === 'subconversation' ? kind?.subconversations?.label ?? 'One conversation per sub-conversation' : binding.conversationKind === 'group' ? 'Text channel — one conversation' : kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? binding.nativeAvailable ? 'enabled' : `native route unavailable${binding.nativeAvailabilityReason ? ` (${binding.nativeAvailabilityReason.replaceAll('_', ' ')})` : ''}` : binding.suspendedReason ? `suspended (${binding.suspendedReason.replaceAll('_', ' ')}); re-enable to resume` : 'disabled'}</small></div>
-                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}<div><dt>Tools run on</dt><dd>{binding.projectId ? 'Harness' : bindingNodeSummary(binding.node ? nodeOptionLabel(binding.node) : 'Harness', binding.nodeRestricted)}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : voiceSession.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId ? `joined · ${voiceSession.participants.length} participant${voiceSession.participants.length === 1 ? '' : 's'} · ${voiceSession.canListen && voiceSession.canSpeak ? 'duplex media ready' : voiceSession.canSpeak ? 'speech output only; voice_listen not granted' : 'media unavailable'}` : voiceSession.status === 'connected' ? 'another voice channel is joined' : 'not joined'}</dd></div>}</dl>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}<div><dt>Tools run on</dt><dd>{binding.projectId ? 'Harness' : bindingNodeSummary(binding.node ? nodeOptionLabel(binding.node) : 'Harness', binding.nodeRestricted)}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : bindingVoiceSummary(voiceSession, binding)}</dd></div>}</dl>
                   <div className={workspaceClasses.toolbar}>
                     <button aria-label={`${binding.routingMode === 'subconversation' ? 'Open defaults for' : binding.channelMode === 'voice' ? 'Open voice transcript for' : 'Open chat for'} ${binding.displayName}`} disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">{binding.routingMode === 'subconversation' ? 'Open defaults' : binding.channelMode === 'voice' ? 'Open voice transcript' : 'Open chat'}</button>
                     {binding.channelMode === 'text' && binding.routingMode === 'single' && <ConfirmButton confirmLabel="Confirm fresh start" disabled={mutation} label={`Start fresh conversation for ${binding.displayName}`}
                       message={`Start a fresh Harness conversation for “${binding.displayName}”? The current conversation and transcript will be preserved.`}
                       onConfirm={() => startFreshConversation(binding)}>Start fresh</ConfirmButton>}
-                    {binding.channelMode === 'voice' && (voiceSession?.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId
+                    {binding.channelMode === 'voice' && (bindingVoiceJoined(voiceSession, binding)
                       ? <button disabled={mutation} onClick={() => controlVoice(binding, 'leave')} type="button">Leave voice</button>
-                      : <><button disabled={mutation || !binding.enabled || !binding.nativeAvailable || runtime?.status !== 'ready'} onClick={() => controlVoice(binding, 'join')} type="button">Join voice</button>{voiceSession?.status === 'connected' && <button disabled={mutation} onClick={() => controlVoice(binding, 'leave')} type="button">Leave current voice</button>}</>)}
+                      : <button disabled={mutation || !binding.enabled || !binding.nativeAvailable || runtime?.status !== 'ready'} onClick={() => controlVoice(binding, 'join')} type="button">Join voice</button>)}
                     <button aria-label={`Edit ${binding.displayName}`} disabled={mutation} onClick={() => openEditBinding(binding)} type="button">Edit</button>
                     <ConfirmButton className="danger" confirmLabel="Confirm remove" disabled={mutation} label={`Remove ${binding.displayName}`}
                       message={`Remove routing for “${binding.displayName}”? Its Harness conversations and transcripts will be preserved.`}

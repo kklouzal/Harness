@@ -162,6 +162,133 @@ public sealed partial class ChannelManagementPostgreSqlTests
         }
     }
 
+    // One connection, one bot, one voice room at a time (owner decision 2026-11-05, channels F10): each Administrator's voice
+    // binding acts on and reports only its own room. In another Administrator's room the bot is reported only as in use there,
+    // and leave refuses; join into the binding's own room moves it and says so without naming the room it left.
+    [PostgreSqlFact]
+    public async Task AVoiceBindingSeesAndLeavesOnlyItsOwnRoomButMayJoinIt()
+    {
+        await using var fixture = await SharedConnection.CreateAsync();
+        var creatorAgent = await CreateAgent(fixture.CreatorClient, "Creator voice agent");
+        var otherAgent = await CreateAgent(fixture.OtherClient, "Other voice agent");
+        async Task<Guid> BindVoiceAsync(HttpClient client, Guid agent, string room)
+        {
+            using var created = await client.PostAsJsonAsync("/api/channel-bindings", new
+            {
+                accountId = fixture.Account,
+                agentId = agent,
+                displayName = "Voice",
+                conversationKind = "group",
+                channelMode = "voice",
+                routingMode = "single",
+                nativeScopeId = "guild",
+                nativeConversationId = room,
+                nativeThreadId = (string?)null,
+                enabled = true,
+                allowedUsers = new[] { new { nativeUserId = "user-7", displayName = "Allowed", enabled = true } }
+            });
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            return (await Json(created)).GetProperty("id").GetGuid();
+        }
+        var mine = await BindVoiceAsync(fixture.CreatorClient, creatorAgent, "creator-room");
+        var theirs = await BindVoiceAsync(fixture.OtherClient, otherAgent, "other-room");
+        async Task<(HttpStatusCode Status, string Body)> SendAsync(HttpClient client, Guid binding, string? operation)
+        {
+            using var response = operation is null
+                ? await client.GetAsync($"/api/channel-bindings/{binding}/voice")
+                : await client.PostAsync($"/api/channel-bindings/{binding}/voice/{operation}", null);
+            return (response.StatusCode, await response.Content.ReadAsStringAsync());
+        }
+        static void AssertRevealsNothing(string body)
+        {
+            Assert.DoesNotContain("other-room", body);
+            Assert.DoesNotContain("guild", body);
+            Assert.DoesNotContain("other-speaker", body);
+            Assert.DoesNotContain("other-listener", body);
+        }
+        var otherRoom = new ChannelVoiceSession("connected", "guild", "other-room", DateTime.UtcNow,
+            [new("other-speaker", false, false, false, false, false), new("other-listener", true, false, false, false, false)],
+            MediaReady: true, MediaState: "duplexReady", CanListen: true, CanSpeak: true);
+
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(fixture.OtherClient, theirs, "join")).Status);
+        fixture.Plugin.PlaceVoice(fixture.Account, otherRoom);
+        var (ownerStatus, ownerBody) = await SendAsync(fixture.OtherClient, theirs, null);
+        Assert.Equal(HttpStatusCode.OK, ownerStatus);
+        var ownerView = JsonDocument.Parse(ownerBody).RootElement;
+        Assert.Equal("connected", ownerView.GetProperty("status").GetString());
+        Assert.Equal("other-room", ownerView.GetProperty("conversationId").GetString());
+        Assert.Equal(["other-listener", "other-speaker"], ownerView.GetProperty("participants").EnumerateArray()
+            .Select(participant => participant.GetProperty("nativeUserId").GetString()).Order(StringComparer.Ordinal));
+
+        // GET (the read): only that the bot is in use in another Administrator's room.
+        var (readStatus, readBody) = await SendAsync(fixture.CreatorClient, mine, null);
+        Assert.Equal(HttpStatusCode.OK, readStatus);
+        var read = JsonDocument.Parse(readBody).RootElement;
+        Assert.Equal("otherAdministrator", read.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, read.GetProperty("scopeId").ValueKind);
+        Assert.Equal(JsonValueKind.Null, read.GetProperty("conversationId").ValueKind);
+        Assert.Equal(JsonValueKind.Null, read.GetProperty("joinedAt").ValueKind);
+        Assert.Equal(0, read.GetProperty("participants").GetArrayLength());
+        Assert.False(read.GetProperty("canListen").GetBoolean());
+        AssertRevealsNothing(readBody);
+
+        // Leave refuses with the same explanation and changes nothing.
+        var (leaveStatus, leaveBody) = await SendAsync(fixture.CreatorClient, mine, "leave");
+        Assert.Equal(HttpStatusCode.Conflict, leaveStatus);
+        Assert.Equal("The bot is in use in another Administrator's voice room. Leave acts only on this binding's room; nothing was changed.",
+            JsonDocument.Parse(leaveBody).RootElement.GetProperty("error").GetString());
+        AssertRevealsNothing(leaveBody);
+        Assert.Equal(otherRoom, fixture.Plugin.VoiceSession(fixture.Account));
+
+        // The holder's view is unchanged: its room, roster and media.
+        var (afterStatus, afterBody) = await SendAsync(fixture.OtherClient, theirs, null);
+        Assert.Equal(HttpStatusCode.OK, afterStatus);
+        Assert.Equal(ownerBody, afterBody);
+
+        // Join into the binding's own room is allowed and says it moved the bot, without naming the room it left.
+        var (moveStatus, moveBody) = await SendAsync(fixture.CreatorClient, mine, "join");
+        Assert.Equal(HttpStatusCode.OK, moveStatus);
+        var moved = JsonDocument.Parse(moveBody).RootElement;
+        Assert.Equal("connected", moved.GetProperty("status").GetString());
+        Assert.Equal("creator-room", moved.GetProperty("conversationId").GetString());
+        Assert.True(moved.GetProperty("movedFromAnotherAdministrator").GetBoolean());
+        Assert.DoesNotContain("other-room", moveBody);
+        Assert.DoesNotContain("other-speaker", moveBody);
+        Assert.Equal("creator-room", fixture.Plugin.VoiceSession(fixture.Account)?.ConversationId);
+        // Now the other Administrator is the one outside.
+        var (theirReadStatus, theirReadBody) = await SendAsync(fixture.OtherClient, theirs, null);
+        Assert.Equal(HttpStatusCode.OK, theirReadStatus);
+        Assert.Equal("otherAdministrator", JsonDocument.Parse(theirReadBody).RootElement.GetProperty("status").GetString());
+        Assert.DoesNotContain("creator-room", theirReadBody);
+        Assert.Equal(HttpStatusCode.Conflict, (await SendAsync(fixture.OtherClient, theirs, "leave")).Status);
+        Assert.Equal("creator-room", fixture.Plugin.VoiceSession(fixture.Account)?.ConversationId);
+        // A join within the own room moves nothing from anyone.
+        var (rejoinStatus, rejoinBody) = await SendAsync(fixture.CreatorClient, mine, "join");
+        Assert.Equal(HttpStatusCode.OK, rejoinStatus);
+        Assert.False(JsonDocument.Parse(rejoinBody).RootElement.GetProperty("movedFromAnotherAdministrator").GetBoolean());
+
+        // A room no binding chose is only "not in this room": nothing of it is reported, and leave does not act on it.
+        fixture.Plugin.PlaceVoice(fixture.Account, otherRoom with { ConversationId = "unbound-room" });
+        foreach (var operation in new[] { null, "leave" })
+        {
+            var (status, body) = await SendAsync(fixture.CreatorClient, mine, operation);
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.Equal("disconnected", JsonDocument.Parse(body).RootElement.GetProperty("status").GetString());
+            Assert.DoesNotContain("unbound-room", body);
+            Assert.DoesNotContain("other-speaker", body);
+        }
+        Assert.Equal("unbound-room", fixture.Plugin.VoiceSession(fixture.Account)?.ConversationId);
+        var (fromUnboundStatus, fromUnboundBody) = await SendAsync(fixture.CreatorClient, mine, "join");
+        Assert.Equal(HttpStatusCode.OK, fromUnboundStatus);
+        Assert.False(JsonDocument.Parse(fromUnboundBody).RootElement.GetProperty("movedFromAnotherAdministrator").GetBoolean());
+
+        // In its own room the binding still leaves.
+        var (ownLeaveStatus, ownLeaveBody) = await SendAsync(fixture.CreatorClient, mine, "leave");
+        Assert.Equal(HttpStatusCode.OK, ownLeaveStatus);
+        Assert.Equal("disconnected", JsonDocument.Parse(ownLeaveBody).RootElement.GetProperty("status").GetString());
+        Assert.False(fixture.Plugin.IsVoiceConnected(fixture.Account));
+    }
+
     [PostgreSqlFact]
     public async Task ABindingSelectsOnlyItsOwnersTargetsAndKeepsItsNodeRestriction()
     {

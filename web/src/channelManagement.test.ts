@@ -3,6 +3,8 @@ import test from 'node:test'
 import {
   accountAuthenticationReady,
   applyChannelAuthentication,
+  bindingVoiceJoined,
+  bindingVoiceSummary,
   decodeChannelAccounts,
   decodeChannelAuthentication,
   decodeChannelBindings,
@@ -268,13 +270,37 @@ test('voice sessions expose media readiness without leaking transport details', 
       deafened: false, serverMuted: false, serverDeafened: false,
       reconnecting: false }],
     mediaReady: true, mediaState: 'publishReady',
-    canListen: false, canSpeak: true,
+    canListen: false, canSpeak: true, movedFromAnotherAdministrator: false,
   }).participants[0]?.nativeUserId, 'speaker')
   assert.throws(() => decodeChannelVoiceSession({
     status: 'connected', scopeId: 'server', conversationId: 'voice',
     joinedAt: timestamp, participants: [], mediaReady: false,
-    mediaState: 'publishReady', canListen: false, canSpeak: true,
+    mediaState: 'publishReady', canListen: false, canSpeak: true, movedFromAnotherAdministrator: false,
   }))
+})
+
+test('a voice binding shows another Administrator\'s room only as in use there', () => {
+  const binding = { nativeScopeId: 'server', nativeConversationId: 'voice' }
+  const absent = { scopeId: null, conversationId: null, joinedAt: null, participants: [], mediaReady: false,
+    mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false }
+  const elsewhere = decodeChannelVoiceSession({ ...absent, status: 'otherAdministrator' })
+  assert.equal(elsewhere.status, 'otherAdministrator')
+  assert.equal(bindingVoiceJoined(elsewhere, binding), false)
+  assert.equal(bindingVoiceSummary(elsewhere, binding), 'in use in another Administrator’s room')
+  assert.equal(bindingVoiceSummary(decodeChannelVoiceSession({ ...absent, status: 'disconnected' }), binding), 'not joined')
+  // It never names the room or carries its roster.
+  for (const leak of [{ scopeId: 'server' }, { conversationId: 'their-room' }, { joinedAt: timestamp },
+    { participants: [{ nativeUserId: 'theirs', muted: false, deafened: false, serverMuted: false, serverDeafened: false, reconnecting: false }] }])
+    assert.throws(() => decodeChannelVoiceSession({ ...absent, status: 'otherAdministrator', ...leak }))
+  assert.throws(() => decodeChannelVoiceSession({ ...absent, status: 'otherAdministrator', movedFromAnotherAdministrator: undefined }))
+
+  const joined = decodeChannelVoiceSession({ ...absent, status: 'connected', scopeId: 'server', conversationId: 'voice',
+    joinedAt: timestamp, mediaReady: true, mediaState: 'duplexReady', canListen: true, canSpeak: true,
+    movedFromAnotherAdministrator: true })
+  assert.equal(joined.movedFromAnotherAdministrator, true)
+  assert.equal(bindingVoiceJoined(joined, binding), true)
+  assert.equal(bindingVoiceSummary(joined, binding), 'joined · 0 participants · duplex media ready')
+  assert.equal(bindingVoiceJoined(joined, { ...binding, nativeConversationId: 'moved' }), false)
 })
 
 test('conversation rotations retain the active and preserved conversation identities', () => {

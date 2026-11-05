@@ -155,8 +155,14 @@ export type ChannelBinding = NodeAssignment & {
   allowedUsers: ChannelAllowedUser[]
 }
 
+/**
+ * A binding's view of the connection's one voice session. The server reports the session only while the bot is in this
+ * binding's room; `otherAdministrator` says only that it is in use in another Administrator's room, and `disconnected`
+ * that it is not in this room. A join that took the bot out of another Administrator's room sets
+ * `movedFromAnotherAdministrator`.
+ */
 export type ChannelVoiceSession = {
-  status: 'connected' | 'disconnected'
+  status: 'connected' | 'disconnected' | 'otherAdministrator'
   scopeId: string | null
   conversationId: string | null
   joinedAt: string | null
@@ -172,6 +178,7 @@ export type ChannelVoiceSession = {
   mediaState: 'disconnected' | 'unavailable' | 'publishReady' | 'duplexReady'
   canListen: boolean
   canSpeak: boolean
+  movedFromAnotherAdministrator: boolean
 }
 
 type ChannelConversationRotation = {
@@ -554,7 +561,7 @@ export function projectBindingDefaults(
 
 export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
   const item = object(value)
-  if (!item || !['connected', 'disconnected'].includes(String(item.status))
+  if (!item || !['connected', 'disconnected', 'otherAdministrator'].includes(String(item.status))
       || !nullableString(item.scopeId) || !nullableString(item.conversationId)
       || !(item.joinedAt === null || timestamp(item.joinedAt))
       || !(item.participants === null || Array.isArray(item.participants))
@@ -562,7 +569,8 @@ export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
       || typeof item.mediaReady !== 'boolean'
       || !['disconnected', 'unavailable', 'publishReady', 'duplexReady']
         .includes(String(item.mediaState))
-      || typeof item.canListen !== 'boolean' || typeof item.canSpeak !== 'boolean') {
+      || typeof item.canListen !== 'boolean' || typeof item.canSpeak !== 'boolean'
+      || typeof item.movedFromAnotherAdministrator !== 'boolean') {
     throw new Error('Channel voice-session response is invalid.')
   }
   const participants = (item.participants ?? []).map((candidate: unknown) => {
@@ -596,8 +604,10 @@ export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
           || item.mediaState === 'disconnected')) {
     throw new Error('Channel voice-session response is invalid.')
   }
-  if (item.status === 'disconnected'
+  // Neither names a room nor carries a roster: another Administrator's room stays theirs.
+  if (item.status !== 'connected'
       && (item.scopeId !== null || item.conversationId !== null || item.joinedAt !== null
+          || participants.length > 0
           || item.mediaReady || item.mediaState !== 'disconnected'
           || item.canListen || item.canSpeak)) {
     throw new Error('Channel voice-session response is invalid.')
@@ -612,7 +622,25 @@ export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {
     mediaState: item.mediaState as ChannelVoiceSession['mediaState'],
     canListen: item.canListen,
     canSpeak: item.canSpeak,
+    movedFromAnotherAdministrator: item.movedFromAnotherAdministrator,
   }
+}
+
+/** Whether the bot is in this binding's own room (the only session the server reports to it). */
+export function bindingVoiceJoined(session: ChannelVoiceSession | null,
+  binding: Pick<ChannelBinding, 'nativeScopeId' | 'nativeConversationId'>): session is ChannelVoiceSession {
+  return session?.status === 'connected' && session.scopeId === binding.nativeScopeId
+    && session.conversationId === binding.nativeConversationId
+}
+
+/** The voice-session line of a voice binding's details. */
+export function bindingVoiceSummary(session: ChannelVoiceSession,
+  binding: Pick<ChannelBinding, 'nativeScopeId' | 'nativeConversationId'>): string {
+  if (session.status === 'otherAdministrator') return 'in use in another Administrator’s room'
+  if (!bindingVoiceJoined(session, binding)) return 'not joined'
+  const count = session.participants.length
+  return `joined · ${count} participant${count === 1 ? '' : 's'} · ${session.canListen && session.canSpeak
+    ? 'duplex media ready' : session.canSpeak ? 'speech output only; voice_listen not granted' : 'media unavailable'}`
 }
 
 export function decodeChannelConversationRotation(

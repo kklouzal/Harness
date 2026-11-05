@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ChannelAccount, ChannelBinding, ChannelVoiceSession } from './channelManagement.ts'
-import { accountAuthenticationReady } from './channelManagement.ts'
+import { accountAuthenticationReady, bindingVoiceJoined } from './channelManagement.ts'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
@@ -52,8 +52,7 @@ export function BindingAccessPanel({ binding, account, active, editing, mutation
     return () => controller.abort()
   }, [enabled, key, request, pollMilliseconds, refresh])
   const exactVoiceSession = enabled && !rosterError && roster?.key === key && roster.value === null
-    && voiceSession?.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId
-    && voiceSession.conversationId === binding.nativeConversationId ? voiceSession : null
+    && bindingVoiceJoined(voiceSession, binding) ? voiceSession : null
   const current = enabled && roster?.key === key ? roster.value ?? (exactVoiceSession ? {
     observedAt: null, participants: exactVoiceSession.participants.map((user) => ({ ...user, displayName: null })),
   } : null) : null
