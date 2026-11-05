@@ -521,7 +521,8 @@ internal sealed class StorageGovernanceStore
     /// Global channel receipts past retention. Both ages exceed the adapter replay horizon, past which admission
     /// refuses an event outright, so a receipt is never gone while its event could still be taken as new. An
     /// admitted receipt lasts as long as other channel history; a rejected one needs only the shorter age.
-    /// Closed-route tombstones are diagnostics of the same age.
+    /// Closed-route tombstones are diagnostics of the same age. No row lock: receipts are immutable and the serving role has no
+    /// UPDATE on them, which FOR UPDATE would need; a row another pass deleted first is simply not counted.
     /// </summary>
     internal async Task<int> RemoveExpiredChannelReceiptsAsync(CancellationToken cancellationToken = default)
     {
@@ -533,7 +534,7 @@ internal sealed class StorageGovernanceStore
                     WHERE candidate.created_at < @rejected_cutoff
                       AND (candidate.disposition <> 'admitted' OR candidate.created_at < @cutoff)
                     ORDER BY candidate.created_at, candidate.id
-                    FOR UPDATE SKIP LOCKED LIMIT @limit)
+                    LIMIT @limit)
                 RETURNING 1
             )
             SELECT count(*) FROM removed;
