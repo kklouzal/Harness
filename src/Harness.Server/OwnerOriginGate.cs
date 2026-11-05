@@ -78,6 +78,9 @@ internal sealed class OwnerOriginGate
             await RefuseAsync(context, StatusCodes.Status403Forbidden, HttpsRequiredCode, "Use the HTTPS address for Harness.");
             return;
         }
+        // TLS ends at that proxy, so this connection is plain. Antiforgery and anything else asking whether the request is secure
+        // need the scheme the proxy just vouched for: its key was checked before this gate, and only it can set the header.
+        if (!IsPublicTrustRoute(request.Path)) request.Scheme = _scheme;
 
         var host = NormalizeHost(request.Host.Host);
         if (host.Length == 0 || !_allowedHosts.Contains(host))
