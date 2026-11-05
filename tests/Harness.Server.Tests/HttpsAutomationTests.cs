@@ -645,6 +645,9 @@ public sealed class HttpsAutomationTests
                 services.RemoveAll<IHostedService>();
                 services.RemoveAll<IHttpsAutomation>();
                 services.AddSingleton<IHttpsAutomation>(automation);
+                // HTTPS is instance configuration: what these routes need is a signed-in Administrator.
+                services.RemoveAll<CurrentIdentity>();
+                services.AddSingleton(new CurrentIdentity(new CurrentUser(Guid.NewGuid(), "HTTPS test", AccountRoles.Administrator)));
             });
         }
     }
