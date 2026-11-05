@@ -143,6 +143,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
             context.Request.ContentType = "application/json";
             context.Request.Headers.TransferEncoding = "chunked";
             context.Request.ContentLength = null;
+            // The headers HarnessWebApplicationFactory's clients send, as this request skips them.
             context.Request.Headers[ApiProxyKeyGate.HeaderName] = HarnessWebApplicationFactory.ProxyKey;
             context.Request.Headers[OwnerOriginGate.ForwardedProtoHeader] = "https";
             context.Request.Headers[AccountAuthentication.SessionContextHeaderName] = TestAuthenticationHandler.SessionContext.ToString("D");
