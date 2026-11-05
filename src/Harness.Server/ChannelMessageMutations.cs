@@ -64,7 +64,7 @@ internal sealed class ChannelMessageMutationService(
         var transaction = ownerDb.Transaction;
 
         await using (var ownerLock = new NpgsqlCommand(
-            "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
+            "SELECT 1 FROM users WHERE id=@owner FOR NO KEY UPDATE", connection, transaction))
         {
             ownerLock.Parameters.AddWithValue("owner", owner);
             if (await ownerLock.ExecuteScalarAsync(cancellationToken) is null)
@@ -660,7 +660,7 @@ internal sealed class ChannelMessageMutationService(
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await using (var ownerLock = new NpgsqlCommand(
-            "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
+            "SELECT 1 FROM users WHERE id=@owner FOR NO KEY UPDATE", connection, transaction))
         {
             ownerLock.Parameters.AddWithValue("owner", generation.OwnerUserId);
             await ownerLock.ExecuteScalarAsync(cancellationToken);

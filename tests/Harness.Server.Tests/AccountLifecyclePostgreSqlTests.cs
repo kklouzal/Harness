@@ -354,6 +354,83 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal(work.QueuedJob, await ClaimJobAsync(rig, owner));
     }
 
+    // Turn admission's owner row lock is a mutex among the owner's writers, not a barrier against the key shares that the
+    // owner's claims and every foreign-key insert take: it neither waits for those nor holds them up, and it still holds a
+    // disable (FOR UPDATE) off until the admitted run is there to cancel.
+    [PostgreSqlFact]
+    public async Task AC64_TurnAdmissionPassesTheOwnersClaimsAndInsertsButADisableStillWaitsForIt()
+    {
+        await using var rig = await StartAsync();
+        var (_, adminName) = await rig.AccountAsync(AccountRoles.Administrator);
+        var (owner, _) = await rig.AccountAsync();
+        using var admin = await rig.LoggedInAsync(adminName);
+        var work = await SeedWorkAsync(rig, owner);
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        await rig.ExecAsync("""
+            INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model)
+            VALUES (@first, @owner, @agent, 'Idle', @provider, 'm'), (@second, @owner, @agent, 'Idle', @provider, 'm')
+            """, ("first", first), ("second", second), ("owner", owner), ("agent", work.Agent), ("provider", rig.SharedProvider));
+        var admission = rig.Factory.Services.GetRequiredService<ConversationTurnAdmissionService>();
+
+        // In flight for the same owner and left open: the job worker's claim and a foreign-key insert.
+        await using var claim = await OwnerDb.BeginAsync(rig.Cs, owner, Token);
+        await using (var command = new NpgsqlCommand(ExecJobWorker.ClaimSql, claim.Connection, claim.Transaction))
+        {
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("queue_limit", 8);
+            command.Parameters.AddWithValue("finite_limit", 1000);
+            command.Parameters.AddWithValue("service_limit", 1000);
+            Assert.Equal(work.QueuedJob, await command.ExecuteScalarAsync(Token) as Guid?);
+        }
+        await using var inserting = new NpgsqlConnection(rig.Cs);
+        await inserting.OpenAsync(Token);
+        await using var insert = await inserting.BeginTransactionAsync(Token);
+        await using (var command = new NpgsqlCommand(
+            "INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (gen_random_uuid(), @owner, 'Beside', 'Prompt')", inserting, insert))
+        {
+            command.Parameters.AddWithValue("owner", owner);
+            await command.ExecuteNonQueryAsync(Token);
+        }
+
+        using (var watching = CancellationTokenSource.CreateLinkedTokenSource(Token))
+        {
+            var admitting = admission.AdmitAsync(owner, first, "Beside the claim", null, null, Token);
+            var blocked = WaitUntilBlockedByAsync(rig.Cs, [claim.Connection.ProcessID, inserting.ProcessID], watching.Token);
+            Assert.Same(admitting, await Task.WhenAny(admitting, blocked));
+            await watching.CancelAsync();
+            Assert.Equal(ConversationTurnAdmissionStatus.Admitted, (await admitting).Status);
+        }
+        await insert.CommitAsync(Token);
+        await claim.CommitAsync(Token);
+
+        // An admission not yet committed holds the disable off; the disable then finds its run and cancels it.
+        await using var pending = await OwnerDb.BeginAsync(rig.Cs, owner, Token);
+        var admitted = await admission.AdmitInTransactionAsync(pending.Connection, pending.Transaction, owner, second, "Before the disable", null, null, Token);
+        Assert.Equal(ConversationTurnAdmissionStatus.Admitted, admitted.Status);
+        var disabling = admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{owner}/disable");
+        await WaitUntilBlockedByAsync(rig.Cs, [pending.Connection.ProcessID], Token);
+        Assert.False(disabling.IsCompleted);
+        await pending.CommitAsync(Token);
+        using (var response = await disabling) Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal(0L, await rig.ScalarAsync<long>(
+            "SELECT count(*) FROM runs WHERE conversation_id=ANY(@ids) AND status<>'cancelled'", ("ids", new[] { first, second })));
+        Assert.Equal(2L, await rig.ScalarAsync<long>("SELECT count(*) FROM runs WHERE conversation_id=ANY(@ids)", ("ids", new[] { first, second })));
+    }
+
+    // Returns once a backend waits on one of these, never sooner; a lock nobody waits on leaves it polling.
+    private static async Task WaitUntilBlockedByAsync(string connectionString, int[] holders, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        await using var monitor = new NpgsqlConnection(connectionString);
+        await monitor.OpenAsync(deadline.Token);
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_blocking_pids(pid) && @holders)", monitor);
+        command.Parameters.AddWithValue("holders", holders);
+        while (await command.ExecuteScalarAsync(deadline.Token) is not true)
+            await Task.Delay(10, deadline.Token);
+    }
+
     // The worker's own statement, in the owner's transaction, as the serving role.
     private static async Task<Guid?> ClaimJobAsync(Rig rig, Guid owner)
     {

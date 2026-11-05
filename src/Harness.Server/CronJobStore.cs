@@ -1027,7 +1027,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         CancellationToken cancellationToken)
     {
         await using (var owner = new NpgsqlCommand(
-            "SELECT 1 FROM users WHERE id=@owner_user_id FOR UPDATE",
+            "SELECT 1 FROM users WHERE id=@owner_user_id FOR NO KEY UPDATE",
             connection, transaction))
         {
             owner.Parameters.AddWithValue("owner_user_id", ownerUserId);

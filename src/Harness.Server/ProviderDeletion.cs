@@ -138,6 +138,8 @@ internal static class ProviderDeletion
         }
     }
 
+    // FOR UPDATE, unlike the owner's other writers (FOR NO KEY UPDATE): ActiveWorkSql must also see work registered under
+    // the owner's key share alone (goal and skill-learning calls, claims, foreign-key inserts), so it waits for those to commit.
     internal static async Task LockOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("SELECT id FROM users WHERE id=@owner FOR UPDATE", connection, transaction);

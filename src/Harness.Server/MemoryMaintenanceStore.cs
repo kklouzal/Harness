@@ -2253,8 +2253,8 @@ internal sealed partial class MemoryMaintenanceStore
         // agent, conversation) and before the run row, while this transaction holds nothing a
         // deleter needs: a deleter that got there first is waited for without a cycle (the run
         // row is then gone), and a later deleter waits for this short transaction. Owner
-        // registry writers (users FOR UPDATE, then message edits or provider changes) are
-        // ordered the same way.
+        // registry writers (users FOR NO KEY UPDATE, then message edits or provider changes) are
+        // ordered the same way, and do not conflict with this key share.
         await using var command = new NpgsqlCommand("""
             SELECT 1 FROM users WHERE id = @owner_user_id FOR KEY SHARE;
             SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id

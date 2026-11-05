@@ -148,7 +148,7 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
             if (lockRows)
             {
                 await using var owner = new NpgsqlCommand(
-                    "SELECT 1 FROM users WHERE id=@owner_user_id FOR UPDATE", connection, transaction);
+                    "SELECT 1 FROM users WHERE id=@owner_user_id FOR NO KEY UPDATE", connection, transaction);
                 owner.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
                 await owner.ExecuteScalarAsync(cancellationToken);
             }

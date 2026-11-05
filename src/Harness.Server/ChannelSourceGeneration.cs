@@ -21,7 +21,7 @@ internal sealed record ChannelSourceGeneration(
         // source lock through file IO and DB commitment: a newer edit must not
         // be able to replace its staged identity after the proof was checked.
         await using (var owner = new NpgsqlCommand(
-            "SELECT id FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
+            "SELECT id FROM users WHERE id=@owner FOR NO KEY UPDATE", connection, transaction))
         {
             owner.Parameters.AddWithValue("owner", OwnerUserId);
             if (await owner.ExecuteScalarAsync(token) is null) return false;

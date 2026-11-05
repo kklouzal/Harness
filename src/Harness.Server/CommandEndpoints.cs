@@ -420,7 +420,7 @@ internal sealed class WebRouteAuthority(Guid ownerUserId, Guid conversationId) :
         if (lockRows)
         {
             await using var owner = new NpgsqlCommand(
-                "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction);
+                "SELECT 1 FROM users WHERE id=@owner FOR NO KEY UPDATE", connection, transaction);
             owner.Parameters.AddWithValue("owner", ownerUserId);
             await owner.ExecuteScalarAsync(cancellationToken);
         }
