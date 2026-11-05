@@ -634,6 +634,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal(HttpStatusCode.Conflict, racedDelete.StatusCode);
             await ExecuteBindingSqlAsync(connectionString,
                 "UPDATE channel_bindings SET native_conversation_id='voice-2' WHERE id=@id", voiceBindingId);
+            await ExecuteBindingSqlAsync(connectionString,
+                "UPDATE channel_bindings SET native_scope_available=TRUE, native_conversation_available=TRUE, native_subconversation_available=TRUE, native_type_matches=TRUE WHERE id=@id", voiceBindingId);
             using var rejoinBeforeDelete = await client.PostAsync(
                 $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
             Assert.Equal(HttpStatusCode.OK, rejoinBeforeDelete.StatusCode);
