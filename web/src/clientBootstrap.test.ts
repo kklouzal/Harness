@@ -35,6 +35,10 @@ test('account rows decode to metadata only', () => {
   const [account] = decodeManagedAccounts([row])
   assert.equal(account!.networkAllowlist[0], '10.0.0.0/8')
   assert.equal('unexpected' in account!, false)
+  assert.equal(account!.settlement, null)
+  assert.deepEqual(decodeManagedAccounts([{ ...row, state: 'deleting', settlement: { kind: 'delete', phase: 'purging', blocker: 'runtime_quarantined', attempts: 3 } }])[0]!.settlement,
+    { phase: 'purging', blocker: 'runtime_quarantined' })
+  assert.deepEqual(decodeManagedAccounts([{ ...row, settlement: { phase: 'settled', blocker: null } }])[0]!.settlement, { phase: 'settled', blocker: null })
   for (const change of [{ role: 'Owner' }, { state: 'locked' }, { networkAllowlist: [1] }])
     assert.throws(() => decodeManagedAccounts([{ ...row, ...change }]), /invalid/, JSON.stringify(change))
   assert.equal(decodeOwnSessions([{ id: 's', createdAt: '2026-11-05T00:00:00Z', lastInteractiveAt: '2026-11-05T00:00:00Z', absoluteExpiresAt: '2026-11-12T00:00:00Z', clientLabel: null, current: true }])[0]!.current, true)

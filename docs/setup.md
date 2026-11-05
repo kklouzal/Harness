@@ -111,6 +111,8 @@ As an independent check, the connection route refuses a leaf whose serial is abs
 
 ## Retention and deletion
 
+Deleting an account is its own flow, with what stays behind listed in [Accounts](accounts.md#deletion).
+
 Storage governance enforces bounded cleanup with a 120-day age floor for eligible classes; it does not mean all data older than 120 days disappears. Canonical knowledge, source availability, published skills, temporary staged data and retired payloads have distinct rules.
 
 Reviewed generic skills can survive routine cleanup of their original conversation; actual qualifying foreground use renews their inactivity clock. Browsing or maintenance does not. Explicit privacy deletion/correction can withdraw affected derivatives regardless of age. See [Memory](memory.md#retention-and-forgetting) and [Goals and skills](goals-and-skills.md#retention-and-withdrawal) before interpreting cleanup counts or deletion outcomes.
