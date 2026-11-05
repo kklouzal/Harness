@@ -12,6 +12,7 @@ internal sealed class OwnerTransaction : IAsyncDisposable
 {
     private readonly bool _commitOnDispose;
     private bool _finished;
+    private bool _disposed;
 
     internal OwnerTransaction(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, bool commitOnDispose)
     {
@@ -51,6 +52,19 @@ internal sealed class OwnerTransaction : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        // Once only. A caller may end the scope early, before slow work, and still hold it in an `await using`. By the second
+        // call the connection is back in the pool, and Npgsql reuses the transaction object for whichever request takes it
+        // next: disposing it again would end that request's transaction.
+        if (_disposed) return;
+        _disposed = true;
+        // The caller ended the transaction and closed the connection itself (before slow work). Both are finished, and the
+        // transaction object may already serve another request on the pooled connection: committing or disposing it would end
+        // that request's transaction.
+        if (Connection.State == ConnectionState.Closed)
+        {
+            await Connection.DisposeAsync();
+            return;
+        }
         try
         {
             // An aborted transaction's COMMIT is a rollback. A scope opened for statements that would

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
@@ -1225,7 +1226,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
         Guid ownerId,
         HttpMessageHandler handler, int maxAdmittedRequests = 5, bool fixtureAnswersMeasurement = true,
         string providerType = ProviderTypes.Vllm, BackgroundProviderLoadGate? loadGate = null,
-        Func<TensorFoldProviderAdapter, IProviderPlugin>? decorateTensorFold = null)
+        Func<TensorFoldProviderAdapter, IProviderPlugin>? decorateTensorFold = null, OwnerWorkFence? ownerWork = null)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", providerType,
@@ -1256,7 +1257,73 @@ public sealed class MemoryWikiStorePostgreSqlTests
             new MemoryStore(PostgreSqlFactAttribute.ConnectionString!, registry, adapters),
             registry, adapters,
             new DatabaseInitializationReadiness(), maintenance,
-            NullLogger<MemoryCuratorWorker>.Instance, loadGate: loadGate);
+            NullLogger<MemoryCuratorWorker>.Instance, loadGate: loadGate, ownerWork: ownerWork);
+    }
+
+    // An account disabled after its batch was claimed is refused at the fence before anything runs. That is the account's
+    // state, not a provider failure: the batch waits with no attempt charged, no error and no provider request.
+    [PostgreSqlFact]
+    public async Task ABatchWhoseAccountLostItsAuthorityAfterTheClaimIsDeferredWithoutAnAttempt()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-refused-{Guid.NewGuid():N}", "Memory Worker Refused"));
+        var agent = Guid.NewGuid();
+        var trigger = $"test_disable_on_claim_{Guid.NewGuid():N}";
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "refused");
+            var store = new MemoryWikiStore(connectionString);
+            var queue = new MemoryEditQueue(connectionString);
+            await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "A durable fact.");
+            // The claim's own commit disables the account: the worker chose it while active and enters the fence after.
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand($$"""
+                    CREATE FUNCTION {{trigger}}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+                    BEGIN UPDATE users SET state='disabled' WHERE id=NEW.owner_user_id; RETURN NEW; END $$;
+                    CREATE TRIGGER {{trigger}} AFTER UPDATE OF lease_id ON memory_write_candidates FOR EACH ROW
+                        WHEN (NEW.lease_id IS NOT NULL AND NEW.owner_user_id='{{owner.Id}}') EXECUTE FUNCTION {{trigger}}();
+                    """, connection);
+                await command.ExecuteNonQueryAsync();
+            }
+            var requests = 0;
+            var handler = new DelegateHandler((_, _) =>
+            {
+                Interlocked.Increment(ref requests);
+                throw new InvalidOperationException("A refused batch must reach no provider.");
+            });
+            var fence = new OwnerWorkFence(new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build());
+
+            Assert.Equal(0, await CreateWorker(queue, store, owner.Id, handler, ownerWork: fence).ProcessAvailableAsync());
+
+            Assert.Equal(0, Volatile.Read(ref requests));
+            await using var check = new NpgsqlConnection(connectionString);
+            await check.OpenAsync();
+            await using var read = new NpgsqlCommand("""
+                SELECT count(*) FILTER (WHERE status='pending' AND attempts=0 AND lease_id IS NULL AND last_error IS NULL
+                    AND available_at > clock_timestamp()), count(*)
+                FROM memory_write_candidates WHERE owner_user_id=@owner;
+                """, check);
+            read.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await read.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(1L, reader.GetInt64(0));
+            Assert.Equal(1L, reader.GetInt64(1));
+        }
+        finally
+        {
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand(
+                    $"DROP TRIGGER IF EXISTS {trigger} ON memory_write_candidates; DROP FUNCTION IF EXISTS {trigger}();", connection);
+                await command.ExecuteNonQueryAsync();
+            }
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
     }
 
     // The gate admits a claimed batch once (here at its deferral bound); the

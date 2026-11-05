@@ -159,6 +159,16 @@ internal sealed class MemoryCuratorWorker(
                     leaseId, requests.Select(request => request.Id).ToArray());
             throw;
         }
+        catch (OwnerWorkRefusedException)
+        {
+            // The account lost its authority after this batch was chosen, and nothing ran: no attempt is charged, and the batch
+            // waits for the account to be active again (or for its purge), since only active owners are swept.
+            if (!await queue.DeferBatchAsync(requests, BackgroundProviderLoadGate.RecheckDelay, cancellationToken)
+                && logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation("Memory curator account deferral was stale for lease {LeaseId} and requests {RequestIds}",
+                    leaseId, requests.Select(request => request.Id).ToArray());
+            return (0, true);
+        }
         catch (ProviderLoadDeferredException)
         {
             // Not a failure: no attempt, error or outcome is recorded for the requests.

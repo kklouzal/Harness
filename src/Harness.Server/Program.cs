@@ -384,7 +384,8 @@ builder.Services.AddHostedService<UpstreamWorker>();
 
 var app = builder.Build();
 // Settings an earlier version kept per account become the instance's once, here, before anything reads them.
-app.Services.GetRequiredService<WebSearchSettingsStore>().AdoptLegacyState();
+if (app.Services.GetRequiredService<WebSearchSettingsStore>().AdoptLegacyState() is { } webSearchAdoption)
+    app.Logger.LogError(webSearchAdoption, "Web Search settings from an earlier version were not adopted; Web Search reads answer unavailable until an operator resolves it and restarts the server.");
 // Channel descriptors are a startup contract. Force the otherwise-lazy singleton
 // graph to snapshot and validate every installed plugin before serving requests.
 _ = app.Services.GetRequiredService<ChannelPluginDescriptorCatalog>().All;

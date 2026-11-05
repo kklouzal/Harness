@@ -185,7 +185,7 @@ internal sealed class SkillLearningWorker(
         if (ownerWork is not null)
         {
             try { fenced = await ownerWork.EnterActiveAsync(job.Owner, token); }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            catch (OwnerWorkRefusedException) when (!token.IsCancellationRequested)
             {
                 // It lost that authority after it was chosen, and nothing has run: it waits, as for a busy provider.
                 await store.DeferAsync(job, token);

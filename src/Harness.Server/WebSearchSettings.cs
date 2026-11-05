@@ -218,7 +218,8 @@ internal sealed class WebSearchSettingsStore
     /// a read. Before anything is served, so nothing it moves can race a save. A failure does not stop the server: Web Search
     /// reports it in place of being unconfigured until a restart after the operator's fix adopts them.
     /// </summary>
-    internal void AdoptLegacyState()
+    /// <summary>Returns why a legacy file could not be adopted, for the caller to log; reads then answer unavailable.</summary>
+    internal Exception? AdoptLegacyState()
     {
         gate.Wait();
         try
@@ -226,23 +227,25 @@ internal sealed class WebSearchSettingsStore
             CheckRoot();
             var path = FilePath();
             CheckRegular(path);
-            if (File.Exists(path) || !Directory.Exists(root)) return;
+            if (File.Exists(path) || !Directory.Exists(root)) return null;
             var legacy = Directory.EnumerateFiles(root, "*.json")
                 .Where(file => Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out _))
                 .ToArray();
-            if (legacy.Length == 0) return;
+            if (legacy.Length == 0) return null;
             if (legacy.Length > 1)
             {
                 legacyUnadopted = "Web Search has settings saved by more than one account. An operator must keep one of them in the Web Search state directory, then restart the server.";
-                return;
+                return new WebSearchException("configuration_unavailable", $"{legacy.Length} legacy per-account settings files: {string.Join(", ", legacy.Select(Path.GetFileName))}.");
             }
             CheckRegular(legacy[0]);
             publishFile(legacy[0], path);
             ConfirmRootAndAncestors();
+            return null;
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or WebSearchException)
         {
             legacyUnadopted = "Web Search settings saved by an earlier version could not be adopted. Check the server-only storage, then restart the server.";
+            return failure;
         }
         finally { gate.Release(); }
     }

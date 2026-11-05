@@ -188,7 +188,7 @@ public sealed class WebSearchPersistenceTests
         var single = Path.Combine(fixture.Root, Guid.NewGuid().ToString("N") + ".json");
         await File.WriteAllTextAsync(single, Legacy(revision));
         var started = new WebSearchSettingsStore(fixture.Root);
-        started.AdoptLegacyState();
+        Assert.Null(started.AdoptLegacyState());
         Assert.False(File.Exists(single));
         var adopted = await started.ReadAsync(default);
         Assert.Equal(revision, adopted.Revision);
@@ -198,7 +198,7 @@ public sealed class WebSearchPersistenceTests
         using var fresh = new DirectoryFixture();
         Directory.CreateDirectory(fresh.Root);
         var running = new WebSearchSettingsStore(fresh.Root);
-        running.AdoptLegacyState();
+        Assert.Null(running.AdoptLegacyState());
         var late = Path.Combine(fresh.Root, Guid.NewGuid().ToString("N") + ".json");
         await File.WriteAllTextAsync(late, Legacy(Guid.NewGuid()));
         Assert.Equal(Guid.Empty, (await running.ReadAsync(default)).Revision);
@@ -218,7 +218,8 @@ public sealed class WebSearchPersistenceTests
         await File.WriteAllTextAsync(first, "{}");
         await File.WriteAllTextAsync(second, "{}");
         var store = new WebSearchSettingsStore(fixture.Root);
-        store.AdoptLegacyState();
+        // The operator learns why from the log the server writes with what this returns.
+        Assert.Contains("2 legacy per-account settings files", Assert.IsType<WebSearchException>(store.AdoptLegacyState()).Message, StringComparison.Ordinal);
         var refused = await Assert.ThrowsAsync<WebSearchException>(() => store.ReadAsync(default));
         Assert.Equal("configuration_unavailable", refused.Code);
         Assert.Contains("more than one account", refused.Message, StringComparison.Ordinal);
@@ -227,7 +228,7 @@ public sealed class WebSearchPersistenceTests
 
         File.Delete(second);
         var restarted = new WebSearchSettingsStore(fixture.Root);
-        restarted.AdoptLegacyState();
+        Assert.Null(restarted.AdoptLegacyState());
         Assert.True(File.Exists(fixture.FilePath));
     }
 

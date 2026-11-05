@@ -51,6 +51,72 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
         return (alice.Id, bob.Id, agent);
     }
 
+    // A connection that breaks inside an owner transaction ends the transaction with it. Disposing the scope afterwards must
+    // let the failure that broke it propagate (C6): a cleanup error in its place hides the cause from every caller.
+    [PostgreSqlFact]
+    public async Task AnOwnerTransactionWhoseConnectionBrokeDisposesWithoutReplacingTheFailure()
+    {
+        await MigrateAsync();
+        var (alice, _, _) = await TwoOwnersAsync();
+        foreach (var commitOnDispose in new[] { false, true })
+        {
+            var scope = commitOnDispose
+                ? await OwnerDb.ScopeAsync(Runtime, alice, TestContext.Current.CancellationToken)
+                : await OwnerDb.BeginAsync(Runtime, alice, TestContext.Current.CancellationToken);
+            await using (var terminate = new NpgsqlCommand("SELECT pg_terminate_backend(pg_backend_pid())", scope.Connection, scope.Transaction))
+                await Assert.ThrowsAnyAsync<NpgsqlException>(() => terminate.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+            await scope.DisposeAsync();
+        }
+    }
+
+    // A caller may end its scope early (before slow work), either whole or by its transaction and connection, and still hold it
+    // in an `await using`. The later dispose comes after the connection went back to the pool, where another request's
+    // transaction may now be using it, through the very transaction object Npgsql reuses: it must touch nothing.
+    [PostgreSqlTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task EndingAnOwnerTransactionEarlyLeavesTheNextUserOfItsConnectionAlone(bool byParts, bool commitOnDispose)
+    {
+        await MigrateAsync();
+        var (alice, _, agent) = await TwoOwnersAsync();
+        var token = TestContext.Current.CancellationToken;
+        var first = commitOnDispose ? await OwnerDb.ScopeAsync(Runtime, alice, token) : await OwnerDb.BeginAsync(Runtime, alice, token);
+        var pid = (int)(await new NpgsqlCommand("SELECT pg_backend_pid()", first.Connection, first.Transaction).ExecuteScalarAsync(token))!;
+        if (byParts)
+        {
+            await first.Transaction.CommitAsync(token);
+            await first.Transaction.DisposeAsync();
+            await first.Connection.DisposeAsync();
+        }
+        else
+        {
+            await first.CommitAsync(token);
+            await first.DisposeAsync();
+        }
+        await using var next = await OwnerDb.BeginAsync(Runtime, alice, token);
+        // The pool hands the same physical connection to the next request, which is the case that matters.
+        Assert.Equal(pid, (int)(await new NpgsqlCommand("SELECT pg_backend_pid()", next.Connection, next.Transaction).ExecuteScalarAsync(token))!);
+        await using (var rename = new NpgsqlCommand("UPDATE agents SET name='Renamed' WHERE id=@id", next.Connection, next.Transaction))
+        {
+            rename.Parameters.AddWithValue("id", agent);
+            Assert.Equal(1, await rename.ExecuteNonQueryAsync(token));
+        }
+
+        await first.DisposeAsync();
+
+        // Still open: neither committed early nor ended by the late dispose. Then it rolls back as its own.
+        Assert.Equal("Renamed", (string?)await new NpgsqlCommand("SELECT name FROM agents WHERE id=@id", next.Connection, next.Transaction)
+        { Parameters = { new("id", agent) } }.ExecuteScalarAsync(token));
+        await next.Transaction.RollbackAsync(token);
+        await using var check = new NpgsqlConnection(Owner);
+        await check.OpenAsync(token);
+        await using var read = new NpgsqlCommand("SELECT name FROM agents WHERE id=@id", check);
+        read.Parameters.AddWithValue("id", agent);
+        Assert.Equal("Private", (string?)await read.ExecuteScalarAsync(token));
+    }
+
     private static async Task<long> CountAgentAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid agent)
     {
         await using var command = new NpgsqlCommand("SELECT count(*) FROM agents WHERE id=@id", connection, transaction);

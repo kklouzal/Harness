@@ -134,7 +134,7 @@ internal static class RemoteRoots
     /// Once, at the upgrade that introduces approvals: every existing remote project's exact location becomes an approved
     /// root of its owner, so those projects keep working. Locations of different owners that overlap stop the migration
     /// (spec 19.1): Harness cannot choose whose they are, and approving both would keep the exposure this closes.
-    /// Settings that no longer validate are skipped; such a project never mounts.
+    /// Settings that no longer validate are skipped and named in the migration's output; such a project never mounts.
     /// </summary>
     internal static async Task MigrateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
     {
@@ -146,6 +146,7 @@ internal static class RemoteRoots
             if (await applied.ExecuteScalarAsync(cancellationToken) is true) return;
         }
         var found = new List<(Guid Owner, Guid Project, RemoteStorageLocation Location)>();
+        var skipped = new List<Guid>();
         await using (var projects = new NpgsqlCommand(
             "SELECT owner_user_id, id, storage_settings::text FROM projects WHERE storage_kind <> 'local' ORDER BY owner_user_id, id",
             connection, transaction))
@@ -154,9 +155,13 @@ internal static class RemoteRoots
             {
                 RemoteStorageSettings? settings;
                 try { settings = JsonSerializer.Deserialize<RemoteStorageSettings>(reader.GetString(2), CodingStore.StorageJson); }
-                catch (JsonException) { continue; }
+                catch (JsonException) { settings = null; }
                 if (TryLocate(settings) is { } location) found.Add((reader.GetGuid(0), reader.GetGuid(1), location));
+                else skipped.Add(reader.GetGuid(1));
             }
+        if (skipped.Count > 0)
+            Console.WriteLine($"Remote roots: {skipped.Count} remote project(s) have storage settings that no longer validate, so no root " +
+                $"was approved for them and they will not mount: {string.Join(", ", skipped)}.");
         var conflicts = (from first in found
                          from second in found
                          where first.Owner.CompareTo(second.Owner) < 0 && Overlaps(first.Location, second.Location)

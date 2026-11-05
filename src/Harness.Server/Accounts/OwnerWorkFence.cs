@@ -32,8 +32,14 @@ internal sealed class OwnerWorkFence(IConfiguration configuration)
         var scope = Enter(owner, cancellationToken);
         try
         {
-            if (!await AccountDirectory.IsActiveAsync(_connectionString, owner, scope.Token))
-                throw new OperationCanceledException("This account can no longer run work.");
+            bool active;
+            try { active = await AccountDirectory.IsActiveAsync(_connectionString, owner, scope.Token); }
+            catch (OperationCanceledException) when (scope.Token.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                // The fence cancelled it during the read: the same refusal, one moment later.
+                throw new OwnerWorkRefusedException();
+            }
+            if (!active) throw new OwnerWorkRefusedException();
             return scope;
         }
         catch
@@ -96,3 +102,9 @@ internal sealed class OwnerWorkFence(IConfiguration configuration)
         }
     }
 }
+
+/// <summary>
+/// <see cref="OwnerWorkFence.EnterActiveAsync"/> found the account unable to run work, before anything ran. A cancellation, so a
+/// caller that does not care is unchanged, and a distinct one, so a caller that does can tell it from a timeout or shutdown.
+/// </summary>
+internal sealed class OwnerWorkRefusedException() : OperationCanceledException("This account can no longer run work.");

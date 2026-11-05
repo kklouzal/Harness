@@ -85,10 +85,11 @@ internal sealed class GoalLedgerPendingWorker(
             }
             afterScopes[owner] = work.Scope;
             ownerRotation.Served(owner);
+            OwnerWorkFence.Scope? fenced = null;
             try
             {
                 // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
-                using var fenced = ownerWork is null ? null : await ownerWork.EnterActiveAsync(work.Owner, token);
+                fenced = ownerWork is null ? null : await ownerWork.EnterActiveAsync(work.Owner, token);
                 var authority = fenced?.Token ?? token;
                 // Idle-conversation observation is discretionary: its durable evidence stays
                 // pending while the provider is busy. Run-time observation is not gated. One
@@ -107,10 +108,15 @@ internal sealed class GoalLedgerPendingWorker(
                 // Foreground work arrived after selection; durable evidence stays
                 // eligible, without converting normal deferral into a failed hold.
             }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            catch (OperationCanceledException exception) when (!token.IsCancellationRequested
+                && (exception is OwnerWorkRefusedException || fenced?.Token.IsCancellationRequested == true))
             {
                 // The account lost its authority, before this began or while it ran. The observer recorded the
                 // cancellation it owes; nothing else is this worker's to do, and it must not stop the worker.
+            }
+            finally
+            {
+                fenced?.Dispose();
             }
             return true;
         }

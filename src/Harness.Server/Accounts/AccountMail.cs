@@ -163,7 +163,7 @@ internal sealed class AccountResetStore(IConfiguration configuration, TimeProvid
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var account = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@user AND state='active' FOR UPDATE", connection, transaction))
+        await using (var account = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@user AND state='active' FOR NO KEY UPDATE", connection, transaction))
         {
             account.Parameters.AddWithValue("user", userId);
             if (await account.ExecuteScalarAsync(cancellationToken) is null) return false;

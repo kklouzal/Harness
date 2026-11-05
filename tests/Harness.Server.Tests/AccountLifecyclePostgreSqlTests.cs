@@ -1337,7 +1337,7 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal("background_work_live", settling.GetProperty("blocker").GetString());
 
         // Work picked before the disablement enters after it: refused before it starts, and nothing of it stays live.
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fence.EnterActiveAsync(targetId, Token));
+        await Assert.ThrowsAsync<OwnerWorkRefusedException>(() => fence.EnterActiveAsync(targetId, Token));
         var idle = fence.WhenIdle(targetId);
         Assert.False(idle.IsCompleted);
         held.Dispose();
