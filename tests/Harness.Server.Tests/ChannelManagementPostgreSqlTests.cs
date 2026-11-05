@@ -202,14 +202,14 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var conversationControl = factory.Services
                 .GetRequiredService<IChannelConversationControl>();
             var deniedRotation = await conversationControl.StartFreshFromChannelAsync(
-                new(accountId, new("guild-1", "channel-9", "thread-4"),
+                new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
                     "stranger", "message:denied"), CancellationToken.None);
             Assert.Equal(ChannelConversationRotationStatus.DeniedOrNotFound,
                 deniedRotation.Status);
 
             var concurrentRotations = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ =>
                 conversationControl.StartFreshFromChannelAsync(
-                    new(accountId, new("guild-1", "channel-9", "thread-4"),
+                    new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
                         "user-7", "message:new-1"), CancellationToken.None)));
             var channelRotation = Assert.Single(concurrentRotations,
                 outcome => outcome.Status == ChannelConversationRotationStatus.Started);
@@ -230,7 +230,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
 
             var replayedChannelRotation = await conversationControl
                 .StartFreshFromChannelAsync(
-                    new(accountId, new("guild-1", "channel-9", "thread-4"),
+                    new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
                         "user-7", "message:new-1"), CancellationToken.None);
             Assert.Equal(ChannelConversationRotationStatus.Replayed,
                 replayedChannelRotation.Status);
@@ -581,28 +581,44 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
             Assert.Equal(HttpStatusCode.OK, rejoinVoice.StatusCode);
             Assert.True(plugin.IsVoiceConnected(accountId));
-            using var moveVoice = await client.PutAsJsonAsync(
-                $"/api/channel-bindings/{voiceBindingId}", new
+            object MoveVoiceRequest() => new
+            {
+                accountId,
+                agentId = firstAgent,
+                displayName = "Guild / moved voice",
+                conversationKind = "group",
+                channelMode = "voice",
+                routingMode = "single",
+                nativeScopeId = "guild-1",
+                nativeConversationId = "voice-2",
+                nativeThreadId = (string?)null,
+                providerId = provider.Id,
+                model = provider.Model,
+                reasoningEffort = (string?)null,
+                enabled = true,
+                expectedRevision = voiceBinding.GetProperty("revision").GetInt64(),
+                allowedUsers = new[]
                 {
-                    accountId,
-                    agentId = firstAgent,
-                    displayName = "Guild / moved voice",
-                    conversationKind = "group",
-                    channelMode = "voice",
-                    routingMode = "single",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "voice-2",
-                    nativeThreadId = (string?)null,
-                    providerId = provider.Id,
-                    model = provider.Model,
-                    reasoningEffort = (string?)null,
-                    enabled = true,
-                    expectedRevision = voiceBinding.GetProperty("revision").GetInt64(),
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "voice-user", displayName = "Future speaker", enabled = true }
-                    }
-                });
+                    new { nativeUserId = "voice-user", displayName = "Future speaker", enabled = true }
+                }
+            };
+            // A change while the session is being left refuses the update; the binding stays as it was.
+            plugin.DuringVoiceLeave = () => ExecuteBindingSqlAsync(connectionString,
+                "UPDATE channel_bindings SET revision=revision+1 WHERE id=@id", voiceBindingId);
+            using var racedMove = await client.PutAsJsonAsync(
+                $"/api/channel-bindings/{voiceBindingId}", MoveVoiceRequest());
+            Assert.Equal(HttpStatusCode.Conflict, racedMove.StatusCode);
+            await ExecuteBindingSqlAsync(connectionString,
+                "UPDATE channel_bindings SET revision=revision-1 WHERE id=@id AND native_conversation_id='voice-1'", voiceBindingId);
+            using var rejoinAfterRace = await client.PostAsync(
+                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+            Assert.Equal("voice-1",
+                (await Json(rejoinAfterRace)).GetProperty("conversationId").GetString());
+
+            // The bridge wait holds no row: another transaction can lock the binding and its account.
+            plugin.DuringVoiceLeave = () => AssertBindingRowsFreeAsync(connectionString, voiceBindingId, accountId);
+            using var moveVoice = await client.PutAsJsonAsync(
+                $"/api/channel-bindings/{voiceBindingId}", MoveVoiceRequest());
             Assert.Equal(HttpStatusCode.OK, moveVoice.StatusCode);
             Assert.False(plugin.IsVoiceConnected(accountId));
             using var joinMovedVoice = await client.PostAsync(
@@ -610,10 +626,23 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal(HttpStatusCode.OK, joinMovedVoice.StatusCode);
             Assert.Equal("voice-2",
                 (await Json(joinMovedVoice)).GetProperty("conversationId").GetString());
+            // Deleting revalidates the channel it left: a binding moved meanwhile survives.
+            plugin.DuringVoiceLeave = () => ExecuteBindingSqlAsync(connectionString,
+                "UPDATE channel_bindings SET native_conversation_id='voice-3' WHERE id=@id", voiceBindingId);
+            using var racedDelete = await client.DeleteAsync(
+                $"/api/channel-bindings/{voiceBindingId}");
+            Assert.Equal(HttpStatusCode.Conflict, racedDelete.StatusCode);
+            await ExecuteBindingSqlAsync(connectionString,
+                "UPDATE channel_bindings SET native_conversation_id='voice-2' WHERE id=@id", voiceBindingId);
+            using var rejoinBeforeDelete = await client.PostAsync(
+                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+            Assert.Equal(HttpStatusCode.OK, rejoinBeforeDelete.StatusCode);
+            plugin.DuringVoiceLeave = () => AssertBindingRowsFreeAsync(connectionString, voiceBindingId, accountId);
             using var deleteVoice = await client.DeleteAsync(
                 $"/api/channel-bindings/{voiceBindingId}");
             Assert.Equal(HttpStatusCode.NoContent, deleteVoice.StatusCode);
             Assert.False(plugin.IsVoiceConnected(accountId));
+            plugin.DuringVoiceLeave = null;
 
             using var createUnscopedBinding = await client.PostAsJsonAsync(
                 "/api/channel-bindings", new
@@ -879,6 +908,31 @@ public sealed partial class ChannelManagementPostgreSqlTests
         }
     }
 
+    private static async Task ExecuteBindingSqlAsync(string connectionString, string sql, Guid bindingId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", bindingId);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task AssertBindingRowsFreeAsync(string connectionString, Guid bindingId, Guid accountId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT b.id FROM channel_bindings b
+            INNER JOIN channel_accounts a ON a.id=b.account_id
+            WHERE b.id=@binding AND a.id=@account
+            FOR UPDATE OF b, a NOWAIT;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("account", accountId);
+        Assert.Equal(bindingId, await command.ExecuteScalarAsync());
+    }
+
     private sealed class TestChannelPlugin :
         IChannelPlugin,
         IChannelAuthenticationCapability,
@@ -892,6 +946,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
         private readonly ConcurrentDictionary<Guid, byte> _cleared = new();
         private readonly ConcurrentDictionary<Guid, ChannelVoiceSession> _voice = new();
         internal bool FailClear { get; set; }
+        internal Func<Task>? DuringVoiceLeave { get; set; }
 
         public ChannelPluginDescriptor Descriptor { get; } = new(
             Type,
@@ -972,12 +1027,13 @@ public sealed partial class ChannelManagementPostgreSqlTests
             return Task.FromResult(session);
         }
 
-        public Task<ChannelVoiceSession> LeaveVoiceAsync(
+        public async Task<ChannelVoiceSession> LeaveVoiceAsync(
             ChannelAccountContext account,
             CancellationToken cancellationToken)
         {
+            if (DuringVoiceLeave is { } during) await during();
             _voice.TryRemove(account.Id, out _);
-            return Task.FromResult(new ChannelVoiceSession("disconnected"));
+            return new ChannelVoiceSession("disconnected");
         }
     }
 }

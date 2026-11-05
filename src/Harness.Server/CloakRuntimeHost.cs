@@ -1887,32 +1887,35 @@ internal sealed class CloakRuntimeHost(
                   AND binding.native_thread_id IS NULL
                 LIMIT @overflow_ordinal
             ) target
-            WHERE account.type='cloak' AND account.enabled
+            WHERE account.owner_user_id=@owner AND account.type='cloak' AND account.enabled
               AND account.authentication_state='authenticated'
             ORDER BY account.id, target.native_scope_id,
                      target.native_conversation_id, target.id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue(
-            "overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var mutable = new Dictionary<Guid, (List<CloakForumTarget> Targets, bool Overflowed)>();
-        while (await reader.ReadAsync(cancellationToken))
+        foreach (var owner in await ChannelOwners.ActiveAsync(connectionString, cancellationToken))
         {
-            var accountId = reader.GetGuid(0);
-            if (!mutable.TryGetValue(accountId, out var item))
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue(
+                "overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
             {
-                item = ([], false);
-                mutable.Add(accountId, item);
+                var accountId = reader.GetGuid(0);
+                if (!mutable.TryGetValue(accountId, out var item))
+                {
+                    item = ([], false);
+                    mutable.Add(accountId, item);
+                }
+                if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
+                {
+                    mutable[accountId] = (item.Targets, true);
+                    continue;
+                }
+                item.Targets.Add(new(reader.GetString(1), reader.GetString(2)));
             }
-            if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
-            {
-                mutable[accountId] = (item.Targets, true);
-                continue;
-            }
-            item.Targets.Add(new(reader.GetString(1), reader.GetString(2)));
         }
         return mutable.ToDictionary(
             item => item.Key,
@@ -1929,7 +1932,7 @@ internal sealed class CloakRuntimeHost(
             WITH accounts AS (
                 SELECT id, owner_user_id, voice_follow_target_user_id
                 FROM channel_accounts
-                WHERE type='cloak' AND enabled
+                WHERE owner_user_id=@owner AND type='cloak' AND enabled
                   AND authentication_state='authenticated'
             )
             SELECT a.id, a.voice_follow_target_user_id,
@@ -1952,28 +1955,31 @@ internal sealed class CloakRuntimeHost(
             ORDER BY a.id, target.native_scope_id,
                      target.native_conversation_id, target.binding_id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue(
-            "target_overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var mutable = new Dictionary<Guid, MutableVoiceConfiguration>();
-        while (await reader.ReadAsync(cancellationToken))
+        foreach (var owner in await ChannelOwners.ActiveAsync(connectionString, cancellationToken))
         {
-            var accountId = reader.GetGuid(0);
-            if (!mutable.TryGetValue(accountId, out var item))
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue(
+                "target_overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
             {
-                item = new(reader.IsDBNull(1) ? null : reader.GetString(1));
-                mutable.Add(accountId, item);
+                var accountId = reader.GetGuid(0);
+                if (!mutable.TryGetValue(accountId, out var item))
+                {
+                    item = new(reader.IsDBNull(1) ? null : reader.GetString(1));
+                    mutable.Add(accountId, item);
+                }
+                if (reader.IsDBNull(2)) continue;
+                if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
+                {
+                    item.TargetsOverflowed = true;
+                    continue;
+                }
+                item.Targets.Add(new(reader.GetString(2), reader.GetString(3)));
             }
-            if (reader.IsDBNull(2)) continue;
-            if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
-            {
-                item.TargetsOverflowed = true;
-                continue;
-            }
-            item.Targets.Add(new(reader.GetString(2), reader.GetString(3)));
         }
         return mutable.ToDictionary(
             item => item.Key,
@@ -2004,37 +2010,40 @@ internal sealed class CloakRuntimeHost(
                   AND binding.enabled
                 LIMIT @overflow_ordinal
             ) target
-            WHERE account.type='cloak' AND account.enabled
+            WHERE account.owner_user_id=@owner AND account.type='cloak' AND account.enabled
               AND account.authentication_state='authenticated'
             ORDER BY account.id, target.native_scope_id NULLS FIRST,
                      target.native_conversation_id,
                      target.native_thread_id NULLS FIRST, target.id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue(
-            "overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var mutable = new Dictionary<Guid, (List<CloakBindingTarget> Targets, bool Overflowed)>();
-        while (await reader.ReadAsync(cancellationToken))
+        foreach (var owner in await ChannelOwners.ActiveAsync(connectionString, cancellationToken))
         {
-            var accountId = reader.GetGuid(0);
-            if (!mutable.TryGetValue(accountId, out var item))
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue(
+                "overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
             {
-                item = ([], false);
-                mutable.Add(accountId, item);
+                var accountId = reader.GetGuid(0);
+                if (!mutable.TryGetValue(accountId, out var item))
+                {
+                    item = ([], false);
+                    mutable.Add(accountId, item);
+                }
+                if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
+                {
+                    mutable[accountId] = (item.Targets, true);
+                    continue;
+                }
+                item.Targets.Add(new(
+                    reader.IsDBNull(1) ? null : reader.GetString(1),
+                    reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.GetString(4), reader.GetString(5), reader.GetString(6)));
             }
-            if (item.Targets.Count >= CloakBridgeConfigurationLimits.MaxTargets)
-            {
-                mutable[accountId] = (item.Targets, true);
-                continue;
-            }
-            item.Targets.Add(new(
-                reader.IsDBNull(1) ? null : reader.GetString(1),
-                reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetString(3),
-                reader.GetString(4), reader.GetString(5), reader.GetString(6)));
         }
         return mutable.ToDictionary(
             item => item.Key,
@@ -2052,7 +2061,7 @@ internal sealed class CloakRuntimeHost(
             .Where(observation => observation.Reason != "visibility_unknown")
             .ToArray();
         if (definitive.Length == 0) return;
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, account.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         foreach (var observation in definitive)

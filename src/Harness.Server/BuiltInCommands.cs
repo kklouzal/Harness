@@ -217,7 +217,7 @@ internal sealed class BuiltInCommands(
         if (invocation.Channel is { } channel)
         {
             var outcome = await conversationControl.StartFreshFromChannelAsync(new(
-                channel.AccountId, channel.Address, channel.NativeUserId, channel.EventKey), cancellationToken);
+                channel.OwnerUserId, channel.AccountId, channel.Address, channel.NativeUserId, channel.EventKey), cancellationToken);
             return outcome.Status switch
             {
                 ChannelConversationRotationStatus.Started or ChannelConversationRotationStatus.Replayed =>

@@ -2017,7 +2017,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal(2, await ScalarAsync<int>(connectionString,
                 "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
 
-            await outbox.EnqueueResponseAsync(deniedReceipt.Id,
+            await outbox.EnqueueResponseAsync(owner.Id, deniedReceipt.Id,
                 "early rejection race probe", CancellationToken.None);
             var racedDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             await outbox.ApplyRejectionAsync(account, racedDelivery.Id, -9,
@@ -2047,7 +2047,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 CancellationToken.None);
             var noAuthEventId = await ScalarAsync<Guid>(connectionString,
                 "SELECT id FROM channel_inbound_events WHERE account_id=@id", noAuthAccountId);
-            await outbox.EnqueueResponseAsync(noAuthEventId,
+            await outbox.EnqueueResponseAsync(owner.Id, noAuthEventId,
                 "provider-neutral response", CancellationToken.None);
             var noAuthDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.Equal(noAuthAccountId, noAuthDelivery.AccountId);

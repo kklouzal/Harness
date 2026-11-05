@@ -78,6 +78,7 @@ internal sealed class ChannelTopologyStore(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly ChannelOwnerRotation _rotation = new();
 
     internal async Task ReceiveAsync(
         ChannelAccountContext account,
@@ -97,30 +98,37 @@ internal sealed class ChannelTopologyStore(
                     @scope, @conversation, @subconversation, @group, @occurred)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner", account.OwnerUserId);
-        command.Parameters.AddWithValue("account", account.Id);
-        command.Parameters.AddWithValue("key", value.EventKey);
-        command.Parameters.AddWithValue("kind", value.Kind);
-        AddText(command, "scope", value.NativeScopeId);
-        AddText(command, "conversation", value.NativeConversationId);
-        AddText(command, "subconversation", value.NativeSubconversationId);
-        AddText(command, "group", value.NativeGroupId);
-        command.Parameters.Add("occurred", NpgsqlDbType.TimestampTz).Value =
-            (object?)value.OccurredAt ?? DBNull.Value;
-        if (await command.ExecuteNonQueryAsync(cancellationToken) == 1)
-            wakeSignal.Signal();
+        int inserted;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, account.OwnerUserId, cancellationToken))
+        {
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", account.OwnerUserId);
+            command.Parameters.AddWithValue("account", account.Id);
+            command.Parameters.AddWithValue("key", value.EventKey);
+            command.Parameters.AddWithValue("kind", value.Kind);
+            AddText(command, "scope", value.NativeScopeId);
+            AddText(command, "conversation", value.NativeConversationId);
+            AddText(command, "subconversation", value.NativeSubconversationId);
+            AddText(command, "group", value.NativeGroupId);
+            command.Parameters.Add("occurred", NpgsqlDbType.TimestampTz).Value =
+                (object?)value.OccurredAt ?? DBNull.Value;
+            inserted = await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        if (inserted == 1) wakeSignal.Signal();
     }
 
-    internal async Task<ChannelTopologyWorkItem?> ClaimAsync(
+    internal Task<ChannelTopologyWorkItem?> ClaimAsync(CancellationToken cancellationToken) =>
+        _rotation.ClaimAsync(_connectionString, owner => ClaimAsync(owner, cancellationToken), cancellationToken);
+
+    private async Task<ChannelTopologyWorkItem?> ClaimAsync(
+        Guid owner,
         CancellationToken cancellationToken)
     {
         const string sql = """
             WITH candidate AS (
                 SELECT id FROM channel_topology_events
-                WHERE available_at <= clock_timestamp()
+                WHERE owner_user_id=@owner
+                  AND available_at <= clock_timestamp()
                   AND (status='received'
                        OR status='processing' AND lease_until < clock_timestamp())
                 ORDER BY available_at, created_at, id
@@ -137,9 +145,9 @@ internal sealed class ChannelTopologyStore(
                       event.native_subconversation_id, event.native_group_id,
                       event.occurred_at, event.attempt_count;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
@@ -157,7 +165,7 @@ internal sealed class ChannelTopologyStore(
         CancellationToken cancellationToken)
     {
         var observation = ChannelTopologyContract.Validate(item.Event);
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, item.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await ChannelNativeAvailability.ApplyTopologyAsync(connection, transaction,
@@ -166,10 +174,11 @@ internal sealed class ChannelTopologyStore(
             UPDATE channel_topology_events
             SET status='applied', lease_until=NULL, error=NULL,
                 updated_at=clock_timestamp()
-            WHERE id=@id AND status='processing' AND attempt_count=@attempt;
+            WHERE id=@id AND owner_user_id=@owner AND status='processing' AND attempt_count=@attempt;
             """, connection, transaction))
         {
             finish.Parameters.AddWithValue("id", item.Id);
+            finish.Parameters.AddWithValue("owner", item.OwnerUserId);
             finish.Parameters.AddWithValue("attempt", item.AttemptCount);
             await finish.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -186,19 +195,21 @@ internal sealed class ChannelTopologyStore(
             UPDATE channel_topology_events
             SET status=@status, available_at=clock_timestamp()+@delay,
                 lease_until=NULL, error=@error, updated_at=clock_timestamp()
-            WHERE id=@id AND status='processing' AND attempt_count=@attempt;
+            WHERE id=@id AND owner_user_id=@owner AND status='processing' AND attempt_count=@attempt;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", item.Id);
-        command.Parameters.AddWithValue("attempt", item.AttemptCount);
-        command.Parameters.AddWithValue("status", retry ? "received" : "failed");
-        command.Parameters.AddWithValue("delay",
-            retry ? TimeSpan.FromSeconds(Math.Min(60, 1 << item.AttemptCount))
-                  : TimeSpan.Zero);
-        command.Parameters.AddWithValue("error", ChannelInboxStore.Bound(error, 1_000));
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken))
+        {
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("id", item.Id);
+            command.Parameters.AddWithValue("owner", item.OwnerUserId);
+            command.Parameters.AddWithValue("attempt", item.AttemptCount);
+            command.Parameters.AddWithValue("status", retry ? "received" : "failed");
+            command.Parameters.AddWithValue("delay",
+                retry ? TimeSpan.FromSeconds(Math.Min(60, 1 << item.AttemptCount))
+                      : TimeSpan.Zero);
+            command.Parameters.AddWithValue("error", ChannelInboxStore.Bound(error, 1_000));
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
         if (retry) wakeSignal.Signal();
     }
 

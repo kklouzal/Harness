@@ -118,8 +118,7 @@ internal static class CompactionPublicationGuard
         // Tool definitions are part of exact prompt measurement. Reuse the
         // execution service's routing predicate so a channel/account change
         // cannot publish a summary counted with a different effective catalog.
-        var bindings = await CloakToolService.ReadBindingsAsync(connectionString, owner, conversation,
-            token, connection, current);
+        var bindings = await CloakToolService.ReadBindingsAsync(connection, current!, owner, conversation, token);
         parts.Add(JsonSerializer.Serialize(bindings));
         var languageTools = await LanguagePackStore.AnyInstalledAsync(connectionString, token, connection, current);
         if (languageTools) parts.Add("language-tools"); // Unchanged fingerprints while no pack is installed.

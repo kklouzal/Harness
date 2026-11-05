@@ -373,12 +373,12 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     {
         McpRunCatalog mcp;
         bool nodes;
-        await using (var connection = new NpgsqlConnection(connectionString))
+        await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken))
         {
-            await connection.OpenAsync(cancellationToken);
-            mcp = await McpRunCatalog.LoadAsync(connection, null, ownerUserId, conversationId, runId, cancellationToken);
-            var (defaultNode, nodeScope) = await NodeSelectionStore.ReadSnapshotAsync(connection, null, ownerUserId, conversationId, runId, cancellationToken);
-            nodes = await NodeSelectionStore.HasNodeToolsAsync(connection, null, ownerUserId, defaultNode, nodeScope, cancellationToken);
+            var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
+            mcp = await McpRunCatalog.LoadAsync(connection, transaction, ownerUserId, conversationId, runId, cancellationToken);
+            var (defaultNode, nodeScope) = await NodeSelectionStore.ReadSnapshotAsync(connection, transaction, ownerUserId, conversationId, runId, cancellationToken);
+            nodes = await NodeSelectionStore.HasNodeToolsAsync(connection, transaction, ownerUserId, defaultNode, nodeScope, cancellationToken);
         }
         var scope = CloakToolService.Scope(
             await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken));

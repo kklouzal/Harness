@@ -30,6 +30,7 @@ internal sealed record ChannelConversationRotationOutcome(
     ChannelConversationRotation? Rotation = null);
 
 internal sealed record StartFreshChannelConversationRequest(
+    Guid OwnerUserId,
     Guid AccountId,
     ChannelNativeAddress Address,
     string NativeUserId,
@@ -65,18 +66,18 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
-        if (request.AccountId == Guid.Empty)
-            throw new ChannelManagementValidationException("Channel account ID is required.");
+        if (request.OwnerUserId == Guid.Empty || request.AccountId == Guid.Empty)
+            throw new ChannelManagementValidationException("Owner and channel account IDs are required.");
         var address = ChannelManagementValidation.ValidateNativeAddress(request.Address);
         var nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
             request.NativeUserId, "Native user ID");
         var requestKey = ValidateRequestKey(request.RequestKey);
 
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, OWNER_REQUIRED, cancellationToken);
+        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, request.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var binding = await LockAuthorizedBindingAsync(
-            connection, transaction, request.AccountId, address, nativeUserId,
+            connection, transaction, request.OwnerUserId, request.AccountId, address, nativeUserId,
             cancellationToken);
         if (binding is null)
             return new(ChannelConversationRotationStatus.DeniedOrNotFound);
@@ -259,6 +260,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
     private static async Task<LockedBinding?> LockAuthorizedBindingAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
+        Guid ownerUserId,
         Guid accountId,
         ChannelNativeAddress address,
         string nativeUserId,
@@ -275,7 +277,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
               ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
              AND sc.native_subconversation_id=@native_thread_id
              AND b.routing_mode='subconversation'
-            WHERE a.id = @account_id
+            WHERE a.id = @account_id AND a.owner_user_id = @owner_user_id
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
               AND b.enabled
@@ -297,6 +299,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.Add("native_scope_id", NpgsqlDbType.Text).Value =
             (object?)address.ScopeId ?? DBNull.Value;
         command.Parameters.AddWithValue("native_conversation_id", address.ConversationId);

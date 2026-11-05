@@ -195,58 +195,61 @@ internal static partial class ChannelMcpElicitations
         if (receipt.Kind != "message" || receipt.ChannelMode != "text"
             || receipt.QuestionId is null && (receipt.Attachments.Count > 0 || string.IsNullOrWhiteSpace(receipt.Content)))
             return Answer.None;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, receipt.OwnerUserId, token);
-        var connection = ownerDb.Connection;
+        // The reads close before the files are discarded and the answer is sent.
         McpElicitationService.View target;
         Question question;
         Choice? choice;
-        if (receipt.QuestionId is { } questionId)
+        await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, receipt.OwnerUserId, token))
         {
-            // Only a request's own question card carries its id; other ids are ask_user questions.
-            await using (var presented = new NpgsqlCommand("""
-                SELECT EXISTS (SELECT 1 FROM channel_outbox WHERE source_elicitation_id=@id AND owner_user_id=@owner)
-                """, connection))
+            var connection = ownerDb.Connection;
+            if (receipt.QuestionId is { } questionId)
             {
-                presented.Parameters.AddWithValue("id", questionId);
-                presented.Parameters.AddWithValue("owner", receipt.OwnerUserId);
-                if (!(bool)(await presented.ExecuteScalarAsync(token))!) return Answer.None;
-            }
-            var pending = await McpElicitationService.ListPendingAsync(connection, null, receipt.OwnerUserId, conversationId, token);
-            if (pending.FirstOrDefault(view => view.Id == questionId) is not { } view
-                || SimpleQuestion(view.Mode, Fields(view)) is not { } asked)
-                return Stale();
-            (target, question) = (view, asked);
-            choice = Match(question, receipt.Content, selected: true);
-        }
-        else
-        {
-            var presentedIds = new HashSet<Guid>();
-            var earlierWaiting = false;
-            await using (var presented = new NpgsqlCommand($"""
-                SELECT presented.id, {ChannelInboxStore.EarlierMessageWaitingSql}
-                FROM channel_inbound_events current
-                CROSS JOIN LATERAL (SELECT request.id FROM channel_outbox asked {PendingQuestionAtAddressSql}) presented
-                WHERE current.id=@id AND current.owner_user_id=@owner;
-                """, connection))
-            {
-                presented.Parameters.AddWithValue("id", receipt.Id);
-                presented.Parameters.AddWithValue("owner", receipt.OwnerUserId);
-                await using var reader = await presented.ExecuteReaderAsync(token);
-                while (await reader.ReadAsync(token))
+                // Only a request's own question card carries its id; other ids are ask_user questions.
+                await using (var presented = new NpgsqlCommand("""
+                    SELECT EXISTS (SELECT 1 FROM channel_outbox WHERE source_elicitation_id=@id AND owner_user_id=@owner)
+                    """, connection))
                 {
-                    presentedIds.Add(reader.GetGuid(0));
-                    earlierWaiting = reader.GetBoolean(1);
+                    presented.Parameters.AddWithValue("id", questionId);
+                    presented.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+                    if (!(bool)(await presented.ExecuteScalarAsync(token))!) return Answer.None;
                 }
+                var pending = await McpElicitationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token);
+                if (pending.FirstOrDefault(view => view.Id == questionId) is not { } view
+                    || SimpleQuestion(view.Mode, Fields(view)) is not { } asked)
+                    return Stale();
+                (target, question) = (view, asked);
+                choice = Match(question, receipt.Content, selected: true);
             }
-            if (presentedIds.Count == 0) return Answer.None;
-            var pending = await McpElicitationService.ListPendingAsync(connection, null, receipt.OwnerUserId, conversationId, token);
-            var questions = pending.Where(view => presentedIds.Contains(view.Id))
-                .Select(view => (View: view, Question: SimpleQuestion(view.Mode, Fields(view))))
-                .Where(candidate => candidate.Question is not null).ToArray();
-            choice = questions is [var only] ? Match(only.Question!, receipt.Content, selected: false) : null;
-            // Not an answer: it keeps its place behind the earlier messages of its address.
-            if (choice is null) return earlierWaiting ? new(AnswerOutcome.Requeue) : Answer.None;
-            (target, question) = (questions[0].View, questions[0].Question!);
+            else
+            {
+                var presentedIds = new HashSet<Guid>();
+                var earlierWaiting = false;
+                await using (var presented = new NpgsqlCommand($"""
+                    SELECT presented.id, {ChannelInboxStore.EarlierMessageWaitingSql}
+                    FROM channel_inbound_events current
+                    CROSS JOIN LATERAL (SELECT request.id FROM channel_outbox asked {PendingQuestionAtAddressSql}) presented
+                    WHERE current.id=@id AND current.owner_user_id=@owner;
+                    """, connection))
+                {
+                    presented.Parameters.AddWithValue("id", receipt.Id);
+                    presented.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+                    await using var reader = await presented.ExecuteReaderAsync(token);
+                    while (await reader.ReadAsync(token))
+                    {
+                        presentedIds.Add(reader.GetGuid(0));
+                        earlierWaiting = reader.GetBoolean(1);
+                    }
+                }
+                if (presentedIds.Count == 0) return Answer.None;
+                var pending = await McpElicitationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token);
+                var questions = pending.Where(view => presentedIds.Contains(view.Id))
+                    .Select(view => (View: view, Question: SimpleQuestion(view.Mode, Fields(view))))
+                    .Where(candidate => candidate.Question is not null).ToArray();
+                choice = questions is [var only] ? Match(only.Question!, receipt.Content, selected: false) : null;
+                // Not an answer: it keeps its place behind the earlier messages of its address.
+                if (choice is null) return earlierWaiting ? new(AnswerOutcome.Requeue) : Answer.None;
+                (target, question) = (questions[0].View, questions[0].Question!);
+            }
         }
 
         var server = target.ServerName;
@@ -326,31 +329,34 @@ internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuratio
     public async Task CreatedAsync(McpElicitationService.Created request, CancellationToken token)
     {
         var projection = ChannelMcpElicitations.Present(request);
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, request.Context.OwnerUserId, token);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            INSERT INTO channel_outbox (
-                id, owner_user_id, account_id, source_event_id, source_elicitation_id, conversation_kind,
-                native_scope_id, native_conversation_id, native_thread_id,
-                native_target_user_id, native_group_id, content, presentation, presentation_pending)
-            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, @elicitation, e.conversation_kind,
-                   e.native_scope_id, e.native_conversation_id, e.native_thread_id,
-                   CASE WHEN e.conversation_kind='direct' THEN e.native_user_id ELSE NULL END,
-                   e.native_group_id, @content, @presentation, FALSE
-            FROM runs r
-            INNER JOIN channel_inbound_events e
-              ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
-            WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation
-              AND e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
-            ON CONFLICT DO NOTHING;
-            """, connection);
-        command.Parameters.AddWithValue("elicitation", request.Id);
-        command.Parameters.AddWithValue("run", request.Context.RunId);
-        command.Parameters.AddWithValue("owner", request.Context.OwnerUserId);
-        command.Parameters.AddWithValue("conversation", request.Context.ConversationId);
-        command.Parameters.AddWithValue("content", projection.Content);
-        command.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value = ChannelOutboxStore.SerializePresentation(projection.Presentation!);
-        if (await command.ExecuteNonQueryAsync(token) == 1) outboxWakeSignal.Signal();
+        int inserted;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, request.Context.OwnerUserId, token))
+        {
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO channel_outbox (
+                    id, owner_user_id, account_id, source_event_id, source_elicitation_id, conversation_kind,
+                    native_scope_id, native_conversation_id, native_thread_id,
+                    native_target_user_id, native_group_id, content, presentation, presentation_pending)
+                SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, @elicitation, e.conversation_kind,
+                       e.native_scope_id, e.native_conversation_id, e.native_thread_id,
+                       CASE WHEN e.conversation_kind='direct' THEN e.native_user_id ELSE NULL END,
+                       e.native_group_id, @content, @presentation, FALSE
+                FROM runs r
+                INNER JOIN channel_inbound_events e
+                  ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
+                WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation
+                  AND e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
+                ON CONFLICT DO NOTHING;
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("elicitation", request.Id);
+            command.Parameters.AddWithValue("run", request.Context.RunId);
+            command.Parameters.AddWithValue("owner", request.Context.OwnerUserId);
+            command.Parameters.AddWithValue("conversation", request.Context.ConversationId);
+            command.Parameters.AddWithValue("content", projection.Content);
+            command.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value = ChannelOutboxStore.SerializePresentation(projection.Presentation!);
+            inserted = await command.ExecuteNonQueryAsync(token);
+        }
+        if (inserted == 1) outboxWakeSignal.Signal();
     }
 
     public Task ResolvedAsync(McpElicitationService.Resolved request, CancellationToken token)
@@ -388,6 +394,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
     // Each card's next attempt: a TimeProvider.GetTimestamp() reading and the backoff after it, an
     // elapsed interval that a wall-clock step cannot stall.
     private readonly Dictionary<Guid, (long FailedAt, TimeSpan Delay)> _retryAt = [];
+    private readonly ChannelOwnerRotation _rotation = new();
 
     private sealed record Card(Guid Id, ChannelAccountContext Account, ChannelQuestionRetirement? Retirement);
 
@@ -423,25 +430,25 @@ internal sealed class ChannelMcpElicitationCardWorker(
         {
             if (card.Retirement is null)
             {
-                await SettleAsync(card.Id, "The channel reported no message id for the card.", token);
+                await SettleAsync(card, "The channel reported no message id for the card.", token);
                 continue;
             }
             // A channel without question retirement keeps the card as posted; its controls are revalidated.
             if (!adapters.TryResolveCapability<IChannelQuestionRetirementCapability>(card.Account.Type, out var capability) || capability is null)
             {
-                await SettleAsync(card.Id, null, token);
+                await SettleAsync(card, null, token);
                 continue;
             }
             try
             {
                 await capability.RetireQuestionAsync(card.Account, card.Retirement, token);
                 _retryAt.Remove(card.Id);
-                await SettleAsync(card.Id, null, token);
+                await SettleAsync(card, null, token);
             }
             catch (ChannelQuestionRetirementNotRecoverableException exception)
             {
                 _retryAt.Remove(card.Id);
-                await SettleAsync(card.Id, exception.Message, token);
+                await SettleAsync(card, exception.Message, token);
             }
             catch (ChannelAuthenticationUnavailableException)
             {
@@ -450,7 +457,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
             }
             catch (Exception exception) when (!token.IsCancellationRequested && exception is not (NpgsqlException or TimeoutException))
             {
-                var attempts = await FailAsync(card.Id, exception.Message, token);
+                var attempts = await FailAsync(card, exception.Message, token);
                 _retryAt[card.Id] = (timeProvider.GetTimestamp(), TimeSpan.FromSeconds(Math.Min(300, 5 << Math.Min(attempts - 1, 6))));
                 if (logger.IsEnabled(LogLevel.Warning))
                     logger.LogWarning("Retiring the MCP question card of outbox message {OutboxId} failed (attempt {Attempt} of {MaxAttempts}, {ErrorType})",
@@ -478,9 +485,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
     {
         // A pending request past its expiry can no longer be answered (an answer requires
         // expires_at in the future), so its card is retired as expired.
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
+        const string sql = """
             SELECT o.id, a.id, a.owner_user_id, a.type, a.configuration::text,
                    o.conversation_kind, o.native_scope_id, o.native_conversation_id, o.native_thread_id,
                    o.native_target_user_id, o.native_group_id, o.external_message_id, o.source_elicitation_id,
@@ -488,60 +493,69 @@ internal sealed class ChannelMcpElicitationCardWorker(
             FROM channel_outbox o
             INNER JOIN channel_accounts a ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
             LEFT JOIN mcp_elicitations e ON e.id=o.source_elicitation_id AND e.owner_user_id=o.owner_user_id
-            WHERE o.source_elicitation_id IS NOT NULL AND o.elicitation_retired_at IS NULL AND o.status='sent'
+            WHERE o.owner_user_id=@owner
+              AND o.source_elicitation_id IS NOT NULL AND o.elicitation_retired_at IS NULL AND o.status='sent'
               AND o.presentation->>'kind'='question'
               AND (e.id IS NULL OR e.status<>'pending' OR e.expires_at <= clock_timestamp())
               AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
               AND NOT (o.id = ANY(@waiting))
             ORDER BY o.created_at, o.id
             LIMIT @limit;
-            """, connection);
-        command.Parameters.AddWithValue("limit", BatchSize);
-        command.Parameters.AddWithValue("waiting", waiting);
-        await using var reader = await command.ExecuteReaderAsync(token);
+            """;
         var cards = new List<Card>();
-        while (await reader.ReadAsync(token))
+        foreach (var owner in await _rotation.ScanAsync(_connectionString, token))
         {
-            string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
-            var account = new ChannelAccountContext(reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
-                ChannelConfiguration.Parse(reader.GetString(4)));
-            cards.Add(new(reader.GetGuid(0), account, Text(11) is { } messageId
-                ? new(reader.GetString(5), new(Text(6), reader.GetString(7), Text(8)), Text(9), Text(10), messageId,
-                    reader.IsDBNull(15) ? null : reader.GetDateTime(15), reader.GetGuid(12).ToString("D"),
-                    Outcome(reader.GetString(13), Text(14)))
-                : null));
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("limit", BatchSize);
+            command.Parameters.AddWithValue("waiting", waiting);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+            {
+                string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+                var account = new ChannelAccountContext(reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
+                    ChannelConfiguration.Parse(reader.GetString(4)));
+                cards.Add(new(reader.GetGuid(0), account, Text(11) is { } messageId
+                    ? new(reader.GetString(5), new(Text(6), reader.GetString(7), Text(8)), Text(9), Text(10), messageId,
+                        reader.IsDBNull(15) ? null : reader.GetDateTime(15), reader.GetGuid(12).ToString("D"),
+                        Outcome(reader.GetString(13), Text(14)))
+                    : null));
+            }
         }
         return cards;
     }
 
-    private async Task SettleAsync(Guid id, string? error, CancellationToken token)
+    private async Task SettleAsync(Card card, string? error, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
+        var owner = card.Account.OwnerUserId;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
         await using var command = new NpgsqlCommand("""
             UPDATE channel_outbox
             SET elicitation_retired_at=clock_timestamp(), elicitation_retirement_error=@error, updated_at=clock_timestamp()
-            WHERE id=@id AND elicitation_retired_at IS NULL;
-            """, connection);
-        command.Parameters.AddWithValue("id", id);
+            WHERE id=@id AND owner_user_id=@owner AND elicitation_retired_at IS NULL;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", card.Id);
+        command.Parameters.AddWithValue("owner", owner);
         command.Parameters.Add("error", NpgsqlDbType.Text).Value = error is null ? DBNull.Value : TextBounds.BoundDiagnostic(error, 1_000);
         await command.ExecuteNonQueryAsync(token);
     }
 
-    private async Task<int> FailAsync(Guid id, string error, CancellationToken token)
+    private async Task<int> FailAsync(Card card, string error, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, OWNER_REQUIRED, token);
-        var connection = ownerDb.Connection;
+        var owner = card.Account.OwnerUserId;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
         await using var command = new NpgsqlCommand("""
             UPDATE channel_outbox
             SET elicitation_retirement_attempts=elicitation_retirement_attempts + 1,
                 elicitation_retirement_error=@error,
                 elicitation_retired_at=CASE WHEN elicitation_retirement_attempts + 1 >= @max THEN clock_timestamp() END,
                 updated_at=clock_timestamp()
-            WHERE id=@id AND elicitation_retired_at IS NULL
+            WHERE id=@id AND owner_user_id=@owner AND elicitation_retired_at IS NULL
             RETURNING elicitation_retirement_attempts;
-            """, connection);
-        command.Parameters.AddWithValue("id", id);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", card.Id);
+        command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(error, 1_000));
         command.Parameters.AddWithValue("max", MaxAttempts);
         return await command.ExecuteScalarAsync(token) is int attempts ? attempts : MaxAttempts;

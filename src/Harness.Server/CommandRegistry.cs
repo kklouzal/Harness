@@ -44,6 +44,7 @@ internal interface ICommandRouteAuthority
 
 // Identity of a channel event that invoked a command (null on the web).
 internal sealed record ChannelCommandOrigin(
+    Guid OwnerUserId,
     Guid AccountId,
     ChannelNativeAddress Address,
     string NativeUserId,

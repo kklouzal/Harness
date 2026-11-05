@@ -120,7 +120,7 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
 
     private static CommandRequest Request(ChannelInboundReceipt receipt, string name, string? arguments) =>
         new(name, arguments,
-            new(receipt.AccountId, receipt.Address, receipt.NativeUserId, receipt.EventKey),
+            new(receipt.OwnerUserId, receipt.AccountId, receipt.Address, receipt.NativeUserId, receipt.EventKey),
             receipt.EventKey);
 
     private static ChannelCommandOutcome Map(CommandResult result) => result.Status switch

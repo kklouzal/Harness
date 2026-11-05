@@ -16,8 +16,9 @@ internal static partial class ChannelManagementEndpoints
         try { users = NormalizeAllowedUsers(request.AllowedUsers); }
         catch (ChannelManagementValidationException exception) { return Invalid(exception.Message); }
 
-        await using var connection = await OpenAsync(configuration, cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var ownerDb = await BeginOwnerAsync(configuration, identity.User.Id, cancellationToken);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
         if (!await LockBindingOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
             return Results.NotFound();
 

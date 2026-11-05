@@ -44,8 +44,14 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         : CloakToolScope.Bound;
 
     internal static async Task<IReadOnlyList<Binding>> ReadBindingsAsync(string connectionString,
-        Guid owner, Guid conversation, CancellationToken cancellationToken,
-        NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null)
+        Guid owner, Guid conversation, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+        return await ReadBindingsAsync(ownerDb.Connection, ownerDb.Transaction, owner, conversation, cancellationToken);
+    }
+
+    internal static async Task<IReadOnlyList<Binding>> ReadBindingsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid conversation, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT b.id,a.id,b.agent_id,b.revision,a.revision,s.id,s.revision,
@@ -61,9 +67,6 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
                 OR (b.routing_mode='subconversation' AND s.id IS NOT NULL))
             ORDER BY b.id LIMIT 1025
             """;
-        await using var owned = existing is null ? new NpgsqlConnection(connectionString) : null;
-        var connection = existing ?? owned!;
-        if (owned is not null) await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("conversation", conversation);
@@ -83,7 +86,8 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         string workspace, string toolName, CloakToolArguments arguments, bool supportsImages, bool supportsVideos, bool supportsAudio,
         CancellationToken cancellationToken)
     {
-        await RequireExecutionAsync(claim, agentId, toolExecutionId, toolName, cancellationToken);
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerUserId, cancellationToken))
+            await RequireExecutionAsync(ownerDb.Connection, ownerDb.Transaction, claim, agentId, toolExecutionId, toolName, lockRows: false, cancellationToken);
         var bindings = await ReadBindingsAsync(_connectionString, claim.OwnerUserId, claim.ConversationId, cancellationToken);
         if (bindings.Count == 0 || bindings.Any(item => item.AgentId != agentId))
             throw new InvalidOperationException("This conversation is no longer bound to an enabled, authenticated and available Cloak channel.");
@@ -350,8 +354,8 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
             if (await childLock.ExecuteScalarAsync(token) is null)
                 throw new InvalidOperationException("The Cloak canonical child route changed during capture. Captured media was not returned.");
         }
-        await RequireExecutionAsync(claim, agent, execution, tool, token, connection, transaction);
-        if (!(await ReadBindingsAsync(_connectionString, claim.OwnerUserId, claim.ConversationId, token, connection, transaction)).Contains(binding))
+        await RequireExecutionAsync(connection, transaction, claim, agent, execution, tool, lockRows: true, token);
+        if (!(await ReadBindingsAsync(connection, transaction, claim.OwnerUserId, claim.ConversationId, token)).Contains(binding))
             throw new InvalidOperationException("The Cloak account, binding, canonical route changed during capture. Captured media was not returned.");
         // This short authority interval is the completion point; no locks are
         // held during recording or filesystem reads.
@@ -385,18 +389,15 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         return cleaned.Length == 0 ? null : cleaned;
     }
 
-    private async Task RequireExecutionAsync(RunWorker.RunClaim claim, Guid agent, Guid execution, string tool, CancellationToken token,
-        NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null)
+    private static async Task RequireExecutionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        RunWorker.RunClaim claim, Guid agent, Guid execution, string tool, bool lockRows, CancellationToken token)
     {
-        await using var owned = existing is null ? new NpgsqlConnection(_connectionString) : null;
-        var connection = existing ?? owned!;
-        if (owned is not null) await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             SELECT 1 FROM tool_executions t JOIN runs r ON r.id=t.run_id AND r.owner_user_id=t.owner_user_id
               AND r.conversation_id=t.conversation_id
             WHERE t.id=@execution AND t.run_id=@run AND t.owner_user_id=@owner AND t.conversation_id=@conversation
               AND t.agent_id=@agent AND t.provider_tool_name=@tool AND t.status='running' AND r.status='running'
-            """ + (transaction is null ? ";" : " FOR SHARE OF t,r;"), connection, transaction);
+            """ + (lockRows ? " FOR SHARE OF t,r;" : ";"), connection, transaction);
         command.Parameters.AddWithValue("execution", execution); command.Parameters.AddWithValue("run", claim.Id);
         command.Parameters.AddWithValue("owner", claim.OwnerUserId); command.Parameters.AddWithValue("conversation", claim.ConversationId);
         command.Parameters.AddWithValue("agent", agent); command.Parameters.AddWithValue("tool", tool);
