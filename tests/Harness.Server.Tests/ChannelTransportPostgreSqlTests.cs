@@ -2568,7 +2568,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await store.ReceiveAsync(account, unavailable, CancellationToken.None);
             await store.ReceiveAsync(account, unavailable, CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
@@ -2588,7 +2588,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:scope-return", "scope_available", "server", null,
                 null, null, observed.AddSeconds(1)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
@@ -2605,7 +2605,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:return", "conversation_available", "server", "channel",
                 null, null, observed.AddSeconds(2)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.True(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
@@ -2635,7 +2635,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:scope-delete", "scope_unavailable", "server", null,
                 null, null, observed.AddSeconds(3)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
@@ -2646,7 +2646,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:scope-recovered", "scope_available", "server", null,
                 null, null, observed.AddSeconds(4)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.True(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
@@ -2664,7 +2664,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:view-parent-return", "conversation_available", "server",
                 "channel", null, null, observed.AddMinutes(1)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.Equal("view_permission_missing", await ScalarAsync<string>(
                 connectionString,
@@ -2687,7 +2687,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:type-parent-change", "conversation_changed", "server",
                 "channel", null, null, observed.AddMinutes(2)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.Equal("conversation_type_mismatch", await ScalarAsync<string>(
                 connectionString,
@@ -2711,7 +2711,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "channel", "thread", null, observed.AddSeconds(4)),
                 CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.Equal("conversation_type_mismatch", await ScalarAsync<string>(
                 connectionString,
@@ -2723,7 +2723,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:thread-delete", "subconversation_unavailable", "server", "channel",
                 "thread", null, observed.AddSeconds(5)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
@@ -2739,7 +2739,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:parent-observed", "conversation_changed", "server", "channel",
                 null, null, observed.AddSeconds(6)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
@@ -2751,7 +2751,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "topology:thread-return", "subconversation_changed", "server", "channel",
                 "thread", null, observed.AddSeconds(7)), CancellationToken.None);
             await store.ApplyAsync(
-                Require(await store.ClaimAsync(CancellationToken.None)),
+                await ClaimTopologyAsync(store, accountId),
                 CancellationToken.None);
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
@@ -2763,7 +2763,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await store.ReceiveAsync(account, new(
                 "topology:without-timestamp", "scope_changed", "server", null,
                 null, null, null), CancellationToken.None);
-            var timestamped = Require(await store.ClaimAsync(CancellationToken.None));
+            var timestamped = await ClaimTopologyAsync(store, accountId);
             Assert.NotNull(timestamped.Event.OccurredAt);
             await store.ApplyAsync(timestamped, CancellationToken.None);
             Assert.Equal(conversation.Id, await ScalarAsync<Guid>(connectionString,
@@ -3194,6 +3194,20 @@ public sealed partial class ChannelTransportPostgreSqlTests
         command.Parameters.AddWithValue("multi_user", multiUser);
         command.Parameters.AddWithValue("voice_coalescing", voiceCoalescing);
         await command.ExecuteNonQueryAsync();
+    }
+
+    /// <summary>
+    /// The next topology event of this connection. The queue is the instance's and outlives a deleted owner,
+    /// so an earlier test's unapplied event may come first: it is applied, as the worker would.
+    /// </summary>
+    internal static async Task<ChannelTopologyWorkItem> ClaimTopologyAsync(ChannelTopologyStore store, Guid accountId)
+    {
+        while (true)
+        {
+            var item = Require(await store.ClaimAsync(CancellationToken.None));
+            if (item.AccountId == accountId) return item;
+            await store.ApplyAsync(item, CancellationToken.None);
+        }
     }
 
     /// <summary>A further route on an existing connection, with its own agent and conversation.</summary>

@@ -714,7 +714,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         // Delivered twice: its own row is the receipt.
         await topology.ReceiveAsync(fixture.Context(), new("topology:scope", "scope_unavailable", "server", null, null, null, at.AddSeconds(2)), CancellationToken.None);
         Assert.Equal(1L, await fixture.Scalar<long>("SELECT count(*) FROM channel_topology_events WHERE account_id=@a", ("a", fixture.Account)));
-        await topology.ApplyAsync(Assert.IsType<ChannelTopologyWorkItem>(await topology.ClaimAsync(CancellationToken.None)), CancellationToken.None);
+        await topology.ApplyAsync(await ClaimTopologyAsync(topology, fixture.Account), CancellationToken.None);
         foreach (var binding in new[] { creatorBinding, otherBinding })
             Assert.Equal("scope_unavailable", await fixture.Scalar<string>("SELECT native_availability_reason FROM channel_bindings WHERE id=@id", ("id", binding)));
     }
