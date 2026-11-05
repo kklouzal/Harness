@@ -56,7 +56,7 @@ public sealed class AccountBootstrapPostgreSqlTests(PrivatePostgresSchema schema
                 UPDATE users SET state='active', activated_at=clock_timestamp() WHERE id=@id;
                 UPDATE user_credentials SET password_hash=@hash WHERE user_id=@id;
                 """, connection);
-            update.Parameters.AddWithValue("id", owner.Value);
+            update.Parameters.AddWithValue("id", owner!.Value);
             update.Parameters.AddWithValue("hash", new PasswordHasher<HarnessAccount>().HashPassword(new HarnessAccount { Id = owner.Value, Username = "first-admin" }, password));
             await update.ExecuteNonQueryAsync(Token);
         }
