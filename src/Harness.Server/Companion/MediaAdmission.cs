@@ -4,7 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Npgsql;
 
-internal sealed record MediaAdmissionRequest(string Path, byte[] Bytes, EffectiveMediaLimits Limits, bool SupportsImages, bool SupportsVideos, bool SupportsAudio,
+internal sealed record MediaAdmissionRequest(Guid OwnerUserId, string Path, byte[] Bytes, EffectiveMediaLimits Limits, bool SupportsImages, bool SupportsVideos, bool SupportsAudio,
     RunWorker.RunClaim? Claim, Guid ExecutionId);
 
 /// <summary>
@@ -13,14 +13,15 @@ internal sealed record MediaAdmissionRequest(string Path, byte[] Bytes, Effectiv
 /// megapixel limits that downscaling can fix, is compressed if the result is still usable; otherwise the
 /// tool fails loudly. The stored original never changes, and nothing is dropped or truncated silently.
 /// </summary>
-internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime? runtime, IConfiguration configuration,
+internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntimes owners, IConfiguration configuration,
     TimeProvider time, AssistantDeltaBroadcaster? broadcaster = null, MediaMemoryGate? memory = null)
 {
     private readonly MediaMemoryGate _memory = memory ?? new();
 
     internal static readonly TimeSpan JobDeadline = TimeSpan.FromSeconds(120);
-    private readonly SemaphoreSlim _oneJob = new(1, 1);
-    private string Root => Path.Combine(workspaces.RootPath, MediaStorage.RootDirectory);
+    // One job at a time per owner, whose Pod runs them. The memory gate above stays instance-wide: it guards this server.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, SemaphoreSlim> _oneJob = new();
+    private string Root(Guid owner) => Path.Combine(workspaces.OwnerRoot(owner), MediaStorage.RootDirectory);
 
     /// <summary>A turn to hold a file of this size in memory, before reading it, or a retryable refusal.</summary>
     internal async Task<MediaMemoryGate.Lease> ReserveMemoryAsync(string path, long bytes, CancellationToken cancellationToken) =>
@@ -150,10 +151,11 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
         }
         if (source.Kind == MediaKind.Video && source.DurationSeconds > VideoMediaReader.MaxDurationSeconds)
             throw Refuse($"it runs {source.DurationSeconds:0} seconds, over the {VideoMediaReader.MaxDurationSeconds}-second limit, and compression never trims", MediaKind.Video);
-        if (runtime is null) throw Refuse("the compression sidecar is unavailable in this deployment", source.Kind);
 
         var digest = Convert.ToHexString(SHA256.HashData(request.Bytes)).ToLowerInvariant();
-        var derivedDirectory = Path.Combine(Root, MediaStorage.DerivedDirectory);
+        // Under this owner: the digest and limit name a file only within one owner's tree, so no private result crosses owners.
+        var root = Root(request.OwnerUserId);
+        var derivedDirectory = Path.Combine(root, MediaStorage.DerivedDirectory);
         var extension = source.Kind == MediaKind.Video ? ".mp4" : source.Kind == MediaKind.Wav ? ".wav" : mediaType == "image/jpeg" ? ".jpg" : ".webp";
         var derivedPath = Path.Combine(derivedDirectory, $"{digest}-{limit}{extension}");
         // The digest and limit are its key, and it is verified again on every use.
@@ -163,13 +165,17 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
         deadline.CancelAfter(JobDeadline);
         try
         {
-            // One job at a time across the server; the wait counts against the deadline.
-            await _oneJob.WaitAsync(deadline.Token);
+            // The wait counts against the deadline.
+            var oneJob = _oneJob.GetOrAdd(request.OwnerUserId, static _ => new SemaphoreSlim(1, 1));
+            await oneJob.WaitAsync(deadline.Token);
             try
             {
                 if (await UseDerivedAsync(request, source, mediaType, derivedPath, limit, deadline.Token) is { } raced) return raced;
+                // Compression needs the owner's execution container, so it may start the Pod, and this lease pins it through publication.
+                await using var lease = await owners.AcquireAsync(request.OwnerUserId, OwnerRuntimePurpose.Media, deadline.Token);
+                workspaces.EnsureOwner(request.OwnerUserId);
                 var jobId = Guid.NewGuid();
-                var jobDirectory = Path.Combine(Root, MediaStorage.JobsDirectory, jobId.ToString("D"));
+                var jobDirectory = Path.Combine(root, MediaStorage.JobsDirectory, jobId.ToString("D"));
                 CreatePrivateDirectory(jobDirectory);
                 try
                 {
@@ -184,7 +190,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
                         var plan = MediaCompressionPlan.Next(jobId, source, format, limit, attempt, lastBytes, Math.Max(1, (int)remaining.TotalSeconds));
                         if (plan is null) break;
                         Progress(request, attempt);
-                        var outcome = await runtime.CompressMediaAsync(plan, deadline.Token);
+                        var outcome = await lease.Runtime.CompressMediaAsync(plan, deadline.Token);
                         if (!outcome.Succeeded)
                         {
                             reason = outcome.Error ?? "the compression job failed";
@@ -208,7 +214,11 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IExecRuntime?
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { /* The retention service removes abandoned jobs. */ }
                 }
             }
-            finally { _oneJob.Release(); }
+            finally { oneJob.Release(); }
+        }
+        catch (OwnerRuntimeUnavailableException unavailable)
+        {
+            throw Refuse(unavailable.Message, source.Kind);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -335,13 +345,18 @@ internal sealed class MediaRetentionService(IConfiguration configuration, Worksp
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }
 
+    // Each owner's tree, so one owner's copies cannot push out another's: the quota below is per owner.
     internal async Task SweepAsync(CancellationToken cancellationToken)
     {
         var now = time.GetUtcNow();
-        var root = Path.Combine(workspaces.RootPath, MediaStorage.RootDirectory);
-        SweepDerived(Path.Combine(root, MediaStorage.DerivedDirectory), now);
-        SweepAbandoned(Path.Combine(root, MediaStorage.JobsDirectory), now);
-        SweepAbandoned(Path.Combine(root, MediaStorage.TransfersDirectory), now);
+        var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(connectionString, cancellationToken))
+        {
+            var root = Path.Combine(workspaces.OwnerRoot(owner), MediaStorage.RootDirectory);
+            SweepDerived(Path.Combine(root, MediaStorage.DerivedDirectory), now);
+            SweepAbandoned(Path.Combine(root, MediaStorage.JobsDirectory), now);
+            SweepAbandoned(Path.Combine(root, MediaStorage.TransfersDirectory), now);
+        }
         await ExpireDeviceOutputsAsync(now, cancellationToken);
     }
 

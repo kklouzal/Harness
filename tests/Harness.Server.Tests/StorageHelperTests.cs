@@ -22,23 +22,28 @@ public sealed class StorageHelperTests : IDisposable
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly string _root = Path.Combine(Path.GetTempPath(), "harness-storage-helper-tests", Guid.NewGuid().ToString("N"));
+    private readonly Guid _owner = Guid.NewGuid();
     private readonly Guid _project = Guid.NewGuid();
     private readonly FakeMounts _mounts;
     private readonly CredentialFiles _credentials;
 
     public StorageHelperTests()
     {
-        Directory.CreateDirectory(Path.Combine(_root, "workspaces"));
+        // As deployment provisioning and the server leave it: the marker, users, and this owner's directory.
+        Directory.CreateDirectory(Path.Combine(Options.UsersDirectory, _owner.ToString("D")));
+        File.WriteAllText(Path.Combine(Options.WorkspaceRoot, WorkspaceLayout.BackingMarkerName), "");
         Directory.CreateDirectory(Path.Combine(_root, "credentials"));
-        WorkspaceLayout.Secure(Options); // As the helper does at start; creates projects.
+        WorkspaceLayout.Secure(Options); // As the helper does at start.
         _credentials = new CredentialFiles(Path.Combine(_root, "credentials"), requireRootOwnedTmpfs: false);
-        _mounts = new FakeMounts(Options);
+        _mounts = new FakeMounts();
     }
 
     public void Dispose()
     {
-        foreach (var directory in Directory.EnumerateDirectories(Path.Combine(_root, "workspaces", "projects")))
-            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        foreach (var owner in Directory.EnumerateDirectories(Options.UsersDirectory))
+            if (Directory.Exists(Path.Combine(owner, "projects")))
+                foreach (var directory in Directory.EnumerateDirectories(Path.Combine(owner, "projects")))
+                    File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         Directory.Delete(_root, recursive: true);
     }
 
@@ -67,7 +72,8 @@ public sealed class StorageHelperTests : IDisposable
     private const UnixFileMode SharedMode = UnixFileMode.StickyBit | UnixFileMode.UserRead | UnixFileMode.UserWrite
         | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute;
 
-    private string Target => Options.Target(_project);
+    private string Target => Options.Target(_owner, _project);
+    private string OwnerProjects => Path.Combine(Options.UsersDirectory, _owner.ToString("D"), "projects");
 
     private MountManager Manager(StorageHelperOptions? options = null) =>
         new(options ?? Options, _mounts, _mounts.Read, _credentials, NullLogger.Instance);
@@ -124,7 +130,7 @@ public sealed class StorageHelperTests : IDisposable
     public async Task NfsMountRunsTheMountHelperWithExactArgvGuardsTheMountPointAndIsIdempotent()
     {
         var manager = Manager();
-        var status = await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        var status = await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
 
         Assert.True(status.Mounted);
         Assert.True(status.Responsive);
@@ -137,19 +143,20 @@ public sealed class StorageHelperTests : IDisposable
         Assert.Equal(["/fake/stat", "--file-system", "--format=%t", "--", Target], _mounts.Calls[^1]);
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserExecute, File.GetUnixFileMode(Target));
 
-        var again = await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        var again = await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
         Assert.True(again.Mounted);
         Assert.Single(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
 
         var conflict = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.MountAsync(_project, NfsRequest("/exports/other"), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, _project, NfsRequest("/exports/other"), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.MountConflict, conflict.Code);
         Assert.Equal(409, conflict.Status);
         Assert.Single(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
 
         var listed = Assert.Single(manager.List().Mounts);
-        Assert.Equal(_project, listed.ProjectId);
-        Assert.Null(listed.Responsive);
+        Assert.Equal(_owner, listed.OwnerId);
+        Assert.Equal(_project, listed.Mount.ProjectId);
+        Assert.Null(listed.Mount.Responsive);
     }
 
     [Theory]
@@ -162,7 +169,7 @@ public sealed class StorageHelperTests : IDisposable
         var request = kind == "nfs"
             ? new StorageMountRequest(new("nfs", server, Export: "/exports/code"), null)
             : new StorageMountRequest(new("smb", server, Share: "code"), new SmbCredential("harness", "secret"));
-        var status = await Manager().MountAsync(_project, request, TestContext.Current.CancellationToken);
+        var status = await Manager().MountAsync(_owner, _project, request, TestContext.Current.CancellationToken);
         Assert.Equal(source, status.Source);
         Assert.Equal(source, Assert.Single(_mounts.Calls, call => call[0].StartsWith("/fake/mount.", StringComparison.Ordinal))[1]);
     }
@@ -179,7 +186,7 @@ public sealed class StorageHelperTests : IDisposable
             ? new StorageMountRequest(new("nfs", server, Export: "/exports/code"), null)
             : new StorageMountRequest(new("smb", server, Share: "code"), new SmbCredential("harness", "secret"));
         var refused = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
-            Manager().MountAsync(_project, request, TestContext.Current.CancellationToken));
+            Manager().MountAsync(_owner, _project, request, TestContext.Current.CancellationToken));
         Assert.Equal("server", refused.Field);
         Assert.Contains(reason, refused.Message);
         Assert.DoesNotContain(_mounts.Calls, call => call[0].StartsWith("/fake/mount.", StringComparison.Ordinal));
@@ -196,7 +203,7 @@ public sealed class StorageHelperTests : IDisposable
         };
         var request = new StorageMountRequest(new("nfs", "192.168.10.9", Export: "/exports/code"), null);
         var refused = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
-            Manager(derived).MountAsync(_project, request, TestContext.Current.CancellationToken));
+            Manager(derived).MountAsync(_owner, _project, request, TestContext.Current.CancellationToken));
         Assert.Equal("server", refused.Field);
         Assert.Contains("belongs to a cluster node", refused.Message);
         Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
@@ -208,7 +215,7 @@ public sealed class StorageHelperTests : IDisposable
             ConfiguredNodeAddresses = RemoteStorageAddressPolicy.ParseAddresses("192.168.10.9", "test")
         };
         Assert.Contains("belongs to a cluster node", (await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
-            Manager(configured).MountAsync(_project, request, TestContext.Current.CancellationToken))).Message);
+            Manager(configured).MountAsync(_owner, _project, request, TestContext.Current.CancellationToken))).Message);
 
         // Without this node's addresses nothing can be checked against them: the mount is refused,
         // even for a share that names no node, and nothing is mounted.
@@ -220,7 +227,7 @@ public sealed class StorageHelperTests : IDisposable
         foreach (var share in new[] { request, NfsRequest() })
         {
             var unreadable = await Assert.ThrowsAsync<StorageOperationException>(() =>
-                Manager(flaky).MountAsync(_project, share, TestContext.Current.CancellationToken));
+                Manager(flaky).MountAsync(_owner, _project, share, TestContext.Current.CancellationToken));
             Assert.Equal(StorageHelperProtocol.MountFailed, unreadable.Code);
             Assert.Contains("network addresses could not be read", unreadable.Message);
         }
@@ -232,12 +239,12 @@ public sealed class StorageHelperTests : IDisposable
     {
         var denyLan = Options with { DeniedNetworks = RemoteStorageAddressPolicy.ParseNetworks("192.168.10.0/24", "test") };
         var refused = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
-            Manager(denyLan).MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken));
+            Manager(denyLan).MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken));
         Assert.Contains("192.168.10.0/24", refused.Message);
 
         // A share mounted by name before addresses were pinned is the same mount, not a conflict.
-        _mounts.Add(_project, "nfs4", "nas.lan:/exports/code");
-        var status = await Manager().MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        _mounts.AddAt(Target, "nfs4", "nas.lan:/exports/code");
+        var status = await Manager().MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
         Assert.True(status.Mounted);
         Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
     }
@@ -262,15 +269,15 @@ public sealed class StorageHelperTests : IDisposable
             };
         };
         var manager = Manager();
-        Assert.True((await manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken)).Mounted);
-        await manager.UnmountAsync(_project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
+        Assert.True((await manager.MountAsync(_owner, _project, SmbRequest(), TestContext.Current.CancellationToken)).Mounted);
+        await manager.UnmountAsync(_owner, _project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
 
         var failed = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, _project, SmbRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.MountFailed, failed.Code);
         Assert.Contains("Permission denied", failed.Message, StringComparison.Ordinal);
         var timedOut = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, _project, SmbRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.OperationTimeout, timedOut.Code);
         Assert.Equal(504, timedOut.Status);
 
@@ -280,9 +287,9 @@ public sealed class StorageHelperTests : IDisposable
             throw new OperationCanceledException();
         };
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
-            manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, _project, SmbRequest(), TestContext.Current.CancellationToken));
         // A credential that could add lines to the file is refused before any file is written.
-        var injected = await Assert.ThrowsAsync<RemoteStorageValidationException>(() => manager.MountAsync(_project,
+        var injected = await Assert.ThrowsAsync<RemoteStorageValidationException>(() => manager.MountAsync(_owner, _project,
             SmbRequest() with { Credential = new("harness", "two\nlines") }, TestContext.Current.CancellationToken));
         Assert.Equal("credential.password", injected.Field);
 
@@ -298,59 +305,105 @@ public sealed class StorageHelperTests : IDisposable
         File.WriteAllText(Path.Combine(Target, "local.txt"), "local history");
         var manager = Manager();
         var hidden = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.MountConflict, hidden.Code);
 
         var other = Guid.NewGuid();
-        File.WriteAllText(Options.Target(other), "");
+        File.WriteAllText(Options.Target(_owner, other), "");
         var file = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.MountAsync(other, NfsRequest(), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, other, NfsRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.MountConflict, file.Code);
         var linked = Guid.NewGuid();
         var elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
         var elsewhereMode = File.GetUnixFileMode(elsewhere);
-        Directory.CreateSymbolicLink(Options.Target(linked), elsewhere);
+        Directory.CreateSymbolicLink(Options.Target(_owner, linked), elsewhere);
         var link = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.MountAsync(linked, NfsRequest(), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, linked, NfsRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.MountConflict, link.Code);
         Assert.Equal(elsewhereMode, File.GetUnixFileMode(elsewhere)); // Nothing is changed through a link.
         Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
         await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
-            manager.MountAsync(_project, new(new("nfs", "nas.lan,soft", Export: "/x"), null), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, _project, new(new("nfs", "nas.lan,soft", Export: "/x"), null), TestContext.Current.CancellationToken));
     }
 
     [Fact]
     public async Task StartSecuresTheLayoutAndMountsAndUnmountsRefuseOneThatLostIt()
     {
         Assert.Equal(SharedMode, File.GetUnixFileMode(Options.WorkspaceRoot));
-        Assert.Equal(SharedMode, File.GetUnixFileMode(Options.ProjectsDirectory));
+        Assert.Equal(SharedMode, File.GetUnixFileMode(Options.UsersDirectory));
         var manager = Manager();
 
-        // For example a server init step from an older manifest handing projects back to uid 1654.
-        File.SetUnixFileMode(Options.ProjectsDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        // For example a server init step from an older manifest handing users back to uid 1654.
+        File.SetUnixFileMode(Options.UsersDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         var mount = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken));
+            manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, mount.Code);
         Assert.Equal(503, mount.Status);
         var unmount = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.UnmountAsync(_project, force: true, removeMountPoint: true, TestContext.Current.CancellationToken));
+            manager.UnmountAsync(_owner, _project, force: true, removeMountPoint: true, TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, unmount.Code);
         Assert.Empty(_mounts.Calls);
         Assert.False(Directory.Exists(Target));
 
         WorkspaceLayout.Secure(Options);
-        Assert.True((await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken)).Mounted);
+        Assert.True((await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken)).Mounted);
     }
 
     [Fact]
-    public void StartRefusesALinkedProjectsDirectory()
+    public void StartRefusesALinkedUsersDirectory()
     {
         var root = Directory.CreateDirectory(Path.Combine(_root, "linked-workspaces")).FullName;
-        Directory.CreateSymbolicLink(Path.Combine(root, "projects"), Directory.CreateDirectory(Path.Combine(_root, "target")).FullName);
+        Directory.CreateSymbolicLink(Path.Combine(root, "users"), Directory.CreateDirectory(Path.Combine(_root, "target")).FullName);
         var refused = Assert.Throws<StorageOperationException>(() => WorkspaceLayout.Secure(Options with { WorkspaceRoot = root }));
         Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, refused.Code);
         Assert.Throws<InvalidOperationException>(() =>
             WorkspaceLayout.Secure(Options with { WorkspaceRoot = Path.Combine(_root, "linked-root") })); // Missing root.
+    }
+
+    // AC85: the helper verifies each owner's chain per operation, and an absent store grows no tree.
+    [Fact]
+    public async Task AnOwnersChainIsVerifiedPerOperationAndNothingIsCreatedAboveProjects()
+    {
+        var manager = Manager();
+        var ownerRoot = Path.Combine(Options.UsersDirectory, _owner.ToString("D"));
+        Assert.False(Directory.Exists(OwnerProjects));
+        Assert.True((await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken)).Mounted);
+        Assert.Equal(SharedMode, File.GetUnixFileMode(ownerRoot));
+        Assert.Equal(SharedMode, File.GetUnixFileMode(OwnerProjects));
+
+        // An owner the server has not created has no tree, and the helper does not make one.
+        var stranger = Guid.NewGuid();
+        var missing = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(stranger, Guid.NewGuid(), NfsRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, missing.Code);
+        Assert.False(Directory.Exists(Path.Combine(Options.UsersDirectory, stranger.ToString("D"))));
+
+        // No marker means the store is not mounted here: refused, and nothing appears on the wrong disk.
+        var second = Guid.NewGuid();
+        Directory.CreateDirectory(Path.Combine(Options.UsersDirectory, second.ToString("D")));
+        File.Delete(Path.Combine(Options.WorkspaceRoot, WorkspaceLayout.BackingMarkerName));
+        var absent = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(second, Guid.NewGuid(), NfsRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, absent.Code);
+        Assert.False(Directory.Exists(Path.Combine(Options.UsersDirectory, second.ToString("D"), "projects")));
+    }
+
+    // AC85: a mount lands only in the requesting owner's tree, and the listing names whose it is.
+    [Fact]
+    public async Task MountsArePerOwnerAndListedByOwner()
+    {
+        var manager = Manager();
+        var other = Guid.NewGuid();
+        Directory.CreateDirectory(Path.Combine(Options.UsersDirectory, other.ToString("D")));
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
+        await manager.MountAsync(other, _project, NfsRequest(), TestContext.Current.CancellationToken);
+        Assert.NotEqual(Options.Target(_owner, _project), Options.Target(other, _project));
+        Assert.Equal(new[] { _owner, other }.Order(), manager.List().Mounts.Select(mount => mount.OwnerId).Order());
+        Assert.False((await manager.StatusAsync(Guid.NewGuid(), _project, probe: false, TestContext.Current.CancellationToken)).Mounted);
+
+        // The old single-level shape is not a project mount.
+        _mounts.AddAt(Path.Combine(Options.WorkspaceRoot, "projects", Guid.NewGuid().ToString("D")), "nfs4", "nas:/old");
+        Assert.Equal(2, manager.List().Mounts.Count);
     }
 
     [Fact]
@@ -363,15 +416,15 @@ public sealed class StorageHelperTests : IDisposable
         // An open descriptor keeps the planted directory's inode (and number) alive after removal.
         using var planted = Native.OpenDirectory(null, Target);
         var manager = Manager();
-        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
         var prepared = Native.TryGetMetadata(Target)!.Value;
         Assert.Equal(0u, Native.GetMetadata(planted).LinkCount);
         Assert.False(Native.GetMetadata(planted).SameObject(prepared));
         Assert.Equal((uint)Options.GuardMode, prepared.Permissions);
 
         // The helper's own unmounted mount point is reused.
-        await manager.UnmountAsync(_project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
-        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        await manager.UnmountAsync(_owner, _project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
         Assert.True(prepared.SameObject(Native.TryGetMetadata(Target)!.Value));
     }
 
@@ -387,7 +440,7 @@ public sealed class StorageHelperTests : IDisposable
         try
         {
             var failed = await Assert.ThrowsAsync<StorageOperationException>(() =>
-                Manager().MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+                Manager().MountAsync(_owner, _project, SmbRequest(), TestContext.Current.CancellationToken));
             Assert.Equal(StorageHelperProtocol.MountFailed, failed.Code);
             Assert.Contains("credential file could not be removed", failed.Message, StringComparison.Ordinal);
             Assert.DoesNotContain("w0rd", failed.Message, StringComparison.Ordinal);
@@ -405,22 +458,22 @@ public sealed class StorageHelperTests : IDisposable
     public async Task EveryLingeringChildKeepsTheProjectFencedUntilAllExit()
     {
         var manager = Manager();
-        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
         var probe = new TaskCompletionSource();
         var detach = new TaskCompletionSource();
         _mounts.OnStat = () => new(null, true, false, "", "", 5_000, probe.Task);
-        await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken);
+        await manager.StatusAsync(_owner, _project, probe: true, TestContext.Current.CancellationToken);
         // Unmounts are allowed while fenced (they are what releases a stalled share).
         _mounts.OnUmount = () => new(null, true, false, "", "", 10_000, detach.Task);
-        await manager.UnmountAsync(_project, force: true, removeMountPoint: false, TestContext.Current.CancellationToken);
+        await manager.UnmountAsync(_owner, _project, force: true, removeMountPoint: false, TestContext.Current.CancellationToken);
         _mounts.OnStat = null;
         _mounts.OnUmount = null;
 
         detach.SetResult();
         Assert.Equal(StorageHelperProtocol.OperationBlocked, (await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken))).Code);
+            manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken))).Code);
         probe.SetResult();
-        Assert.True((await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken)).Mounted);
+        Assert.True((await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken)).Mounted);
     }
 
     [Fact]
@@ -428,7 +481,7 @@ public sealed class StorageHelperTests : IDisposable
     {
         _mounts.OnNfs = _ => FakeMounts.Ok(); // Exit 0 but nothing appears in the mount table.
         var failure = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            Manager().MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken));
+            Manager().MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.MountFailed, failure.Code);
     }
 
@@ -436,9 +489,9 @@ public sealed class StorageHelperTests : IDisposable
     public async Task UnmountTriesNormallyThenForceDetachesAndCanRemoveTheMountPoint()
     {
         var manager = Manager();
-        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
         _mounts.Busy = true;
-        var result = await manager.UnmountAsync(_project, force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
+        var result = await manager.UnmountAsync(_owner, _project, force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
 
         Assert.True(result.WasMounted);
         Assert.True(result.Forced);
@@ -448,17 +501,17 @@ public sealed class StorageHelperTests : IDisposable
         Assert.Equal(["/fake/umount", "-i", "-c", "-f", "-l", Target], _mounts.Calls[^1]);
 
         _mounts.Busy = false;
-        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
-        var normal = await manager.UnmountAsync(_project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
+        var normal = await manager.UnmountAsync(_owner, _project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
         Assert.False(normal.Forced);
         Assert.True(Directory.Exists(Target));
 
-        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
-        var forced = await manager.UnmountAsync(_project, force: true, removeMountPoint: false, TestContext.Current.CancellationToken);
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
+        var forced = await manager.UnmountAsync(_owner, _project, force: true, removeMountPoint: false, TestContext.Current.CancellationToken);
         Assert.True(forced.Forced);
         Assert.Equal(["/fake/umount", "-i", "-c", "-f", "-l", Target], _mounts.Calls[^1]);
 
-        var absent = await manager.UnmountAsync(Guid.NewGuid(), force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
+        var absent = await manager.UnmountAsync(_owner, Guid.NewGuid(), force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
         Assert.False(absent.WasMounted);
         Assert.False(absent.MountPointRemoved);
     }
@@ -467,24 +520,24 @@ public sealed class StorageHelperTests : IDisposable
     public async Task AChildThatSurvivesSigkillFencesTheProjectUntilItExits()
     {
         var manager = Manager();
-        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
         var release = new TaskCompletionSource();
         _mounts.OnStat = () => new(null, true, false, "", "", 5_000, release.Task);
 
-        var stalled = await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken);
+        var stalled = await manager.StatusAsync(_owner, _project, probe: true, TestContext.Current.CancellationToken);
         Assert.False(stalled.Responsive);
-        var blocked = await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken);
+        var blocked = await manager.StatusAsync(_owner, _project, probe: true, TestContext.Current.CancellationToken);
         Assert.False(blocked.Responsive);
         Assert.Contains("blocked in the kernel", blocked.Detail, StringComparison.Ordinal);
         var refused = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.CompatibilityAsync(_project, TestContext.Current.CancellationToken));
+            manager.CompatibilityAsync(_owner, _project, TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.OperationBlocked, refused.Code);
         Assert.Equal(503, refused.Status);
         var stats = _mounts.Calls.Count(call => call[0] == "/fake/stat");
 
         release.SetResult();
         _mounts.OnStat = null;
-        Assert.True((await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken)).Responsive);
+        Assert.True((await manager.StatusAsync(_owner, _project, probe: true, TestContext.Current.CancellationToken)).Responsive);
         Assert.Equal(stats + 1, _mounts.Calls.Count(call => call[0] == "/fake/stat"));
     }
 
@@ -493,11 +546,11 @@ public sealed class StorageHelperTests : IDisposable
     {
         var manager = Manager();
         var notMounted = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.CompatibilityAsync(_project, TestContext.Current.CancellationToken));
+            manager.CompatibilityAsync(_owner, _project, TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.NotMounted, notMounted.Code);
 
-        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
-        var report = await manager.CompatibilityAsync(_project, TestContext.Current.CancellationToken);
+        await manager.MountAsync(_owner, _project, NfsRequest(), TestContext.Current.CancellationToken);
+        var report = await manager.CompatibilityAsync(_owner, _project, TestContext.Current.CancellationToken);
 
         Assert.True(report.Supported);
         Assert.Equal("true", report.GitConfig["core.symlinks"]);
@@ -510,7 +563,7 @@ public sealed class StorageHelperTests : IDisposable
 
         _mounts.CompatibilityOutput = "not json";
         var unreadable = await Assert.ThrowsAsync<StorageOperationException>(() =>
-            manager.CompatibilityAsync(_project, TestContext.Current.CancellationToken));
+            manager.CompatibilityAsync(_owner, _project, TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.ProbeFailed, unreadable.Code);
     }
 
@@ -551,10 +604,10 @@ public sealed class StorageHelperTests : IDisposable
         options = options with { ProbeTimeout = TimeSpan.FromMilliseconds(500) };
         var realProbe = new ProbeOnlyRunner(new BoundedChildProcessRunner(TimeSpan.FromSeconds(2)), _mounts, stalledStat);
         var manager = new MountManager(options, realProbe, _mounts.Read, _credentials, NullLogger.Instance);
-        _mounts.Add(_project, "nfs4", "nas.lan:/exports/code");
+        _mounts.AddAt(Target, "nfs4", "nas.lan:/exports/code");
 
         var started = Stopwatch.StartNew();
-        var status = await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken);
+        var status = await manager.StatusAsync(_owner, _project, probe: true, TestContext.Current.CancellationToken);
         started.Stop();
 
         Assert.True(status.Mounted);
@@ -660,40 +713,40 @@ public sealed class StorageHelperTests : IDisposable
             File.WriteAllText(tokenPath, token + "\n");
             Assert.Empty((await client.ListAsync(TestContext.Current.CancellationToken)).Mounts);
 
-            var mounted = await client.MountAsync(_project, new("nfs", "nas.lan", Export: "/exports/code"), null,
+            var mounted = await client.MountAsync(_owner, _project, new("nfs", "nas.lan", Export: "/exports/code"), null,
                 TestContext.Current.CancellationToken);
             Assert.True(mounted.Mounted);
             Assert.True(mounted.Responsive);
-            Assert.Equal(_project, Assert.Single((await client.ListAsync(TestContext.Current.CancellationToken)).Mounts).ProjectId);
-            var status = await client.GetStatusAsync(_project, probe: false, TestContext.Current.CancellationToken);
+            Assert.Equal(_project, Assert.Single((await client.ListAsync(TestContext.Current.CancellationToken)).Mounts).Mount.ProjectId);
+            var status = await client.GetStatusAsync(_owner, _project, probe: false, TestContext.Current.CancellationToken);
             Assert.True(status.Mounted);
             Assert.Null(status.Responsive);
-            Assert.True((await client.CheckGitCompatibilityAsync(_project, TestContext.Current.CancellationToken)).Supported);
+            Assert.True((await client.CheckGitCompatibilityAsync(_owner, _project, TestContext.Current.CancellationToken)).Supported);
 
             var invalid = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
-                client.MountAsync(Guid.NewGuid(), new("nfs", "nas.lan", Export: "/x", Options: ["soft"]), null, TestContext.Current.CancellationToken));
+                client.MountAsync(_owner, Guid.NewGuid(), new("nfs", "nas.lan", Export: "/x", Options: ["soft"]), null, TestContext.Current.CancellationToken));
             Assert.Equal("options", invalid.Field);
             var conflict = await Assert.ThrowsAsync<StorageHelperException>(() =>
-                client.MountAsync(_project, new("nfs", "nas.lan", Export: "/elsewhere"), null, TestContext.Current.CancellationToken));
+                client.MountAsync(_owner, _project, new("nfs", "nas.lan", Export: "/elsewhere"), null, TestContext.Current.CancellationToken));
             Assert.Equal(StorageHelperProtocol.MountConflict, conflict.Code);
 
-            var unmounted = await client.UnmountAsync(_project, force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
+            var unmounted = await client.UnmountAsync(_owner, _project, force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
             Assert.True(unmounted.WasMounted);
             Assert.True(unmounted.MountPointRemoved);
 
             using var raw = SocketClient(socket);
             raw.DefaultRequestHeaders.Authorization = new("Bearer", token);
-            using var unknownMember = await raw.PostAsync($"v1/mounts/{_project:D}",
+            using var unknownMember = await raw.PostAsync($"v1/owners/{_owner:D}/mounts/{_project:D}",
                 new StringContent("{\"settings\":{\"kind\":\"nfs\",\"server\":\"nas.lan\",\"export\":\"/x\"},\"credential\":null,\"target\":\"/etc\"}",
                     Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken);
             Assert.Equal(400, (int)unknownMember.StatusCode);
-            using var oversized = await raw.PostAsync($"v1/mounts/{_project:D}",
+            using var oversized = await raw.PostAsync($"v1/owners/{_owner:D}/mounts/{_project:D}",
                 new StringContent(new string(' ', StorageHelperProtocol.MaximumRequestBytes + 1), Encoding.UTF8, "application/json"),
                 TestContext.Current.CancellationToken);
             Assert.Equal(413, (int)oversized.StatusCode);
-            using var nonCanonical = await raw.GetAsync($"v1/mounts/{_project.ToString("D").ToUpperInvariant()}", TestContext.Current.CancellationToken);
+            using var nonCanonical = await raw.GetAsync($"v1/owners/{_owner:D}/mounts/{_project.ToString("D").ToUpperInvariant()}", TestContext.Current.CancellationToken);
             Assert.Equal(400, (int)nonCanonical.StatusCode);
-            using var traversal = await raw.GetAsync("v1/mounts/..%2F..%2Fetc", TestContext.Current.CancellationToken);
+            using var traversal = await raw.GetAsync($"v1/owners/{_owner:D}/mounts/..%2F..%2Fetc", TestContext.Current.CancellationToken);
             Assert.Equal(400, (int)traversal.StatusCode);
             raw.DefaultRequestHeaders.Authorization = new("Bearer", token + "x");
             using var wrong = await raw.GetAsync("v1/health", TestContext.Current.CancellationToken);
@@ -730,7 +783,7 @@ public sealed class StorageHelperTests : IDisposable
     }
 
     /// <summary>Fake mount helpers over an in-memory mount table, recording every argv.</summary>
-    private sealed class FakeMounts(StorageHelperOptions options) : IChildProcessRunner
+    private sealed class FakeMounts : IChildProcessRunner
     {
         private readonly ConcurrentDictionary<string, MountEntry> _table = new();
         internal List<string[]> Calls { get; } = [];
@@ -746,8 +799,8 @@ public sealed class StorageHelperTests : IDisposable
 
         internal IReadOnlyList<MountEntry> Read() => _table.Values.ToArray();
 
-        internal void Add(Guid project, string type, string source) =>
-            _table[options.Target(project)] = new(_table.Count + 100, 1, options.Target(project), type, source, "rw");
+        internal void AddAt(string target, string type, string source) =>
+            _table[target] = new(_table.Count + 100, 1, target, type, source, "rw");
 
         public Task<ChildProcessResult> RunAsync(ChildProcessSpec spec, CancellationToken cancellationToken)
         {

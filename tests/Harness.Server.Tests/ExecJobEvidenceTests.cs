@@ -19,7 +19,7 @@ public sealed class ExecJobEvidenceTests
             await store.SetModeAsync(other.Id, SkillMode.Active, token);
             var job = await fixture.Job("succeeded", true);
             var relative = ExecJobStore.JobOutputPath(fixture.Conversation, job, "stdout.log");
-            var path = Path.Combine(fixture.Workspaces.EnsureAgentWorkspace(fixture.Agent), relative);
+            var path = Path.Combine(fixture.Workspaces.EnsureAgentWorkspace(fixture.Owner, fixture.Agent), relative);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             await File.WriteAllTextAsync(path, new string('a', 9000) + "END", token);
             await fixture.Execute("UPDATE exec_jobs SET stdout_path=@path,stdout_bytes=9003 WHERE id=@job", job, relative);
@@ -204,8 +204,8 @@ public sealed class ExecJobEvidenceTests
         var token = TestContext.Current.CancellationToken;
         await new SkillStore(fixture.ConnectionString).SetModeAsync(fixture.Owner, SkillMode.Shadow, token);
         var job = await fixture.Job("succeeded", true);
-        Directory.CreateDirectory(fixture.Workspaces.RootPath);
-        var replaced = Path.Combine(fixture.Workspaces.RootPath, fixture.Agent.ToString("D"));
+        Directory.CreateDirectory(fixture.Workspaces.OwnerRoot(fixture.Owner));
+        var replaced = Path.Combine(fixture.Workspaces.OwnerRoot(fixture.Owner), fixture.Agent.ToString("D"));
         await File.WriteAllTextAsync(replaced, "replacement file", token);
         await fixture.Execute("UPDATE exec_jobs SET stdout_path=@path WHERE id=@job", job,
             ExecJobStore.JobOutputPath(fixture.Conversation, job, "stdout.log"));
@@ -224,7 +224,7 @@ public sealed class ExecJobEvidenceTests
         await new SkillStore(fixture.ConnectionString).SetModeAsync(fixture.Owner, SkillMode.Shadow, token);
         var job = await fixture.Job("succeeded", true);
         var relative = ExecJobStore.JobOutputPath(fixture.Conversation, job, "stdout.log");
-        var full = Path.Combine(fixture.Workspaces.EnsureAgentWorkspace(fixture.Agent), relative);
+        var full = Path.Combine(fixture.Workspaces.EnsureAgentWorkspace(fixture.Owner, fixture.Agent), relative);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         await File.WriteAllBytesAsync(full, [65, 0, 255, 66], token);
         await fixture.Execute("UPDATE exec_jobs SET stdout_path=@path,stdout_bytes=4 WHERE id=@job", job, relative);
@@ -251,7 +251,7 @@ public sealed class ExecJobEvidenceTests
             var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs,
                 $"exec-evidence-{Guid.NewGuid():N}", "Exec evidence"));
             var fixture = new Fixture(cs, user.Id, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
-                new WorkspaceSettings(Path.Combine(Path.GetTempPath(), $"harness-exec-evidence-{Guid.NewGuid():N}")));
+                TestWorkspaces.Create(Path.Combine(Path.GetTempPath(), $"harness-exec-evidence-{Guid.NewGuid():N}")));
             await fixture.Execute("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Evidence','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Evidence');
@@ -309,7 +309,7 @@ public sealed class ExecJobEvidenceTests
         public async ValueTask DisposeAsync()
         {
             try { await PostgresTestSupport.DeleteUsers(connectionString, owner); }
-            finally { if (Directory.Exists(workspaces.RootPath)) Directory.Delete(workspaces.RootPath, true); }
+            finally { if (Directory.Exists(workspaces.ManagedRootPath)) Directory.Delete(workspaces.ManagedRootPath, true); }
         }
     }
 }

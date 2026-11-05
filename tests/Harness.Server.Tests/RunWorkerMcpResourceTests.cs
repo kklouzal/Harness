@@ -80,7 +80,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 var path = Assert.Single(binary.RootElement.GetProperty("content").EnumerateArray()).GetProperty("path").GetString()!;
                 Assert.StartsWith(".harness/mcp-output/", path, StringComparison.Ordinal);
-                var saved = Assert.Single(Directory.GetFiles(Workspace(fixture).RootPath, Path.GetFileName(path), SearchOption.AllDirectories),
+                var saved = Assert.Single(Directory.GetFiles(Workspace(fixture).ManagedRootPath, Path.GetFileName(path), SearchOption.AllDirectories),
                     file => file.EndsWith(path, StringComparison.Ordinal));
                 Assert.Equal(new byte[] { 7, 8, 9 }, await File.ReadAllBytesAsync(saved));
             }
@@ -91,7 +91,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.All(recording.Operations, operation =>
             {
                 Assert.True(operation.Mcp!.ReadOnly);
-                Assert.Null(PlanModeToolPolicy.Evaluate(new(fixture.UserId, Guid.NewGuid(), fixture.ConversationId, Workspace(fixture).RootPath,
+                Assert.Null(PlanModeToolPolicy.Evaluate(new(fixture.UserId, Guid.NewGuid(), fixture.ConversationId, Workspace(fixture).OwnerRoot(fixture.UserId),
                     null, CodingMode.Plan), operation).Refusal);
             });
         }

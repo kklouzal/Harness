@@ -106,7 +106,7 @@ internal sealed class LanguageRuntimeFixture : IAsyncDisposable
     internal LanguageRuntimeFixture(LanguageRuntimeOptions? options = null, TimeProvider? time = null, bool toolsInsideWorkspace = false)
     {
         Directory = System.IO.Directory.CreateTempSubdirectory("harness-language-");
-        Workspaces = new WorkspaceSettings(Path.Combine(Directory.FullName, "workspaces"));
+        Workspaces = new OwnerWorkspace(Path.Combine(Directory.FullName, "workspaces"));
         System.IO.Directory.CreateDirectory(Workspaces.RootPath);
         AgentId = Guid.NewGuid();
         Workspace = Workspaces.EnsureAgentWorkspace(AgentId);
@@ -125,7 +125,7 @@ internal sealed class LanguageRuntimeFixture : IAsyncDisposable
     }
 
     internal DirectoryInfo Directory { get; }
-    internal WorkspaceSettings Workspaces { get; }
+    internal OwnerWorkspace Workspaces { get; }
     internal Guid AgentId { get; }
     internal string Workspace { get; }
     internal string ToolsRoot { get; }
@@ -202,7 +202,7 @@ internal sealed class LanguageToolHarness : IAsyncDisposable
         _sidecar = sidecar;
         Pack = packs[0];
         Source = new TestPackSource(packs);
-        Tools = new LanguageToolService(Source, new TestSidecarRuntime(sidecar.GetTestClient()));
+        Tools = new LanguageToolService(Source, new TestOwnerRuntimes(new TestSidecarRuntime(sidecar.GetTestClient())));
     }
 
     internal static Task<LanguageToolHarness> StartAsync(JsonObject manifest)
@@ -226,18 +226,18 @@ internal sealed class LanguageToolHarness : IAsyncDisposable
     internal async Task<JsonObject> EditAsync(string path, string oldText, string newText)
     {
         var token = TestContext.Current.CancellationToken;
-        var baseline = await Tools.CaptureBaselineAsync(ExecRootDescriptor.Agent(Fixture.AgentId), Fixture.Workspace, path, TestContext.Current.CancellationToken);
+        var baseline = await Tools.CaptureBaselineAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, Fixture.AgentId), Fixture.Workspace, path, TestContext.Current.CancellationToken);
         var result = await FileTools.EditAsync(new FileTools.EditFileArguments(path, [new(oldText, newText)], null), Fixture.Workspace, token);
-        var content = await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, ExecRootDescriptor.Agent(Fixture.AgentId), Fixture.Workspace, token);
+        var content = await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, ExecRootDescriptor.Agent(TestWorkspaces.Owner, Fixture.AgentId), Fixture.Workspace, token);
         return JsonNode.Parse(content)!.AsObject();
     }
 
     internal async Task<JsonObject> CreateAsync(string path, string content, string? expected = null)
     {
         var token = TestContext.Current.CancellationToken;
-        var baseline = await Tools.CaptureBaselineAsync(ExecRootDescriptor.Agent(Fixture.AgentId), Fixture.Workspace, path, TestContext.Current.CancellationToken);
+        var baseline = await Tools.CaptureBaselineAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, Fixture.AgentId), Fixture.Workspace, path, TestContext.Current.CancellationToken);
         var result = await FileTools.CreateAsync(new FileTools.CreateFileArguments(path, content, expected), Fixture.Workspace, token);
-        return JsonNode.Parse(await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, ExecRootDescriptor.Agent(Fixture.AgentId), Fixture.Workspace, token))!.AsObject();
+        return JsonNode.Parse(await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, ExecRootDescriptor.Agent(TestWorkspaces.Owner, Fixture.AgentId), Fixture.Workspace, token))!.AsObject();
     }
 
     public async ValueTask DisposeAsync()

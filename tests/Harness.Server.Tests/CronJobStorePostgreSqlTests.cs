@@ -20,7 +20,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.NotNull(provider);
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
-            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var input = new CronJobInput(
                 "Initial prompt.", 60, 60, false, false, provider!, provider!.Model, null);
@@ -100,7 +100,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.NotNull(provider);
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
-            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var created = await store.CreateAsync(
                 owner.Id,
@@ -181,7 +181,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.NotNull(provider);
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
-            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var oneShot = await store.CreateAsync(
                 owner.Id,
@@ -364,7 +364,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
 
-            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var created = await store.CreateAsync(
                 owner.Id, agentId,
@@ -445,7 +445,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
 
-            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = new DateTime(2026, 8, 30, 1, 0, 0, DateTimeKind.Utc);
             var input = new CronJobInput(
                 "Check the workspace.", 60, 60, false, false, provider!, provider!.Model, null);

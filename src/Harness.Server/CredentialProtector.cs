@@ -36,9 +36,7 @@ internal sealed class CredentialProtector
         if (!Path.IsPathFullyQualified(configured))
             throw new InvalidOperationException($"Configuration '{KeyPathSetting}' must be an absolute path.");
         var path = Path.GetFullPath(configured);
-        var workspaces = Path.GetFullPath(configuration["Workspaces:RootPath"] ?? "/var/lib/harness/workspaces");
-        var control = Path.GetFullPath(Path.GetDirectoryName(configuration["ExecutionRuntime:TokenPath"] ?? "/run/harness-exec/token")!);
-        foreach (var exposed in new[] { workspaces, control })
+        foreach (var exposed in OwnerRuntimeSettings.ExposedRoots(configuration))
         {
             var root = Path.TrimEndingDirectorySeparator(exposed);
             if (path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.Ordinal))

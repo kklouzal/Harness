@@ -12,7 +12,7 @@ internal readonly record struct ConversationDeletionAdmission(ConversationDeleti
 internal sealed class ConversationDeletionSettlement(
     IConfiguration configuration,
     RunExecutionSettlement execution,
-    IExecRuntime runtime,
+    IOwnerRuntimes owners,
     RunWorkerWakeSignal wake,
     ILogger<ConversationDeletionSettlement> logger)
 {
@@ -109,7 +109,19 @@ internal sealed class ConversationDeletionSettlement(
     {
         var previous = pending.ExpectedCatalog;
         if (previous.Owners.Count == 0) throw new InvalidOperationException("An ambiguous native close had no selected owner.");
+        // The close was asked of a process that is gone: a Pod generation ends only once proved terminated, and
+        // its browsers went with it. This never starts a Pod to find out.
+        if (await RunningRuntimeAsync(lease, token) is not { } runtime)
+        {
+            lease.ConfirmNativeRecovery(pending);
+            return ConversationDeletionStatus.Confirmed;
+        }
         var current = await runtime.GetPlaywrightOwnershipAsync(token);
+        if (current.Fence.RuntimeInstanceId != previous.Fence.RuntimeInstanceId)
+        {
+            lease.ConfirmNativeRecovery(pending);
+            return ConversationDeletionStatus.Confirmed;
+        }
         if (current.Fence != previous.Fence) return ConversationDeletionStatus.Unavailable;
         var old = previous.Owners.ToDictionary(slot => slot.SlotId);
         var remaining = current.Owners.Where(slot => old.ContainsKey(slot.SlotId)).ToArray();
@@ -134,11 +146,22 @@ internal sealed class ConversationDeletionSettlement(
         // by this complete set before its capture may replace older context.
         if (selected.Any(slot => !old.ContainsKey(slot.SlotId)) || remaining.Any(slot => !selected.Any(item => item.SlotId == slot.SlotId)))
             return ConversationDeletionStatus.Unavailable;
-        return await CloseNativeAsync(lease, conversation, new(current.Fence, Array.AsReadOnly(selected)), token);
+        return await CloseNativeAsync(runtime, lease, conversation, new(current.Fence, Array.AsReadOnly(selected)), token);
+    }
+
+    // Deletion is not a reason to start a Pod. With none, no browser exists; one that may still be
+    // running but cannot be asked keeps the data until its end is proved.
+    private async Task<IExecRuntime?> RunningRuntimeAsync(DeletionLease lease, CancellationToken token)
+    {
+        if (owners.TryRunning(lease.OwnerUserId) is { } runtime) return runtime;
+        return (await owners.GetStatusAsync(lease.OwnerUserId, token)).State == OwnerRuntimeStates.Stopped
+            ? null
+            : throw new IOException("The owner's execution environment has not been confirmed stopped.");
     }
 
     private async Task<ConversationDeletionStatus> RetireNativeAsync(DeletionLease lease, CancellationToken token)
     {
+        if (await RunningRuntimeAsync(lease, token) is not { } runtime) return ConversationDeletionStatus.Confirmed;
         var catalogue = await runtime.GetPlaywrightOwnershipAsync(token);
         var selected = catalogue.Owners.Where(slot => slot.AgentId == lease.AgentId).ToArray();
         if (lease.RootConversationId is { } root && selected.Length > 0)
@@ -170,16 +193,16 @@ internal sealed class ConversationDeletionSettlement(
         }
         if (selected.Length == 0) return ConversationDeletionStatus.Confirmed;
         if (lease.RootConversationId is null)
-            return await CloseNativeAsync(lease, null, new(catalogue.Fence, Array.AsReadOnly(selected)), token);
+            return await CloseNativeAsync(runtime, lease, null, new(catalogue.Fence, Array.AsReadOnly(selected)), token);
         foreach (var group in selected.GroupBy(slot => slot.ConversationId))
         {
-            var result = await CloseNativeAsync(lease, group.Key, new(catalogue.Fence, Array.AsReadOnly(group.ToArray())), token);
+            var result = await CloseNativeAsync(runtime, lease, group.Key, new(catalogue.Fence, Array.AsReadOnly(group.ToArray())), token);
             if (result != ConversationDeletionStatus.Confirmed) return result;
         }
         return ConversationDeletionStatus.Confirmed;
     }
 
-    private async Task<ConversationDeletionStatus> CloseNativeAsync(DeletionLease lease, Guid? conversation,
+    private async Task<ConversationDeletionStatus> CloseNativeAsync(IExecRuntime runtime, DeletionLease lease, Guid? conversation,
         PlaywrightOwnershipCatalog expected, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();

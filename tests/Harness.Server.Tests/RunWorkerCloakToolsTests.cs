@@ -69,11 +69,11 @@ public sealed partial class RunWorkerPostgreSqlTests
             var service = new WorkerCloakTools();
             var metrics = new CloakPromptMetrics();
             var workspace = Workspace(fixture);
-            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "cloak-test.png"),
+            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "cloak-test.png"),
                 GeneratedImageSanitizerTests.CreatePng(false));
             service.Execute = async (_, token) =>
             {
-                var visual = await MediaViewTool.ReadAsync("cloak-test.png", workspace.EnsureAgentWorkspace(fixture.AgentId),
+                var visual = await MediaViewTool.ReadAsync("cloak-test.png", workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),
                     true, false, token);
                 service.Bound = false;
                 return visual;

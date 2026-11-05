@@ -44,10 +44,11 @@ internal sealed record StorageHelperOptions(
     /// <summary>Host name resolution (the node's resolver: the helper uses host networking). Tests substitute it.</summary>
     internal Func<string, CancellationToken, Task<IPAddress[]>> Resolve { get; init; } = Dns.GetHostAddressesAsync;
 
-    internal string ProjectsDirectory => Path.Combine(WorkspaceRoot, "projects");
+    internal string UsersDirectory => Path.Combine(WorkspaceRoot, "users");
 
-    /// <summary>The only mount target: computed from the project UUID, never taken from a request.</summary>
-    internal string Target(Guid projectId) => Path.Combine(ProjectsDirectory, projectId.ToString("D"));
+    /// <summary>The only mount target: computed from the two UUIDs, never taken from a request as a path.</summary>
+    internal string Target(Guid ownerId, Guid projectId) =>
+        Path.Combine(UsersDirectory, ownerId.ToString("D"), "projects", projectId.ToString("D"));
 }
 
 /// <summary>A helper operation failure with its protocol code and HTTP status.</summary>
@@ -72,52 +73,60 @@ internal sealed class MountManager(
 {
     private const int MaximumStackedUnmounts = 4;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _operations = new();
-    private readonly ConcurrentDictionary<Guid, SemaphoreSlim> _probes = new();
-    private readonly ConcurrentDictionary<Guid, Task> _blocked = new();
+    private readonly ConcurrentDictionary<(Guid Owner, Guid Project), SemaphoreSlim> _operations = new();
+    private readonly ConcurrentDictionary<(Guid Owner, Guid Project), SemaphoreSlim> _probes = new();
+    private readonly ConcurrentDictionary<(Guid Owner, Guid Project), Task> _blocked = new();
 
     internal StorageMountList List()
     {
-        var mounts = new List<StorageMountStatus>();
+        var mounts = new List<StorageOwnedMount>();
+        var prefix = options.UsersDirectory + Path.DirectorySeparatorChar;
         foreach (var entry in readMountTable())
-            if (string.Equals(Path.GetDirectoryName(entry.MountPoint), options.ProjectsDirectory, StringComparison.Ordinal)
-                && Guid.TryParseExact(Path.GetFileName(entry.MountPoint), "D", out var project)
-                && project.ToString("D") == Path.GetFileName(entry.MountPoint))
-                mounts.Add(new(project, true, entry.FileSystemType, entry.Source, null, null, null));
+        {
+            if (!entry.MountPoint.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            // users/<owner>/projects/<project>: exactly this shape, in canonical form.
+            var parts = entry.MountPoint[prefix.Length..].Split(Path.DirectorySeparatorChar);
+            if (parts.Length == 3 && parts[1] == "projects"
+                && Guid.TryParseExact(parts[0], "D", out var owner) && owner.ToString("D") == parts[0]
+                && Guid.TryParseExact(parts[2], "D", out var project) && project.ToString("D") == parts[2])
+                mounts.Add(new(owner, new(project, true, entry.FileSystemType, entry.Source, null, null, null)));
+        }
         return new(mounts);
     }
 
-    internal async Task<StorageMountStatus> StatusAsync(Guid projectId, bool probe, CancellationToken cancellationToken)
+    internal async Task<StorageMountStatus> StatusAsync(Guid ownerId, Guid projectId, bool probe, CancellationToken cancellationToken)
     {
-        var mounted = MountTable.At(readMountTable(), options.Target(projectId));
+        var key = (ownerId, projectId);
+        var mounted = MountTable.At(readMountTable(), options.Target(ownerId, projectId));
         if (mounted.Count == 0) return new(projectId, false, null, null, null, null, null);
         var top = mounted[^1];
         var stacked = mounted.Count > 1 ? $"{mounted.Count} mounts are stacked on the project directory; unmount to repair." : null;
         if (!probe) return new(projectId, true, top.FileSystemType, top.Source, null, null, stacked);
-        if (Blocked(projectId) is { } blocked)
+        if (Blocked(key) is { } blocked)
             return new(projectId, true, top.FileSystemType, top.Source, false, null, blocked);
-        var gate = _probes.GetOrAdd(projectId, _ => new SemaphoreSlim(1, 1));
+        var gate = _probes.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         if (!await gate.WaitAsync(TimeSpan.Zero, cancellationToken))
             return new(projectId, true, top.FileSystemType, top.Source, null, null, "A previous probe of this share is still running.");
         try
         {
-            var (responsive, milliseconds, detail) = await ProbeAsync(projectId, cancellationToken);
+            var (responsive, milliseconds, detail) = await ProbeAsync(ownerId, projectId, cancellationToken);
             return new(projectId, true, top.FileSystemType, top.Source, responsive, milliseconds, stacked ?? detail);
         }
         finally { gate.Release(); }
     }
 
-    internal async Task<StorageMountStatus> MountAsync(Guid projectId, StorageMountRequest request, CancellationToken cancellationToken)
+    internal async Task<StorageMountStatus> MountAsync(Guid ownerId, Guid projectId, StorageMountRequest request, CancellationToken cancellationToken)
     {
+        var key = (ownerId, projectId);
         var nodeAddresses = NodeAddresses();
         var storage = RemoteStorageValidation.Validate(request.Settings, request.Credential, options.DeniedNetworks, nodeAddresses);
         var source = storage.SourceFor(await ResolveServerAsync(storage, nodeAddresses, cancellationToken));
-        var gate = _operations.GetOrAdd(projectId, _ => new SemaphoreSlim(1, 1));
+        var gate = _operations.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            RequireNotBlocked(projectId);
-            var target = options.Target(projectId);
+            RequireNotBlocked(key);
+            var target = options.Target(ownerId, projectId);
             var existing = MountTable.At(readMountTable(), target);
             if (existing.Count > 1)
                 throw new StorageOperationException(StorageHelperProtocol.MountConflict, 409,
@@ -127,12 +136,12 @@ internal sealed class MountManager(
                 // Mounted by this address (or, before addresses were pinned, by the configured name).
                 if (existing[0].FileSystemType == storage.FileSystemType
                     && (existing[0].Source == source || existing[0].Source == storage.Source))
-                    return await StatusAsync(projectId, probe: true, cancellationToken);
+                    return await StatusAsync(ownerId, projectId, probe: true, cancellationToken);
                 throw new StorageOperationException(StorageHelperProtocol.MountConflict, 409,
                     $"The project directory already holds {existing[0].FileSystemType} {existing[0].Source}; unmount it before changing the project's storage.");
             }
-            using (var projects = WorkspaceLayout.OpenProjects(options))
-                WorkspaceLayout.PrepareMountPoint(options, projects, projectId);
+            using (var projects = WorkspaceLayout.OpenOwnerProjects(options, ownerId))
+                WorkspaceLayout.PrepareMountPoint(options, projects, ownerId, projectId);
 
             string? credentialFile = null;
             Exception? primary = null;
@@ -169,10 +178,10 @@ internal sealed class MountManager(
             if (cleanupFailure is not null)
             {
                 // The outcome must be unambiguous: a failed request never leaves the share mounted.
-                FenceIfLingering(projectId, result);
+                FenceIfLingering(key, result);
                 logger.LogError(cleanupFailure, "The credential file of project {ProjectId} could not be removed after its mount attempt", projectId);
                 if (mounted.Count > 0)
-                    try { await DetachAsync(projectId, target, CancellationToken.None); }
+                    try { await DetachAsync(key, target, CancellationToken.None); }
                     catch (Exception detach)
                     {
                         throw new AggregateException("The credential file removal and the detach of the share both failed.", cleanupFailure, detach);
@@ -182,9 +191,9 @@ internal sealed class MountManager(
             }
             if (!result.Succeeded)
             {
-                FenceIfLingering(projectId, result);
+                FenceIfLingering(key, result);
                 if (mounted.Count > 0)
-                    await DetachAsync(projectId, target, CancellationToken.None);
+                    await DetachAsync(key, target, CancellationToken.None);
                 logger.LogWarning("Mount of project {ProjectId} ({Source}) failed: exit {ExitCode}, timed out {TimedOut}",
                     projectId, source, result.ExitCode, result.TimedOut);
                 throw result.TimedOut
@@ -195,12 +204,12 @@ internal sealed class MountManager(
             }
             if (mounted.Count != 1 || mounted[0].FileSystemType != storage.FileSystemType)
             {
-                if (mounted.Count > 0) await DetachAsync(projectId, target, CancellationToken.None);
+                if (mounted.Count > 0) await DetachAsync(key, target, CancellationToken.None);
                 throw new StorageOperationException(StorageHelperProtocol.MountFailed, 502,
                     $"The mount helper reported success but the project directory does not hold exactly one {storage.FileSystemType} mount; it was detached.");
             }
             logger.LogInformation("Mounted project {ProjectId}: {FileSystemType} {Source}", projectId, storage.FileSystemType, source);
-            var (responsive, milliseconds, detail) = await ProbeAsync(projectId, cancellationToken);
+            var (responsive, milliseconds, detail) = await ProbeAsync(ownerId, projectId, cancellationToken);
             return new(projectId, true, mounted[0].FileSystemType, mounted[0].Source, responsive, milliseconds, detail);
         }
         finally { gate.Release(); }
@@ -262,15 +271,16 @@ internal sealed class MountManager(
             $"The SMB server name {storage.Server} has no IPv4 address; SMB shares are mounted over IPv4.");
     }
 
-    internal async Task<StorageUnmountResult> UnmountAsync(Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
+    internal async Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
     {
-        var gate = _operations.GetOrAdd(projectId, _ => new SemaphoreSlim(1, 1));
+        var key = (ownerId, projectId);
+        var gate = _operations.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            var target = options.Target(projectId);
+            var target = options.Target(ownerId, projectId);
             // umount resolves the target by path as root: only through a secured layout.
-            using var projects = WorkspaceLayout.OpenProjects(options);
+            using var projects = WorkspaceLayout.OpenOwnerProjects(options, ownerId);
             var wasMounted = MountTable.At(readMountTable(), target).Count > 0;
             var forced = false;
             for (var attempt = 0; MountTable.At(readMountTable(), target).Count > 0; attempt++)
@@ -281,12 +291,12 @@ internal sealed class MountManager(
                 if (!force && !forced)
                 {
                     var normal = await runner.RunAsync(new([options.UmountExecutable, "-i", "-c", target], options.UnmountTimeout), cancellationToken);
-                    FenceIfLingering(projectId, normal);
+                    FenceIfLingering(key, normal);
                     if (normal.Succeeded) continue;
                     logger.LogWarning("Unmount of project {ProjectId} did not complete normally ({Detail}); forcing", projectId, Detail(normal));
                 }
                 forced = true;
-                await DetachAsync(projectId, target, cancellationToken);
+                await DetachAsync(key, target, cancellationToken);
             }
 
             var removed = false;
@@ -313,14 +323,15 @@ internal sealed class MountManager(
         finally { gate.Release(); }
     }
 
-    internal async Task<GitCompatibilityReport> CompatibilityAsync(Guid projectId, CancellationToken cancellationToken)
+    internal async Task<GitCompatibilityReport> CompatibilityAsync(Guid ownerId, Guid projectId, CancellationToken cancellationToken)
     {
-        var gate = _operations.GetOrAdd(projectId, _ => new SemaphoreSlim(1, 1));
+        var key = (ownerId, projectId);
+        var gate = _operations.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
         {
-            RequireNotBlocked(projectId);
-            var target = options.Target(projectId);
+            RequireNotBlocked(key);
+            var target = options.Target(ownerId, projectId);
             if (MountTable.At(readMountTable(), target).Count != 1)
                 throw new StorageOperationException(StorageHelperProtocol.NotMounted, 409, "The project share is not mounted.");
             var identity = RemoteStorageValidation.WorkspaceUid.ToString(CultureInfo.InvariantCulture);
@@ -341,7 +352,7 @@ internal sealed class MountManager(
                     ["DOTNET_SYSTEM_IO_DISABLEFILELOCKING"] = "1",
                     ["HOME"] = "/nonexistent"
                 }), cancellationToken);
-            FenceIfLingering(projectId, result);
+            FenceIfLingering(key, result);
             if (!result.Succeeded)
                 throw result.TimedOut
                     ? new StorageOperationException(StorageHelperProtocol.OperationTimeout, 504,
@@ -363,11 +374,12 @@ internal sealed class MountManager(
 
     // statfs always asks the server (NFS FSSTAT, SMB QUERY_FS_INFO), unlike stat, which the
     // attribute cache can answer; it runs as a child so a stalled share blocks only the child.
-    private async Task<(bool Responsive, long Milliseconds, string? Detail)> ProbeAsync(Guid projectId, CancellationToken cancellationToken)
+    private async Task<(bool Responsive, long Milliseconds, string? Detail)> ProbeAsync(Guid ownerId, Guid projectId, CancellationToken cancellationToken)
     {
-        var result = await runner.RunAsync(new([options.StatExecutable, "--file-system", "--format=%t", "--", options.Target(projectId)],
+        var key = (ownerId, projectId);
+        var result = await runner.RunAsync(new([options.StatExecutable, "--file-system", "--format=%t", "--", options.Target(ownerId, projectId)],
             options.ProbeTimeout), cancellationToken);
-        FenceIfLingering(projectId, result);
+        FenceIfLingering(key, result);
         if (result.Succeeded) return (true, result.ElapsedMilliseconds, null);
         return (false, result.ElapsedMilliseconds, result.TimedOut
             ? $"The share did not answer a filesystem query within {options.ProbeTimeout.TotalSeconds:0} s."
@@ -378,38 +390,38 @@ internal sealed class MountManager(
     // mount from every namespace at once. The umount child can still block in superblock
     // teardown on a silent server; killing it does not undo the detach, so success is judged
     // from the mount table.
-    private async Task DetachAsync(Guid projectId, string target, CancellationToken cancellationToken)
+    private async Task DetachAsync((Guid Owner, Guid Project) key, string target, CancellationToken cancellationToken)
     {
         var result = await runner.RunAsync(new([options.UmountExecutable, "-i", "-c", "-f", "-l", target], options.UnmountTimeout),
             cancellationToken);
-        FenceIfLingering(projectId, result);
+        FenceIfLingering(key, result);
         var remaining = MountTable.At(readMountTable(), target).Count;
         if (!result.Succeeded && remaining > 0)
             throw new StorageOperationException(StorageHelperProtocol.UnmountFailed, 502,
                 $"Force-detaching the project share failed: {Detail(result)}");
     }
 
-    private string? Blocked(Guid projectId)
+    private string? Blocked((Guid Owner, Guid Project) key)
     {
-        if (!_blocked.TryGetValue(projectId, out var lingering)) return null;
+        if (!_blocked.TryGetValue(key, out var lingering)) return null;
         if (!lingering.IsCompleted)
             return "An earlier operation on this share is still blocked in the kernel after SIGKILL; it will be released when the server answers or the mount is detached.";
         // Only this completed fence: a child fenced meanwhile stays fenced.
-        _blocked.TryRemove(KeyValuePair.Create(projectId, lingering));
+        _blocked.TryRemove(KeyValuePair.Create(key, lingering));
         return null;
     }
 
-    private void RequireNotBlocked(Guid projectId)
+    private void RequireNotBlocked((Guid Owner, Guid Project) key)
     {
-        if (Blocked(projectId) is { } message)
+        if (Blocked(key) is { } message)
             throw new StorageOperationException(StorageHelperProtocol.OperationBlocked, 503, message);
     }
 
-    private void FenceIfLingering(Guid projectId, ChildProcessResult result)
+    private void FenceIfLingering((Guid Owner, Guid Project) key, ChildProcessResult result)
     {
         // Unmounts skip the fence, so several children can linger at once: the fence holds until all exit.
         if (result.Lingering is { } lingering)
-            _blocked.AddOrUpdate(projectId, lingering,
+            _blocked.AddOrUpdate(key, lingering,
                 (_, previous) => previous.IsCompleted ? lingering : Task.WhenAll(previous, lingering));
     }
 

@@ -22,8 +22,8 @@ public sealed partial class SubagentStoreTests
             var root = Directory.CreateTempSubdirectory("harness-subagent-execution-").FullName;
             try
             {
-                var workspace = new WorkspaceSettings(root);
-                var expectedDirectory = workspace.EnsureAgentWorkspace(f.Parent.AgentId);
+                var workspace = TestWorkspaces.Create(root);
+                var expectedDirectory = workspace.EnsureAgentWorkspace(f.Parent.OwnerUserId, f.Parent.AgentId);
                 await File.WriteAllTextAsync(Path.Combine(expectedDirectory, "shared-evidence.txt"), "Parent evidence", f.Token);
                 var metrics = new ChildMetrics();
                 var turns = 0;

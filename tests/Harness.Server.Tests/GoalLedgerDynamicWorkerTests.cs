@@ -159,7 +159,7 @@ public sealed class GoalLedgerDynamicWorkerTests
             BackgroundProviderLoadGate? gate = null)
         {
             var database = new DatabaseInitializationReadiness(); database.MarkReady();
-            var readiness = new RuntimeRecoveryReadiness(); readiness.MarkRunsRecovered(); readiness.MarkJobsRecovered();
+            var readiness = new ServerRecoveryReadiness(); readiness.MarkRunsRecovered(); readiness.MarkJobsRecovered();
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Disabled, new HashSet<Guid>(), new HashSet<Guid>()),
                 new(configuration), new Registry(provider), new([Plugin]), broadcaster,
                 NullLogger<GoalLedgerObserver>.Instance, runtime);

@@ -9,6 +9,7 @@ internal sealed class UnsupportedOwnerRuntimes : IOwnerRuntimes
             "This deployment has no execution environments. Multi-user execution requires the Kubernetes deployment.");
     public IExecRuntime? TryRunning(Guid owner) => null;
     public INativeWorkerClient? TryRunningNative(Guid owner) => null;
+    public IReadOnlyCollection<Guid> RunningOwners => [];
     public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) =>
         Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Stopped, null, null, OwnerRuntimeUnavailableException.NoRuntime, false));
     public void MarkActivity(Guid owner) { }

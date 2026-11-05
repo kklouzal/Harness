@@ -9,7 +9,7 @@ public sealed class GoalLedgerPendingWorkerTests
     [Fact]
     public async Task RuntimeBarrierWaitsForBothRecoveryOwners()
     {
-        var readiness = new RuntimeRecoveryReadiness();
+        var readiness = new ServerRecoveryReadiness();
         var wait = readiness.WaitAsync(TestContext.Current.CancellationToken);
         Assert.False(wait.IsCompleted);
         readiness.MarkRunsRecovered();
@@ -22,13 +22,13 @@ public sealed class GoalLedgerPendingWorkerTests
     [Fact]
     public async Task RuntimeBarrierPreservesFailureAndCancellation()
     {
-        var readiness = new RuntimeRecoveryReadiness();
+        var readiness = new ServerRecoveryReadiness();
         var failure = new InvalidOperationException("Recovery failed before evidence was settled.");
         readiness.MarkFailed(failure);
         Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(
             () => readiness.WaitAsync(TestContext.Current.CancellationToken)));
         using var cancellation = new CancellationTokenSource();
-        var pending = new RuntimeRecoveryReadiness().WaitAsync(cancellation.Token);
+        var pending = new ServerRecoveryReadiness().WaitAsync(cancellation.Token);
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
     }

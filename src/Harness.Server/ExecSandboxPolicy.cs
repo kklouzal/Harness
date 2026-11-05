@@ -153,7 +153,7 @@ internal static class ExecSandboxRoots
 
     private static readonly string[][] RuntimeDirectories = [[".tools", "bin"]];
 
-    internal static PreparedSandboxRoot Prepare(WorkspaceSettings workspaces, ExecRootDescriptor root)
+    internal static PreparedSandboxRoot Prepare(OwnerWorkspace workspaces, ExecRootDescriptor root)
     {
         ExecRootDescriptor.Validate(root, allowAgent: true, allowWorktree: true, allowProject: true);
         return root.Kind switch
@@ -164,7 +164,7 @@ internal static class ExecSandboxRoots
         };
     }
 
-    private static PreparedSandboxRoot PrepareWorktree(WorkspaceSettings workspaces, ExecRootDescriptor root)
+    private static PreparedSandboxRoot PrepareWorktree(OwnerWorkspace workspaces, ExecRootDescriptor root)
     {
         var projectId = root.ProjectId!.Value;
         var conversationId = root.ConversationId!.Value;
@@ -240,7 +240,7 @@ internal static class ExecSandboxRoots
         return new(root, worktree, new(rules, environment), administration, repository, worktree);
     }
 
-    private static PreparedSandboxRoot PrepareProject(WorkspaceSettings workspaces, ExecRootDescriptor root)
+    private static PreparedSandboxRoot PrepareProject(OwnerWorkspace workspaces, ExecRootDescriptor root)
     {
         var projectId = root.ProjectId!.Value;
         var projectPath = Path.Combine(workspaces.RootPath, ExecutionRootLayout.ProjectsDirectory, projectId.ToString("D"));

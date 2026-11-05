@@ -10,15 +10,16 @@ using Npgsql;
 /// A <c>coding_terminals</c> row exists from admission until confirmed cleanup; it is the guard
 /// that mode switches, rewinds, deletion and worktree removal read under the conversation lock
 /// that admission also takes. Live state (session ID, viewers, activity) is in this process only:
-/// terminals do not survive a server or execution-runtime restart. Server startup closes every PTY
-/// (RunWorker) before <see cref="RecoverAsync"/> removes the previous lifetime's rows; a runtime
-/// restart loses its sessions, which the sweep observes and settles. Deny rules do not apply:
-/// they guard agent tool calls, and the user types this input. The sandbox does apply.
+/// terminals do not survive a server restart or the end of a Pod generation. Each terminal holds its own
+/// runtime lease, so an open one pins the Pod. A generation closes its PTYs when it connects and removes
+/// that owner's rows (<see cref="OwnerGenerationRecovery"/>), and <see cref="RecoverAsync"/> removes those of
+/// owners with no generation; a generation that ends under a terminal is observed by the sweep and settled.
+/// Deny rules do not apply: they guard agent tool calls, and the user types this input. The sandbox does apply.
 /// </summary>
 internal sealed class CodingTerminalService(
     CodingStore store,
-    IExecRuntime runtime,
-    RuntimeRecoveryReadiness recovery,
+    IOwnerRuntimes owners,
+    ServerRecoveryReadiness recovery,
     TimeProvider clock,
     ILogger<CodingTerminalService> logger,
     AssistantDeltaBroadcaster? broadcaster = null)
@@ -42,8 +43,9 @@ internal sealed class CodingTerminalService(
 
     private enum TerminalState { Starting, Open, Unsettled }
 
-    private sealed class Entry(Guid id, Guid owner, Guid conversation, Guid project, Guid agent, CodingMode mode, DateTime createdAt)
+    private sealed class Entry(OwnerRuntimeLease lease, Guid id, Guid owner, Guid conversation, Guid project, Guid agent, CodingMode mode, DateTime createdAt)
     {
+        internal OwnerRuntimeLease Lease { get; } = lease;
         internal Guid Id { get; } = id;
         internal Guid OwnerUserId { get; } = owner;
         internal Guid ConversationId { get; } = conversation;
@@ -59,12 +61,13 @@ internal sealed class CodingTerminalService(
         internal DateTimeOffset LastActivity;
         internal bool EndObserved;
         internal Task<bool>? Settlement;
-        internal ExecRootDescriptor Root => ExecRootDescriptor.Worktree(AgentId, ProjectId, ConversationId, Mode);
+        internal ExecRootDescriptor Root => ExecRootDescriptor.Worktree(OwnerUserId, AgentId, ProjectId, ConversationId, Mode);
     }
 
     /// <summary>
-    /// Removes the rows of the previous server lifetime once startup recovery has closed every
-    /// PTY of the runtime, then admits terminals.
+    /// Removes the previous server lifetime's rows of owners with no generation, whose PTYs are certainly gone,
+    /// then admits terminals. An owner with a generation keeps its rows until that generation's recovery
+    /// closes those PTYs or its termination is proved. Needs no live runtime.
     /// </summary>
     internal async Task RecoverAsync(CancellationToken cancellationToken)
     {
@@ -72,6 +75,7 @@ internal sealed class CodingTerminalService(
         var removed = 0;
         foreach (var owner in await AccountDirectory.AllOwnersAsync(store.ConnectionString, cancellationToken))
         {
+            if ((await owners.GetStatusAsync(owner, cancellationToken)).State != OwnerRuntimeStates.Stopped) continue;
             await using var ownerDb = await store.ScopeAsync(owner, cancellationToken);
             await using var command = new NpgsqlCommand("DELETE FROM coding_terminals WHERE owner_user_id = @owner;", ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);
@@ -94,14 +98,23 @@ internal sealed class CodingTerminalService(
         // Ended sessions still hold a slot until settled; settle them first so they do not count.
         await ReconcileAsync(branch.OwnerUserId, branch.ConversationId, cancellationToken);
         var id = Guid.NewGuid();
-        var (agent, mode) = await AdmitAsync(branch, id, cancellationToken);
-        var entry = new Entry(id, branch.OwnerUserId, branch.ConversationId, branch.ProjectId, agent, mode, DateTime.UtcNow);
+        // Before admission: a generation's start removes its owner's older rows, so a row must only exist under a Ready one.
+        var lease = await owners.AcquireAsync(branch.OwnerUserId, OwnerRuntimePurpose.Terminal, cancellationToken);
+        Guid agent;
+        CodingMode mode;
+        try { (agent, mode) = await AdmitAsync(branch, id, cancellationToken); }
+        catch
+        {
+            await lease.DisposeAsync();
+            throw;
+        }
+        var entry = new Entry(lease, id, branch.OwnerUserId, branch.ConversationId, branch.ProjectId, agent, mode, DateTime.UtcNow);
         lock (_gate) _entries.Add(id, entry);
         Notify(entry);
         string failure;
         try
         {
-            var started = await runtime.StartWindowedInteractiveAsync(entry.Root, id, ShellCommand, rows, columns, cancellationToken);
+            var started = await entry.Lease.Runtime.StartWindowedInteractiveAsync(entry.Root, id, ShellCommand, rows, columns, cancellationToken);
             var summary = started.SessionId is { } sessionId && started.Status == "running"
                 ? await SummaryAsync(entry, sessionId, cancellationToken) : null;
             if (summary is { Retention: InteractiveRetention.Window, Status: "running" })
@@ -227,7 +240,9 @@ internal sealed class CodingTerminalService(
         EnsureReady();
         var entry = Require(ownerUserId, conversationId, terminalId);
         var sessionId = ReadSessionId(entry) ?? throw new CodingConflictException("The terminal is not running.");
-        var result = await runtime.ExecuteInteractiveAsync(entry.Root, entry.Id, arguments(sessionId), null, cancellationToken);
+        if (GenerationEnded(entry)) throw new CodingConflictException("The terminal ended with its execution environment.");
+        var result = await entry.Lease.Runtime.ExecuteInteractiveAsync(entry.Root, entry.Id, arguments(sessionId), null, cancellationToken);
+        owners.MarkActivity(ownerUserId);
         if (result.Status == "execution_failed")
             throw new CodingConflictException(result.Error ?? "The terminal did not accept the request.");
         lock (_gate) entry.LastActivity = clock.GetUtcNow();
@@ -302,7 +317,7 @@ internal sealed class CodingTerminalService(
         lock (_gate) entry.Viewers++;
         try
         {
-            await InteractiveTerminalEvents.StreamSessionAsync(context, lifetime, runtime, loggers, entry.AgentId, entry.Id,
+            await InteractiveTerminalEvents.StreamSessionAsync(context, lifetime, entry.Lease.Runtime, loggers, entry.AgentId, entry.Id,
                 sessionId, offset, window: true);
         }
         finally
@@ -390,7 +405,13 @@ internal sealed class CodingTerminalService(
     {
         await Task.Yield();
         string? failure = null;
-        try { await runtime.CloseInteractiveSessionsAsync(entry.AgentId, entry.Id, CancellationToken.None); }
+        try
+        {
+            if (!GenerationEnded(entry)) await entry.Lease.Runtime.CloseInteractiveSessionsAsync(entry.AgentId, entry.Id, CancellationToken.None);
+            // Its PTY cannot be asked any more. The row stays until that generation is proved terminated.
+            else if ((await owners.GetStatusAsync(entry.OwnerUserId, CancellationToken.None)).Generation == entry.Lease.Generation)
+                failure = "Terminal cleanup is unconfirmed: its execution environment has not been confirmed stopped.";
+        }
         catch (Exception exception)
         {
             failure = "Terminal cleanup is unconfirmed: " + TextBounds.BoundDiagnostic(exception.Message, 400);
@@ -417,7 +438,11 @@ internal sealed class CodingTerminalService(
         lock (_gate)
         {
             entry.Settlement = null;
-            if (failure is null) _entries.Remove(entry.Id);
+            if (failure is null)
+            {
+                _entries.Remove(entry.Id);
+                _ = entry.Lease.DisposeAsync();
+            }
             else
             {
                 entry.State = TerminalState.Unsettled;
@@ -429,9 +454,13 @@ internal sealed class CodingTerminalService(
         return failure is null;
     }
 
+    // Live handles do not survive a generation: a terminal whose lease is not the owner's running runtime has ended.
+    private bool GenerationEnded(Entry entry) => !ReferenceEquals(owners.TryRunning(entry.OwnerUserId), entry.Lease.Runtime);
+
     private async Task<InteractiveSessionSummary?> SummaryAsync(Entry entry, Guid sessionId, CancellationToken cancellationToken) =>
-        (await runtime.ListInteractiveSessionsAsync(entry.AgentId, entry.Id, cancellationToken))
-        .SingleOrDefault(session => session.SessionId == sessionId);
+        GenerationEnded(entry) ? null
+            : (await entry.Lease.Runtime.ListInteractiveSessionsAsync(entry.AgentId, entry.Id, cancellationToken))
+                .SingleOrDefault(session => session.SessionId == sessionId);
 
     private Entry Require(Guid ownerUserId, Guid conversationId, Guid terminalId)
     {
@@ -535,6 +564,7 @@ internal static class CodingTerminalEndpoints
     {
         try { return await action(); }
         catch (CodingTerminalUnavailableException exception) { return Results.Json(new { error = exception.Message }, statusCode: 503); }
+        catch (OwnerRuntimeUnavailableException exception) { return Results.Json(new { error = exception.Message, code = exception.Code }, statusCode: 503); }
         catch (CodingConflictException exception) { return Results.Conflict(new { error = exception.Message }); }
         catch (CodingWorktreeUnavailableException exception) { return CodingEndpoints.WorktreeUnavailable(exception); }
         catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }

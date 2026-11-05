@@ -258,7 +258,7 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
     private static DatabaseApplicationFactory CreateFactory(string cs, CurrentUser user, string? workspace,
         DeletionRuntime runtime) => new(cs, user, workspace, services =>
         {
-            services.RemoveAll<IExecRuntime>();
+            services.RemoveAll<IOwnerRuntimes>();
             services.AddSingleton<IExecRuntime>(runtime);
         });
 

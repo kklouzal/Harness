@@ -478,7 +478,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private const string ClosedSessionNote =
         "No browser session was open (never opened, closed, idle-expired or runtime restart), so it was opened at this URL. Earlier cookies, storage and tabs were not restored; use state_load if you saved them.";
 
-    private readonly WorkspaceSettings _workspaces;
+    private readonly OwnerWorkspace _workspaces;
     private readonly TimeProvider _timeProvider;
     private readonly Func<string, Guid, PlaywrightPageTool.Arguments, CancellationToken,
         Task<PlaywrightPageResult>>? _runner;
@@ -511,7 +511,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private (Guid AgentId, Guid? ConversationId)? _closingScope;
 
     internal PlaywrightSessionManager(
-        WorkspaceSettings workspaces,
+        OwnerWorkspace workspaces,
         TimeProvider? timeProvider = null,
         bool startSweeper = true,
         Func<string, Guid, PlaywrightPageTool.Arguments, CancellationToken,

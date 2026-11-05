@@ -495,7 +495,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 providerPromptMetrics: metrics, providerDisplayName: label, execRuntime: runtime);
 
             Assert.Equal(0, runtime.CallCount);
-            Assert.False(File.Exists(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "big.txt")));
+            Assert.False(File.Exists(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "big.txt")));
             var tools = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
             Assert.Equal([("cut-1", "malformed_arguments"), ("cut-2", "malformed_arguments")],
                 tools.Select(tool => (tool.ProviderCallId, tool.Status)));
@@ -553,7 +553,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     accepted = await steering.ApplyAsync(fixture.UserId, fixture.RunId, "steer-tools",
                         "Also run the tests.", token);
-                    return await ExecTool.ExecuteAsync("printf working", workspace.EnsureAgentWorkspace(fixture.AgentId),
+                    return await ExecTool.ExecuteAsync("printf working", workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),
                         TimeSpan.FromSeconds(10), token, Guid.NewGuid());
                 }
             };

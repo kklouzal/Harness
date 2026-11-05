@@ -66,7 +66,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 TestContext.Current.CancellationToken);
             Assert.Equal(DenyRuleMutationStatus.Succeeded, secrets.Status);
             var workspace = Workspace(fixture);
-            var root = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var root = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             Directory.CreateDirectory(Path.Combine(root, "secrets"));
             Directory.CreateDirectory(Path.Combine(root, ".git"));
             await File.WriteAllTextAsync(Path.Combine(root, "secrets", "key"), "s3cret\n", TestContext.Current.CancellationToken);
@@ -149,7 +149,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             using var missing = new BashParserLibrary(Path.Combine(Path.GetTempPath(), $"absent-{Guid.NewGuid():N}", BashParserLibrary.FileName));
             var workspace = Workspace(fixture);
-            await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "a.txt"), "a\n",
+            await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "a.txt"), "a\n",
                 TestContext.Current.CancellationToken);
             var runtime = new RecordingExecRuntime(workspace);
             await RunToolGroupAsync(fixture, workspace, runtime, DenyRulePolicy(fixture, missing),

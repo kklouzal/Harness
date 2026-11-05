@@ -32,7 +32,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 update.Parameters.AddWithValue("stderr", ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stderr.log"));
                 await update.ExecuteNonQueryAsync();
             }
-            var agentPath = Path.Combine(workspace.RootPath, fixture.AgentId.ToString("D"));
+            var agentPath = Path.Combine(workspace.OwnerRoot(fixture.UserId), fixture.AgentId.ToString("D"));
             Assert.False(Directory.Exists(agentPath));
             using var broadcaster = new AssistantDeltaBroadcaster();
             using var cancellations = new ExecJobCancellationCoordinator();
@@ -48,7 +48,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             Assert.False(Directory.Exists(agentPath));
 
             await using var application = new DatabaseApplicationFactory(fixture.ConnectionString,
-                new CurrentUser(fixture.UserId, "Output observer"), workspace.RootPath);
+                new CurrentUser(fixture.UserId, "Output observer"), workspace.ManagedRootPath);
             using var client = application.CreateClient();
             using var response = await client.GetAsync($"/api/conversations/{fixture.ConversationId}/exec-jobs/{job}");
             Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
@@ -64,7 +64,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            if (Directory.Exists(workspace.RootPath)) Directory.Delete(workspace.RootPath, recursive: true);
+            if (Directory.Exists(workspace.ManagedRootPath)) Directory.Delete(workspace.ManagedRootPath, recursive: true);
         }
     }
 
@@ -192,6 +192,96 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         }
     }
 
+    private static async Task<Guid> RunningJob(Fixture fixture, Guid? lifecycle)
+    {
+        var job = await InsertJob(fixture, "sleep 1");
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            UPDATE exec_jobs SET status='running', started_at=clock_timestamp(), execution_lifecycle_generation=@lifecycle WHERE id=@job;
+            """, connection);
+        command.Parameters.AddWithValue("job", job);
+        command.Parameters.Add("lifecycle", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)lifecycle ?? DBNull.Value;
+        await command.ExecuteNonQueryAsync();
+        return job;
+    }
+
+    private static async Task<(string Status, bool Settled)> JobRow(Fixture fixture, Guid job) =>
+        (await Scalar<string>(fixture.ConnectionString, "SELECT status FROM exec_jobs WHERE id=@id", job),
+            await Scalar<bool>(fixture.ConnectionString, "SELECT process_settled_at IS NOT NULL FROM exec_jobs WHERE id=@id", job));
+
+    // AC41, AC42: one generation's proof settles only its owner's rows, and never work a worker here still owns.
+    [PostgreSqlFact]
+    public async Task AGenerationSettlesOnlyItsOwnersRowsAndLeavesWorkStillOwnedHere()
+    {
+        var (fixture, foreign) = (await CreateFixture(), await CreateFixture());
+        var workspace = Workspace(fixture);
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var recovery = new OwnerGenerationRecovery(new ExecJobRecovery(
+                PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wake, broadcaster, cancellations));
+            var (old, current) = (Guid.NewGuid(), Guid.NewGuid());
+            var orphan = await RunningJob(fixture, old);
+            var undispatched = await RunningJob(fixture, null);
+            var owned = await RunningJob(fixture, old);
+            var other = await RunningJob(foreign, old);
+            using var registration = cancellations.Register(owned, token);
+
+            await recovery.OnGenerationReadyAsync(fixture.UserId, current, new TestExecRuntime(workspace), token);
+            var settled = await JobRow(fixture, orphan);
+            Assert.Equal(("interrupted", true), settled);
+            Assert.Contains("execution environment ended", await Scalar<string>(fixture.ConnectionString, "SELECT error FROM exec_jobs WHERE id=@id", orphan), StringComparison.Ordinal);
+            // The job this start may be for has no generation yet, and one a worker holds is that worker's to finish.
+            Assert.Equal(("running", false), await JobRow(fixture, undispatched));
+            Assert.Equal(("running", false), await JobRow(fixture, owned));
+            Assert.Equal(("running", false), await JobRow(foreign, other));
+
+            // Proof about one generation says nothing about another.
+            await recovery.OnGenerationStoppedAsync(foreign.UserId, current, token);
+            Assert.Equal(("running", false), await JobRow(foreign, other));
+            await recovery.OnGenerationStoppedAsync(foreign.UserId, old, token);
+            Assert.Equal(("interrupted", true), await JobRow(foreign, other));
+        }
+        finally { await DeleteSchedulingFixtures(fixture, foreign); }
+    }
+
+    // AC41, spec 13.5: server start needs no live runtime, and proves nothing about a live generation.
+    [PostgreSqlFact]
+    public async Task ServerStartSettlesWhatCannotBeLiveAndLeavesTheLiveGeneration()
+    {
+        var fixture = await CreateFixture();
+        var workspace = Workspace(fixture);
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var live = Guid.NewGuid();
+            // Nothing here may reach a runtime: a stopped owner has none.
+            var owners = new TestOwnerRuntimes { Status = new(OwnerRuntimeStates.Ready, live, null, null, false) };
+            using var worker = Worker(fixture, workspace, wake, cancellations, broadcaster, owners: owners);
+            var inLive = await RunningJob(fixture, live);
+            var inOld = await RunningJob(fixture, Guid.NewGuid());
+            var neverDispatched = await RunningJob(fixture, null);
+            await worker.ReconcileAtServerStartAsync(token);
+            Assert.Equal(("running", false), await JobRow(fixture, inLive));
+            Assert.Equal(("interrupted", true), await JobRow(fixture, inOld));
+            Assert.Equal(("interrupted", true), await JobRow(fixture, neverDispatched));
+
+            // Stopped is proof that generation ended too.
+            owners.Status = new(OwnerRuntimeStates.Stopped, null, null, null, false);
+            await worker.ReconcileAtServerStartAsync(token);
+            Assert.Equal(("interrupted", true), await JobRow(fixture, inLive));
+            Assert.Equal(0, owners.AcquireAttempts);
+        }
+        finally { await DeleteSchedulingFixtures(fixture); }
+    }
+
     [PostgreSqlFact]
     public async Task CancelledPendingLeaseSurvivesMetadataRecoveryUntilActualFencedProcessJoin()
     {
@@ -205,16 +295,20 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             using var cancellations = new ExecJobCancellationCoordinator();
             using var wake = new ExecJobWakeSignal();
             var store = Store(fixture, workspace, wake, broadcaster, cancellations, execRuntime: runtime);
-            using var worker = Worker(fixture, workspace, wake, cancellations, broadcaster, runtime: runtime);
+            var generation = Guid.NewGuid();
+            var owners = new TestOwnerRuntimes(runtime) { Status = new(OwnerRuntimeStates.Ready, generation, null, null, false) };
+            using var worker = Worker(fixture, workspace, wake, cancellations, broadcaster, owners: owners);
             var job = await InsertJob(fixture, "printf native-ready; while :; do sleep 1; done", "unlimited", -1);
             Assert.Equal(job, (await worker.ClaimAsync())!.Id);
             var fence = runtime.FileExecutionFence;
             var stdout = ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stdout.log");
             var stderr = ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stderr.log");
             await PersistFixtureFence(fixture, job, fence);
-            execution = runtime.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(fixture.AgentId), job, fence,
+            await Scalar<int>(fixture.ConnectionString,
+                $"UPDATE exec_jobs SET execution_lifecycle_generation='{generation:D}' WHERE id=@id RETURNING 1", job);
+            execution = runtime.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(fixture.UserId, fixture.AgentId), job, fence,
                 "printf native-ready; while :; do sleep 1; done", stdout, stderr, null, TestContext.Current.CancellationToken);
-            var output = Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), stdout);
+            var output = Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), stdout);
             using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
                 while (!File.Exists(output) || new FileInfo(output).Length == 0)
                     await Task.Delay(20, deadline.Token);
@@ -222,17 +316,18 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             await store.CancelAsync(fixture.UserId, fixture.ConversationId, job, TestContext.Current.CancellationToken);
             await Scalar<int>(fixture.ConnectionString,
                 "UPDATE exec_jobs SET output_drained=false WHERE id=@id RETURNING 1", job);
-            await worker.InterruptRunningAsync(TestContext.Current.CancellationToken);
+            // A server restart proves nothing about a job in the owner's live generation.
+            await worker.ReconcileAtServerStartAsync(TestContext.Current.CancellationToken);
             var held = await store.ReadCapacityAsync(fixture.UserId, TestContext.Current.CancellationToken);
             Assert.Equal(1, held.ServiceOccupied);
             Assert.Equal(1, held.ServiceQuarantined);
             Assert.False(await Scalar<bool>(fixture.ConnectionString,
                 "SELECT process_settled_at IS NOT NULL FROM exec_jobs WHERE id=@id", job));
-            var cutoff = await Scalar<DateTime>(fixture.ConnectionString, "SELECT clock_timestamp() WHERE @id IS NOT NULL", job);
-            var proof = await runtime.RecoverFileExecutionsAsync(TestContext.Current.CancellationToken);
-            Assert.True(proof.SettlementConfirmed);
+            // That generation connecting does: it joins the process, then settles the row on that proof.
+            var recovery = new OwnerGenerationRecovery(new ExecJobRecovery(
+                PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), wake, broadcaster, cancellations));
+            await recovery.OnGenerationReadyAsync(fixture.UserId, generation, runtime, TestContext.Current.CancellationToken);
             Assert.True((await execution.WaitAsync(TimeSpan.FromSeconds(10))).ProcessSettlementConfirmed);
-            await worker.InterruptRunningAsync(TestContext.Current.CancellationToken, proof, cutoff);
             Assert.True(await Scalar<bool>(fixture.ConnectionString,
                 "SELECT process_settled_at IS NOT NULL FROM exec_jobs WHERE id=@id", job));
             Assert.Equal("cancelled", await Scalar<string>(fixture.ConnectionString, "SELECT status FROM exec_jobs WHERE id=@id", job));
@@ -529,7 +624,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         foreach (var fixture in fixtures)
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -594,7 +689,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -624,9 +719,9 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 var wakeStore = new ConversationWakeStore(configuration, new ConversationWakeSignal());
                 using var worker = new ExecJobWorker(configuration, workspace.AgentRoots(),
                     new ExecJobWakeSignal(), cancellations, ready, broadcaster,
-                    new TestExecRuntime(workspace, fileExecution: _ => throwFromRuntime
+                    new TestOwnerRuntimes(new TestExecRuntime(workspace, fileExecution: _ => throwFromRuntime
                         ? Task.FromException<ExecFileResult>(new InvalidOperationException(diagnostic))
-                        : Task.FromResult(new ExecFileResult("execution_failed", null, diagnostic, 0, 0))),
+                        : Task.FromResult(new ExecFileResult("execution_failed", null, diagnostic, 0, 0)))),
                     NullLogger<ExecJobWorker>.Instance, wakeStore);
                 var jobId = await InsertJob(fixture, "not executed by the fake runtime");
                 var claim = await worker.ClaimAsync(TestContext.Current.CancellationToken);
@@ -645,7 +740,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(workspace.RootPath, true);
+            Directory.Delete(workspace.ManagedRootPath, true);
         }
     }
 
@@ -667,9 +762,9 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             var polls = 0;
             worker = new ExecJobWorker(configuration, workspace.AgentRoots(), new ExecJobWakeSignal(),
                 cancellations, readiness, broadcaster,
-                new TestExecRuntime(workspace, () => ++polls == 1
+                new TestOwnerRuntimes(runningOwners: [fixture.UserId], runtime: new TestExecRuntime(workspace, () => ++polls == 1
                     ? Task.FromResult<RuntimeLifecycleSnapshot?>(null)
-                    : Task.FromException<RuntimeLifecycleSnapshot?>(failure)),
+                    : Task.FromException<RuntimeLifecycleSnapshot?>(failure))),
                 NullLogger<ExecJobWorker>.Instance, wakeStore);
             var jobId = await InsertJob(fixture, "while true; do sleep 1; done");
 
@@ -689,7 +784,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 worker.Dispose();
             }
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -732,7 +827,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -791,7 +886,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             job = await ReadOnlyJob(fixture.ConnectionString);
             Assert.Equal("failed", job.Status);
             Assert.Equal(7, job.ExitCode);
-            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var expectedHome = Path.Combine(agentWorkspace, ".home");
             Assert.Equal(expectedHome.Length, job.StdoutBytes);
             Assert.Equal(9, job.StderrBytes);
@@ -855,7 +950,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -882,12 +977,12 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             var completed = await ReadJob(fixture.ConnectionString, jobId);
             Assert.Equal("succeeded", completed.Status);
             Assert.Equal("unlimited", await File.ReadAllTextAsync(Path.Combine(
-                workspace.EnsureAgentWorkspace(fixture.AgentId), completed.StdoutPath!)));
+                workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), completed.StdoutPath!)));
         }
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -941,7 +1036,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -958,7 +1053,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             var store = Store(fixture, workspace, wake, broadcaster, cancellations);
             var worker = Worker(fixture, workspace, wake, cancellations, broadcaster);
             var releasePath = Path.Combine(
-                workspace.EnsureAgentWorkspace(fixture.AgentId), "release-status-wait");
+                workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "release-status-wait");
             var jobId = await InsertJob(
                 fixture,
                 "while [ ! -f release-status-wait ]; do sleep 0.02; done; printf completed");
@@ -989,7 +1084,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -1024,7 +1119,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -1060,7 +1155,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -1088,7 +1183,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 "Background command exceeded the configured 1 second timeout.",
                 timedOut.Error);
             Assert.Equal("before-timeout", await File.ReadAllTextAsync(Path.Combine(
-                workspace.EnsureAgentWorkspace(fixture.AgentId), timedOut.StdoutPath!)));
+                workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), timedOut.StdoutPath!)));
 
             var cancelledJob = await InsertJob(fixture, "printf before-cancel; sleep 30");
             var cancelledClaim = await worker.ClaimAsync();
@@ -1103,7 +1198,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -1114,7 +1209,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         try
         {
             var workspace = Workspace(fixture);
-            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             using var broadcaster = new AssistantDeltaBroadcaster();
             using var cancellations = new ExecJobCancellationCoordinator();
             var wake = new ExecJobWakeSignal();
@@ -1135,7 +1230,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-            Directory.Delete(Workspace(fixture).RootPath, true);
+            Directory.Delete(Workspace(fixture).ManagedRootPath, true);
         }
     }
 
@@ -1143,9 +1238,9 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
     public async Task TailReadsRequireTheExactJobPathInsideTheOwningAgentWorkspace()
     {
         var root = Path.Combine(Path.GetTempPath(), "harness-exec-tail-tests", Guid.NewGuid().ToString("N"));
-        var workspace = new WorkspaceSettings(root);
-        var owningAgent = workspace.EnsureAgentWorkspace(Guid.NewGuid());
-        var otherAgent = workspace.EnsureAgentWorkspace(Guid.NewGuid());
+        var workspace = TestWorkspaces.Create(root);
+        var owningAgent = workspace.EnsureAgentWorkspace(TestWorkspaces.Owner, Guid.NewGuid());
+        var otherAgent = workspace.EnsureAgentWorkspace(TestWorkspaces.Owner, Guid.NewGuid());
         var conversationId = Guid.NewGuid();
         var jobId = Guid.NewGuid();
         var relativePath = ExecJobStore.JobOutputPath(conversationId, jobId, "stdout.log");
@@ -1308,7 +1403,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         IExecRuntime? execRuntime = null) => new(
         PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
         workspace.AgentRoots(), wake, broadcaster, cancellations,
-        conversationWakeStore, conversationWakeSignal, schedulingPolicy, execRuntime);
+        conversationWakeStore, conversationWakeSignal, schedulingPolicy, execRuntime is null ? null : new TestOwnerRuntimes(execRuntime));
 
     private static ExecJobWorker Worker(Fixture fixture, WorkspaceSettings workspace,
         ExecJobWakeSignal wake, ExecJobCancellationCoordinator cancellations,
@@ -1316,14 +1411,15 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         ConversationWakeStore? conversationWakeStore = null,
         ConversationWakeSignal? conversationWakeSignal = null,
         ExecJobSchedulingPolicy? schedulingPolicy = null,
-        TestExecRuntime? runtime = null)
+        TestExecRuntime? runtime = null,
+        IOwnerRuntimes? owners = null)
     {
         var readiness = new DatabaseInitializationReadiness();
         readiness.MarkReady();
         return new ExecJobWorker(
             PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
             workspace.AgentRoots(), wake, cancellations, readiness, broadcaster,
-            runtime ?? new TestExecRuntime(workspace),
+            owners ?? new TestOwnerRuntimes(runtime ?? new TestExecRuntime(workspace)),
             NullLogger<ExecJobWorker>.Instance,
             conversationWakeStore,
             conversationWakeSignal, schedulingPolicy: schedulingPolicy);
@@ -1333,7 +1429,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
     {
         var root = Path.Combine(Path.GetTempPath(), "harness-exec-job-tests", fixture.RunId.ToString("N"));
         Directory.CreateDirectory(root);
-        return new WorkspaceSettings(root);
+        return TestWorkspaces.Create(root);
     }
 
     private sealed class TestExecRuntime(
@@ -1351,7 +1447,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         public Task<ExecFileResult> ExecuteBackgroundAsync(ExecRootDescriptor root, Guid id, ExecFileFence fence, string command,
             string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token) =>
             _files.DispatchAsync(fence, id, (owner, lifetime) => fileExecution?.Invoke(lifetime)
-                ?? ExecFileExecution.ExecuteAsync(command, workspaces.EnsureAgentWorkspace(root.AgentId), stdoutPath, stderrPath,
+                ?? ExecFileExecution.ExecuteAsync(command, workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId), stdoutPath, stderrPath,
                     timeout, lifetime, false, owner), CancellationToken.None).WaitAsync(token);
         public Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
             lifecycle?.Invoke() ?? Task.FromResult<RuntimeLifecycleSnapshot?>(null);
@@ -1365,7 +1461,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             CancellationToken cancellationToken) =>
             ExecTool.ExecuteAsync(
                 command,
-                workspaces.EnsureAgentWorkspace(root.AgentId),
+                workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId),
                 timeout,
                 cancellationToken,
                 executionId);

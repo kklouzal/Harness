@@ -18,6 +18,12 @@ internal sealed class ExecJobCancellationCoordinator : IDisposable
         }
     }
 
+    /// <summary>The jobs a worker in this process owns right now; recovery leaves those to it.</summary>
+    internal Guid[] ActiveIds()
+    {
+        lock (_gate) return _entries.Where(entry => entry.Value.Registered).Select(entry => entry.Key).ToArray();
+    }
+
     internal void Cancel(Guid id)
     {
         Entry entry;

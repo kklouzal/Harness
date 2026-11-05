@@ -301,7 +301,7 @@ public sealed class CommandRegistryTests : IDisposable
     [Fact]
     public async Task ManagedInterpolationRecordsOutputFailuresAndNeverExecutesArgumentText()
     {
-        var runner = new CommandInterpolationRunner(null, new AllowAllPolicy(),
+        var runner = new CommandInterpolationRunner(new TestOwnerRuntimes(new InProcessExecRuntime(_ => _root)), new AllowAllPolicy(),
             NullLogger<CommandInterpolationRunner>.Instance);
         var arguments = "\"$(touch injected)\" `touch injected2`; touch injected3";
         var outcome = await runner.RunAsync(Route(), Root(Guid.NewGuid()), Template(),
@@ -325,7 +325,7 @@ public sealed class CommandRegistryTests : IDisposable
     [Fact]
     public async Task InterpolationTimesOutPerCommandAndRecordsCommandsBeyondTheBudget()
     {
-        var runner = new CommandInterpolationRunner(null, new AllowAllPolicy(),
+        var runner = new CommandInterpolationRunner(new TestOwnerRuntimes(new InProcessExecRuntime(_ => _root)), new AllowAllPolicy(),
             NullLogger<CommandInterpolationRunner>.Instance)
         {
             CommandTimeout = TimeSpan.FromSeconds(1),
@@ -344,7 +344,7 @@ public sealed class CommandRegistryTests : IDisposable
     public async Task PolicyDenialRefusesTheWholeTemplateBeforeAnyCommandRuns()
     {
         var policy = new DenyPolicy("rm");
-        var runner = new CommandInterpolationRunner(null, policy, NullLogger<CommandInterpolationRunner>.Instance);
+        var runner = new CommandInterpolationRunner(new TestOwnerRuntimes(new InProcessExecRuntime(_ => _root)), policy, NullLogger<CommandInterpolationRunner>.Instance);
         var outcome = await runner.RunAsync(Route(), Root(Guid.NewGuid()), Template(),
             ["touch first", "rm -rf build"], [], null, TestContext.Current.CancellationToken);
         Assert.Equal("`rm -rf build` is denied: rule forbids rm", outcome.DeniedReason);
@@ -359,7 +359,7 @@ public sealed class CommandRegistryTests : IDisposable
     public async Task RuntimeInterpolationSharesOneScopeAndAlwaysJoinsIt()
     {
         var runtime = new RecordingRuntime { FailSecond = true };
-        var runner = new CommandInterpolationRunner(runtime, new AllowAllPolicy(),
+        var runner = new CommandInterpolationRunner(new TestOwnerRuntimes(runtime), new AllowAllPolicy(),
             NullLogger<CommandInterpolationRunner>.Instance);
         var agent = Guid.NewGuid();
         var outcome = await runner.RunAsync(Route(), Root(agent), Template(),
@@ -373,7 +373,7 @@ public sealed class CommandRegistryTests : IDisposable
         Assert.Equal((agent, runtime.Executions[0].Scope), Assert.Single(runtime.Closed));
 
         var cleanupFails = new RecordingRuntime { FailClose = true };
-        var unconfirmed = await new CommandInterpolationRunner(cleanupFails, new AllowAllPolicy(),
+        var unconfirmed = await new CommandInterpolationRunner(new TestOwnerRuntimes(cleanupFails), new AllowAllPolicy(),
             NullLogger<CommandInterpolationRunner>.Instance).RunAsync(Route(), Root(agent), Template(),
             ["echo one"], [], null, TestContext.Current.CancellationToken);
         Assert.Contains("could not be closed and joined", unconfirmed.Failure, StringComparison.Ordinal);
@@ -401,14 +401,14 @@ public sealed class CommandRegistryTests : IDisposable
     }
 
     private CommandExecutionRoot Root(Guid agent) => new(new ExecutionRoot(
-        ExecutionRootKind.Agent, agent, null, null, _root, _root, CodingMode.Build));
+        ExecutionRootKind.Agent, TestWorkspaces.Owner, agent, null, null, _root, _root, CodingMode.Build));
 
     [Fact]
     public async Task InterpolatedCommandsAreDecidedByTheExecDispatchPolicies()
     {
         var seen = new List<(ToolPolicySubject Subject, ToolPolicyOperation Operation)>();
         var services = new ServiceCollection()
-            .AddSingleton(new ExecutionRootResolver(new WorkspaceSettings(_root), NoCodingRootSource.Instance))
+            .AddSingleton(new ExecutionRootResolver(TestWorkspaces.Create(_root), NoCodingRootSource.Instance))
             .AddSingleton<IToolCallPolicy>(new RefusingToolPolicy("rm", seen))
             .AddSingleton<ToolCallPolicyChain>()
             .BuildServiceProvider();

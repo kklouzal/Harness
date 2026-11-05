@@ -286,19 +286,20 @@ public sealed class MediaLimitsTests
 
     private sealed class Rig : IDisposable
     {
-        internal readonly string Root = Directory.CreateTempSubdirectory("harness-media-test-").FullName;
+        internal readonly string Managed = Directory.CreateTempSubdirectory("harness-media-test-").FullName;
+        internal string Root => Path.Combine(Managed, WorkspaceSettings.UsersDirectory, TestWorkspaces.Owner.ToString("D"));
         internal readonly LocalFfmpegRuntime Runtime;
         internal readonly MediaAdmission Admission;
 
         internal Rig()
         {
             Runtime = new(Root);
-            Admission = new(new WorkspaceSettings(Root), Runtime, new ConfigurationBuilder().Build(), TimeProvider.System);
+            Admission = new(TestWorkspaces.Create(Managed), new TestOwnerRuntimes(Runtime), new ConfigurationBuilder().Build(), TimeProvider.System);
         }
 
         internal string JobsDirectory => Path.Combine(Root, MediaStorage.RootDirectory, MediaStorage.JobsDirectory);
 
-        public void Dispose() => Directory.Delete(Root, recursive: true);
+        public void Dispose() => Directory.Delete(Managed, recursive: true);
     }
 
     private static EffectiveMediaLimits Limits(long bytes) => new(bytes, bytes, bytes, "override");
@@ -328,7 +329,7 @@ public sealed class MediaLimitsTests
     {
         using var rig = new Rig();
         var png = await NoisePngAsync(64, 64);
-        var result = await rig.Admission.AdmitAsync(new("a.png", png, Limits(MiB), true, false, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
+        var result = await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "a.png", png, Limits(MiB), true, false, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
         Assert.Equal(0, rig.Runtime.Attempts);
         Assert.False(JsonNode.Parse(result.Content)!.AsObject().ContainsKey("compressed"));
         Assert.Equal(png.Length, result.MediaPreview!.Content.Length);
@@ -342,7 +343,7 @@ public sealed class MediaLimitsTests
         var original = (byte[])png.Clone();
         var limit = png.Length / 2;
         var token = TestContext.Current.CancellationToken;
-        var result = await rig.Admission.AdmitAsync(new("shots/big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
+        var result = await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "shots/big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
         var receipt = JsonNode.Parse(result.Content)!.AsObject();
         Assert.True((bool)receipt["compressed"]!);
         var compression = receipt["compression"]!;
@@ -354,11 +355,11 @@ public sealed class MediaLimitsTests
         Assert.Equal(original, png); // The stored file does not change.
         Assert.Empty(Directory.GetDirectories(rig.JobsDirectory)); // The job's scratch is gone.
         var attempts = rig.Runtime.Attempts;
-        var again = await rig.Admission.AdmitAsync(new("shots/big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
+        var again = await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "shots/big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
         Assert.Equal(attempts, rig.Runtime.Attempts); // The digest and limit are its key.
         Assert.True((bool)JsonNode.Parse(again.Content)!["compressed"]!);
         // A different limit is a different copy.
-        await rig.Admission.AdmitAsync(new("shots/big.png", png, Limits(limit - 1000), true, false, false, null, Guid.NewGuid()), token);
+        await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "shots/big.png", png, Limits(limit - 1000), true, false, false, null, Guid.NewGuid()), token);
         Assert.True(rig.Runtime.Attempts > attempts);
     }
 
@@ -369,11 +370,11 @@ public sealed class MediaLimitsTests
         var png = await NoisePngAsync(1400, 1000);
         var limit = png.Length / 2;
         var token = TestContext.Current.CancellationToken;
-        await rig.Admission.AdmitAsync(new("big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
+        await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
         var derived = Directory.GetFiles(Path.Combine(rig.Root, MediaStorage.RootDirectory, MediaStorage.DerivedDirectory)).Single();
         await File.WriteAllBytesAsync(derived, new byte[100], token);
         var attempts = rig.Runtime.Attempts;
-        var result = await rig.Admission.AdmitAsync(new("big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
+        var result = await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "big.png", png, Limits(limit), true, false, false, null, Guid.NewGuid()), token);
         Assert.True(rig.Runtime.Attempts > attempts);
         Assert.NotNull(result.Image);
     }
@@ -384,7 +385,7 @@ public sealed class MediaLimitsTests
         using var rig = new Rig();
         var png = await NoisePngAsync(1400, 1000);
         var failure = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(
-            new("noise.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
+            new(TestWorkspaces.Owner, "noise.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
         Assert.Equal(NodeErrors.MediaUnusableAfterCompression, failure.Code);
         Assert.Equal(MediaCompressionPlan.MaxAttempts, rig.Runtime.Attempts);
         Assert.Contains("noise.png", failure.Message);
@@ -403,10 +404,10 @@ public sealed class MediaLimitsTests
         var png = await NoisePngAsync(1400, 1000);
         var token = TestContext.Current.CancellationToken;
         rig.Runtime.Intercept = _ => new(false, "decoder exploded");
-        var failed = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(new("x.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), token));
+        var failed = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "x.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), token));
         Assert.Contains("decoder exploded", failed.Message);
         rig.Runtime.Intercept = _ => throw new HttpRequestException("sidecar away");
-        var unsettled = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(new("x.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), token));
+        var unsettled = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "x.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), token));
         Assert.Equal(NodeErrors.MediaUnusableAfterCompression, unsettled.Code);
         Assert.Contains("sidecar away", unsettled.Message);
         Assert.Empty(Directory.GetDirectories(rig.JobsDirectory));
@@ -418,7 +419,7 @@ public sealed class MediaLimitsTests
         using var rig = new Rig();
         var mp4 = await FfmpegAsync(".mp4", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=24:d=6", "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p");
         var limit = mp4.Length / 3;
-        var result = await rig.Admission.AdmitAsync(new("clip.mp4", mp4, Limits(limit), false, true, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
+        var result = await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "clip.mp4", mp4, Limits(limit), false, true, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
         var receipt = JsonNode.Parse(result.Content)!.AsObject();
         Assert.True((bool)receipt["compressed"]!);
         Assert.True((long)receipt["compression"]!["sent_bytes"]! <= limit);
@@ -432,7 +433,7 @@ public sealed class MediaLimitsTests
         using var rig = new Rig();
         var mp4 = await FfmpegAsync(".mp4", "-f", "lavfi", "-i", "color=c=black:s=64x64:r=1:d=121", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p");
         var failure = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(
-            new("long.mp4", mp4, Limits(mp4.Length - 1), false, true, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
+            new(TestWorkspaces.Owner, "long.mp4", mp4, Limits(mp4.Length - 1), false, true, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
         Assert.Equal(NodeErrors.MediaUnusableAfterCompression, failure.Code);
         Assert.Contains("never trims", failure.Message);
         Assert.Equal(0, rig.Runtime.Attempts);
@@ -445,7 +446,7 @@ public sealed class MediaLimitsTests
         var wav = await FfmpegAsync(".wav", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", "-ac", "2", "-c:a", "pcm_s16le");
         var facts = MediaAdmission.WavFacts(wav);
         Assert.Equal((2, 48_000), (facts.Channels, facts.SampleRate));
-        var result = await rig.Admission.AdmitAsync(new("a.wav", wav, Limits(wav.Length / 4), false, false, true, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
+        var result = await rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "a.wav", wav, Limits(wav.Length / 4), false, false, true, null, Guid.NewGuid()), TestContext.Current.CancellationToken);
         Assert.True((bool)JsonNode.Parse(result.Content)!["compressed"]!);
         Assert.NotNull(result.Audio);
     }
@@ -456,7 +457,7 @@ public sealed class MediaLimitsTests
         using var rig = new Rig();
         var png = await NoisePngAsync(64, 64);
         var failure = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(
-            new("a.png", png, Limits(1), false, true, true, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
+            new(TestWorkspaces.Owner, "a.png", png, Limits(1), false, true, true, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
         Assert.Equal(NodeErrors.ModelLacksModality, failure.Code);
         Assert.Equal(0, rig.Runtime.Attempts);
     }

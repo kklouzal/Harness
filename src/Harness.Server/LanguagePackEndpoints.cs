@@ -30,8 +30,17 @@ internal static class LanguagePackEndpoints
         app.MapDelete("/api/language-packs/{id}", async (string id, LanguagePackManager manager, LanguagePackStore store,
             CurrentIdentity identity, CancellationToken token) =>
             await ReplyAsync(await manager.RequestUninstallAsync(id, identity.User.Id, token), id, manager, store, token));
-        app.MapGet("/api/language-packs/runtime", async (IExecRuntime runtime, CancellationToken token) =>
+        app.MapGet("/api/language-packs/runtime", async (IOwnerRuntimes owners, CurrentIdentity identity, CancellationToken token) =>
         {
+            // Passive: the caller's own environment, reported as stopped rather than started to ask.
+            if (owners.TryRunning(identity.User.Id) is not { } runtime)
+                return Results.Ok(new
+                {
+                    status = "stopped",
+                    error = (string?)null,
+                    limits = (object?)null,
+                    sessions = Array.Empty<object>()
+                });
             try
             {
                 var reply = await runtime.PostLanguageRuntimeAsync<LanguageStatusReply>("v1/language/status",

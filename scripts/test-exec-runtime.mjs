@@ -332,10 +332,8 @@ function settled(result, status) {
   await Promise.all(['owned-started', 'other-started', 'background-started'].map(file => marker(agent, file)));
   assert.equal((await close(agent, run)).foregroundClosed, 1);
   settled(await owned, 'cancelled');
-  for (const payload of [otherPayload, backgroundPayload]) {
-    const query = await request('/v1/file-executions/query', { fence, executionId: payload.executionId });
-    assert.equal(query.value.settlementConfirmed, false, 'Scoped close incorrectly stopped unrelated work');
-  }
+  const unrelated = await request('/v1/file-executions/state');
+  assert.equal(unrelated.value.occupied, 2, 'Scoped close incorrectly stopped unrelated work');
   assert.equal((await request('/v1/execute', ownedPayload)).status, 409, 'Duplicate command was accepted');
   assert.equal((await request('/v1/execute', command(agent, run, 'touch must-never-run'))).status, 409,
     'Closed run admitted a delayed command');
@@ -372,8 +370,8 @@ function settled(result, status) {
     'Supervisor death was mistaken for physical child settlement');
   const rejectedClose = await request('/v1/interactive', { action: 'close_run', agentId: agent, runId: damagedRun });
   assert.notEqual(rejectedClose.status, 200, 'Unconfirmed cleanup returned a success receipt');
-  const query = await request('/v1/file-executions/query', { fence, executionId: damagedPayload.executionId });
-  assert.equal(query.value.settlementConfirmed, false);
+  const damagedState = await request('/v1/file-executions/state');
+  assert.ok(damagedState.value.occupied >= 1, 'Unconfirmed settlement released its registry slot');
   assert.equal((await request('/v1/execute', damagedPayload)).status, 409);
   stage = 'forced background supervisor death';
   const damagedBackgroundId = randomUUID();

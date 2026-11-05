@@ -8,7 +8,8 @@ internal sealed class ProjectLayoutFixture : IDisposable
 {
     internal ProjectLayoutFixture(string? parent = null)
     {
-        Root = Path.Combine(parent ?? Path.GetTempPath(), "harness-roots-" + Guid.NewGuid().ToString("N"));
+        Managed = Path.Combine(parent ?? Path.GetTempPath(), "harness-roots-" + Guid.NewGuid().ToString("N"));
+        Root = Path.Combine(Managed, WorkspaceSettings.UsersDirectory, TestWorkspaces.Owner.ToString("D"));
         Project = Path.Combine(Root, "projects", ProjectId.ToString("D"));
         Repository = Path.Combine(Project, "repo.git");
         Worktree = Path.Combine(Project, "worktrees", ConversationId.ToString("D"));
@@ -18,17 +19,22 @@ internal sealed class ProjectLayoutFixture : IDisposable
     internal Guid AgentId { get; } = Guid.NewGuid();
     internal Guid ProjectId { get; } = Guid.NewGuid();
     internal Guid ConversationId { get; } = Guid.NewGuid();
+    /// <summary>The managed root, as the server sees it; <see cref="Root"/> is the owner's tree under it.</summary>
+    internal string Managed { get; }
     internal string Root { get; }
     internal string Project { get; }
     internal string Repository { get; }
     internal string Worktree { get; }
-    internal WorkspaceSettings Workspaces => new(Root);
+    /// <summary>This layout as an execution runtime sees it.</summary>
+    internal OwnerWorkspace Workspaces => new(Root);
+    /// <summary>This layout as the server sees it.</summary>
+    internal WorkspaceSettings Settings => TestWorkspaces.Create(Managed);
     internal string Administration => Path.Combine(Repository, "worktrees", ConversationId.ToString("D"));
 
     internal ExecRootDescriptor Descriptor(CodingMode mode) =>
-        ExecRootDescriptor.Worktree(AgentId, ProjectId, ConversationId, mode);
+        ExecRootDescriptor.Worktree(TestWorkspaces.Owner, AgentId, ProjectId, ConversationId, mode);
 
-    internal ExecRootDescriptor Setup => ExecRootDescriptor.Project(AgentId, ProjectId);
+    internal ExecRootDescriptor Setup => ExecRootDescriptor.Project(TestWorkspaces.Owner, AgentId, ProjectId);
 
     /// <summary>The directories `git init --bare` and `git worktree add` create.</summary>
     internal void CreateGitLayout()
@@ -39,7 +45,7 @@ internal sealed class ProjectLayoutFixture : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true);
+        if (Directory.Exists(Managed)) Directory.Delete(Managed, recursive: true);
     }
 
     // Writable policy tests must not live under /tmp or /dev/shm: those are
@@ -177,7 +183,7 @@ public sealed class ExecSandboxPolicyTests : IDisposable
         Assert.Null(setup.GitCommonDirectory);
         Assert.Null(setup.GitWorkTree);
 
-        var agent = ExecSandboxRoots.Prepare(_layout.Workspaces, ExecRootDescriptor.Agent(_layout.AgentId));
+        var agent = ExecSandboxRoots.Prepare(_layout.Workspaces, ExecRootDescriptor.Agent(TestWorkspaces.Owner, _layout.AgentId));
         Assert.Equal(Path.Combine(_layout.Root, _layout.AgentId.ToString("D")), agent.WorkingDirectory);
         Assert.Null(agent.Policy);
         Assert.Null(agent.GitDirectory);

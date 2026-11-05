@@ -39,15 +39,18 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         internal List<string> Calls { get; } = [];
         internal SmbCredential? LastCredential;
 
-        internal string Target(Guid id) => Path.Combine(workspaceRoot, ExecutionRootLayout.ProjectsDirectory, id.ToString("D"));
+        // The owner a project was last mounted for: the mount target is derived from both.
+        private readonly Dictionary<Guid, Guid> _owners = [];
+        internal string Target(Guid id) => Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, _owners[id].ToString("D"), ExecutionRootLayout.ProjectsDirectory, id.ToString("D"));
         internal string Share(Guid id) => Path.Combine(shares, _sources.TryGetValue(id, out var source)
             ? Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(source)) : id.ToString("D"));
 
-        public Task<StorageMountStatus> MountAsync(Guid projectId, RemoteStorageSettings settings, SmbCredential? credential,
+        public Task<StorageMountStatus> MountAsync(Guid ownerId, Guid projectId, RemoteStorageSettings settings, SmbCredential? credential,
             CancellationToken cancellationToken)
         {
             var storage = RemoteStorageValidation.Validate(settings, credential);
             Calls.Add($"mount {storage.Source}");
+            _owners[projectId] = ownerId;
             LastCredential = credential;
             if (ShareBySource) _sources[projectId] = storage.Source;
             if (!_mounted.Contains(projectId))
@@ -62,12 +65,12 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             return Task.FromResult(Status(projectId, true, storage.Source));
         }
 
-        public Task<StorageMountStatus> GetStatusAsync(Guid projectId, bool probe, CancellationToken cancellationToken) =>
+        public Task<StorageMountStatus> GetStatusAsync(Guid ownerId, Guid projectId, bool probe, CancellationToken cancellationToken) =>
             Task.FromResult(_mounted.Contains(projectId) ? Status(projectId, probe, null) : new(projectId, false, null, null, null, null, null));
 
         public Task<StorageMountList> ListAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
 
-        public Task<StorageUnmountResult> UnmountAsync(Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
+        public Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
         {
             Calls.Add($"unmount force={force} removeMountPoint={removeMountPoint}");
             if (FailUnmount.Contains(projectId)) throw new StorageHelperException("busy", "The share is busy.");
@@ -76,7 +79,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             return Task.FromResult(new StorageUnmountResult(projectId, was, force, removeMountPoint, null));
         }
 
-        public Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid projectId, CancellationToken cancellationToken)
+        public Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid ownerId, Guid projectId, CancellationToken cancellationToken)
         {
             Calls.Add("compatibility");
             return Task.FromResult(Report);
@@ -119,8 +122,8 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         var helper = new ShareHelper(workspaces, Path.Combine(root, "shares"));
         var factory = new DatabaseApplicationFactory(cs, owner, workspaces, services =>
         {
-            services.RemoveAll<IExecRuntime>();
-            services.AddSingleton<IExecRuntime>(new ManagedGitRuntime(new WorkspaceSettings(workspaces)));
+            services.RemoveAll<IOwnerRuntimes>();
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(workspaces))));
             services.RemoveAll<TimeProvider>();
             services.AddSingleton<TimeProvider>(clock);
             services.RemoveAll<IStorageHelper>();
@@ -165,7 +168,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
 
     private static async Task<string> RepositoryConfigAsync(Harness harness, Guid agent, Guid project, string key)
     {
-        var result = await harness.Get<CodingService>().Engine.RunAsync(ExecRootDescriptor.Project(agent, project),
+        var result = await harness.Get<CodingService>().Engine.RunAsync(ExecRootDescriptor.Project(harness.Owner.Id, agent, project),
             ["config", "--get", key], token: Token);
         return System.Text.Encoding.UTF8.GetString(result.Stdout).Trim();
     }
@@ -416,21 +419,21 @@ public sealed class RemoteProjectStoragePostgreSqlTests
 
         var interrupted = (await store.InsertProjectAsync(harness.Owner.Id, "Interrupted", "main", agent, null, null, Token, smb)).Id;
         await credentials.UpdateAsync(interrupted, new("replace", "harness", "pw"), Token);
-        await storage.EnsureMountedAsync(interrupted, smb, Token);
+        await storage.EnsureMountedAsync(harness.Owner.Id, interrupted, smb, Token);
         await store.SetStorageCompatibilityAsync(harness.Owner.Id, interrupted, SmbLike, Token);
         var partial = harness.Helper.Target(interrupted);
         Directory.CreateDirectory(Path.Combine(partial, "repo.git", "objects"));
         Directory.CreateDirectory(Path.Combine(partial, "worktrees", Guid.NewGuid().ToString("D")));
         Directory.CreateDirectory(Path.Combine(partial, "caches", "npm"));
-        await storage.UnmountAsync(interrupted, removeMountPoint: false, Token);
+        await storage.UnmountAsync(harness.Owner.Id, interrupted, removeMountPoint: false, Token);
 
         var foreign = (await store.InsertProjectAsync(harness.Owner.Id, "Foreign", "main", agent, null, null, Token, foreignShare)).Id;
         await credentials.UpdateAsync(foreign, new("replace", "harness", "pw"), Token);
-        await storage.EnsureMountedAsync(foreign, foreignShare, Token);
+        await storage.EnsureMountedAsync(harness.Owner.Id, foreign, foreignShare, Token);
         Directory.CreateDirectory(Path.Combine(harness.Helper.Target(foreign), "repo.git"));
         await File.WriteAllTextAsync(Path.Combine(harness.Helper.Target(foreign), "repo.git", "mine.txt"), "user data", Token);
         await File.WriteAllTextAsync(Path.Combine(harness.Helper.Target(foreign), "notes.txt"), "user data", Token);
-        await storage.UnmountAsync(foreign, removeMountPoint: false, Token);
+        await storage.UnmountAsync(harness.Owner.Id, foreign, removeMountPoint: false, Token);
 
         await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
         {

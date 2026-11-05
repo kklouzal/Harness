@@ -219,17 +219,6 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             entry.Settled ? cancellationError : "Owned process settlement is unconfirmed; lease remains quarantined. Controlled isolated-runtime restart/recovery is required.");
     }
 
-    internal ExecFileControlResult Query(ExecFileFence fence, Guid executionId)
-    {
-        lock (_gate)
-        {
-            Validate(fence);
-            return _entries.TryGetValue(executionId, out var entry)
-                ? new(fence, entry.Settled, executionId)
-                : new(fence, false, executionId, "Execution is not registered; absence alone is not settlement proof.");
-        }
-    }
-
     private void SettleLocked(Entry entry)
     {
         entry.Settled = true;

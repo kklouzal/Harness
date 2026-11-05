@@ -174,7 +174,7 @@ public sealed class CodingTerminalRuntimeTests
     {
         var agent = Guid.NewGuid();
         var start = new InteractiveRuntimeRequest("start", agent, Guid.NewGuid(), "shell", null, null, null, null, null, 0,
-            24, 80, 1, new(Guid.NewGuid(), 1), ExecRootDescriptor.Agent(agent), InteractiveRetention.Window);
+            24, 80, 1, new(Guid.NewGuid(), 1), ExecRootDescriptor.Agent(TestWorkspaces.Owner, agent), InteractiveRetention.Window);
         Assert.Equal("start", ExecRuntimeHost.ValidateInteractive(start)!.Action);
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidateInteractive(start with { Retention = "ring" }));
         var read = new InteractiveRuntimeRequest("read", agent, Guid.NewGuid(), null, Guid.NewGuid(), null, null, null,

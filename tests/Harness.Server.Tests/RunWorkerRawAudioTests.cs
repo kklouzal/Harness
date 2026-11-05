@@ -19,7 +19,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var (clip, wave) = await RawAudioInputTests.CreateAudioVideoClipAsync(TestContext.Current.CancellationToken);
             await File.WriteAllBytesAsync(Path.Combine(agentWorkspace, "av.mp4"), clip);
             await File.WriteAllBytesAsync(Path.Combine(agentWorkspace, "sound.wav"), wave);
@@ -69,7 +69,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
             var bytes = WaveAudioValidationTests.Wave(1, 16, 2);
-            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "sound.wav"), bytes);
+            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "sound.wav"), bytes);
             var metrics = new RawAudioPromptMetrics();
             var step = 0;
             var executor = new DelegateTurnExecutor((_, request, _) =>
@@ -120,7 +120,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var bytes = WaveAudioValidationTests.Wave();
             await File.WriteAllBytesAsync(Path.Combine(agentWorkspace, "captured.wav"), bytes);
             var raw = AudioMediaReader.Read("captured.wav", bytes);
@@ -184,7 +184,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var bytes = WaveAudioValidationTests.Wave();
             await File.WriteAllBytesAsync(Path.Combine(agentWorkspace, "captured.wav"), bytes);
             var raw = AudioMediaReader.Read("captured.wav", bytes);

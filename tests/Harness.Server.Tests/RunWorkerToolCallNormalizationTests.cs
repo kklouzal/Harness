@@ -55,7 +55,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var names = new[] { browserName, FileTools.ReadName, ExecTool.Name, rejectedName };
             var arguments = new[] { browserArguments, readArguments, plainArguments, rejectedArguments };
             var workspace = Workspace(fixture);
-            await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "normalized.txt"),
+            await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "normalized.txt"),
                 "normalized content\n", TestContext.Current.CancellationToken);
             var runtime = new RecordingExecRuntime(workspace);
             var requests = new List<JsonElement>();
@@ -175,7 +175,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 providerContextService: CreateProviderContextService(), execRuntime: new RecordingExecRuntime(workspace));
 
             Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
-            Assert.False(File.Exists(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "big.md")));
+            Assert.False(File.Exists(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "big.md")));
             var row = Assert.Single(await ReadCorrectionAuditAsync(fixture.ConnectionString, fixture.RunId));
             Assert.Equal(("malformed_arguments", FileTools.CreateName), (row.Status, row.ToolName));
             var placeholder = HarnessToolCall.OversizedArgumentsPlaceholder(System.Text.Encoding.UTF8.GetByteCount(oversized));

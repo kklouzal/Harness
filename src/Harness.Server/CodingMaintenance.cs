@@ -79,6 +79,11 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         {
             result = await RunTaskAsync(ownerUserId, projectId, task, now, cancellationToken);
         }
+        catch (OwnerRuntimeUnavailableException failure) when (failure.Code == OwnerRuntimeUnavailableException.Stopped)
+        {
+            await DeferAsync(ownerUserId, projectId, task, lease, now + FailureRetry, cancellationToken);
+            return true;
+        }
         catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             error = TextBounds.BoundDiagnostic(failure.Message, CodingSchema.MaximumDiagnosticMessageLength);
@@ -169,7 +174,8 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
     private async Task<object?> RunTaskAsync(Guid ownerUserId, Guid projectId, string task, DateTime now, CancellationToken cancellationToken)
     {
         var agent = await MaintenanceAgentAsync(ownerUserId, projectId, cancellationToken);
-        var project = ExecRootDescriptor.Project(agent, projectId);
+        // Maintenance runs while the owner's environment does and never starts it; a stopped owner's tasks wait.
+        var project = ExecRootDescriptor.Project(ownerUserId, agent, projectId).IfRunning();
         switch (task)
         {
             case "pack":
@@ -233,14 +239,14 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
                 throw;
             }
             await service.SetWorktreeStateAsync(branch, "removed", null, cancellationToken);
-            RemoveProjectCheckCaches(projectId, branch.ConversationId);
+            RemoveProjectCheckCaches(branch.OwnerUserId, projectId, branch.ConversationId);
             removed++;
         }
         // Directories under worktrees/ that no branch record owns (an interrupted creation or import).
         // The directories are listed before the branch records are read: a conversation's record
         // commits before its worktree is created, so every listed directory of a conversation
         // created meanwhile is in the owned set and is never removed.
-        var worktrees = Path.Combine(service.ProjectPath(projectId), ExecutionRootLayout.WorktreesDirectory);
+        var worktrees = Path.Combine(service.ProjectPath(ownerUserId, projectId), ExecutionRootLayout.WorktreesDirectory);
         if (Directory.Exists(worktrees))
         {
             var entries = Directory.EnumerateDirectories(worktrees).Select(Path.GetFileName).ToArray();
@@ -250,10 +256,10 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             {
                 if (!Guid.TryParseExact(entry, "D", out var id) || owned.Contains(id)) continue;
                 await Engine.RemoveWorktreeAsync(project, id, cancellationToken);
-                using var parent = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+                using var parent = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
                     [.. ExecutionRootLayout.ProjectSegments(projectId), ExecutionRootLayout.WorktreesDirectory]);
                 parent.DeleteTree(entry!);
-                RemoveProjectCheckCaches(projectId, id);
+                RemoveProjectCheckCaches(ownerUserId, projectId, id);
             }
         }
         return removed;
@@ -270,11 +276,11 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
     // The worktree's persistent project-check scratch (docs/language-packs.md#project-checks) goes with
     // it. A failure (a check still finishing in it) is logged and left to the sidecar, which prunes
     // scratch whose worktree is gone at the project's next check request; it never fails the pass.
-    private void RemoveProjectCheckCaches(Guid projectId, Guid conversationId)
+    private void RemoveProjectCheckCaches(Guid ownerUserId, Guid projectId, Guid conversationId)
     {
         try
         {
-            using var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath, ExecutionRootLayout.ProjectSegments(projectId));
+            using var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId), ExecutionRootLayout.ProjectSegments(projectId));
             if (project.Inspect(ExecutionRootLayout.CachesDirectory).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
             using var caches = project.OpenExistingDirectory(ExecutionRootLayout.CachesDirectory);
             if (caches.Inspect(LanguageProjectCheckRunner.CacheDirectory).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
@@ -350,8 +356,8 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             {
                 var branch = await Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
                 if (branch is null) continue;
-                var directories = await Engine.IgnoredDirectoriesAsync(branch.BuildRoot, RebuildableDirectories, cancellationToken);
-                await Engine.CleanIgnoredAsync(branch.BuildRoot, directories, cancellationToken);
+                var directories = await Engine.IgnoredDirectoriesAsync(branch.BuildRoot.IfRunning(), RebuildableDirectories, cancellationToken);
+                await Engine.CleanIgnoredAsync(branch.BuildRoot.IfRunning(), directories, cancellationToken);
                 settled = now;
                 reclaimed++;
             }
@@ -368,7 +374,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         long history = 0, worktreeBytes = 0, dependencies = 0, caches = 0;
         var truncated = false;
         var count = 0;
-        using (var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+        using (var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
                    ExecutionRootLayout.ProjectSegments(projectId)))
         {
             var repository = project.Measure(ExecutionRootLayout.RepositoryDirectory, MaximumMeasuredEntries);
@@ -385,12 +391,12 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         {
             if (branch.WorktreeState != "present") continue;
             count++;
-            using var worktrees = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+            using var worktrees = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
                 [.. ExecutionRootLayout.ProjectSegments(projectId), ExecutionRootLayout.WorktreesDirectory]);
             var usage = worktrees.Measure(branch.ConversationId.ToString("D"), MaximumMeasuredEntries);
             worktreeBytes += usage.AllocatedBytes;
             truncated |= usage.Truncated;
-            foreach (var directory in await Engine.IgnoredDirectoriesAsync(branch.BuildRoot, RebuildableDirectories, cancellationToken))
+            foreach (var directory in await Engine.IgnoredDirectoriesAsync(branch.BuildRoot.IfRunning(), RebuildableDirectories, cancellationToken))
             {
                 var segments = directory.Split('/');
                 var handle = worktrees.OpenExistingDirectory(branch.ConversationId.ToString("D"));
@@ -438,7 +444,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
                 cancellationToken);
         else
             await Store.ResolveDiagnosticsAsync(owner, projectId, null, ["storage_warning"], ["disk_low"], cancellationToken);
-        if (Disk(workspaces.RootPath) is { } disk && disk.Total > 0 && disk.Free < disk.Total * LowDiskFraction)
+        if (Disk(workspaces.ManagedRootPath) is { } disk && disk.Total > 0 && disk.Free < disk.Total * LowDiskFraction)
             await Store.RecordDiagnosticAsync(owner, projectId, null, null, "storage_warning", "disk_low",
                 $"The workspace disk has {Format(disk.Free)} free of {Format(disk.Total)}.", cancellationToken);
         else

@@ -72,7 +72,7 @@ internal static class LanguageServerEndpoints
     internal static readonly string[] Actions = ["definition", "references", "symbols", "hover", "rename_preview"];
 
     internal static IEndpointRouteBuilder MapLanguageServerEndpoints(this IEndpointRouteBuilder app,
-        WorkspaceSettings workspaces, LanguageServerManager manager)
+        OwnerWorkspace workspaces, LanguageServerManager manager)
     {
         app.MapPost("/v1/language/sync", async (LanguageSyncRequest request, HttpContext context) =>
             await HandleAsync(async () =>
@@ -187,7 +187,7 @@ internal static class LanguageServerEndpoints
     /// (<see cref="ExecSandboxRoots.Prepare"/>): an agent workspace, or a coding worktree in build
     /// or plan mode. The key separates modes because their policies differ.
     /// </summary>
-    internal static LanguageRoot ResolveRoot(WorkspaceSettings workspaces, ExecRootDescriptor root)
+    internal static LanguageRoot ResolveRoot(OwnerWorkspace workspaces, ExecRootDescriptor root)
     {
         ExecRootDescriptor.Validate(root, allowAgent: true, allowWorktree: true, allowProject: false);
         PreparedSandboxRoot prepared;
@@ -206,7 +206,7 @@ internal static class LanguageServerEndpoints
     /// Project checks run in coding worktrees only (either mode: the check's own policy makes the
     /// worktree read-only), so their caches live under the project, outside the worktree.
     /// </summary>
-    internal static ProjectCheckRoot ResolveProjectCheckRoot(WorkspaceSettings workspaces, ExecRootDescriptor root)
+    internal static ProjectCheckRoot ResolveProjectCheckRoot(OwnerWorkspace workspaces, ExecRootDescriptor root)
     {
         ExecRootDescriptor.Validate(root, allowAgent: false, allowWorktree: true, allowProject: false);
         PreparedSandboxRoot prepared;

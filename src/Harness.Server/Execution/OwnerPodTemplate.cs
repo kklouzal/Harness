@@ -10,6 +10,9 @@ internal static class OwnerPodTemplate
     internal const string OwnerLabel = "harness.kklouzal.com/owner";
     internal const string GenerationLabel = "harness.kklouzal.com/generation";
     private const long WorkspaceUid = 1654;
+    internal const string InitializerCommand =
+        "chown root:1654 /workspaces && chmod 1770 /workspaces && test ! -L /workspaces/projects && mkdir -p /workspaces/projects "
+        + "&& chown root:1654 /workspaces/projects && chmod 1770 /workspaces/projects";
 
     internal static object Build(OwnerRuntimeSettings settings, Guid owner, Guid generation)
     {
@@ -62,7 +65,9 @@ internal static class OwnerPodTemplate
                     {
                         name = "prepare-owner-root",
                         image = settings.ExecutionImage,
-                        command = new[] { "/bin/sh", "-ceu", "chown root:1654 /workspaces && chmod 1770 /workspaces" },
+                        // The owner's tree and its projects are root-owned, sticky: the workspace user creates its own entries inside
+                        // but cannot rename them, which the storage helper relies on before mounting under them.
+                        command = new[] { "/bin/sh", "-ceu", InitializerCommand },
                         securityContext = new
                         {
                             runAsUser = 0L,
@@ -81,7 +86,8 @@ internal static class OwnerPodTemplate
                     {
                         name = "exec",
                         image = settings.ExecutionImage,
-                        env = identityEnv,
+                        // Inside this generation's control leaf, where the server created it.
+                        env = (object[])[.. identityEnv, new { name = "TMPDIR", value = $"{OwnerRuntimeSettings.ExecutionControlInPod}/tmp" }],
                         securityContext = hardened,
                         resources = new
                         {

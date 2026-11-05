@@ -381,7 +381,7 @@ public sealed class CronJobRetirementWorkerTests
                 fixture = new(administrative, schema, cs, configuration, owner);
                 fixture.Deadline.CancelAfter(TimeSpan.FromSeconds(60));
                 fixture.store = new(configuration, new ConversationDeletionSettlement(configuration,
-                    fixture.Settlement, fixture.Runtime, fixture.RunWake, NullLogger<ConversationDeletionSettlement>.Instance));
+                    fixture.Settlement, new TestOwnerRuntimes(fixture.Runtime), fixture.RunWake, NullLogger<ConversationDeletionSettlement>.Instance));
                 await using var connection = await fixture.OpenAsync();
                 await using var agent = new NpgsqlCommand("""
                     INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Retirement','');

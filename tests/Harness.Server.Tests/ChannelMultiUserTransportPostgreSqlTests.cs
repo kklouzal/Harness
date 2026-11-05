@@ -379,7 +379,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 UPDATE channel_inbound_events SET created_at=clock_timestamp() - interval '200 days',
                     updated_at=clock_timestamp() WHERE owner_user_id=@owner
                 """, Guid.Empty, owner.Id);
-            await new StorageGovernanceStore(cs, new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), TimeProvider.System)
+            await new StorageGovernanceStore(cs, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), TimeProvider.System)
                 .PruneDuplicateChannelPayloadsAsync(token);
             foreach (var id in new[] { first.Id, second.Id, third.Id })
             {

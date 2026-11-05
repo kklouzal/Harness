@@ -16,10 +16,10 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         public void Dispose()
         {
-            if (!Directory.Exists(Workspaces.RootPath)) return;
-            foreach (var file in Directory.EnumerateFiles(Workspaces.RootPath, "*", SearchOption.AllDirectories))
+            if (!Directory.Exists(Workspaces.ManagedRootPath)) return;
+            foreach (var file in Directory.EnumerateFiles(Workspaces.ManagedRootPath, "*", SearchOption.AllDirectories))
                 File.SetAttributes(file, FileAttributes.Normal);
-            Directory.Delete(Workspaces.RootPath, recursive: true);
+            Directory.Delete(Workspaces.ManagedRootPath, recursive: true);
         }
     }
 
@@ -27,10 +27,10 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-run-coding-" + fixture.RunId.ToString("N"));
         Directory.CreateDirectory(root);
-        var workspaces = new WorkspaceSettings(root);
+        var workspaces = TestWorkspaces.Create(root);
         var runtime = new ManagedGitRuntime(workspaces);
         var store = new CodingStore(fixture.ConnectionString);
-        var service = new CodingService(store, new GitEngine(new GitRunnerClient(runtime), TimeProvider.System), workspaces,
+        var service = new CodingService(store, new GitEngine(new GitRunnerClient(new TestOwnerRuntimes(runtime)), TimeProvider.System), workspaces,
             new CodingConversationGates(), NullLogger<CodingService>.Instance);
         var token = TestContext.Current.CancellationToken;
         var project = (await service.CreateProjectAsync(fixture.UserId, "Run project " + fixture.RunId.ToString("N")[..6], "main",

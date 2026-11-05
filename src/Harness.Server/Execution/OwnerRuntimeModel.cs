@@ -21,6 +21,8 @@ internal sealed class OwnerRuntimeUnavailableException(string code, string messa
     internal const string NoRuntime = "execution_unsupported";
     internal const string Capacity = "execution_capacity";
     internal const string StartFailed = "execution_start_failed";
+    internal const string StorageUnavailable = "execution_storage_unavailable";
+    internal const string Stopped = "execution_stopped";
     internal const string Quarantined = "execution_quarantined";
     internal const string AccountInactive = "account_inactive";
 }

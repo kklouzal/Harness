@@ -13,7 +13,7 @@ namespace Harness.StorageHelper;
 /// Entry point of the storage-mount helper container (docs/remote-storage.md). It listens only on
 /// a Unix socket in a host directory shared with the Harness server (no network listener),
 /// authenticates every request with a bearer token it generates at start, and performs only
-/// validated mounts beneath <c>&lt;workspace root&gt;/projects/&lt;project-id&gt;</c>.
+/// validated mounts at <c>&lt;workspace root&gt;/users/&lt;owner-id&gt;/projects/&lt;project-id&gt;</c>.
 /// </summary>
 internal static class StorageHelperHost
 {
@@ -122,26 +122,27 @@ internal static class StorageHelperHost
 
         app.MapGet("/v1/health", () => Results.Json(new StorageHelperHealth(StorageHelperProtocol.Version, "live"), Json));
         app.MapGet("/v1/mounts", () => Results.Json(manager.List(), Json));
-        app.MapGet("/v1/mounts/{projectId}", async (string projectId, bool? probe, CancellationToken cancellationToken) =>
-            Results.Json(await manager.StatusAsync(ProjectId(projectId), probe ?? true, cancellationToken), Json));
-        app.MapPost("/v1/mounts/{projectId}", async (string projectId, HttpRequest request, CancellationToken cancellationToken) =>
+        app.MapGet("/v1/owners/{ownerId}/mounts/{projectId}", async (string ownerId, string projectId, bool? probe, CancellationToken cancellationToken) =>
+            Results.Json(await manager.StatusAsync(Canonical(ownerId, "ownerId"), Canonical(projectId, "projectId"), probe ?? true, cancellationToken), Json));
+        app.MapPost("/v1/owners/{ownerId}/mounts/{projectId}", async (string ownerId, string projectId, HttpRequest request, CancellationToken cancellationToken) =>
         {
-            var id = ProjectId(projectId);
+            var owner = Canonical(ownerId, "ownerId");
+            var id = Canonical(projectId, "projectId");
             var body = await JsonSerializer.DeserializeAsync<StorageMountRequest>(request.Body, Json, cancellationToken)
                        ?? throw new JsonException("empty request");
-            return Results.Json(await manager.MountAsync(id, body, cancellationToken), Json);
+            return Results.Json(await manager.MountAsync(owner, id, body, cancellationToken), Json);
         });
-        app.MapPost("/v1/mounts/{projectId}/compatibility", async (string projectId, CancellationToken cancellationToken) =>
-            Results.Json(await manager.CompatibilityAsync(ProjectId(projectId), cancellationToken), Json));
-        app.MapDelete("/v1/mounts/{projectId}", async (string projectId, bool? force, bool? removeMountPoint, CancellationToken cancellationToken) =>
-            Results.Json(await manager.UnmountAsync(ProjectId(projectId), force ?? false, removeMountPoint ?? false, cancellationToken), Json));
+        app.MapPost("/v1/owners/{ownerId}/mounts/{projectId}/compatibility", async (string ownerId, string projectId, CancellationToken cancellationToken) =>
+            Results.Json(await manager.CompatibilityAsync(Canonical(ownerId, "ownerId"), Canonical(projectId, "projectId"), cancellationToken), Json));
+        app.MapDelete("/v1/owners/{ownerId}/mounts/{projectId}", async (string ownerId, string projectId, bool? force, bool? removeMountPoint, CancellationToken cancellationToken) =>
+            Results.Json(await manager.UnmountAsync(Canonical(ownerId, "ownerId"), Canonical(projectId, "projectId"), force ?? false, removeMountPoint ?? false, cancellationToken), Json));
         return app;
     }
 
-    private static Guid ProjectId(string text) =>
+    private static Guid Canonical(string text, string field) =>
         Guid.TryParseExact(text, "D", out var id) && id != Guid.Empty && id.ToString("D") == text
             ? id
-            : throw new RemoteStorageValidationException("projectId", "Project ID must be a canonical lowercase UUID.");
+            : throw new RemoteStorageValidationException(field, "Owner and project IDs must be canonical lowercase UUIDs.");
 
     private static string RequiredAbsolute(string variable, string? fallback)
     {

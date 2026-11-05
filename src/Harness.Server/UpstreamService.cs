@@ -218,7 +218,7 @@ internal sealed class UpstreamService(
         IReadOnlyList<UpstreamFetchedRef> refs;
         try
         {
-            refs = await git.FetchDefaultBranchAsync(await git.OpenRepositoryAsync(project.ProjectId, cancellationToken), repository,
+            refs = await git.FetchDefaultBranchAsync(await git.OpenRepositoryAsync(project.OwnerUserId, project.ProjectId, cancellationToken), repository,
                 token, defaultBranch, project.LocalDefaultBranch, UpstreamGitRunner.FetchTimeout, cancellationToken, dryRun: true);
         }
         catch (UpstreamException failure) when (failure.Code == "remote_ref_missing" && !repositoryDefault)
@@ -293,7 +293,7 @@ internal sealed class UpstreamService(
             throw new UpstreamException("invalid_settings", $"The default branch '{info.DefaultBranch}' collides with the branch prefix '{prefix}'.");
         var ciphertext = token is null ? null : protector.Protect(projectId, token);
         using var entered = await EnterAsync(projectId, cancellationToken);
-        var repositoryPath = await git.OpenRepositoryAsync(projectId, cancellationToken);
+        var repositoryPath = await git.OpenRepositoryAsync(ownerUserId, projectId, cancellationToken);
         IReadOnlyList<UpstreamFetchedRef> refs;
         try
         {
@@ -323,7 +323,7 @@ internal sealed class UpstreamService(
         try
         {
             var token = OptionalToken(upstream);
-            var refs = await git.FetchDefaultBranchAsync(await git.OpenRepositoryAsync(project.ProjectId, cancellationToken), upstream.Repository, token,
+            var refs = await git.FetchDefaultBranchAsync(await git.OpenRepositoryAsync(project.OwnerUserId, project.ProjectId, cancellationToken), upstream.Repository, token,
                 upstream.DefaultBranch, project.LocalDefaultBranch, UpstreamGitRunner.FetchTimeout, cancellationToken);
             var mirror = refs.Single(item => item.LocalRef.StartsWith(UpstreamGitRunner.UpstreamRefPrefix, StringComparison.Ordinal));
             var main = refs.Single(item => item.LocalRef == "refs/heads/" + project.LocalDefaultBranch);
@@ -463,7 +463,7 @@ internal sealed class UpstreamService(
         if (string.Equals(record.RemoteBranch, upstream.DefaultBranch, StringComparison.Ordinal))
             throw new UpstreamException("invalid_settings",
                 $"This conversation's branch {record.RemoteBranch} is now the upstream's default branch, which Harness never pushes. Change the default branch setting back.");
-        var repository = await git.OpenRepositoryAsync(project.ProjectId, cancellationToken);
+        var repository = await git.OpenRepositoryAsync(project.OwnerUserId, project.ProjectId, cancellationToken);
         var recorded = record.PushedCommit;
         var result = await git.PushAsync(repository, upstream.Repository, token, tip, record.RemoteBranch,
             rewritten && recorded is not null ? recorded : null, cancellationToken);
@@ -595,7 +595,7 @@ internal sealed class UpstreamService(
                 // the commit itself): pushing it now would move the remote branch back (a rejected
                 // fast-forward is retried with a lease on what Harness last pushed).
                 if (record.PushedCommit is { } landed && landed != pending
-                    && await git.IsAncestorAsync(await git.OpenRepositoryAsync(project.ProjectId, cancellationToken), pending, landed,
+                    && await git.IsAncestorAsync(await git.OpenRepositoryAsync(project.OwnerUserId, project.ProjectId, cancellationToken), pending, landed,
                         cancellationToken))
                     await store.ClearPendingPushAsync(record.OwnerUserId, record.ConversationId, pending, cancellationToken);
                 else

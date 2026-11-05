@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 
 /// <summary>A project's bare repository on the server's workspace mount, checked before every network run.</summary>
-internal sealed record UpstreamRepository(Guid ProjectId, string ProjectDirectory, string GitDirectory);
+internal sealed record UpstreamRepository(Guid OwnerUserId, Guid ProjectId, string ProjectDirectory, string GitDirectory);
 
 internal sealed record UpstreamFetchedRef(char Flag, string? OldCommit, string NewCommit, string LocalRef)
 {
@@ -56,7 +56,7 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     /// <see cref="OpenRepository"/> behind the project storage gate: a remote project whose share
     /// is offline is refused (<c>storage_offline</c>) before anything reads its repository.
     /// </summary>
-    internal async Task<UpstreamRepository> OpenRepositoryAsync(Guid projectId, CancellationToken cancellationToken)
+    internal async Task<UpstreamRepository> OpenRepositoryAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
         if (projectTrees is not null)
             try { await projectTrees.RequireTreeAvailableAsync(projectId, cancellationToken); }
@@ -64,18 +64,18 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
             {
                 throw new UpstreamException("storage_offline", offline.Message, cause: offline);
             }
-        return OpenRepository(projectId);
+        return OpenRepository(ownerUserId, projectId);
     }
 
     /// <summary>Opens the project's bare repository without following links and checks the alternates refusal.</summary>
-    internal UpstreamRepository OpenRepository(Guid projectId)
+    internal UpstreamRepository OpenRepository(Guid ownerUserId, Guid projectId)
     {
         if (projectId == Guid.Empty) throw new ArgumentException("A project ID is required.", nameof(projectId));
-        var projectDirectory = Path.Combine(workspaces.RootPath, ExecutionRootLayout.ProjectsDirectory, projectId.ToString("D"));
+        var projectDirectory = Path.Combine(workspaces.OwnerRoot(ownerUserId), ExecutionRootLayout.ProjectsDirectory, projectId.ToString("D"));
         var gitDirectory = Path.Combine(projectDirectory, ExecutionRootLayout.RepositoryDirectory);
         try
         {
-            using var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+            using var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
                 ExecutionRootLayout.ProjectSegments(projectId));
             using var repository = project.OpenExistingDirectory(ExecutionRootLayout.RepositoryDirectory);
             using var objects = repository.OpenExistingDirectory("objects");
@@ -95,7 +95,7 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
                 throw new UpstreamException("repository_alternates",
                     $"The project's repository has objects/info/{name}, which Harness never creates. Remove it (it lets git read objects from another repository); no network git was run.");
         }
-        return new(projectId, projectDirectory, gitDirectory);
+        return new(ownerUserId, projectId, projectDirectory, gitDirectory);
     }
 
     /// <summary>
@@ -203,7 +203,7 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
         IReadOnlyList<string> arguments, CancellationToken cancellationToken)
     {
         // Re-check immediately before every run (Landlock closes the remaining race).
-        _ = OpenRepository(repository.ProjectId);
+        _ = OpenRepository(repository.OwnerUserId, repository.ProjectId);
         using var owner = new FileProcessOwner();
         // The owner keeps this Process for settlement after return (GitRunner contract).
         var process = new Process { EnableRaisingEvents = true };

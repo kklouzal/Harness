@@ -278,7 +278,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
 /// project checks, scoped to the changed files when every stored check can merge them, persisted
 /// in one transaction with the recomputed summary.
 /// </summary>
-internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageToolService languageTools, IExecRuntime runtime,
+internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageToolService languageTools, IOwnerRuntimes owners,
     IProjectCheckRunner checks, ProjectDiagnosticsStore store, ILogger<ProjectAnalysisExecutor> logger, TimeProvider? timeProvider = null)
     : IProjectAnalysisExecutor
 {
@@ -301,6 +301,8 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         // already attempted with these packs, does nothing.
         if (!requested && state.Attempted is { } attempted && attempted.Tree == state.LatestCheckpointTree && state.PacksKey == packsKey)
             return ProjectAnalysisOutcome.Skipped;
+        // Only a person's request starts a Pod for this. An automatic analysis waits for the next turn's.
+        if (!requested && owners.TryRunning(ownerUserId) is null) return ProjectAnalysisOutcome.Skipped;
         var started = Stopwatch.GetTimestamp();
         var worktree = coding.Worktree(branch);
         var tree = await coding.CaptureAsync(worktree, cancellationToken);
@@ -311,7 +313,7 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         var changed = await ChangedPathsAsync(worktree, state, packsKey, identity, cancellationToken);
         var outcomes = new List<CheckOutcome>();
         // Cheap source first: what the running language servers already hold for this root.
-        var serverRoot = ExecRootDescriptor.Worktree(branch.AgentId, branch.ProjectId, branch.ConversationId, branch.Mode);
+        var serverRoot = ExecRootDescriptor.Worktree(branch.OwnerUserId, branch.AgentId, branch.ProjectId, branch.ConversationId, branch.Mode);
         foreach (var pack in packs)
         {
             var listed = Stopwatch.GetTimestamp();
@@ -319,14 +321,15 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
             string? failure = null;
             try
             {
-                reply = await runtime.PostLanguageRuntimeAsync<LanguageDiagnosticsReply>("v1/language/diagnostics",
+                await using var lease = await owners.AcquireAsync(ownerUserId, OwnerRuntimePurpose.Language, cancellationToken);
+                reply = await lease.Runtime.PostLanguageRuntimeAsync<LanguageDiagnosticsReply>("v1/language/diagnostics",
                     new LanguageDiagnosticsRequest(serverRoot, new LanguagePackReference(pack.Id, pack.Version), null, true, 0),
                     ListingBudget, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception exception) when (exception is NotSupportedException or HttpRequestException or TimeoutException
                                               or InvalidOperationException or System.Text.Json.JsonException or IOException
-                                              or OperationCanceledException)
+                                              or OperationCanceledException or OwnerRuntimeUnavailableException)
             {
                 failure = "The execution runtime's language service is unavailable: " + TextBounds.BoundDiagnostic(exception.Message, 300);
             }
@@ -334,7 +337,7 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
                 outcomes.Add(outcome);
         }
         // Project checks run under the worktree's read-only (plan) descriptor.
-        var checkRoot = ExecRootDescriptor.Worktree(branch.AgentId, branch.ProjectId, branch.ConversationId, CodingMode.Plan);
+        var checkRoot = ExecRootDescriptor.Worktree(branch.OwnerUserId, branch.AgentId, branch.ProjectId, branch.ConversationId, CodingMode.Plan);
         var packIds = packs.Select(pack => pack.Id).ToArray();
         var reportedAll = false;
         var answered = false;

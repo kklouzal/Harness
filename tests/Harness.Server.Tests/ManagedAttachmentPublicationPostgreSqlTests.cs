@@ -32,7 +32,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
         using var response = await client.PostAsync(
             $"/api/conversations/{fixture.Identity.ConversationId}/attachments", body);
         var workspace = factory.Services.GetRequiredService<WorkspaceSettings>()
-            .EnsureAgentWorkspace(fixture.Identity.AgentId);
+            .EnsureAgentWorkspace(fixture.Identity.OwnerUserId, fixture.Identity.AgentId);
         if (rejectInsert)
         {
             Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
@@ -121,7 +121,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             Assert.Equal($"/api/conversations/{fixture.Identity.ConversationId}/attachments/{receipt.Id}",
                 response.Headers.Location?.OriginalString);
             var workspace = factory.Services.GetRequiredService<WorkspaceSettings>()
-                .EnsureAgentWorkspace(fixture.Identity.AgentId);
+                .EnsureAgentWorkspace(fixture.Identity.OwnerUserId, fixture.Identity.AgentId);
             await using (var saved = File.OpenRead(System.IO.Path.Combine(workspace, receipt.WorkspacePath)))
             {
                 Assert.Equal(AttachmentLimits.MaxFileBytes, saved.Length);
@@ -244,7 +244,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
         await using var factory = new DatabaseApplicationFactory(requestConnection,
             new(fixture.Identity.OwnerUserId, "Upload deletion fixture"), fixture.Workspace, services =>
             {
-                services.RemoveAll<IExecRuntime>();
+                services.RemoveAll<IOwnerRuntimes>();
                 services.AddSingleton<IExecRuntime>(nativeBoundary);
             });
         using var client = factory.CreateClient();
@@ -440,7 +440,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             new(fixture.Identity.OwnerUserId, "Managed assistant fixture"), fixture.Workspace);
         using var client = factory.CreateClient(); // Initialize actual dependency registration, no hosted workers.
         var workspace = factory.Services.GetRequiredService<WorkspaceSettings>()
-            .EnsureAgentWorkspace(fixture.Identity.AgentId);
+            .EnsureAgentWorkspace(fixture.Identity.OwnerUserId, fixture.Identity.AgentId);
         var source = System.IO.Path.Combine(workspace, "actual-source.txt");
         await File.WriteAllBytesAsync(source, Fixture.Bytes);
         await using var connection = await fixture.OpenAsync();

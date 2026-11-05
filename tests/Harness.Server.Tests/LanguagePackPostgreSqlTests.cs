@@ -330,8 +330,8 @@ public sealed class LanguagePackPostgreSqlTests
             await ClearAsync();
             await using var factory = new DatabaseApplicationFactory(ConnectionString, user, root, services =>
             {
-                services.RemoveAll<IExecRuntime>();
-                services.AddSingleton<IExecRuntime>(new ManagedGitRuntime(new WorkspaceSettings(root)));
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(root))));
                 services.RemoveAll<LanguagePackInstaller>();
                 services.AddSingleton(new LanguagePackInstaller(new LanguagePackFiles(tools.FullName),
                     new LanguagePackDownloader(new HttpMessageInvoker(new ArtifactHandler([], false)))));

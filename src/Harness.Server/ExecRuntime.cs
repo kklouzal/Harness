@@ -28,9 +28,9 @@ internal interface IExecRuntime
     // Optional metadata; older/test runtimes must not substitute host resources.
     Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
         Task.FromResult(ExecutionResourceBudget.Unknown);
-    /// <summary>What pins the Pod: tracked executions, terminals, browsers and compressions still alive.</summary>
+    /// <summary>What pins the Pod: tracked executions (compressions among them), terminals and browsers still alive.</summary>
     Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) =>
-        Task.FromResult(new ExecLiveWork(0, 0, 0, false));
+        Task.FromResult(new ExecLiveWork(0, 0, 0));
 
     Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
         Task.FromResult<RuntimeLifecycleSnapshot?>(null);
@@ -106,10 +106,13 @@ internal interface IExecRuntime
         throw new NotSupportedException("Runtime does not implement language-server control; nothing was sent.");
 }
 
-internal sealed record ExecLiveWork(int TrackedExecutions, int InteractiveSessions, int BrowserSessions, bool MediaCompression)
+internal sealed record ExecLiveWork(int TrackedExecutions, int InteractiveSessions, int BrowserSessions)
 {
-    internal bool HasLiveWork => TrackedExecutions > 0 || InteractiveSessions > 0 || BrowserSessions > 0 || MediaCompression;
+    internal bool HasLiveWork => TrackedExecutions > 0 || InteractiveSessions > 0 || BrowserSessions > 0;
 }
+
+/// <summary>One compression attempt on the wire: under the generation's fence, joined and counted like any other execution.</summary>
+internal sealed record MediaCompressionRuntimeRequest(MediaCompressionAttempt Attempt, ExecFileFence FileFence, Guid ExecutionId);
 
 /// <summary>The exact identity a generation's component proves after authenticating.</summary>
 internal sealed record ExecRuntimeIdentity(Guid Owner, Guid Generation, string PodUid, int Protocol, RuntimeIdentity Runtime);
@@ -285,24 +288,6 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         }
         else if (element.ValueKind == JsonValueKind.Array)
             foreach (var item in element.EnumerateArray()) ValidateFileControlProperties(item);
-    }
-
-    public ExecRuntimeClient(IConfiguration configuration)
-    {
-        var socketPath = configuration["ExecutionRuntime:SocketPath"] ?? DefaultSocketPath;
-        if (!Path.IsPathFullyQualified(socketPath))
-            throw new InvalidOperationException("Execution runtime socket path must be absolute.");
-        var tokenPath = configuration["ExecutionRuntime:TokenPath"] ?? DefaultTokenPath;
-        if (!Path.IsPathFullyQualified(tokenPath))
-            throw new InvalidOperationException("Execution runtime token path must be absolute.");
-        _tokenPath = tokenPath;
-
-        _client = new HttpClient(UnixSocketHttp.Handler(socketPath))
-        {
-            BaseAddress = new Uri("http://harness-exec-runtime/"),
-            Timeout = System.Threading.Timeout.InfiniteTimeSpan,
-            MaxResponseContentBufferSize = MaximumRuntimeResponseBytes
-        };
     }
 
     /// <summary>One generation's runtime: its exact socket and token, for that generation's lifetime.</summary>
@@ -486,9 +471,14 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         return result;
     }
 
-    public Task<MediaCompressionOutcome> CompressMediaAsync(MediaCompressionAttempt attempt, CancellationToken token) =>
-        PostWithinDeadlineAsync<MediaCompressionOutcome>("v1/media/compress", attempt,
+    public Task<MediaCompressionOutcome> CompressMediaAsync(MediaCompressionAttempt attempt, CancellationToken token)
+    {
+        var fence = FileExecutionFence ?? throw new InvalidOperationException(
+            "Media compression is unavailable until fenced runtime recovery completes; nothing was run.");
+        return PostWithinDeadlineAsync<MediaCompressionOutcome>("v1/media/compress",
+            new MediaCompressionRuntimeRequest(attempt, fence, Guid.NewGuid()),
             TimeSpan.FromSeconds(attempt.TimeoutSeconds) + RuntimeResponseGrace, token);
+    }
 
     public Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
         PostWithinDeadlineAsync<T>(path, request, budget, cancellationToken, waitForAvailability: false);
@@ -800,7 +790,8 @@ internal static class ExecRuntimeHost
 
         Directory.CreateDirectory(Path.GetDirectoryName(socketPath)!);
         if (File.Exists(socketPath)) File.Delete(socketPath);
-        var workspaces = new WorkspaceSettings(Path.TrimEndingDirectorySeparator(
+        // This container's one owner tree, mounted from that owner's subtree; it never learns whose it is.
+        var workspaces = new OwnerWorkspace(Path.TrimEndingDirectorySeparator(
             Path.GetFullPath(workspaceRoot)));
 
         var builder = WebApplication.CreateSlimBuilder(args[1..]);
@@ -850,8 +841,7 @@ internal static class ExecRuntimeHost
         app.MapGet("/v1/identity", () => Results.Ok(new ExecRuntimeIdentity(
             runtimeOwner, runtimeGeneration, runtimePodUid, ExecRuntimeClient.ControlProtocolVersion, RuntimeIdentity.Current)));
         app.MapGet("/v1/live-work", () => Results.Ok(new ExecLiveWork(
-            fileExecutions.State().Occupied, interactiveSessions.LiveSessionCount, playwrightSessions.LiveSessionCount,
-            MediaCompressionRunner.IsRunning)));
+            fileExecutions.State().Occupied, interactiveSessions.LiveSessionCount, playwrightSessions.LiveSessionCount)));
         app.MapGet("/v1/resources", () => Results.Ok(ExecutionResourceBudget.Read() with { Runtime = RuntimeIdentity.Current }));
         app.MapGet("/v1/lifecycle", () => Results.Ok(lifecycle.Read()));
         app.MapPost("/v1/lifecycle/ack", (RuntimeLifecycleAcknowledgement acknowledgement) =>
@@ -944,13 +934,27 @@ internal static class ExecRuntimeHost
             catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
             catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
-        app.MapPost("/v1/media/compress", async (MediaCompressionAttempt attempt, HttpContext context) =>
+        app.MapPost("/v1/media/compress", async (MediaCompressionRuntimeRequest request, HttpContext context) =>
         {
             try
             {
-                return Results.Ok(await MediaCompressionRunner.RunAsync(workspaces.RootPath, attempt, context.RequestAborted));
+                if (request.Attempt is null || request.FileFence is not { RuntimeInstanceId: var instance, Generation: >= 0 } || instance == Guid.Empty
+                    || request.ExecutionId == Guid.Empty || request.Attempt.JobId == Guid.Empty)
+                    return Results.BadRequest(new { error = "Media compression requires an attempt, a current runtime/generation fence and an execution ID." });
+                MediaCompressionOutcome? outcome = null;
+                // Foreground work in its own one-request scope, as git is: a generation's reset joins it, a stale
+                // fence is refused, and the drain sees it as live work through the registry's occupancy.
+                var receipt = await fileExecutions.DispatchAsync(request.FileFence, request.ExecutionId,
+                    async (_, token) =>
+                    {
+                        outcome = await MediaCompressionRunner.RunAsync(workspaces.RootPath, request.Attempt, token);
+                        return new ExecFileResult(outcome.Succeeded ? "succeeded" : "failed", outcome.Succeeded ? 0 : 1, outcome.Error, 0, 0);
+                    }, app.Lifetime.ApplicationStopping,
+                    new ForegroundExecutionScope(request.Attempt.JobId, request.ExecutionId), context.RequestAborted);
+                return Results.Ok(outcome ?? new MediaCompressionOutcome(false, receipt.Error ?? "The compression attempt did not run."));
             }
             catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+            catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
         app.MapGet("/v1/file-executions/state", () => Results.Ok(fileExecutions.State()));
         app.MapPost("/v1/file-executions/reset", async (ExecFileControlRequest request, HttpContext context) =>
@@ -975,12 +979,6 @@ internal static class ExecRuntimeHost
         {
             if (request.ExecutionId is not { } id || id == Guid.Empty) return Results.BadRequest();
             try { return Results.Ok(await fileExecutions.CancelAndJoinAsync(request.Fence, id, context.RequestAborted)); }
-            catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
-        });
-        app.MapPost("/v1/file-executions/query", (ExecFileControlRequest request) =>
-        {
-            if (request.ExecutionId is not { } id || id == Guid.Empty) return Results.BadRequest();
-            try { return Results.Ok(fileExecutions.Query(request.Fence, id)); }
             catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
         app.MapPost("/v1/interactive", async (

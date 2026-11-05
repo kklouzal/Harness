@@ -95,7 +95,7 @@ internal static class DenyRuleEndpoints
         if (request.AgentId is { } agentId && !await store.AgentExistsAsync(owner, agentId, cancellationToken))
             return Results.NotFound();
         var rules = await DenyRuleToolPolicy.LoadRuleSetAsync(store, owner, request.AgentId, request.ProjectId, null, cancellationToken);
-        var workspace = request.AgentId is { } agent ? workspaces.EnsureAgentWorkspace(agent) : null;
+        var workspace = request.AgentId is { } agent ? workspaces.EnsureAgentWorkspace(owner, agent) : null;
         // The call that would carry the subject, so tool rules on it are reported too.
         var tool = request.Tool ?? (request.Command is not null ? ExecTool.Name : access switch
         {

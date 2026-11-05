@@ -50,6 +50,9 @@ roleRef:
 # Pins what can run here to the fixed template. Kubernetes RBAC cannot filter Pod creation by content, so
 # this is what stops a compromised server from mounting another owner's tree or a wider host path. Any
 # change to OwnerPodTemplate.cs needs one here; AC46's tests run allowed and rejected specifications.
+# The two image tags below are the release tag, rewritten with every other harness-*:<tag> by the release
+# procedure, and must equal Execution__ExecutionImage and Execution__NativeImage in server.yaml. The node
+# must equal Execution__Node there and the storage PVs' affinity.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -76,9 +79,9 @@ spec:
     - name: generation
       expression: "has(object.metadata.labels) && 'harness.kklouzal.com/generation' in object.metadata.labels ? object.metadata.labels['harness.kklouzal.com/generation'] : ''"
     - name: execImage
-      expression: "'harness-exec-runtime:IMAGE_TAG'"
+      expression: "'harness-exec-runtime:0103a060b707'"
     - name: nativeImage
-      expression: "'harness-native-worker:IMAGE_TAG'"
+      expression: "'harness-native-worker:0103a060b707'"
     - name: hostVolumes
       expression: "object.spec.volumes.filter(v, has(v.hostPath))"
     - name: expectedHostPaths
@@ -107,7 +110,7 @@ spec:
       message: Owner Pods do not restart and have no API token.
     - expression: "object.spec.shareProcessNamespace == false && object.spec.hostNetwork == false && object.spec.hostPID == false && object.spec.hostIPC == false"
       message: Owner Pods use separate process namespaces and no host namespaces.
-    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'STORAGE_NODE'"
+    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'k8s-cp-03'"
       message: Owner Pods run on the storage node.
     - expression: "object.spec.containers.size() == 2 && variables.execContainer.size() == 1 && variables.nativeContainer.size() == 1"
       message: An owner Pod has exactly the execution and native-worker containers.
@@ -120,7 +123,7 @@ spec:
         && object.spec.initContainers[0].name == 'prepare-owner-root'
         && object.spec.initContainers[0].image == variables.execImage
         && !has(object.spec.initContainers[0].restartPolicy)
-        && object.spec.initContainers[0].command == ['/bin/sh', '-ceu', 'chown root:1654 /workspaces && chmod 1770 /workspaces']
+        && object.spec.initContainers[0].command == ['/bin/sh', '-ceu', 'chown root:1654 /workspaces && chmod 1770 /workspaces && test ! -L /workspaces/projects && mkdir -p /workspaces/projects && chown root:1654 /workspaces/projects && chmod 1770 /workspaces/projects']
         && object.spec.initContainers[0].securityContext.capabilities.add.all(c, c in ['CHOWN', 'FOWNER'])
         && object.spec.initContainers[0].securityContext.allowPrivilegeEscalation == false
         && !has(object.spec.initContainers[0].securityContext.privileged)

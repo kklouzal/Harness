@@ -221,7 +221,7 @@ public sealed class WebSearchServiceTests
         foreach (var path in new[] { "/tmp/workspaces", "/tmp/workspaces/secrets", "/tmp/exec-control/search" })
         {
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            { ["WebSearch:StatePath"] = path, ["Workspaces:RootPath"] = "/tmp/workspaces", ["ExecutionRuntime:TokenPath"] = "/tmp/exec-control/token" }).Build();
+            { ["WebSearch:StatePath"] = path, ["Workspaces:RootPath"] = "/tmp/workspaces", ["Execution:ServerControlRoot"] = "/tmp/exec-control" }).Build();
             Assert.Throws<InvalidOperationException>(() => new WebSearchSettingsStore(configuration));
         }
     }

@@ -158,12 +158,12 @@ public sealed class LanguageToolsTests
         var conflict = await harness.EditAsync("missing.fake", "a", "b");
         Assert.Null(conflict["diagnostics"]);
 
-        var unavailable = new LanguageToolService(harness.Source, new TestSidecarRuntime(new HttpClient(new FailingHandler()) { BaseAddress = new Uri("http://sidecar/") }));
+        var unavailable = new LanguageToolService(harness.Source, new TestOwnerRuntimes(new TestSidecarRuntime(new HttpClient(new FailingHandler()) { BaseAddress = new Uri("http://sidecar/") })));
         var token = TestContext.Current.CancellationToken;
-        var baseline = await unavailable.CaptureBaselineAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace, "b.fake", TestContext.Current.CancellationToken);
+        var baseline = await unavailable.CaptureBaselineAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace, "b.fake", TestContext.Current.CancellationToken);
         var created = await FileTools.CreateAsync(new FileTools.CreateFileArguments("b.fake", "x\n"), harness.Fixture.Workspace, token);
         var content = JsonNode.Parse(await unavailable.AppendAfterEditAsync(FileTools.ProviderContent(created), baseline,
-            ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace, token))!;
+            ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace, token))!;
         Assert.Equal("success", content["outcome"]!.GetValue<string>());
         Assert.Equal(LanguageStatus.Unavailable, content["diagnostics"]!["status"]!.GetValue<string>());
         Assert.Contains("language service is unavailable", content["diagnostics"]!["message"]!.GetValue<string>());
@@ -220,7 +220,7 @@ public sealed class LanguageToolsTests
         await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest());
         var token = TestContext.Current.CancellationToken;
         harness.Fixture.Write("src/a.fake", "def go\nERROR: e1\nWARN: w1\ngo\n");
-        var (file, ok) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (file, ok) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("src/a.fake", "error", 10), token);
         Assert.True(ok, file);
         var parsed = JsonNode.Parse(file)!;
@@ -228,27 +228,27 @@ public sealed class LanguageToolsTests
         Assert.Equal("e1", Assert.Single(entry["problems"]!.AsArray())!["message"]!.GetValue<string>());
         Assert.Equal(1, entry["totals"]!["warning"]!.GetValue<int>());
 
-        var (all, _) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace, new(null, "all", 10), token);
+        var (all, _) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace, new(null, "all", 10), token);
         Assert.Contains("not a whole-project build", JsonNode.Parse(all)!["coverage"]!.GetValue<string>());
 
-        var (unsupported, unsupportedOk) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (unsupported, unsupportedOk) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("readme.md", "all", 10), token);
         Assert.False(unsupportedOk);
         Assert.Contains("No installed language pack handles readme.md", unsupported);
 
-        var (definition, found) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (definition, found) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("definition", "src/a.fake", 4, 1, null, null), token);
         Assert.True(found, definition);
         var location = Assert.Single(JsonNode.Parse(definition)!["locations"]!.AsArray())!;
         Assert.Equal(("src/a.fake", 1), (location["path"]!.GetValue<string>(), location["line"]!.GetValue<int>()));
 
-        var (beyond, beyondOk) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (beyond, beyondOk) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("hover", "src/a.fake", 40, 1, null, null), token);
         Assert.False(beyondOk);
         Assert.Contains("outside src/a.fake", beyond);
 
         harness.Source.Installed = [];
-        var (none, noneOk) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (none, noneOk) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("hover", "src/a.fake", 1, 1, null, null), token);
         Assert.False(noneOk);
         Assert.Contains("No language pack is installed", none);
@@ -276,7 +276,7 @@ public sealed class LanguageToolsTests
         var (project, conversation) = (Guid.NewGuid(), Guid.NewGuid());
         var worktree = CreateWorktree(harness.Fixture, project, conversation);
         File.WriteAllText(Path.Combine(worktree, "a.fake"), "ERROR: in worktree  \n");
-        var root = ExecRootDescriptor.Worktree(harness.Fixture.AgentId, project, conversation, mode);
+        var root = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, harness.Fixture.AgentId, project, conversation, mode);
         var token = TestContext.Current.CancellationToken;
         var (content, ok) = await harness.Tools.DiagnosticsToolAsync(root, worktree, new("a.fake", "all", 10), token);
         Assert.True(ok, content);
@@ -286,7 +286,7 @@ public sealed class LanguageToolsTests
 
         // The worktree policy applies to pack processes: plan mode leaves the worktree read-only.
         // (Outside /tmp, which every sandbox leaves writable as shared volatile storage.)
-        var outsideTmp = new WorkspaceSettings(Path.Combine(AppContext.BaseDirectory, $"language-worktrees-{Guid.NewGuid():N}"));
+        var outsideTmp = new OwnerWorkspace(Path.Combine(AppContext.BaseDirectory, $"language-worktrees-{Guid.NewGuid():N}"));
         Directory.CreateDirectory(outsideTmp.RootPath);
         try
         {
@@ -317,11 +317,11 @@ public sealed class LanguageToolsTests
             formatter: LanguagePackTestKit.Formatter("stdin")));
         var (project, conversation) = (Guid.NewGuid(), Guid.NewGuid());
         var worktree = CreateWorktree(harness.Fixture, project, conversation);
-        var root = ExecRootDescriptor.Worktree(harness.Fixture.AgentId, project, conversation, CodingMode.Build);
+        var root = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, harness.Fixture.AgentId, project, conversation, CodingMode.Build);
         var token = TestContext.Current.CancellationToken;
         ProjectLanguageSettings? settings = null;
         Guid? asked = null;
-        var tools = new LanguageToolService(harness.Source, new TestSidecarRuntime(harness.Client), (id, _) =>
+        var tools = new LanguageToolService(harness.Source, new TestOwnerRuntimes(new TestSidecarRuntime(harness.Client)), (id, _) =>
         {
             asked = id;
             return Task.FromResult(settings);
@@ -360,7 +360,7 @@ public sealed class LanguageToolsTests
         Assert.Contains("No applicable language pack handles d.fake", navigate);
         // Agent roots have no project: the settings source is never asked.
         asked = null;
-        var (agent, agentOk) = await tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (agent, agentOk) = await tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new(null, "all", 10), token);
         Assert.True(agentOk, agent);
         Assert.Null(asked);

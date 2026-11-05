@@ -369,8 +369,8 @@ internal sealed record CodingBranch(
     DateTime LastActivityAt, DateTime CreatedAt, bool ConversationExists, CodingMode Mode, long ModeRevision,
     string? SyncOperation, string DefaultBranch, string? Title, string? RenamingDefaultBranch = null)
 {
-    internal ExecRootDescriptor BuildRoot => ExecRootDescriptor.Worktree(AgentId, ProjectId, ConversationId, CodingMode.Build);
-    internal ExecRootDescriptor ProjectRoot => ExecRootDescriptor.Project(AgentId, ProjectId);
+    internal ExecRootDescriptor BuildRoot => ExecRootDescriptor.Worktree(OwnerUserId, AgentId, ProjectId, ConversationId, CodingMode.Build);
+    internal ExecRootDescriptor ProjectRoot => ExecRootDescriptor.Project(OwnerUserId, AgentId, ProjectId);
 }
 
 internal sealed record CodingCheckpoint(
@@ -632,24 +632,24 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             command.Parameters.AddWithValue("owner", owner);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
-                projects.Add(ReadRemoteProject(reader.GetGuid(0), reader.GetString(1)));
+                projects.Add(ReadRemoteProject(owner, reader.GetGuid(0), reader.GetString(1)));
         }
         return projects;
     }
 
     // One unreadable row is that project's problem only (ProjectStorage reports it offline with the
     // reason); it must not fail the listing every other project's monitoring depends on.
-    private static RemoteProject ReadRemoteProject(Guid projectId, string settings)
+    private static RemoteProject ReadRemoteProject(Guid owner, Guid projectId, string settings)
     {
         try
         {
             return JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(settings, StorageJson) is { } parsed
-                ? new(projectId, parsed)
-                : new(projectId, null, "the stored settings are empty");
+                ? new(owner, projectId, parsed)
+                : new(owner, projectId, null, "the stored settings are empty");
         }
         catch (JsonException failure)
         {
-            return new(projectId, null, TextBounds.BoundDiagnostic(failure.Message, 200));
+            return new(owner, projectId, null, TextBounds.BoundDiagnostic(failure.Message, 200));
         }
     }
 
@@ -678,7 +678,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("id", projectId);
         command.Parameters.AddWithValue("owner", owner);
         return await command.ExecuteScalarAsync(cancellationToken) is string settings
-            ? ReadRemoteProject(projectId, settings)
+            ? ReadRemoteProject(owner, projectId, settings)
             : null;
     }
 

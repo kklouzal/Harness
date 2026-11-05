@@ -59,7 +59,7 @@ public sealed class ForegroundExecutionRegistryTests
         { await Task.Delay(Timeout.InfiniteTimeSpan, token); return Success(); }, default, scope, caller.Token);
         caller.Cancel();
         Assert.Equal("cancelled", (await work.WaitAsync(Deadline)).Status);
-        Assert.True(registry.Query(fence, id).SettlementConfirmed);
+        Assert.Equal(0, registry.State().Occupied);
         await Assert.ThrowsAsync<InvalidOperationException>(() => registry.DispatchAsync(fence, id,
             (_, _) => Task.FromResult(Success()), default, scope));
         Assert.Equal(1, await registry.CloseForegroundScopeAsync(scope.AgentId, scope.RunId, default));

@@ -8,7 +8,7 @@ internal sealed class SkillLearningWorker(
     IProviderRegistryReader providers,
     ProviderAdapterCatalog adapters,
     DatabaseInitializationReadiness databaseReadiness,
-    RuntimeRecoveryReadiness runtimeReadiness,
+    ServerRecoveryReadiness runtimeReadiness,
     SkillProviderActivity activity,
     ILogger<SkillLearningWorker> logger,
     IRuntimeSettingsAccessor? runtimeSettings = null,

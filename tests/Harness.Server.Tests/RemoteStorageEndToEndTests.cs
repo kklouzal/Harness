@@ -32,7 +32,9 @@ public sealed class RemoteStorageEndToEndTests
         var credentials = new ProjectStorageCredentialStore(Path.Combine(Path.GetTempPath(), "e2e-credentials-" + Guid.NewGuid().ToString("N")));
         using var client = new StorageHelperClient(settings);
         var storage = new ProjectStorage(client, credentials, settings, TimeProvider.System, NullLogger<ProjectStorage>.Instance);
-        var engine = new GitEngine(new GitRunnerClient(new ManagedGitRuntime(new WorkspaceSettings(workspaces!))), TimeProvider.System, storage);
+        var engine = new GitEngine(new GitRunnerClient(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(workspaces!)))), TimeProvider.System, storage);
+        var owner = TestWorkspaces.Owner;
+        Directory.CreateDirectory(Path.Combine(workspaces!, WorkspaceSettings.UsersDirectory, owner.ToString("D")));
         var project = Guid.NewGuid();
         var agent = Guid.NewGuid();
         var remote = kind == "nfs"
@@ -45,26 +47,26 @@ public sealed class RemoteStorageEndToEndTests
         if (kind == "smb")
             foreach (var id in new[] { preparation, project })
                 await credentials.UpdateAsync(id, new("replace", "harnesssmb", Variable("HARNESS_TEST_STORAGE_E2E_SMB_PASSWORD")!), token);
-        await storage.EnsureMountedAsync(preparation, remote, token);
-        Directory.CreateDirectory(Path.Combine(workspaces!, ExecutionRootLayout.ProjectsDirectory, preparation.ToString("D"), subdirectory));
-        await storage.UnmountAsync(preparation, removeMountPoint: true, token);
+        await storage.EnsureMountedAsync(owner, preparation, remote, token);
+        Directory.CreateDirectory(Path.Combine(workspaces!, WorkspaceSettings.UsersDirectory, owner.ToString("D"), ExecutionRootLayout.ProjectsDirectory, preparation.ToString("D"), subdirectory));
+        await storage.UnmountAsync(owner, preparation, removeMountPoint: true, token);
         remote = remote with { Subdirectory = subdirectory };
 
         try
         {
-            var status = await storage.EnsureMountedAsync(project, remote, token);
+            var status = await storage.EnsureMountedAsync(owner, project, remote, token);
             Assert.True(status.IsOnline, status.Reason);
-            var report = await storage.CheckGitCompatibilityAsync(project, token);
+            var report = await storage.CheckGitCompatibilityAsync(owner, project, token);
             Assert.True(report.Supported, report.RefusalReason);
             Assert.Equal(kind == "nfs" ? "true" : "false", report.GitConfig["core.filemode"]);
 
-            var root = ExecRootDescriptor.Project(agent, project);
+            var root = ExecRootDescriptor.Project(TestWorkspaces.Owner, agent, project);
             await engine.InitializeRepositoryAsync(root, "main", token);
             await engine.ApplyStorageConfigAsync(root, report.GitConfig, token);
             var main = await engine.CreateInitialCommitAsync(root, "main", "Initialize", token);
             var conversation = Guid.NewGuid();
             await engine.AddWorktreeAsync(root, conversation, "harness/e2e", main, token);
-            var worktree = ExecRootDescriptor.Worktree(agent, project, conversation, CodingMode.Build);
+            var worktree = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, agent, project, conversation, CodingMode.Build);
             var serverWorktree = Path.Combine(workspaces!, ExecutionRootLayout.WorktreeRelativePath(project, conversation));
             await File.WriteAllTextAsync(Path.Combine(serverWorktree, "hello.txt"), "on the share\n", token);
             var tree = await engine.CaptureTreeAsync(worktree, serverWorktree, token);
@@ -73,12 +75,12 @@ public sealed class RemoteStorageEndToEndTests
             Assert.Equal(report.GitConfig["core.filemode"], System.Text.Encoding.UTF8.GetString(filemode.Stdout).Trim());
             Assert.Equal("succeeded", (await engine.RunAsync(root, ["fsck", "--no-progress"], token: token)).Status);
 
-            await storage.UnmountAsync(project, removeMountPoint: false, token);
+            await storage.UnmountAsync(owner, project, removeMountPoint: false, token);
             await Assert.ThrowsAsync<ProjectStorageOfflineException>(() => engine.RunAsync(root, ["status"], token: token));
         }
         finally
         {
-            await storage.UnmountAsync(project, removeMountPoint: true, CancellationToken.None);
+            await storage.UnmountAsync(owner, project, removeMountPoint: true, CancellationToken.None);
         }
     }
 }

@@ -27,7 +27,7 @@ internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRun
         GitRunRequest.Validate(request);
         Calls.Enqueue(request.Arguments);
         if (Intercept?.Invoke(request.Arguments) is { } injected) return injected;
-        var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
+        var root = ExecSandboxRoots.Prepare(workspaces.EnsureOwner(request.Root.OwnerUserId), request.Root);
         return await GitRunner.ExecuteAsync(root, request, token, useTrustedLauncher: false);
     }
 
@@ -61,7 +61,7 @@ internal sealed class EngineFixture : IDisposable
         Directory.CreateDirectory(Root);
         Workspaces = new(Root);
         Runtime = new(Workspaces);
-        Engine = new(new GitRunnerClient(Runtime), Clock);
+        Engine = new(new GitRunnerClient(new TestOwnerRuntimes(Runtime)), Clock);
     }
 
     internal string Root { get; }
@@ -71,11 +71,11 @@ internal sealed class EngineFixture : IDisposable
     internal GitEngine Engine { get; }
     internal Guid AgentId { get; } = Guid.NewGuid();
     internal Guid ProjectId { get; } = Guid.NewGuid();
-    internal ExecRootDescriptor Project => ExecRootDescriptor.Project(AgentId, ProjectId);
+    internal ExecRootDescriptor Project => ExecRootDescriptor.Project(TestWorkspaces.Owner, AgentId, ProjectId);
     internal string ProjectPath => Path.Combine(Root, "projects", ProjectId.ToString("D"));
     internal string Repository => Path.Combine(ProjectPath, "repo.git");
 
-    internal ExecRootDescriptor Build(Guid conversation) => ExecRootDescriptor.Worktree(AgentId, ProjectId, conversation, CodingMode.Build);
+    internal ExecRootDescriptor Build(Guid conversation) => ExecRootDescriptor.Worktree(TestWorkspaces.Owner, AgentId, ProjectId, conversation, CodingMode.Build);
     internal string Worktree(Guid conversation) => Path.Combine(ProjectPath, "worktrees", conversation.ToString("D"));
     internal string Administration(Guid conversation) => Path.Combine(Repository, "worktrees", conversation.ToString("D"));
 

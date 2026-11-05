@@ -213,7 +213,7 @@ public sealed partial class ConversationEventsTests
         {
             await using var factory = new DatabaseApplicationFactory(cs, owner, configureServices: services =>
             {
-                services.RemoveAll<IExecRuntime>();
+                services.RemoveAll<IOwnerRuntimes>();
                 services.AddSingleton<IExecRuntime>(runtime);
             });
             using var client = factory.CreateClient();

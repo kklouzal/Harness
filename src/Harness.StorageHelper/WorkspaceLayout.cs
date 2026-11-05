@@ -4,57 +4,82 @@ namespace Harness.StorageHelper;
 
 /// <summary>
 /// The path from the workspace root to every mount point must be one the workspace user (uid
-/// 1654, the server and the sidecar) cannot change: mount helpers and umount resolve the target by
-/// path, as root, in separate processes, so a directory that uid 1654 could rename or replace by a
-/// symbolic link between the helper's check and the mount would let it mount a share over any
-/// directory of the helper's root filesystem. The workspace root and <c>projects</c> are therefore
-/// root-owned, group workspace, mode 1770: the workspace user still creates and removes its own
-/// entries (agent workspaces, local projects), but the sticky bit stops it from renaming or
-/// removing entries root owns, and mount points are always root-owned directories the helper
-/// created. Every change is made on an open descriptor, never through a path.
+/// 1654, the server and every owner's execution container) cannot change: mount helpers and umount
+/// resolve the target by path, as root, in separate processes, so a directory that uid 1654 could
+/// rename or replace by a symbolic link between the helper's check and the mount would let it mount a
+/// share over any directory of the helper's root filesystem. The workspace root, <c>users</c>, each
+/// owner's directory and that owner's <c>projects</c> are therefore root-owned, group workspace, mode
+/// 1770: the workspace user still creates and removes its own entries (agent workspaces, local
+/// projects), but the sticky bit stops it from renaming or removing entries root owns, and mount points
+/// are always root-owned directories the helper created. Every change is made on an open descriptor,
+/// never through a path.
+///
+/// The helper creates nothing above an owner's <c>projects</c>: <c>users</c> comes from deployment
+/// provisioning and an owner's directory from the server, and the backing marker must exist, so an
+/// unmounted store is refused instead of growing an empty tree on the wrong disk. Owners appear after the
+/// helper starts, so every operation verifies this owner's chain rather than relying on a start-time pass.
 /// </summary>
 internal static class WorkspaceLayout
 {
     internal const uint SharedDirectoryMode = 0x3f8; // 01770
+    internal const string BackingMarkerName = ".harness-backing";
 
-    /// <summary>At helper start: takes ownership of the workspace root and <c>projects</c>.</summary>
+    /// <summary>At helper start: takes ownership of the workspace root and, once provisioned, <c>users</c>.</summary>
     internal static void Secure(StorageHelperOptions options)
     {
         using var root = OpenRoot(options);
         Native.SetOwnerAndMode(root, options.GuardUserId, options.WorkspaceGroupId, SharedDirectoryMode);
-        Native.TryMakeDirectoryAt(root, ProjectsName, OwnerOnlyMode);
-        using var projects = OpenChild(root, ProjectsName, "The workspace projects directory");
-        Native.SetOwnerAndMode(projects, options.GuardUserId, options.WorkspaceGroupId, SharedDirectoryMode);
-        // The name could have been swapped while it still belonged to the workspace user.
-        if (Native.TryGetMetadataAt(root, ProjectsName) is not { } named || !named.SameObject(Native.GetMetadata(projects)))
-            throw new InvalidOperationException("The workspace projects directory changed while it was being secured.");
+        if (Native.TryGetMetadataAt(root, UsersName) is null) return;
+        using var users = OpenChild(root, UsersName, "The workspace users directory");
+        SecureOpened(options, root, users, UsersName, "The workspace users directory");
     }
 
     /// <summary>
-    /// Opens <c>projects</c> after checking that it and the workspace root still have the secured
-    /// owner and mode; anything else (for example a server init step from an older manifest that
-    /// handed them back to the workspace user) refuses the operation instead of mounting by an
-    /// unprotected path.
+    /// Opens this owner's <c>projects</c> after checking the chain above it: the backing marker is present, the
+    /// workspace root and <c>users</c> still have the secured owner and mode, and the owner's directory exists.
+    /// Anything else refuses the operation instead of mounting by an unprotected path.
     /// </summary>
-    internal static SafeFileHandle OpenProjects(StorageHelperOptions options)
+    internal static SafeFileHandle OpenOwnerProjects(StorageHelperOptions options, Guid ownerId)
     {
         using var root = OpenRoot(options);
+        if (Native.TryGetMetadataAt(root, BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
+            throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.WorkspaceUnsafe, 503,
+                $"{options.WorkspaceRoot} has no {BackingMarkerName} marker, so the workspace store is not mounted here; nothing was mounted or unmounted.");
         RequireSecured(options, Native.GetMetadata(root), options.WorkspaceRoot);
-        var projects = OpenChild(root, ProjectsName, "The workspace projects directory");
+        using var users = OpenChild(root, UsersName, "The workspace users directory");
+        RequireSecured(options, Native.GetMetadata(users), options.UsersDirectory);
+        var ownerName = ownerId.ToString("D");
+        using var owner = OpenChild(users, ownerName, "The owner's workspace directory");
+        SecureOpened(options, users, owner, ownerName, "The owner's workspace directory");
+        Native.TryMakeDirectoryAt(owner, ProjectsName, OwnerOnlyMode);
+        var projects = OpenChild(owner, ProjectsName, "The owner's projects directory");
         try
         {
-            RequireSecured(options, Native.GetMetadata(projects), options.ProjectsDirectory);
+            SecureOpened(options, owner, projects, ProjectsName, "The owner's projects directory");
             return projects;
         }
         catch { projects.Dispose(); throw; }
     }
 
+    // An owner's directory and projects start out belonging to the workspace user. A workspace-owned name
+    // could still be swapped until it is root's, so the name must still resolve to the secured object.
+    private static void SecureOpened(StorageHelperOptions options, SafeFileHandle parent, SafeFileHandle child, string name, string label)
+    {
+        var metadata = Native.GetMetadata(child);
+        if (metadata.UserId == options.GuardUserId && metadata.GroupId == options.WorkspaceGroupId
+            && metadata.Permissions == SharedDirectoryMode) return;
+        Native.SetOwnerAndMode(child, options.GuardUserId, options.WorkspaceGroupId, SharedDirectoryMode);
+        if (Native.TryGetMetadataAt(parent, name) is not { } named || !named.SameObject(Native.GetMetadata(child)))
+            throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.WorkspaceUnsafe, 503,
+                $"{label} changed while it was being secured; nothing was mounted or unmounted.");
+    }
+
     /// <summary>
-    /// Prepares the mount point of <paramref name="projectId"/>: a root-owned empty directory with
+    /// Prepares the mount point of this owner's <paramref name="projectId"/>: a root-owned empty directory with
     /// the guard mode. An empty directory the helper did not prepare (for example one the workspace
     /// user created) is replaced, never adopted; local content is never hidden under a share.
     /// </summary>
-    internal static void PrepareMountPoint(StorageHelperOptions options, SafeFileHandle projects, Guid projectId)
+    internal static void PrepareMountPoint(StorageHelperOptions options, SafeFileHandle projects, Guid ownerId, Guid projectId)
     {
         var name = projectId.ToString("D");
         if (Native.TryGetMetadataAt(projects, name) is { } existing)
@@ -62,7 +87,7 @@ internal static class WorkspaceLayout
             if (!existing.IsDirectory)
                 throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.MountConflict, 409,
                     "The project path exists and is not a plain directory; refusing to mount over it.");
-            if (System.IO.Directory.EnumerateFileSystemEntries(options.Target(projectId)).Any())
+            if (System.IO.Directory.EnumerateFileSystemEntries(options.Target(ownerId, projectId)).Any())
                 throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.MountConflict, 409,
                     "The project directory already has local content; refusing to hide it under a share.");
             if (existing.UserId != options.GuardUserId || existing.Permissions != (uint)options.GuardMode)
@@ -84,6 +109,7 @@ internal static class WorkspaceLayout
         Native.SetOwnerAndMode(point, options.GuardUserId, options.GuardGroupId, (uint)options.GuardMode);
     }
 
+    private const string UsersName = "users";
     private const string ProjectsName = "projects";
     // Creation mode until the final owner and mode are set on the open directory.
     private const uint OwnerOnlyMode = 0x1c0; // 0700

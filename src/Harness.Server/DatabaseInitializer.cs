@@ -3548,6 +3548,9 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS process_settled_at timestamptz;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS execution_runtime_instance_id uuid;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS execution_runtime_generation bigint;
+        -- The Pod the job was dispatched into. The two columns above are that runtime's own fence,
+        -- whose counter advances at every reset inside one process.
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS execution_lifecycle_generation uuid;
         DO $exec_runtime_fence$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint

@@ -392,6 +392,35 @@ ENV ASPNETCORE_HTTP_PORTS=
 USER $APP_UID
 ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-exec-runtime"]
 
+# One owner's native-provider worker: the published server and the pinned native CLIs, and none of the toolchains,
+# Cloak, yt-dlp or companion payloads. It holds that owner's provider credentials and never runs a user's commands.
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS native-worker
+COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
+WORKDIR /app
+USER root
+RUN apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get upgrade -y --with-new-pkgs \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        libgssapi-krb5-2 \
+    && harness-record-container-packages apt \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /app .
+COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/sdk
+COPY --from=codex /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/codex
+COPY --from=claude-code /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/claude-code
+COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
+COPY --from=codex /usr/local/bin/codex-code-mode-host /usr/local/bin/codex-code-mode-host
+COPY --from=codex /usr/local/bin/codex-resources /usr/local/bin/codex-resources
+COPY --from=claude-code /usr/local/bin/claude /usr/local/bin/claude
+RUN mkdir -p /run/harness-native /var/lib/harness/native
+# Listens only on its Unix socket, like the execution runtime.
+ENV ASPNETCORE_HTTP_PORTS=
+USER $APP_UID
+ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-native-worker"]
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS final
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app

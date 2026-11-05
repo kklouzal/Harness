@@ -30,7 +30,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             services.RemoveAll<ICommandInterpolationPolicy>();
             services.AddSingleton<ICommandInterpolationPolicy, FixturePolicy>();
             services.RemoveAll<CommandInterpolationRunner>();
-            services.AddSingleton(sp => new CommandInterpolationRunner(null,
+            services.AddSingleton(sp => new CommandInterpolationRunner(
+                new TestOwnerRuntimes(new InProcessExecRuntime(root => sp.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(root.OwnerUserId, root.AgentId))),
                 sp.GetRequiredService<ICommandInterpolationPolicy>(), NullLogger<CommandInterpolationRunner>.Instance));
         });
 

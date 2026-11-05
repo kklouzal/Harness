@@ -25,8 +25,8 @@ public sealed class WorkspaceSettingsTests : IDisposable
     {
         var settings = Settings(_root);
         var agentId = Guid.NewGuid();
-        var first = settings.EnsureAgentWorkspace(agentId);
-        var second = settings.EnsureAgentWorkspace(agentId);
+        var first = settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agentId);
+        var second = settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agentId);
 
         Assert.Equal(first, second);
         Assert.Equal(agentId.ToString("D"), Path.GetFileName(first));
@@ -41,13 +41,13 @@ public sealed class WorkspaceSettingsTests : IDisposable
     {
         var settings = Settings(_root);
         var agent = Guid.NewGuid();
-        var workspace = settings.EnsureAgentWorkspace(agent);
+        var workspace = settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agent);
         var ignore = Path.Combine(workspace, ".gitignore");
         var template = File.ReadAllText(ignore);
         foreach (var pattern in new[] { "/.harness/", "/.tools/", "/.home/", "/.tmp/", "/.playwright*/" })
             Assert.Contains(pattern + "\n", template, StringComparison.Ordinal);
         File.WriteAllText(ignore, "# user rules\nkeep-me\n");
-        settings.EnsureAgentWorkspace(agent);
+        settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agent);
         Assert.Equal("# user rules\nkeep-me\n", File.ReadAllText(ignore));
         Assert.Empty(Directory.GetFiles(workspace, ".harness-*.tmp"));
     }
@@ -57,12 +57,12 @@ public sealed class WorkspaceSettingsTests : IDisposable
     {
         var settings = Settings(_root);
         var agent = Guid.NewGuid();
-        var workspace = settings.EnsureAgentWorkspace(agent);
+        var workspace = settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agent);
         var ignore = Path.Combine(workspace, ".gitignore");
         File.Delete(ignore);
         var target = Path.Combine(_root, "absent-user-ignore");
         File.CreateSymbolicLink(ignore, target);
-        settings.EnsureAgentWorkspace(agent);
+        settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agent);
         Assert.Equal(target, new FileInfo(ignore).LinkTarget);
         Assert.False(File.Exists(target));
         Assert.Empty(Directory.GetFiles(workspace, ".harness-*.tmp"));
@@ -81,7 +81,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
         {
             var settings = Settings(linkedRoot);
             var ordinaryAgent = Guid.NewGuid();
-            Assert.True(Directory.Exists(settings.EnsureAgentWorkspace(ordinaryAgent)));
+            Assert.True(Directory.Exists(settings.EnsureAgentWorkspace(TestWorkspaces.Owner, ordinaryAgent)));
 
             var linkedAgent = Guid.NewGuid();
             var agentTarget = Path.Combine(testRoot, "agent-target");
@@ -89,7 +89,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
             Directory.CreateSymbolicLink(Path.Combine(realRoot, linkedAgent.ToString("D")), agentTarget);
 
             Assert.Contains("must not be a symbolic link", Assert.Throws<InvalidOperationException>(() =>
-                settings.EnsureAgentWorkspace(linkedAgent)).Message);
+                settings.EnsureAgentWorkspace(TestWorkspaces.Owner, linkedAgent)).Message);
         }
         finally
         {
@@ -102,7 +102,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
     {
         var settings = Settings(_root);
         var agentId = Guid.NewGuid();
-        var workspace = settings.EnsureAgentWorkspace(agentId);
+        var workspace = settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agentId);
         var toolsBin = Path.Combine(workspace, ".tools", "bin");
         var nodeDirectory = Path.Combine(workspace, ".tools", "node", "bin");
         Directory.CreateDirectory(nodeDirectory);
@@ -119,7 +119,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
         File.CreateSymbolicLink(relative, Path.Combine("..", "node", "bin", "node"));
         File.CreateSymbolicLink(system, "/usr/bin/env");
 
-        settings.EnsureAgentWorkspace(agentId);
+        settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agentId);
 
         var expected = Path.Combine("..", "node", "bin", "node");
         Assert.Equal(expected, new FileInfo(remounted).LinkTarget);
@@ -138,7 +138,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
     public void AgentWorkspaceRejectsSymlinkedReservedDirectories(string relativePath)
     {
         var settings = Settings(_root);
-        var workspace = settings.EnsureAgentWorkspace(Guid.NewGuid());
+        var workspace = settings.EnsureAgentWorkspace(TestWorkspaces.Owner, Guid.NewGuid());
         var reservedPath = Path.Combine(workspace, relativePath);
         var target = Path.Combine(_root, $"reserved-target-{Guid.NewGuid():N}");
         Directory.Delete(reservedPath, recursive: true);
@@ -146,7 +146,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
         Directory.CreateSymbolicLink(reservedPath, target);
 
         Assert.Contains("must not be a symbolic link", Assert.Throws<InvalidOperationException>(() =>
-            settings.EnsureAgentWorkspace(Guid.Parse(Path.GetFileName(workspace)))).Message);
+            settings.EnsureAgentWorkspace(TestWorkspaces.Owner, Guid.Parse(Path.GetFileName(workspace)))).Message);
     }
 
     [Theory]
@@ -163,7 +163,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
         var heldPath = publicPath + "-held";
         var swappedOnce = false;
 
-        settings.EnsureAgentWorkspace(agent, opened =>
+        settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agent, opened =>
         {
             if (opened != swapped) return;
             Directory.Move(publicPath, heldPath);
@@ -181,7 +181,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
         Assert.True(Directory.Exists(Path.Combine(pinnedTools, "bin")));
         Assert.Contains("Harness-managed", File.ReadAllText(Path.Combine(pinnedWorkspace, ".gitignore")));
         Assert.Contains("must not be a symbolic link", Assert.Throws<InvalidOperationException>(() =>
-            settings.EnsureAgentWorkspace(agent)).Message);
+            settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agent)).Message);
     }
 
     [Fact]
@@ -189,7 +189,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
     {
         var settings = Settings(_root);
         var agent = Guid.NewGuid();
-        var workspace = settings.EnsureAgentWorkspace(agent);
+        var workspace = settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agent);
         var toolsBin = Path.Combine(workspace, ".tools", "bin");
         var heldBin = toolsBin + "-held";
         var outside = Path.Combine(_root, "outside-bin");
@@ -200,7 +200,7 @@ public sealed class WorkspaceSettingsTests : IDisposable
         File.CreateSymbolicLink(Path.Combine(outside, "node"), outsideTarget);
         File.WriteAllText(Path.Combine(outside, "sentinel"), "outside bytes");
 
-        settings.EnsureAgentWorkspace(agent, opened =>
+        settings.EnsureAgentWorkspace(TestWorkspaces.Owner, agent, opened =>
         {
             if (opened != ".tools/bin") return;
             Directory.Move(toolsBin, heldBin);

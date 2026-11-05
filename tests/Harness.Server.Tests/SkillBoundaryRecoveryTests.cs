@@ -162,8 +162,8 @@ public sealed partial class SkillEvidenceRegressionTests
         var directory = Directory.CreateTempSubdirectory("harness-skill-presence-");
         try
         {
-            var settings = new WorkspaceSettings(directory.FullName);
-            var workspace = settings.EnsureAgentWorkspace(f.Claim.AgentId);
+            var settings = TestWorkspaces.Create(directory.FullName);
+            var workspace = settings.EnsureAgentWorkspace(f.Claim.OwnerUserId, f.Claim.AgentId);
             await File.WriteAllTextAsync(Path.Combine(workspace, "archive-note.txt"), "Check archive contents.", f.Token);
             StoredSkill? fresh = null;
             var invocations = 0;

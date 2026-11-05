@@ -270,7 +270,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         await fixture.Client.RecoverFileExecutionsAsync(default);
         var agent = Guid.NewGuid();
         var run = Guid.NewGuid();
-        await fixture.Client.ExecuteInteractiveAsync(ExecRootDescriptor.Agent(agent), run,
+        await fixture.Client.ExecuteInteractiveAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, agent), run,
             new ExecInteractiveTool.Arguments("start", "fixture", null, null, null, false, 0, null, null),
             1, default);
         var request = Assert.Single(fixture.Handler.Requests, request => request.Path == "/v1/interactive");
@@ -286,7 +286,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
     {
         using var fixture = new RuntimeFixture(_ => throw new Xunit.Sdk.XunitException("No request was authorized."));
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Client.ExecuteInteractiveAsync(
-            ExecRootDescriptor.Agent(Guid.NewGuid()), Guid.NewGuid(),
+            ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), Guid.NewGuid(),
             new ExecInteractiveTool.Arguments("start", "must not run", null, null, null, false, 0, null, null),
             1, default));
         Assert.Contains("no command was sent", failure.Message, StringComparison.Ordinal);
@@ -307,7 +307,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             _ => throw new Xunit.Sdk.XunitException("Unexpected foreground route")
         }));
         await fixture.Client.RecoverFileExecutionsAsync(default);
-        var result = await fixture.Client.ExecuteAsync(ExecRootDescriptor.Agent(Guid.NewGuid()), scope, "echo fixture", TimeSpan.FromSeconds(1), Execution, default);
+        var result = await fixture.Client.ExecuteAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), scope, "echo fixture", TimeSpan.FromSeconds(1), Execution, default);
         Assert.True(result.ProcessSettlementConfirmed);
         Assert.Equal("ok", result.Stdout);
         var request = Assert.Single(fixture.Handler.Requests, request => request.Path == "/v1/execute");
@@ -350,7 +350,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         });
         await fixture.Client.RecoverFileExecutionsAsync(default);
         await Assert.ThrowsAsync<ForegroundSettlementException>(() => fixture.Client.ExecuteAsync(
-            ExecRootDescriptor.Agent(Guid.NewGuid()), Guid.NewGuid(), "echo fixture", TimeSpan.FromSeconds(1), Execution, default));
+            ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), Guid.NewGuid(), "echo fixture", TimeSpan.FromSeconds(1), Execution, default));
         Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Path == "/v1/execute"));
     }
 
@@ -639,7 +639,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         {
             "state" or "reset" => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None),
             "cancel" => fixture.Client.CancelFileExecutionAsync(Fence, Execution, CancellationToken.None),
-            _ => fixture.Client.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(Guid.NewGuid()), Execution, Fence, "fixture-command", "stdout.log", "stderr.log", null, CancellationToken.None)
+            _ => fixture.Client.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), Execution, Fence, "fixture-command", "stdout.log", "stderr.log", null, CancellationToken.None)
         });
         Assert.DoesNotContain("private remote body", error.Message, StringComparison.Ordinal);
         Assert.Equal(0, body.BytesRead);
@@ -660,7 +660,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         string status, int? exitCode, bool settled, bool drained)
     {
         using var fixture = new RuntimeFixture(_ => JsonResponse(ExecutionResult(status, exitCode, settled, drained)));
-        var result = await fixture.Client.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(Guid.NewGuid()), Execution, Fence,
+        var result = await fixture.Client.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), Execution, Fence,
             "fixture-command", "stdout.log", "stderr.log", TimeSpan.FromMilliseconds(501), CancellationToken.None);
         Assert.Equal(status, result.Status);
         Assert.Equal(exitCode, result.ExitCode);
@@ -706,7 +706,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             case "duplicate_status": value = value.TrimEnd('}') + ",\"Status\":\"succeeded\"}"; break;
         }
         using var fixture = new RuntimeFixture(_ => JsonResponse(failure == "duplicate_status" ? value : result.ToJsonString()));
-        await Assert.ThrowsAnyAsync<JsonException>(() => fixture.Client.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(Guid.NewGuid()), Execution, Fence,
+        await Assert.ThrowsAnyAsync<JsonException>(() => fixture.Client.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid()), Execution, Fence,
             "fixture-command", "stdout.log", "stderr.log", null, CancellationToken.None));
         Assert.Single(fixture.Handler.Requests);
         Assert.Null(fixture.Client.FileExecutionFence);

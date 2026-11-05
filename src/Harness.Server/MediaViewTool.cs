@@ -163,7 +163,7 @@ internal static class MediaViewTool
                 throw new IOException("Media type changed while reading the workspace file; retry with a stable file.");
             var result = admission is null
                 ? await ReadSnapshotAsync(path, bytes, supportsImages, supportsVideos, token, supportsAudio)
-                : await admission.AdmitAsync(new(path, bytes, limits ?? MediaLimits.Resolve("{}", null), supportsImages, supportsVideos, supportsAudio, claim, executionId), token);
+                : await admission.AdmitAsync(new(claim?.OwnerUserId ?? throw new InvalidOperationException("Media admission needs the run that owns it."), path, bytes, limits ?? MediaLimits.Resolve("{}", null), supportsImages, supportsVideos, supportsAudio, claim, executionId), token);
             // The result holds the file until the model's next request has been served.
             if (lease is not null) leases!.Hold(lease);
             return pathNote is null ? result : result with { Content = ToolResultNote.Append(result.Content, pathNote) };

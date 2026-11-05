@@ -206,7 +206,7 @@ public sealed class RuntimeContextStatusTests
         var metrics = new RecordingMetrics();
         var input = Guid.NewGuid();
         var recorded = new List<(bool SystemRole, string Content, int CountsBeforeRecord)>();
-        var sink = new RuntimeStatusSink(input, false, (systemRole, content, _) =>
+        var sink = new RuntimeStatusSink(TestWorkspaces.Owner, input, false, (systemRole, content, _) =>
         {
             recorded.Add((systemRole, content, metrics.CountCalls));
             return Task.FromResult(true);
@@ -254,7 +254,7 @@ public sealed class RuntimeContextStatusTests
         var capability = new RecordingCapability(_ => Task.FromResult(supportsSystemRole));
         var metrics = new RecordingMetrics();
         var input = Guid.NewGuid();
-        var sink = new RuntimeStatusSink(input, false, (_, _, _) => Task.FromResult(false));
+        var sink = new RuntimeStatusSink(TestWorkspaces.Owner, input, false, (_, _, _) => Task.FromResult(false));
         var messages = new List<HarnessMessage>
         {
             HarnessMessage.Instruction("policy"),
@@ -542,7 +542,7 @@ public sealed class RuntimeContextStatusTests
 
     // A run admission whose input has no frame yet; recording succeeds.
     private static RuntimeStatusSink Sink(IReadOnlyList<HarnessMessage> messages) =>
-        new(messages.Single(message => message.Kind == HarnessMessageKind.User).SourceMessageId!.Value,
+        new(TestWorkspaces.Owner, messages.Single(message => message.Kind == HarnessMessageKind.User).SourceMessageId!.Value,
             false, (_, _, _) => Task.FromResult(true));
 
     private static ProviderConfig Provider() => new(

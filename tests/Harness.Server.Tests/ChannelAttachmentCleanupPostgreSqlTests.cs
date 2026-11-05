@@ -34,7 +34,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Assert.Equal(1L, await fixture.ScalarAsync<long>("SELECT count(*) FROM managed_attachment_retirements WHERE source_channel_event_id=@source AND completed_at IS NOT NULL", ("source", receipt.Id)));
         Assert.Equal(1L, await fixture.ScalarAsync<long>("SELECT count(*) FROM channel_outbox WHERE source_event_id=@source", ("source", receipt.Id)));
         Assert.Equal(0L, await fixture.ScalarAsync<long>("SELECT count(*) FROM runs WHERE channel_origin_event_id=@source", ("source", receipt.Id)));
-        var directory = Path.Combine(fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(fixture.Agent), "inbox");
+        var directory = Path.Combine(fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(fixture.Owner.Id, fixture.Agent), "inbox");
         Assert.True(!Directory.Exists(directory) || !Directory.EnumerateFileSystemEntries(directory).Any());
         Assert.Equal(2, plugin.DownloadCount);
     }
@@ -104,7 +104,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Assert.Equal(busy ? "waiting_for_active_run" : "attachment_retry", await fixture.ScalarAsync<string>("SELECT disposition FROM channel_inbound_events WHERE id=@source", ("source", first.Id)));
         var kept = await fixture.ScalarAsync<Guid>("SELECT id FROM message_attachments WHERE source_channel_event_id=@source AND native_source_attachment_id='first'", ("source", first.Id));
         var relative = await fixture.ScalarAsync<string>("SELECT workspace_relative_path FROM message_attachments WHERE id=@copy", ("copy", kept));
-        var path = Path.Combine(fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(fixture.Agent), relative);
+        var path = Path.Combine(fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(fixture.Owner.Id, fixture.Agent), relative);
         Assert.Equal(plugin.Bytes, await File.ReadAllBytesAsync(path));
         Assert.Equal(busy ? 2L : 1L, await fixture.ScalarAsync<long>("SELECT count(*) FROM message_attachments WHERE source_channel_event_id=@source AND message_id IS NULL", ("source", first.Id)));
         Assert.Equal(0L, await fixture.ScalarAsync<long>("SELECT count(*) FROM managed_attachment_retirements WHERE source_channel_event_id=@source", ("source", first.Id)));
@@ -139,7 +139,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             if (plugin.DownloadCount != 2) return;
             copy = await fixture.ScalarAsync<Guid>("SELECT id FROM message_attachments WHERE owner_user_id=@owner AND native_source_attachment_id='first'");
             var relative = await fixture.ScalarAsync<string>("SELECT workspace_relative_path FROM message_attachments WHERE id=@copy", ("copy", copy));
-            var path = Path.Combine(fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(fixture.Agent), relative);
+            var path = Path.Combine(fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(fixture.Owner.Id, fixture.Agent), relative);
             await File.WriteAllBytesAsync(path, "fixture changed bytes"u8.ToArray());
             throw primary;
         };
@@ -158,10 +158,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Assert.Equal(0L, await fixture.ScalarAsync<long>("SELECT count(*) FROM channel_outbox WHERE source_event_id=@source", ("source", receipt.Id)));
         Assert.Equal(0L, await fixture.ScalarAsync<long>("SELECT count(*) FROM runs WHERE channel_origin_event_id=@source", ("source", receipt.Id)));
         Assert.True(await fixture.ScalarAsync<bool>("SELECT completed_at IS NULL AND last_error_code='copy_changed' FROM managed_attachment_retirements WHERE attachment_id=@copy", ("copy", copy)));
-        var workspace = fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(fixture.Agent);
+        var workspace = fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(fixture.Owner.Id, fixture.Agent);
         var retainedPath = File.Exists(Path.Combine(workspace, cleanup.Copy.WorkspacePath))
             ? Path.Combine(workspace, cleanup.Copy.WorkspacePath)
-            : Path.Combine(fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().RootPath, cleanup.Copy.QuarantinePath);
+            : Path.Combine(fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().ManagedRootPath, cleanup.Copy.QuarantinePath);
         Assert.Equal("fixture changed bytes"u8.ToArray(), await File.ReadAllBytesAsync(retainedPath));
         var attempts = await fixture.ScalarAsync<int>("SELECT automatic_attempts FROM managed_attachment_retirements WHERE attachment_id=@copy", ("copy", copy));
         await fixture.ExecAsync("UPDATE channel_inbound_events SET lease_until=clock_timestamp()-interval '1 second' WHERE id=@source", ("source", receipt.Id));
@@ -300,7 +300,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal(0L, await fixture.ScalarAsync<long>("SELECT count(*) FROM channel_outbox WHERE source_event_id=@source", ("source", receipt.Id)));
             Assert.Equal(0L, await fixture.ScalarAsync<long>("SELECT count(*) FROM runs WHERE channel_origin_event_id=@source", ("source", receipt.Id)));
             var settings = fixture.Factory.Services.GetRequiredService<WorkspaceSettings>();
-            var originalPath = Path.Combine(settings.EnsureAgentWorkspace(fixture.Agent), cleanup.Copy.WorkspacePath);
+            var originalPath = Path.Combine(settings.EnsureAgentWorkspace(fixture.Owner.Id, fixture.Agent), cleanup.Copy.WorkspacePath);
             Assert.Equal(plugin.Bytes, await File.ReadAllBytesAsync(originalPath));
             Assert.Equal(2, plugin.DownloadCount);
             await fixture.ExecAsync("UPDATE channel_inbound_events SET lease_until=clock_timestamp()-interval '1 second' WHERE id=@source", ("source", receipt.Id));
@@ -345,7 +345,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             if (plugin.DownloadCount is not (2 or 4)) return;
             var copy = await fixture.ScalarAsync<Guid>("SELECT id FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL ORDER BY created_at DESC,id DESC LIMIT 1");
             var relative = await fixture.ScalarAsync<string>("SELECT workspace_relative_path FROM message_attachments WHERE id=@copy", ("copy", copy));
-            await File.WriteAllBytesAsync(Path.Combine(settings.EnsureAgentWorkspace(fixture.Agent), relative), "changed owned copy"u8.ToArray());
+            await File.WriteAllBytesAsync(Path.Combine(settings.EnsureAgentWorkspace(fixture.Owner.Id, fixture.Agent), relative), "changed owned copy"u8.ToArray());
             throw new ChannelAttachmentUnavailableException("second generation file failed", retryable: false);
         };
         await inbox.ReceiveAsync(fixture.AccountContext, TwoFiles("two-generation-cleanup"), CancellationToken.None);
@@ -391,8 +391,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
         async Task ResolveAsync(AttachmentRetirementCleanupException held)
         {
-            var originalPath = Path.Combine(settings.EnsureAgentWorkspace(fixture.Agent), held.Copy.WorkspacePath);
-            var path = File.Exists(originalPath) ? originalPath : Path.Combine(settings.RootPath, held.Copy.QuarantinePath);
+            var originalPath = Path.Combine(settings.EnsureAgentWorkspace(fixture.Owner.Id, fixture.Agent), held.Copy.WorkspacePath);
+            var path = File.Exists(originalPath) ? originalPath : Path.Combine(settings.ManagedRootPath, held.Copy.QuarantinePath);
             await File.WriteAllBytesAsync(path, plugin.Bytes);
             Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, settings.AgentRoots(), held.Copy,
                 explicitReconciliation: true, CancellationToken.None));

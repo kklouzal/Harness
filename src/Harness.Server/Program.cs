@@ -47,7 +47,7 @@ builder.Services.AddSingleton<AccountMailService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<AccountMailService>());
 builder.Services.AddSingleton<AccountLifecycle>();
 builder.Services.AddSingleton<DatabaseInitializationReadiness>();
-builder.Services.AddSingleton<RuntimeRecoveryReadiness>();
+builder.Services.AddSingleton<ServerRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
@@ -323,7 +323,22 @@ var execScheduling = ExecJobSchedulingPolicy.Read(builder.Configuration);
 builder.Services.AddSingleton(execScheduling);
 builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
-builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
+builder.Services.AddSingleton<ExecJobRecovery>();
+// One on-demand Pod per owner (docs/execution.md). Without Execution settings (Compose) every operation that needs
+// execution reports it plainly: nothing runs on the server or in another owner's runtime.
+builder.Services.AddSingleton<IOwnerRuntimeRecovery, OwnerGenerationRecovery>();
+if (OwnerRuntimeSettings.FromConfiguration(builder.Configuration) is { } ownerRuntimeSettings)
+{
+    builder.Services.AddSingleton(ownerRuntimeSettings);
+    builder.Services.AddSingleton<OwnerRuntimeStore>();
+    builder.Services.AddSingleton<OwnerRuntimeFiles>();
+    builder.Services.AddSingleton<IOwnerPodApi, KubernetesOwnerPodApi>();
+    builder.Services.AddSingleton<IOwnerRuntimeConnector, OwnerRuntimeConnector>();
+    builder.Services.AddSingleton<OwnerRuntimeCoordinator>();
+    builder.Services.AddSingleton<IOwnerRuntimes>(sp => sp.GetRequiredService<OwnerRuntimeCoordinator>());
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<OwnerRuntimeCoordinator>());
+}
+else builder.Services.AddSingleton<IOwnerRuntimes, UnsupportedOwnerRuntimes>();
 builder.Services.AddSingleton<GitRunnerClient>();
 builder.Services.AddSingleton(_ => LanguagePackCatalog.LoadShipped());
 builder.Services.AddSingleton(sp => new LanguagePackStore(sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres")
@@ -334,11 +349,11 @@ builder.Services.AddSingleton(sp => new LanguagePackInstaller(
 builder.Services.AddSingleton<LanguagePackManager>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<LanguagePackManager>());
 builder.Services.AddSingleton(sp => new LanguageToolService(sp.GetRequiredService<LanguagePackManager>(),
-    sp.GetRequiredService<IExecRuntime>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
+    sp.GetRequiredService<IOwnerRuntimes>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
 // Project-wide diagnostics (docs/language-packs.md#project-wide-diagnostics): on-demand analyses of coding
 // worktrees, one at a time, cached for the turn frame, the diagnostics tool's project scope and the Problems view.
 builder.Services.AddSingleton<IProjectCheckRunner>(sp => new LanguagePackProjectChecks(sp.GetRequiredService<LanguagePackManager>(),
-    sp.GetRequiredService<IExecRuntime>()));
+    sp.GetRequiredService<IOwnerRuntimes>()));
 builder.Services.AddSingleton(sp => new ProjectDiagnosticsStore(sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres")
     ?? throw new InvalidOperationException("Project diagnostics require the PostgreSQL connection string.")));
 builder.Services.AddSingleton<IProjectAnalysisExecutor, ProjectAnalysisExecutor>();
@@ -406,12 +421,14 @@ app.UseWhen(
     branch => branch.UseWebSockets());
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current })).AllowAnonymous();
-app.MapGet("/api/runtime", async (IExecRuntime execution, CancellationToken cancellationToken) =>
+// Passive, and only the caller's own environment: a stopped one reports stopped and is not started to ask.
+app.MapGet("/api/runtime", async (IOwnerRuntimes owners, CurrentIdentity identity, CancellationToken cancellationToken) =>
 {
+    var execution = owners.TryRunning(identity.User.Id);
     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     deadline.CancelAfter(TimeSpan.FromSeconds(1));
     RuntimeLifecycleSnapshot? snapshot = null;
-    try { snapshot = await execution.GetLifecycleAsync(deadline.Token); }
+    try { if (execution is not null) snapshot = await execution.GetLifecycleAsync(deadline.Token); }
     catch (Exception exception) when (!cancellationToken.IsCancellationRequested &&
         exception is HttpRequestException or IOException or UnauthorizedAccessException
             or System.Text.Json.JsonException or OperationCanceledException)
@@ -422,7 +439,7 @@ app.MapGet("/api/runtime", async (IExecRuntime execution, CancellationToken canc
     {
         server = RuntimeIdentity.Current,
         execution = snapshot?.Runtime,
-        execution_status = snapshot is null ? "unavailable" : "available",
+        execution_status = execution is null ? "stopped" : snapshot is null ? "unavailable" : "available",
         event_journal = snapshot is null ? null : (object)new
         {
             capacity = RuntimeLifecycleJournal.Capacity,

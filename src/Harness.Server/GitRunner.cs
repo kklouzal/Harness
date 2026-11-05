@@ -356,9 +356,10 @@ internal static class GitRunner
 /// <summary>
 /// Server-side typed client for sandboxed git (used by the git engine). Requests are validated
 /// before transport with the sidecar's own rules; a result is returned only with confirmed
-/// process settlement.
+/// process settlement. The owner comes from the root. Each call holds its own short lease, which
+/// may start the owner's Pod; a root marked <see cref="ExecRootDescriptor.IfRunning"/> never does.
 /// </summary>
-internal sealed class GitRunnerClient(IExecRuntime runtime)
+internal sealed class GitRunnerClient(IOwnerRuntimes owners)
 {
     internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(60);
 
@@ -376,6 +377,14 @@ internal sealed class GitRunnerClient(IExecRuntime runtime)
         var request = new GitRunRequest(root, arguments.ToArray(), environment?.ToDictionary(StringComparer.Ordinal),
             stdin.IsEmpty ? null : stdin.ToArray(), (int)seconds, Guid.NewGuid());
         GitRunRequest.Validate(request);
-        return await runtime.RunGitAsync(request, cancellationToken);
+        if (root.OwnerUserId == Guid.Empty) throw new ArgumentException("Git needs the root's owner; no command was sent.", nameof(root));
+        if (root.RunningOnly)
+        {
+            var running = owners.TryRunning(root.OwnerUserId) ?? throw new OwnerRuntimeUnavailableException(
+                OwnerRuntimeUnavailableException.Stopped, "The execution environment is stopped.");
+            return await running.RunGitAsync(request, cancellationToken);
+        }
+        await using var lease = await owners.AcquireAsync(root.OwnerUserId, OwnerRuntimePurpose.Git, cancellationToken);
+        return await lease.Runtime.RunGitAsync(request, cancellationToken);
     }
 }

@@ -67,7 +67,7 @@ public sealed class RunCancellationAdmissionPostgreSqlTests
             var provider = await new ProviderRegistryStore(configuration)
                 .GetDefaultChatAsync(owner.Id, token);
             Assert.NotNull(provider);
-            var cron = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var cron = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var job = await cron.CreateAsync(owner.Id, agentId,
                 new CronJobInput("Scheduled test", 60, 60, true, false,

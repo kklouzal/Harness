@@ -24,7 +24,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 .Build();
             var runtime = new UnreachableBrowserRuntime();
             var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration,
-                new RunExecutionSettlement(), runtime, new RunWorkerWakeSignal(),
+                new RunExecutionSettlement(), new TestOwnerRuntimes(runtime), new RunWorkerWakeSignal(),
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var registry = new ProviderRegistryStore(configuration);
             using var wakeSignal = new CronJobWakeSignal();

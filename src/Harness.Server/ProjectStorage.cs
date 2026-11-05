@@ -59,7 +59,7 @@ internal sealed record ProjectStorageSettings(
 /// the stored settings cannot be read) <see cref="SettingsError"/> instead, so one damaged row is that
 /// project's problem only (it reports offline with the reason) and never fails a whole listing.
 /// </summary>
-internal sealed record RemoteProject(Guid ProjectId, RemoteStorageSettings? Settings, string? SettingsError = null);
+internal sealed record RemoteProject(Guid OwnerUserId, Guid ProjectId, RemoteStorageSettings? Settings, string? SettingsError = null);
 
 /// <summary>
 /// Source of remote projects. Contract: <see cref="ListAsync"/> returns every ready project whose
@@ -137,8 +137,9 @@ internal sealed class ProjectStorage(
     internal static readonly TimeSpan RetirementHold = TimeSpan.FromMinutes(2);
     private readonly ConcurrentDictionary<Guid, Entry> _entries = new();
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _retiring = new();
-    // A project's storage kind never changes after creation, so it is cached (true = remote).
-    private readonly ConcurrentDictionary<Guid, bool> _remote = new();
+    // A project's owner and storage kind never change after creation, so they are cached: the owner of a
+    // remote project, Guid.Empty for a local one. The owner selects the mount target at the helper.
+    private readonly ConcurrentDictionary<Guid, Guid> _remoteOwners = new();
 
     /// <summary>The configured address deny list, for field validation before a project is created.</summary>
     internal IReadOnlyList<System.Net.IPNetwork> DeniedNetworks => settings.DeniedNetworks;
@@ -152,17 +153,20 @@ internal sealed class ProjectStorage(
         if (await IsRemoteAsync(projectId, cancellationToken)) await RequireAvailableAsync(projectId, cancellationToken);
     }
 
-    internal async Task<bool> IsRemoteAsync(Guid projectId, CancellationToken cancellationToken)
+    internal async Task<bool> IsRemoteAsync(Guid projectId, CancellationToken cancellationToken) =>
+        await RemoteOwnerAsync(projectId, cancellationToken) != Guid.Empty;
+
+    private async Task<Guid> RemoteOwnerAsync(Guid projectId, CancellationToken cancellationToken)
     {
-        if (_remote.TryGetValue(projectId, out var remote)) return remote;
-        remote = source is not null && await source.FindAsync(projectId, cancellationToken) is not null;
-        return _remote.GetOrAdd(projectId, remote);
+        if (_remoteOwners.TryGetValue(projectId, out var owner)) return owner;
+        owner = source is not null && await source.FindAsync(projectId, cancellationToken) is { } remote ? remote.OwnerUserId : Guid.Empty;
+        return _remoteOwners.GetOrAdd(projectId, owner);
     }
 
     /// <summary>Forgets a deleted project (its cached kind and status).</summary>
     internal void Forget(Guid projectId)
     {
-        _remote.TryRemove(projectId, out _);
+        _remoteOwners.TryRemove(projectId, out _);
         _entries.TryRemove(projectId, out _);
     }
 
@@ -192,15 +196,15 @@ internal sealed class ProjectStorage(
     /// <see cref="RemoteStorageValidationException"/>; an unreachable share or helper throws
     /// <see cref="ProjectStorageOfflineException"/> and leaves the project offline.
     /// </summary>
-    internal async Task<ProjectStorageStatus> EnsureMountedAsync(Guid projectId, RemoteStorageSettings storage,
+    internal async Task<ProjectStorageStatus> EnsureMountedAsync(Guid ownerUserId, Guid projectId, RemoteStorageSettings storage,
         CancellationToken cancellationToken)
     {
         var entry = Track(projectId);
-        _remote[projectId] = true;
+        _remoteOwners[projectId] = ownerUserId;
         await entry.Gate.WaitAsync(cancellationToken);
         try
         {
-            var status = await MountCoreAsync(entry, projectId, storage, cancellationToken);
+            var status = await MountCoreAsync(entry, ownerUserId, projectId, storage, cancellationToken);
             return status.IsOnline ? status : throw new ProjectStorageOfflineException(projectId, status.Reason!);
         }
         finally { entry.Gate.Release(); }
@@ -218,10 +222,10 @@ internal sealed class ProjectStorage(
     }
 
     /// <summary>Probes git behaviour on the mounted share (as uid 1654) for a new remote project.</summary>
-    internal async Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid projectId, CancellationToken cancellationToken)
+    internal async Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
         await RequireAvailableAsync(projectId, cancellationToken);
-        try { return await helper.CheckGitCompatibilityAsync(projectId, cancellationToken); }
+        try { return await helper.CheckGitCompatibilityAsync(ownerUserId, projectId, cancellationToken); }
         catch (StorageHelperException failure)
         {
             throw new ProjectStorageOfflineException(projectId, $"The git compatibility probe could not run: {failure.Message}");
@@ -233,7 +237,7 @@ internal sealed class ProjectStorage(
     /// or a storage change. With <paramref name="removeMountPoint"/> the empty mount point is removed
     /// and the project is forgotten; otherwise it stays offline until mounted again.
     /// </summary>
-    internal async Task<StorageUnmountResult> UnmountAsync(Guid projectId, bool removeMountPoint, CancellationToken cancellationToken)
+    internal async Task<StorageUnmountResult> UnmountAsync(Guid ownerUserId, Guid projectId, bool removeMountPoint, CancellationToken cancellationToken)
     {
         var entry = Track(projectId);
         await entry.Gate.WaitAsync(cancellationToken);
@@ -241,7 +245,7 @@ internal sealed class ProjectStorage(
         try
         {
             StorageUnmountResult result;
-            try { result = await helper.UnmountAsync(projectId, force: false, removeMountPoint, cancellationToken); }
+            try { result = await helper.UnmountAsync(ownerUserId, projectId, force: false, removeMountPoint, cancellationToken); }
             catch when (removeMountPoint)
             {
                 // The removal (and so the deletion) is refused; the project keeps being monitored.
@@ -266,7 +270,7 @@ internal sealed class ProjectStorage(
     internal async Task MonitorAsync(IReadOnlyList<RemoteProject> projects, CancellationToken cancellationToken)
     {
         var listed = projects.Select(project => project.ProjectId).ToHashSet();
-        foreach (var project in listed) _remote[project] = true;
+        foreach (var project in projects) _remoteOwners[project.ProjectId] = project.OwnerUserId;
         foreach (var (retired, since) in _retiring)
             if (!listed.Contains(retired) && time.GetUtcNow() - since > RetirementHold) _retiring.TryRemove(retired, out _);
         foreach (var tracked in _entries.Keys)
@@ -299,7 +303,7 @@ internal sealed class ProjectStorage(
     private async Task MonitorOneAsync(Entry entry, RemoteProject project, CancellationToken cancellationToken)
     {
         StorageMountStatus status;
-        try { status = await ProbeAsync(entry, project.ProjectId, cancellationToken); }
+        try { status = await ProbeAsync(entry, project.OwnerUserId, project.ProjectId, cancellationToken); }
         catch (StorageHelperException failure)
         {
             Publish(entry, project.ProjectId, ProjectStorageStatus.Offline, failure.Message, null, null);
@@ -316,7 +320,7 @@ internal sealed class ProjectStorage(
                 Publish(entry, project.ProjectId, ProjectStorageStatus.Offline,
                     $"The project's stored storage settings could not be read ({project.SettingsError}); edit or recreate the project.", null, null);
             else if (time.GetUtcNow() >= entry.NextMountAttempt)
-                await MountCoreAsync(entry, project.ProjectId, project.Settings, cancellationToken);
+                await MountCoreAsync(entry, project.OwnerUserId, project.ProjectId, project.Settings, cancellationToken);
             else if (Volatile.Read(ref entry.Status).IsOnline)
                 Publish(entry, project.ProjectId, ProjectStorageStatus.Offline, "The share is not mounted.", null, null);
             return;
@@ -342,7 +346,7 @@ internal sealed class ProjectStorage(
         string reason;
         try
         {
-            await helper.UnmountAsync(project.ProjectId, force: true, removeMountPoint: false, cancellationToken);
+            await helper.UnmountAsync(project.OwnerUserId, project.ProjectId, force: true, removeMountPoint: false, cancellationToken);
             entry.MountedIdentity = null;
             entry.NextMountAttempt = now;
             reason = $"The share stopped answering for {silent.TotalSeconds:0} s, so Harness detached it and its in-flight file operations failed. It is remounted when the server answers again.";
@@ -358,7 +362,7 @@ internal sealed class ProjectStorage(
         Publish(entry, project.ProjectId, ProjectStorageStatus.Offline, reason, null, status.Source);
     }
 
-    private async Task<ProjectStorageStatus> MountCoreAsync(Entry entry, Guid projectId, RemoteStorageSettings storage,
+    private async Task<ProjectStorageStatus> MountCoreAsync(Entry entry, Guid ownerUserId, Guid projectId, RemoteStorageSettings storage,
         CancellationToken cancellationToken)
     {
         var kind = RemoteStorageValidation.ParseKind(storage.Kind);
@@ -367,7 +371,7 @@ internal sealed class ProjectStorage(
         var current = Volatile.Read(ref entry.Status);
         if (current.IsOnline && entry.MountedIdentity == validated.Identity && Fresh(current)) return current;
         StorageMountStatus mounted;
-        try { mounted = await helper.MountAsync(projectId, storage, credential, cancellationToken); }
+        try { mounted = await helper.MountAsync(ownerUserId, projectId, storage, credential, cancellationToken); }
         catch (StorageHelperException failure)
         {
             entry.MountFailures++;
@@ -394,10 +398,13 @@ internal sealed class ProjectStorage(
         var entry = Track(projectId);
         var cached = Volatile.Read(ref entry.Status);
         if (Fresh(cached)) return cached;
+        var owner = await RemoteOwnerAsync(projectId, cancellationToken);
+        if (owner == Guid.Empty)
+            return Publish(entry, projectId, ProjectStorageStatus.Offline, "No remote project with this ID exists.", null, null);
         // Stale or never checked: one bounded helper probe (the helper's child absorbs a stall).
         try
         {
-            var status = await ProbeAsync(entry, projectId, cancellationToken);
+            var status = await ProbeAsync(entry, owner, projectId, cancellationToken);
             if (status is { Mounted: true, Responsive: null })
                 // An earlier probe still runs in the helper (one whose caller gave up): no new
                 // fact, so the cached state stands and is not overwritten.
@@ -418,13 +425,13 @@ internal sealed class ProjectStorage(
 
     // Joins the project's probe in flight or starts one. The shared probe is not bound to any one
     // caller's cancellation (the client's own deadline bounds it); each caller stops waiting on its own.
-    private Task<StorageMountStatus> ProbeAsync(Entry entry, Guid projectId, CancellationToken cancellationToken)
+    private Task<StorageMountStatus> ProbeAsync(Entry entry, Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
         Task<StorageMountStatus> probe;
         lock (entry.ProbeGate)
         {
             if (entry.Probe is not { IsCompleted: false })
-                entry.Probe = helper.GetStatusAsync(projectId, probe: true, CancellationToken.None);
+                entry.Probe = helper.GetStatusAsync(ownerUserId, projectId, probe: true, CancellationToken.None);
             probe = entry.Probe;
         }
         return probe.WaitAsync(cancellationToken);

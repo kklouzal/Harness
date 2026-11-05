@@ -1015,7 +1015,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var execRuntime = new RecordingExecRuntime(workspaceSettings);
             await File.WriteAllTextAsync(Path.Combine(workspace, "native.txt"), "native file\n");
             await File.WriteAllBytesAsync(Path.Combine(workspace, "native.bin"), [1, 2, 3]);
@@ -2444,10 +2444,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("succeeded", payload.RootElement.GetProperty("status").GetString());
             Assert.Equal(0, payload.RootElement.GetProperty("exit_code").GetInt32());
             Assert.Equal(
-                workspaceSettings.EnsureAgentWorkspace(fixture.AgentId),
+                workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId),
                 payload.RootElement.GetProperty("stdout").GetString()!.Trim());
             Assert.Equal("persistent", await File.ReadAllTextAsync(
-                Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.AgentId), "state.txt")));
+                Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "state.txt")));
             Assert.Equal(1, execRuntime.CallCount);
             Assert.Equal(fixture.AgentId, execRuntime.AgentId);
 
@@ -2860,7 +2860,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.False(Path.IsPathFullyQualified(path));
             Assert.Equal("/bin/bash",
                 payload.RootElement.GetProperty("environment").GetProperty("shell").GetString());
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             Assert.Equal(Path.Combine(workspace, ".home"),
                 payload.RootElement.GetProperty("environment").GetProperty("home").GetString());
             Assert.Equal($"{Path.Combine(workspace, ".tools", "bin")}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -2973,7 +2973,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var original = Encoding.UTF8.GetBytes("alpha\r\nbeta\r\n");
             await File.WriteAllBytesAsync(Path.Combine(workspace, "state.txt"), original);
             var expectedHash = Convert.ToHexString(
@@ -3074,7 +3074,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(async request =>
             {
@@ -3184,7 +3184,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             const string path = "large.txt";
             var content = new string('x', 70_001) + "¢\n";
             var fileBytes = Encoding.UTF8.GetBytes(content);
@@ -3278,7 +3278,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             await File.WriteAllTextAsync(
                 Path.Combine(workspace, "missing.txt"), "current", new UTF8Encoding(false));
             await File.WriteAllTextAsync(
@@ -3900,7 +3900,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 function = new { name = index == 1 ? FileTools.ReadName : ExecTool.Name, arguments = rawArguments[index] }
             }).ToArray();
             var workspace = Workspace(fixture);
-            await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "replay-valid.txt"), "Valid sibling content\n");
+            await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "replay-valid.txt"), "Valid sibling content\n");
             var runtime = new RecordingExecRuntime(workspace)
             { ExecutionOverride = _ => throw new InvalidOperationException("A malformed sibling dispatched a command.") };
             var requests = new List<JsonElement>();
@@ -4417,7 +4417,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var releasePath = Path.Combine(workspace, "release-sibling");
             var calls = new[]
             {
@@ -4979,7 +4979,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     ["ConnectionStrings:Postgres"] = fixture.ConnectionString
                 })
                 .Build();
-            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var registry = new ProviderRegistryStore(configuration);
             using var wakeSignal = new CronJobWakeSignal();
             var providerCalls = 0;
@@ -5112,7 +5112,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var firstStarted = Path.Combine(workspace, "serial-first-started");
             var releaseFirst = Path.Combine(workspace, "serial-release-first");
             var secondStarted = Path.Combine(workspace, "serial-second-started");
@@ -5191,7 +5191,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var firstStarted = Path.Combine(workspace, "first-started");
             var secondStarted = Path.Combine(workspace, "second-started");
             var calls = new[]
@@ -5271,7 +5271,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var firstStarted = Path.Combine(workspace, "durable-first-started");
             var releaseFirst = Path.Combine(workspace, "durable-release-first");
             var laterFinished = Path.Combine(workspace, "durable-later-finished");
@@ -5414,7 +5414,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var requests = new List<JsonDocument>();
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var releaseFirstWave = Path.Combine(workspace, "mixed-release-first-wave");
             var releaseSerialBoundary = Path.Combine(workspace, "mixed-release-serial-boundary");
             var releaseSecondWave = Path.Combine(workspace, "mixed-release-second-wave");
@@ -5514,7 +5514,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var providerCalls = 0;
             var workspace = Workspace(fixture);
             var releaseFirstTool = Path.Combine(
-                workspace.EnsureAgentWorkspace(fixture.AgentId), "release-first-tool");
+                workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "release-first-tool");
             var calls = Enumerable.Range(0, callCount).Select(index => new
             {
                 index,
@@ -5582,7 +5582,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         try
         {
             var workspaceSettings = Workspace(fixture);
-            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var sourceBytes = new byte[] { 82, 73, 70, 70, 1, 2, 3, 4 };
             await File.WriteAllBytesAsync(
                 Path.Combine(workspace, "welcome.wav"), sourceBytes);
@@ -6099,7 +6099,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "fixture.png"),
+            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "fixture.png"),
                 GeneratedImageSanitizerTests.CreatePng(false));
             var seeds = new List<int?>();
             var executor = new DelegateTurnExecutor((_, request, _) =>
@@ -6681,7 +6681,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         var root = Path.Combine(Path.GetTempPath(), "harness-tests", fixture.RunId.ToString("N"));
         Directory.CreateDirectory(root);
-        return new WorkspaceSettings(root);
+        return TestWorkspaces.Create(root);
     }
 
     private static OpenAiCompatibleContextService CreateProviderContextService(
@@ -6817,7 +6817,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             if (ExecutionOverride is not null) return ExecutionOverride(cancellationToken);
             return ExecTool.ExecuteAsync(
                 command,
-                workspaces.EnsureAgentWorkspace(root.AgentId),
+                workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId),
                 timeout,
                 cancellationToken,
                 executionId);

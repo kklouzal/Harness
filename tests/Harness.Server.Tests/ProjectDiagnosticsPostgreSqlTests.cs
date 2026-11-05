@@ -48,11 +48,11 @@ public sealed class ProjectDiagnosticsPostgreSqlTests
         var checks = new Checks();
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
         {
-            services.RemoveAll<IExecRuntime>();
-            services.AddSingleton<IExecRuntime>(new ManagedGitRuntime(new WorkspaceSettings(root)));
+            services.RemoveAll<IOwnerRuntimes>();
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(root))));
             services.RemoveAll<LanguageToolService>();
             services.AddSingleton(sp => new LanguageToolService(new TestPackSource(ProjectDiagnosticsTests.Pack("rust", "1")),
-                sp.GetRequiredService<IExecRuntime>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
+                sp.GetRequiredService<IOwnerRuntimes>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
             services.RemoveAll<IProjectCheckRunner>();
             services.AddSingleton<IProjectCheckRunner>(checks);
         });

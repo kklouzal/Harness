@@ -1,5 +1,18 @@
-internal sealed record WorkspaceSettings(string RootPath)
+/// <summary>
+/// The server's view of workspace storage: a managed root holding one subtree per owner, plus state that
+/// belongs to no owner and is never mounted into a Pod (the retirement quarantine). The owner's subtree is
+/// what an execution container mounts at <c>/workspaces</c>, so everything below it keeps its layout.
+/// </summary>
+internal sealed record WorkspaceSettings(string ManagedRootPath)
 {
+    internal const string UsersDirectory = "users";
+
+    /// <summary>
+    /// Written by deployment provisioning on the real backing filesystem. Its absence means the store is not
+    /// mounted here, so nothing may be created: an empty tree on the wrong disk would look like an owner with no files.
+    /// </summary>
+    internal const string BackingMarkerName = ".harness-backing";
+
     internal static WorkspaceSettings FromConfiguration(IConfiguration configuration)
     {
         var configured = configuration["Workspaces:RootPath"];
@@ -28,10 +41,49 @@ internal sealed record WorkspaceSettings(string RootPath)
                 "Required configuration 'Workspaces:RootPath' points to a file.");
         }
 
-        Directory.CreateDirectory(root);
         return new WorkspaceSettings(root);
     }
 
+    /// <summary>Where this owner's tree is. Only a path: nothing is created or checked.</summary>
+    internal string OwnerRoot(Guid owner) => owner == Guid.Empty
+        ? throw new ArgumentException("An owner is required to locate a workspace.", nameof(owner))
+        : Path.Combine(ManagedRootPath, UsersDirectory, owner.ToString("D"));
+
+    internal OwnerWorkspace Owner(Guid owner) => new(OwnerRoot(owner));
+
+    /// <summary>
+    /// The owner's tree, created if this is their first use. Refused when the backing store is absent or
+    /// <c>users</c> is not provisioned: there is no fallback to an empty directory.
+    /// </summary>
+    internal OwnerWorkspace EnsureOwner(Guid owner)
+    {
+        var workspace = Owner(owner);
+        if (!File.Exists(Path.Combine(ManagedRootPath, BackingMarkerName)))
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StorageUnavailable,
+                "Workspace storage is not available.");
+        try
+        {
+            using var users = WorkspaceFileSystem.OpenExistingDirectoryChain(ManagedRootPath, [UsersDirectory]);
+            using var _ = users.EnsureDirectory(owner.ToString("D"), "owner");
+        }
+        catch (IOException failure)
+        {
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StorageUnavailable,
+                $"Workspace storage is not provisioned: {TextBounds.BoundDiagnostic(failure.Message, 200)}");
+        }
+        return workspace;
+    }
+
+    internal string EnsureAgentWorkspace(Guid owner, Guid agentId, Action<string>? afterDirectoryOpened = null) =>
+        EnsureOwner(owner).EnsureAgentWorkspace(agentId, afterDirectoryOpened);
+}
+
+/// <summary>
+/// One owner's tree: agent workspaces, projects, media. The server gets one from <see cref="WorkspaceSettings"/>;
+/// an execution runtime has exactly one, the mount at <c>/workspaces</c>, and never learns whose it is.
+/// </summary>
+internal sealed record OwnerWorkspace(string RootPath)
+{
     internal string EnsureAgentWorkspace(Guid agentId, Action<string>? afterDirectoryOpened = null)
     {
         var path = Path.GetFullPath(Path.Combine(RootPath, agentId.ToString("D")));

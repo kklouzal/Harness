@@ -275,7 +275,7 @@ public sealed class InteractiveTerminalEventsTests
         TerminalExecRuntime runtime) =>
         new(connectionString, user, configureServices: services =>
         {
-            services.RemoveAll<IExecRuntime>();
+            services.RemoveAll<IOwnerRuntimes>();
             services.AddSingleton<IExecRuntime>(runtime);
         });
 

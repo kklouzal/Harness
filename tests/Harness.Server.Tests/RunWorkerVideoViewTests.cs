@@ -19,7 +19,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             probe = new MediaCleanupProbe(cancel: false);
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            var source = Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "cleanup.mp4");
+            var source = Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "cleanup.mp4");
             var bytes = MediaViewVideoTests.ClipBytes("mp4");
             await File.WriteAllBytesAsync(source, bytes);
             string? suppliedReceipt = null;
@@ -101,7 +101,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             probe = new MediaCleanupProbe(cancel: true);
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "cancel-cleanup.mp4"),
+            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "cancel-cleanup.mp4"),
                 MediaViewVideoTests.ClipBytes("mp4"));
             var executor = new DelegateTurnExecutor(async (_, request, token) =>
             {
@@ -264,7 +264,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "fixture.mp4"),
+            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "fixture.mp4"),
                 MediaViewVideoTests.ClipBytes("mp4"));
             var step = 0;
             var executor = new DelegateTurnExecutor((_, request, _) =>
@@ -335,7 +335,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             await File.WriteAllBytesAsync(Path.Combine(agentWorkspace, "view-test.mp4"), MediaViewVideoTests.ClipBytes("mp4"));
             var executor = new DelegateTurnExecutor(async (_, request, token) =>
             {

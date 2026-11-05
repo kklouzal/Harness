@@ -1,7 +1,9 @@
 using Npgsql;
 
-// Background observation must not see pre-recovery tool/job states as current evidence.
-internal sealed class RuntimeRecoveryReadiness
+// Background observation must not see pre-recovery tool/job states as current evidence. Server scope and
+// database only: stopped owners are healthy, so nothing here waits for any runtime. Each generation's own
+// recovery (OwnerGenerationRecovery) happens at that generation's admission.
+internal sealed class ServerRecoveryReadiness
 {
     private readonly TaskCompletionSource runs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource jobs = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -22,7 +24,7 @@ internal sealed record GoalLedgerPendingWork(Guid Owner, Guid Conversation, Guid
 internal sealed class GoalLedgerPendingWorker(
     IConfiguration configuration,
     DatabaseInitializationReadiness databaseReadiness,
-    RuntimeRecoveryReadiness runtimeReadiness,
+    ServerRecoveryReadiness runtimeReadiness,
     GoalLedgerObserver observer,
     TimeProvider timeProvider,
     ILogger<GoalLedgerPendingWorker> logger,

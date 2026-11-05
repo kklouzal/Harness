@@ -323,7 +323,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
                 outcome == "succeeded" ? null : "Error: net::ERR_CONNECTION_REFUSED"));
         }
         return new PlaywrightSessionManager(
-            new WorkspaceSettings(_workspaceRoot), startSweeper: false, runner: Run);
+            new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Run);
     }
 
     private static PlaywrightPageTool.Arguments Parse(string json)

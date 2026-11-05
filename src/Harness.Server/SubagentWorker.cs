@@ -1,7 +1,7 @@
 using Npgsql;
 
 internal sealed class SubagentWorker(SubagentStore store, DatabaseInitializationReadiness database,
-    RuntimeRecoveryReadiness runtime, ILogger<SubagentWorker> logger) : BackgroundService
+    ServerRecoveryReadiness runtime, ILogger<SubagentWorker> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

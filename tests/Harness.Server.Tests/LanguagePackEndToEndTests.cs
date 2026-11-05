@@ -162,7 +162,7 @@ public sealed class LanguagePackEndToEndTests
         var fixedResult = await harness.EditAsync("app.py", "count: int = \"three\"", "count: int = 3");
         Assert.Contains(Items(fixedResult["diagnostics"]!["resolved"]), item => item["code"]?.GetValue<string>() == "reportAssignmentType");
         Assert.Empty(Items(fixedResult["diagnostics"]!["new"]));
-        var (definition, found) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (definition, found) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("hover", "app.py", 4, 5, null, null), TestContext.Current.CancellationToken);
         Assert.True(found, definition);
         Assert.Contains("def total", definition);
@@ -191,7 +191,7 @@ public sealed class LanguagePackEndToEndTests
         Assert.Equal("formatted", broken["format"]!["status"]!.GetValue<string>());
         var fixedResult = await harness.EditAsync("main.c", "  undeclared_fn();\n", ""); // clang-format's LLVM style indents by two.
         Assert.Single(Items(fixedResult["diagnostics"]!["resolved"]));
-        var (symbols, ok) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (symbols, ok) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("symbols", "main.c", 1, 1, null, null), TestContext.Current.CancellationToken);
         Assert.True(ok, symbols);
         Assert.Contains("\"main\"", symbols);
@@ -219,7 +219,7 @@ public sealed class LanguagePackEndToEndTests
         var problem = Assert.Single(Items(broken["diagnostics"]!["new"]), item => item["code"]?.ToString() == "2322");
         Assert.Equal("error", problem["severity"]!.GetValue<string>());
         Assert.Equal("formatted", broken["format"]!["status"]!.GetValue<string>());
-        var (definition, ok) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (definition, ok) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("definition", "src/main.ts", 1, 10, null, null), TestContext.Current.CancellationToken);
         Assert.True(ok, definition);
         Assert.Contains("src/util.ts", definition);
@@ -253,7 +253,7 @@ public sealed class LanguagePackEndToEndTests
         Report("edit: " + broken.ToJsonString());
         var problem = Assert.Single(Items(broken["diagnostics"]!["new"]), item => item["code"]?.ToString() == "CS0029");
         Assert.Equal("formatted", broken["format"]!["status"]!.GetValue<string>());
-        var (references, ok) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+        var (references, ok) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(TestWorkspaces.Owner, harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("references", "App/Program.cs", 10, 25, null, null), TestContext.Current.CancellationToken);
         Assert.True(ok, references);
         Assert.Equal(2, JsonNode.Parse(references)!["locations"]!.AsArray().Count);

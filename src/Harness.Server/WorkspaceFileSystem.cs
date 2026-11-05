@@ -40,12 +40,12 @@ internal static class WorkspaceFileSystem
     private const ulong ResolveNoSymbolicLinks = 0x04;
     private const ulong ResolveBeneath = 0x08;
 
-    // RootPath is operator configuration and may itself be a symlink. Once
-    // opened, all agent-controlled names are resolved relative to owned fds.
+    // The owner root is operator configuration plus a validated UUID and may itself be reached through a
+    // symlink. It must already exist: creating it here could hide an unmounted store. Once opened, all
+    // agent-controlled names are resolved relative to owned fds.
     internal static DirectoryHandle OpenAgentWorkspace(string root, Guid agentId)
     {
         RequireLinux();
-        Directory.CreateDirectory(root);
         using var parent = new DirectoryHandle(OpenHandle(root, OPath | ODirectory | OCloexec), ".");
         return parent.EnsureDirectory(agentId.ToString("D"), "workspace");
     }

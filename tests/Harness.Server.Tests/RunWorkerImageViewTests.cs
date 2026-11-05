@@ -14,7 +14,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "fixture.png"),
+            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "fixture.png"),
                 GeneratedImageSanitizerTests.CreatePng(false));
             var step = 0;
             var executor = new DelegateTurnExecutor((_, request, _) =>
@@ -85,7 +85,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspace = Workspace(fixture);
-            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             await File.WriteAllBytesAsync(Path.Combine(agentWorkspace, "view-test.png"), GeneratedImageSanitizerTests.CreatePng(false));
             var executor = new DelegateTurnExecutor(async (_, request, token) =>
             {
