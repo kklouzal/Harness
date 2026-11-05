@@ -563,14 +563,17 @@ internal static class FeatureEndpoints
     }
 
     // A status read is passive, so a native provider answers from last-known metadata and wakes nothing (spec 9.2.4).
-    internal static async Task<object> LastKnownNativeStatusAsync(Guid providerId, string kind, Guid owner, NativeProviderStatusStore statuses, CancellationToken cancellationToken)
+    internal static string LastKnownNativeStatus(NativeAccountMetadata? known) =>
+        known?.NeedsSignIn == true ? "sign_in_required" : known?.Authenticated == true ? "signed_in" : "unknown";
+
+    internal static async Task<object> LastKnownNativeStatusAsync(Guid providerId, string kind, Guid owner, INativeProviderMetadata statuses, CancellationToken cancellationToken)
     {
         var known = await statuses.ReadAsync(owner, kind, cancellationToken);
         return new
         {
             providerId,
-            status = known.Authenticated switch { null => "unknown", true => "signed_in", false => "sign_in_required" },
-            verifiedAt = known.VerifiedAt,
+            status = LastKnownNativeStatus(known),
+            verifiedAt = known?.AccountVerifiedAt,
             metadata = (ProviderMetadata?)null
         };
     }
@@ -579,7 +582,7 @@ internal static class FeatureEndpoints
         Guid providerId,
         IProviderRegistryReader store,
         ProviderAdapterCatalog providerAdapters,
-        NativeProviderStatusStore nativeStatuses,
+        INativeProviderMetadata nativeStatuses,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
@@ -627,26 +630,11 @@ internal static class FeatureEndpoints
         HttpRequest request,
         IProviderRegistryReader store,
         ProviderAdapterCatalog providerAdapters,
-        NativeProviderStatusStore nativeStatuses,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
         if (provider is null) return Results.NotFound();
-
-        // Displaying a native catalog is passive and starts no process (spec 9.2.4). A live read is the owner's
-        // explicit refresh, and what it learns becomes the last-known catalog.
-        var nativeRefresh = ProviderScope.IsNative(provider.Type) && request.Query["refresh"] == "true";
-        if (ProviderScope.IsNative(provider.Type) && !nativeRefresh)
-        {
-            var known = await nativeStatuses.ReadAsync(currentIdentity.User.Id, provider.Type, cancellationToken);
-            return known.Models.Count == 0
-                ? ProviderModelsUnavailable(provider, "Refresh this provider in Account to list its models.")
-                : Results.Ok(new ProviderModelsResponse(
-                    provider.Id, provider.Type, "available", null,
-                    known.Models.Select(model => ProviderModelResponse.FromProviderModel(model.ToProviderModel(), provider.ConfigurationJson)).ToArray(),
-                    ComposerMediaLimits.Current));
-        }
 
         var discoveryProvider = provider;
         if (request.Query.TryGetValue("model", out var requestedModels))
@@ -662,15 +650,8 @@ internal static class FeatureEndpoints
 
         try
         {
-            var discovered = await providerAdapters.ListModelsAsync(discoveryProvider, cancellationToken);
-            if (nativeRefresh)
-            {
-                var known = await nativeStatuses.ReadAsync(currentIdentity.User.Id, provider.Type, cancellationToken);
-                await nativeStatuses.WriteAsync(currentIdentity.User.Id, provider.Type,
-                    known with { Models = discovered.Take(NativeProviderStatusStore.MaximumModels).Select(NativeProviderModel.From).ToArray(), RefreshFailed = false },
-                    cancellationToken);
-            }
-            var models = discovered
+            // A native catalog is last-known here: this read is passive for every kind that has one (spec 9.2.4).
+            var models = (await providerAdapters.ListModelsAsync(discoveryProvider, cancellationToken))
                 .Select(model => ProviderModelResponse.FromProviderModel(model, provider.ConfigurationJson))
                 .ToArray();
 
@@ -679,7 +660,8 @@ internal static class FeatureEndpoints
         }
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
-            return ProviderModelsUnavailable(provider, "Provider model catalog is unavailable.");
+            return ProviderModelsUnavailable(provider, ProviderScope.IsNative(provider.Type)
+                ? "Refresh this provider in Account to list its models." : "Provider model catalog is unavailable.");
         }
     }
 
@@ -706,6 +688,23 @@ internal static class FeatureEndpoints
             TimeSpan.FromSeconds(input.RequestTimeoutSeconds), true, 0, input.EmbeddingDimensions, input.ConfigurationJson);
         try
         {
+            // Discovery is an explicit request, so a native kind wakes its owner's runtime to answer it.
+            if (providerAdapters.TryResolveCapability<IProviderLiveRefreshCapability>(provider.Type, out var live))
+            {
+                var refreshed = await live!.RefreshAsync(provider, cancellationToken);
+                if (refreshed.Models is null)
+                    return Results.Ok(new ProviderModelsResponse(Guid.Empty, provider.Type, "unavailable", "Provider model catalog is unavailable.", []));
+                return Results.Ok(new
+                {
+                    providerId = Guid.Empty,
+                    providerType = provider.Type,
+                    availability = "available",
+                    error = (string?)null,
+                    models = refreshed.Models.Select(ProviderModelResponse.FromProviderModel).ToArray(),
+                    connectionStatus = new ProviderHealthStatus(refreshed.Authentication.Authenticated
+                        ? ProviderHealthState.Reachable : ProviderHealthState.Unavailable).Status
+                });
+            }
             var models = (await providerAdapters.ListModelsAsync(provider, cancellationToken)).Select(ProviderModelResponse.FromProviderModel).ToArray();
             string? connectionStatus = null;
             if (providerAdapters.TryResolveCapability<IProviderHealthCapability>(provider.Type, out var health))
@@ -784,8 +783,8 @@ internal static class FeatureEndpoints
         var verified = ProviderCapabilities.None;
         var unavailable = provider.Enabled ? ProviderCapabilities.None : declared;
         var notes = new List<string>();
-        // These probes launch a native client, and reading capabilities is passive (spec 9.2.4): native ones stay unverified.
-        if (provider.Enabled && !ProviderScope.IsNative(provider.Type))
+        // A native adapter answers every one of these from last-known metadata, so this read stays passive (spec 9.2.4).
+        if (provider.Enabled)
         {
             if (plugin is IProviderHealthCapability health)
             {
@@ -795,6 +794,8 @@ internal static class FeatureEndpoints
                         await health.GetHealthAsync(provider, cancellationToken));
                     if (status.State == ProviderHealthState.Reachable)
                         verified |= ProviderCapabilities.Health;
+                    else if (status.State == ProviderHealthState.Unverified)
+                        notes.Add("Health: not checked. Refresh to verify.");
                     else
                     {
                         unavailable |= ProviderCapabilities.Health;
@@ -856,7 +857,9 @@ internal static class FeatureEndpoints
                     var status = ProviderResultContract.Validate(
                         await authentication.GetAuthenticationStatusAsync(
                             provider, cancellationToken));
-                    if (status.Authenticated)
+                    if (!status.Known)
+                        notes.Add("Authentication: not checked. Refresh to verify.");
+                    else if (status.Authenticated)
                         verified |= ProviderCapabilities.Authentication;
                     else
                     {

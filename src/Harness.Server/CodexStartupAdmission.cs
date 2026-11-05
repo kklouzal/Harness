@@ -4,14 +4,7 @@ using System.Text;
 internal sealed record CodexSettings(string ExecutablePath, string HomePath, string RequiredVersion)
 {
     internal const string DefaultExecutablePath = "/usr/local/bin/codex";
-    internal const string DefaultHomePath = "/var/lib/harness/codex";
     internal const string DefaultRequiredVersion = "codex-cli 0.164.0";
-
-    internal static CodexSettings FromConfiguration(IConfiguration configuration) =>
-        new(
-            configuration["Codex:ExecutablePath"] ?? DefaultExecutablePath,
-            configuration["Codex:HomePath"] ?? DefaultHomePath,
-            configuration["Codex:RequiredVersion"] ?? DefaultRequiredVersion);
 
     internal CodexAppServerLaunchOptions LaunchOptions(string? workingDirectory = null) =>
         new(ExecutablePath, ["app-server", "--stdio"], workingDirectory,

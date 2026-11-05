@@ -188,8 +188,6 @@ public sealed class ProviderSelectedModelEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
-                services.RemoveAll<ICodexStartupAdmission>();
-                services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
                 services.RemoveAll<CurrentIdentity>();
                 services.RemoveAll<IProviderRegistryReader>();
                 // Discovering a shared kind's catalog is shared-provider management.

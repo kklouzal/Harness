@@ -6076,6 +6076,8 @@ internal sealed class DatabaseInitializer(
         await AccountSchema.ApplyAsync(connection, transaction, cancellationToken);
         await using (var ownerRuntimes = new NpgsqlCommand(OwnerRuntimeSchema.Sql, connection, transaction))
             await ownerRuntimes.ExecuteNonQueryAsync(cancellationToken);
+        await using (var nativeMetadata = new NpgsqlCommand(NativeProviderMetadataSchema.Sql, connection, transaction))
+            await nativeMetadata.ExecuteNonQueryAsync(cancellationToken);
         await using (var accountingTuples = new NpgsqlCommand(AccountingTupleSchema.Sql, connection, transaction))
             await accountingTuples.ExecuteNonQueryAsync(cancellationToken);
         await using (var sourceGenerations = new NpgsqlCommand(ChannelSourceGeneration.SchemaSql, connection, transaction))

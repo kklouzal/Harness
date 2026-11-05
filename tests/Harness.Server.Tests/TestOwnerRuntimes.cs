@@ -4,9 +4,9 @@ namespace Harness.Server.Tests;
 /// One runtime standing in for every owner's Pod, recording what acquired it. Status is Stopped unless a test
 /// sets it. With no runtime, acquisition fails the way a deployment without owner Pods does.
 /// </summary>
-internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyCollection<Guid>? runningOwners = null) : IOwnerRuntimes
+internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyCollection<Guid>? runningOwners = null, INativeWorkerClient? native = null) : IOwnerRuntimes, IOwnerNativeStateRetirement
 {
-    private readonly INativeWorkerClient _native = new NoLiveWork();
+    private readonly INativeWorkerClient _native = native ?? new UnusedNativeWorker();
     /// <summary>The runtime standing in, for tests that inspect or script it.</summary>
     internal IExecRuntime? Runtime => runtime;
     internal Guid Generation { get; } = Guid.NewGuid();
@@ -25,17 +25,17 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
     {
         cancellationToken.ThrowIfCancellationRequested();
         Interlocked.Increment(ref _attempts);
-        if (runtime is null)
+        if (runtime is null && native is null)
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, "This test has no execution environment.");
         Acquired.Enqueue((owner, purpose));
         Interlocked.Increment(ref _leases);
-        return Task.FromResult(new OwnerRuntimeLease(owner, Generation, runtime, _native, () => Interlocked.Decrement(ref _leases)));
+        return Task.FromResult(new OwnerRuntimeLease(owner, Generation, runtime!, _native, () => Interlocked.Decrement(ref _leases)));
     }
 
     /// <summary>The environment stopped: nothing is running, and an acquisition would have to start it.</summary>
     internal bool Stopped { get; set; }
     public IExecRuntime? TryRunning(Guid owner) => Stopped ? null : runtime;
-    public INativeWorkerClient? TryRunningNative(Guid owner) => runtime is null ? null : _native;
+    public INativeWorkerClient? TryRunningNative(Guid owner) => Stopped || runtime is null && native is null ? null : _native;
     public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) => Task.FromResult(Status);
     public void MarkActivity(Guid owner) { }
 
@@ -49,10 +49,16 @@ internal sealed class TestOwnerRuntimes(IExecRuntime? runtime = null, IReadOnlyC
         return Task.FromResult(StopResult);
     }
 
-    private sealed class NoLiveWork : INativeWorkerClient
+    /// <summary>What retiring does once termination is proved: a test gives it the real erase.</summary>
+    internal Action<Guid>? OnNativeRetired { get; set; }
+    public Task RetireNativeStateAsync(Guid owner, CancellationToken cancellationToken)
     {
-        public Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken) => Task.FromResult(new NativeWorkerState(0, 0, 0, false));
+        if (StopResult.State != OwnerRuntimeStates.Stopped)
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined, "Not proved stopped.");
+        OnNativeRetired?.Invoke(owner);
+        return Task.CompletedTask;
     }
+    public Task<int> SweepNativeSessionsAsync(Guid owner, CancellationToken cancellationToken) => Task.FromResult(0);
 }
 
 /// <summary>A managed workspace root as deployment provisioning leaves it.</summary>

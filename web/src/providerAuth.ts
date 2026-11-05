@@ -1,6 +1,12 @@
 import { isRecord, isServerTrimmed } from './jsonValues.ts'
 export type ProviderAccount = {
   authenticated: boolean
+  /** False when nothing has been verified yet: not signed out, just unknown. */
+  known: boolean
+  /** A sign-in's outcome was never settled, so only a new sign-in can continue. */
+  unresolved: boolean
+  /** When the account was last checked. Reads answer from this and start nothing. */
+  verifiedAt: string | null
   accountType: string | null
   displayIdentifier: string | null
   planType: string | null
@@ -118,6 +124,10 @@ export function decodeProviderAccount(value: unknown): ProviderAccount {
   }
   return {
     authenticated: value.authenticated,
+    // Providers without last-known state answer with neither field: what they report is current.
+    known: value.known !== false,
+    unresolved: value.unresolved === true,
+    verifiedAt: typeof value.verifiedAt === 'string' ? value.verifiedAt : null,
     accountType: nullableBoundedString(value.accountType, 'account type', maxPresentationFieldLength),
     displayIdentifier: nullableBoundedString(value.displayIdentifier, 'display identifier', maxPresentationFieldLength),
     planType: nullableBoundedString(value.planType, 'plan type', maxPresentationFieldLength),

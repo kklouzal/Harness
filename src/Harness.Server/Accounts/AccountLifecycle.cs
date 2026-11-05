@@ -21,7 +21,6 @@ internal sealed class AccountLifecycle(
     McpConnectionManager mcp,
     ProjectDiagnosticsScheduler diagnostics,
     OwnerWorkFence workFence,
-    NativeSignInSessions signIns,
     AccountPurge purge,
     AssistantDeltaBroadcaster broadcaster,
     AccountLifecycleWakeSignal wake,
@@ -77,7 +76,6 @@ internal sealed class AccountLifecycle(
     internal void AfterDeletionRequested(Guid accountId)
     {
         workFence.Cancel(accountId);
-        signIns.EndOwner(accountId);
         wake.Signal();
     }
 
@@ -88,7 +86,6 @@ internal sealed class AccountLifecycle(
     private async Task FenceNowAsync(Guid accountId)
     {
         workFence.Cancel(accountId);
-        signIns.EndOwner(accountId);
         await devices.AfterAccountDisabledAsync(accountId, CancellationToken.None);
     }
 
@@ -228,9 +225,8 @@ internal sealed class AccountLifecycle(
         // Device: the fence holds new work back and closes work sessions; DeviceJobSupervisor ends the owner's jobs from their rows.
         if (deleting) await devices.AfterAccountDeletingAsync(owner, cancellationToken);
         else await devices.AfterAccountDisabledAsync(owner, cancellationToken);
-        // Provider: in-flight background calls, pending sign-ins, and live MCP sessions. A run's own calls ended with the run.
+        // Provider: in-flight background calls and live MCP sessions. A run's own calls ended with the run; a pending sign-in with its session (NativeLoginRegistry).
         workFence.Cancel(owner);
-        signIns.EndOwner(owner);
         await mcp.CloseOwnerAsync(owner);
         await CancelElicitationsAsync(owner, cancellationToken);
         // Channel.
@@ -404,6 +400,7 @@ internal sealed class AccountLifecycle(
     {
         OperationCanceledException => "settlement_timed_out",
         NpgsqlException or TimeoutException => "database_unavailable",
+        OwnerRuntimeUnavailableException { Code: OwnerRuntimeUnavailableException.StorageUnavailable } => "storage_unavailable",
         OwnerRuntimeUnavailableException => "runtime_unavailable",
         IOException or UnauthorizedAccessException => "storage_unavailable",
         HttpRequestException => "kubernetes_unavailable",
@@ -420,6 +417,8 @@ internal sealed class AccountLifecycle(
 internal sealed class AccountLifecycleWorker(
     AccountLifecycle lifecycle,
     AccountStore accounts,
+    IOwnerNativeStateRetirement nativeState,
+    IConfiguration configuration,
     AccountLifecycleWakeSignal wake,
     DatabaseInitializationReadiness readiness,
     TimeProvider time,
@@ -442,6 +441,7 @@ internal sealed class AccountLifecycleWorker(
                     if (time.GetUtcNow() >= nextSweep)
                     {
                         await accounts.SweepExpiredCredentialStateAsync(stoppingToken);
+                        await SweepNativeSessionsAsync(stoppingToken);
                         nextSweep = time.GetUtcNow() + SweepInterval;
                     }
                 }
@@ -453,5 +453,19 @@ internal sealed class AccountLifecycleWorker(
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    // Every account in any state, as retention does; one that cannot be swept now is left to the next pass.
+    private async Task SweepNativeSessionsAsync(CancellationToken cancellationToken)
+    {
+        var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(connectionString, cancellationToken))
+        {
+            try { await nativeState.SweepNativeSessionsAsync(owner, cancellationToken); }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Native session retention for account {AccountId} failed; it runs again next pass.", owner);
+            }
+        }
     }
 }

@@ -59,10 +59,17 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(Work);
     }
 
-    private sealed class FakeNative : INativeWorkerClient
+    private sealed class FakeNative : UnusedNativeWorker
     {
         internal NativeWorkerState State { get; set; } = new(0, 0, 0, false);
-        public Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken) => Task.FromResult(State);
+        internal bool HostsRetired { get; set; }
+        public override Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken) => Task.FromResult(State);
+        public override Task<NativeSettlement> RetireIdleHostsAsync(CancellationToken cancellationToken)
+        {
+            HostsRetired = true;
+            return Task.FromResult(new NativeSettlement(!State.HasLiveWork, State.HasLiveWork));
+        }
+        public override Task AbandonLoginsAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     private sealed class FakeConnector : IOwnerRuntimeConnector
@@ -190,6 +197,31 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task APromptStopIsWhatLetsPurgeRetireANativeHomeAndSweepsOnlyEverRunStopped()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, Token)) { }
+        var session = Path.Combine(fixture.Settings.ServerNativeHome(owner), "codex/sessions/2026/01/01/rollout.jsonl");
+        Directory.CreateDirectory(Path.GetDirectoryName(session)!);
+        await File.WriteAllTextAsync(session, "x", Token);
+        File.SetLastWriteTimeUtc(session, DateTime.UtcNow.AddDays(-40));
+
+        // Live: nothing reclaims under a running worker, and retiring refuses.
+        Assert.Equal(0, await fixture.Coordinator.SweepNativeSessionsAsync(owner, Token));
+        Assert.True(File.Exists(session));
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.RetireNativeStateAsync(owner, Token));
+
+        // No ten-minute idle wait: the revoked account's stop proves it, then both are allowed.
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.StopForAccountAsync(owner, Token)).State);
+        Assert.Equal(1, await fixture.Coordinator.SweepNativeSessionsAsync(owner, Token));
+        Assert.False(File.Exists(session));
+        await fixture.Coordinator.RetireNativeStateAsync(owner, Token);
+        Assert.False(Directory.Exists(fixture.Settings.ServerNativeHome(owner)));
+        await fixture.Coordinator.RetireNativeStateAsync(owner, Token);
+    }
+
+    [PostgreSqlFact]
     public async Task StoppingForAnAccountDrainsLiveWorkNowAndNeverStartsAPod()
     {
         await using var fixture = await StartAsync();
@@ -303,6 +335,38 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         Assert.False(Directory.Exists(Path.Combine(fixture.Settings.ServerControlRoot, owner.ToString("D"), generation.ToString("D"))));
     }
 
+    // Account purge's seam: nothing goes while the Pod may still be writing, everything goes once it is proved stopped, and repeating is safe.
+    [PostgreSqlFact]
+    public async Task NativeStateIsRetiredOnlyAfterThePodIsProvedStopped()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        await using (var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None))
+        {
+            var home = fixture.Settings.ServerNativeHome(owner);
+            Directory.CreateDirectory(Path.Combine(home, "codex", ".harness"));
+            await File.WriteAllTextAsync(Path.Combine(home, "codex", ".harness", "authentication-scope.json"), "{}");
+            await File.WriteAllTextAsync(Path.Combine(home, "credential"), "secret");
+            await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None));
+            Assert.True(File.Exists(Path.Combine(home, "credential")));
+        }
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.GetStatusAsync(owner, CancellationToken.None)).State);
+
+        await fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None);
+        Assert.False(Directory.Exists(fixture.Settings.ServerNativeHome(owner)));
+        await fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None);
+
+        // Never one that was replaced by a link: that would delete, or claim to have deleted, somewhere else.
+        var elsewhere = Directory.CreateDirectory(Path.Combine(fixture.Root, "elsewhere")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(elsewhere, "kept"), "kept");
+        Directory.CreateSymbolicLink(fixture.Settings.ServerNativeHome(owner), elsewhere);
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => fixture.Coordinator.RetireNativeStateAsync(owner, CancellationToken.None));
+        Assert.True(File.Exists(Path.Combine(elsewhere, "kept")));
+    }
+
     [PostgreSqlFact]
     public async Task ConcurrentRequestsJoinOneStart()
     {
@@ -384,13 +448,20 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
 
         fixture.Connector.Runtime.Work = new(0, 0, 0);
-        fixture.Connector.Native.State = new(0, 1, 0, false);
-        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
-        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        // A live native operation, a pending sign-in, a credential writer and a possibly live writer each pin the Pod (spec 13.3).
+        foreach (var pinned in new NativeWorkerState[] { new(1, 0, 0, false), new(0, 1, 0, false), new(0, 0, 1, false), new(0, 0, 0, true) })
+        {
+            fixture.Connector.Native.State = pinned;
+            await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+            Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+            Assert.False(fixture.Connector.Native.HostsRetired);
+        }
 
         fixture.Connector.Native.State = new(0, 0, 0, false);
         await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
         Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        // Idle native hosts close first, so their processes settle within the grace period instead of being killed by it.
+        Assert.True(fixture.Connector.Native.HostsRetired);
         Assert.Single(fixture.Pods.Deletes);
         Assert.Null(fixture.Coordinator.TryRunning(owner));
 

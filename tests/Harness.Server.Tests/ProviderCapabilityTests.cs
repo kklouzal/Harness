@@ -552,15 +552,16 @@ public sealed class ProviderCapabilityTests
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
-            CancellationToken cancellationToken) => throw new NotSupportedException();
+            ProviderAuthenticationActor actor, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(
-            CancellationToken cancellationToken) => throw new NotSupportedException();
+            ProviderAuthenticationActor actor, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(
-            string loginId, CancellationToken cancellationToken) => throw new NotSupportedException();
+            ProviderAuthenticationActor actor, string loginId, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(
+            ProviderAuthenticationActor actor,
             string loginId,
             TimeSpan wait,
             CancellationToken cancellationToken) => throw new NotSupportedException();

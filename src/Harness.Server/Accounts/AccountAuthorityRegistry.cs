@@ -8,7 +8,7 @@ using Npgsql;
 /// durable state at most five seconds apart, covering changes made outside this process; a failed
 /// recheck closes the affected work instead of extending cached permission.
 /// </summary>
-internal sealed class AccountAuthorityRegistry(IAccountAuthorityObserver? observer = null)
+internal sealed class AccountAuthorityRegistry
 {
     internal sealed record Handle(Guid SessionId, Guid UserId, CancellationTokenSource Cancellation);
 
@@ -42,7 +42,6 @@ internal sealed class AccountAuthorityRegistry(IAccountAuthorityObserver? observ
     internal void InvalidateSession(Guid sessionId)
     {
         Interlocked.Increment(ref _invalidations);
-        observer?.SessionEnded(sessionId);
         if (_bySession.TryGetValue(sessionId, out var set))
             foreach (var handle in set.Keys) Cancel(handle);
     }
@@ -50,7 +49,6 @@ internal sealed class AccountAuthorityRegistry(IAccountAuthorityObserver? observ
     internal void InvalidateUser(Guid userId, Guid? exceptSession = null)
     {
         Interlocked.Increment(ref _invalidations);
-        observer?.AccountSessionsEnded(userId, exceptSession);
         foreach (var (sessionId, set) in _bySession)
         {
             if (sessionId == exceptSession) continue;
@@ -61,7 +59,6 @@ internal sealed class AccountAuthorityRegistry(IAccountAuthorityObserver? observ
 
     internal IReadOnlyList<Guid> LiveSessions() => _bySession.Keys.ToArray();
 
-    // A failed recheck closes delivery without proving any session ended, so observers are not told.
     internal void InvalidateAll()
     {
         Interlocked.Increment(ref _invalidations);
@@ -74,13 +71,6 @@ internal sealed class AccountAuthorityRegistry(IAccountAuthorityObserver? observ
         try { handle.Cancellation.Cancel(); }
         catch (ObjectDisposedException) { /* The request already finished. */ }
     }
-}
-
-/// <summary>What else ends with a browser session. Called synchronously by the invalidation, so it must not block.</summary>
-internal interface IAccountAuthorityObserver
-{
-    void SessionEnded(Guid sessionId);
-    void AccountSessionsEnded(Guid userId, Guid? exceptSession);
 }
 
 internal sealed class AccountAuthorityMonitor(

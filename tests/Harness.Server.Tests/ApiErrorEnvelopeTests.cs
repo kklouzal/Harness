@@ -233,8 +233,6 @@ public sealed class ApiErrorFactory : HarnessWebApplicationFactory
         builder.ConfigureServices(services =>
         {
             services.RemoveAll<IHostedService>();
-            services.RemoveAll<ICodexStartupAdmission>();
-            services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
             services.RemoveAll<CurrentIdentity>();
             services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
         });

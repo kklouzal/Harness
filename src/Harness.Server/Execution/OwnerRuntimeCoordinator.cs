@@ -44,6 +44,17 @@ internal interface IOwnerRuntimes
     Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken);
 }
 
+/// <summary>
+/// Account purge's one need from native storage (spec 9.2.3). Removes the owner's native home, including its durable sign-in
+/// journals. It refuses until that owner's runtime is proved stopped, so it cannot race a live writer, and is safe to repeat.
+/// </summary>
+internal interface IOwnerNativeStateRetirement
+{
+    Task RetireNativeStateAsync(Guid owner, CancellationToken cancellationToken);
+    /// <summary>Bounded retention of native session files (spec 9.2.3, 11.3). Skipped, returning zero, unless the runtime is proved stopped.</summary>
+    Task<int> SweepNativeSessionsAsync(Guid owner, CancellationToken cancellationToken);
+}
+
 /// <summary>Connects to a generation's two components and proves each is the exact Pod the server expects.</summary>
 internal interface IOwnerRuntimeConnector
 {
@@ -87,7 +98,7 @@ internal sealed class OwnerRuntimeCoordinator(
     IConfiguration configuration,
     TimeProvider timeProvider,
     ILogger<OwnerRuntimeCoordinator> logger,
-    DatabaseInitializationReadiness? readiness = null) : BackgroundService, IOwnerRuntimes
+    DatabaseInitializationReadiness? readiness = null) : BackgroundService, IOwnerRuntimes, IOwnerNativeStateRetirement
 {
     internal static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
@@ -210,6 +221,36 @@ internal sealed class OwnerRuntimeCoordinator(
         }
         finally { entry.Gate.Release(); }
         return await GetStatusAsync(owner, cancellationToken);
+    }
+
+    // Under the gate every start takes, so a start cannot begin while the home goes. Purge has already made the account inactive.
+    public async Task RetireNativeStateAsync(Guid owner, CancellationToken cancellationToken)
+    {
+        var entry = EntryFor(owner);
+        await entry.Gate.WaitAsync(cancellationToken);
+        try
+        {
+            var row = await store.GetAsync(owner, cancellationToken);
+            if (entry.Connection is not null || row is not null && row.State != OwnerRuntimeStates.Stopped)
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
+                    "This account's execution environment has not been proved stopped.");
+            files.EraseNativeHome(owner);
+        }
+        finally { entry.Gate.Release(); }
+    }
+
+    // Same fence as erasing, without waiting: nothing can write while it walks, and a start in progress just means another hour.
+    public async Task<int> SweepNativeSessionsAsync(Guid owner, CancellationToken cancellationToken)
+    {
+        var entry = EntryFor(owner);
+        if (!await entry.Gate.WaitAsync(0, cancellationToken)) return 0;
+        try
+        {
+            var row = await store.GetAsync(owner, cancellationToken);
+            return entry.Connection is not null || row is not null && row.State != OwnerRuntimeStates.Stopped
+                ? 0 : files.SweepNativeSessions(owner, timeProvider.GetUtcNow());
+        }
+        finally { entry.Gate.Release(); }
     }
 
     private string ConnectionString => ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
@@ -390,6 +431,8 @@ internal sealed class OwnerRuntimeCoordinator(
                         var connection = await connector.ConnectAsync(row.OwnerUserId, generation, uid, cancellationToken);
                         foreach (var recovery in recoveries)
                             await recovery.OnGenerationReadyAsync(row.OwnerUserId, generation, connection.Execution, cancellationToken);
+                        // This server lost every sign-in's session binding, so none can be followed up. Pending ones would only pin the Pod.
+                        await connection.Native.AbandonLoginsAsync(cancellationToken);
                         entry.Generation = generation;
                         entry.PodUid = uid;
                         entry.Connection = connection;
@@ -453,6 +496,8 @@ internal sealed class OwnerRuntimeCoordinator(
         {
             if (Volatile.Read(ref entry.Leases) > 0) return;
             if (!await IsSettledForDrainAsync(entry.Connection!, cancellationToken)) return;
+            // Idle native hosts close before the Pod is deleted, so their processes settle under the grace period rather than be killed by it.
+            if (!(await entry.Connection!.Native.RetireIdleHostsAsync(cancellationToken)).SettlementConfirmed) return;
             var drainDeadline = timeProvider.GetUtcNow() + settings.TerminationGrace;
             if (!await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Draining, null, null, drainDeadline, cancellationToken)) return;
             await DropConnectionAsync(entry, generation);

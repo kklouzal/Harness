@@ -67,8 +67,8 @@ serving role's own row-level security context (no bypass; foreign-key cascades r
 2. Agents go one at a time, under the same lease a user's agent deletion takes, with conversations in small transactions.
 3. Projects: a local project's directory is removed. A remote project's share is **unmounted and left as it is**: a repository on the user's own share is the user's data.
 4. The account row and what remains of its private tables, in one transaction with the move to the next phase.
-5. The owner's tree `users/<id>` (agent workspaces, projects, derived media), native home and control leaves, through descriptors, following no link.
-   It stops if a mount is still inside the tree.
+5. The owner's native home (both kinds, credentials, sessions, journals), which refuses until the runtime is proved stopped. Then the tree
+   `users/<id>` (agent workspaces, projects, derived media) and control leaves, through descriptors, following no link. It stops if a mount is still inside the tree.
 
 The phase is durable, so a crash resumes where it stopped and the database half never repeats after it committed.
 
@@ -86,6 +86,8 @@ The username becomes available again, under a new identity. A UUID is never reus
 
 The worker sweeps hourly: sessions past their absolute deadline, expired invitations and email verifications, and one-time reset records older than
 twice the reset lifetime. Media, capture and staged-file retention stay with their own workers, which visit every account in any state.
+
+Native session, rollout and prompt-history files under each owner's native home go after 30 days, or oldest first past 2 GiB per owner, in any account state. It runs only with that owner's runtime proved stopped, and never touches credentials, configuration or Harness's journals. A native continuation whose file went is rebuilt from settled history. An owner whose Pod never stops is not swept until it does.
 
 ## Restoring a database
 

@@ -588,8 +588,7 @@ public sealed partial class CodexAppServerClientTests
         protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureServices(services =>
         {
             services.RemoveAll<IHostedService>();
-            services.RemoveAll<CodexAuthenticationDiagnosticService>();
-            services.AddSingleton(service);
+            NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(diagnose: service.RunAsync));
             services.RemoveAll<CurrentIdentity>();
             services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
         });

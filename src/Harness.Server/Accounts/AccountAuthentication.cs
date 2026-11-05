@@ -60,9 +60,7 @@ internal static class AccountAuthentication
             .AddTokenProvider<DataProtectorTokenProvider<HarnessAccount>>(TokenOptions.DefaultProvider);
         services.Configure<DataProtectionTokenProviderOptions>(options => options.TokenLifespan = AccountStore.PasswordResetLifetime);
 
-        services.AddSingleton<NativeSignInSessions>();
-        services.AddSingleton<NativeSignInRevocation>();
-        services.AddSingleton(provider => new AccountAuthorityRegistry(provider.GetRequiredService<NativeSignInRevocation>()));
+        services.AddSingleton<AccountAuthorityRegistry>();
         services.AddHostedService<AccountAuthorityMonitor>();
         services.AddSingleton<AccountStore>();
         services.AddSingleton<AccountRateLimits>();

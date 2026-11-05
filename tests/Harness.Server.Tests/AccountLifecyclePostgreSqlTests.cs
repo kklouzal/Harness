@@ -129,6 +129,7 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         var runtimes = new TestOwnerRuntimes(new NoopExecRuntime()) { Stopped = true };
         var settings = new OwnerRuntimeSettings("harness-execution", "node", "exec", "native", "/h/workspaces", "/h/native", "/h/control", "/h/tools",
             workspaces.ManagedRootPath, native, control, 2, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromMinutes(1));
+        runtimes.OnNativeRetired = new OwnerRuntimeFiles(settings).EraseNativeHome;
         var factory = new RealSessionFactory(cs, services =>
         {
             services.RemoveAll<WorkspaceSettings>();
@@ -136,6 +137,8 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
             services.RemoveAll<IOwnerRuntimes>();
             services.AddSingleton<IOwnerRuntimes>(runtimes);
             services.AddSingleton(settings);
+            services.RemoveAll<IOwnerNativeStateRetirement>();
+            services.AddSingleton<IOwnerNativeStateRetirement>(runtimes);
         });
         _ = factory.Services;
         var shared = Guid.NewGuid();
@@ -779,6 +782,8 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
             services.RemoveAll<WorkspaceSettings>();
             services.AddSingleton(rig.Workspaces);
             services.AddSingleton(rig.Factory.Services.GetRequiredService<OwnerRuntimeSettings>());
+            services.RemoveAll<IOwnerNativeStateRetirement>();
+            services.AddSingleton<IOwnerNativeStateRetirement>(rig.Runtimes);
         }))
         {
             Assert.Equal(1, await restarted.Services.GetRequiredService<AccountLifecycle>().RunPassAsync(Token));
@@ -1111,60 +1116,71 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         ChannelRouteAdmission.ProvenanceRefusal(route, occurredAt, DateTime.UtcNow);
 
     [Fact]
-    public void AC11_EndingASessionEndsOnlyItsNativeSignInBindings()
+    public void Retention_NativeSessionFilesAreBoundedAndNothingElseInTheHomeIsTouched()
     {
-        var sessions = new NativeSignInSessions(TimeProvider.System);
-        var (alice, bob, aliceSession, aliceOther, bobSession) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
-        var expires = DateTimeOffset.UtcNow.AddMinutes(15);
-        sessions.Bind("codex", "a1", alice, aliceSession, expires);
-        sessions.Bind("claude-code", "a2", alice, aliceOther, expires);
-        sessions.Bind("codex", "b1", bob, bobSession, expires);
-
-        Assert.Equal([("codex", "a1")], sessions.EndSession(aliceSession));
-        Assert.False(sessions.IsBoundTo("codex", "a1", alice, aliceSession));
-        Assert.True(sessions.IsBoundTo("claude-code", "a2", alice, aliceOther));
-        Assert.Empty(sessions.EndOwner(alice, exceptSession: aliceOther));
-        Assert.Equal([("claude-code", "a2")], sessions.EndOwner(alice));
-        Assert.True(sessions.IsBoundTo("codex", "b1", bob, bobSession));
-        // A demoted owner's fresh flow from a new session is its own (AC11).
-        sessions.Bind("codex", "a3", alice, Guid.NewGuid(), expires);
-        Assert.Single(sessions.EndOwner(alice));
-    }
-
-    private sealed class SignInPlugin : IProviderPlugin, IProviderAuthenticationCapability, IProviderInteractiveAuthenticationCapability
-    {
-        internal readonly TaskCompletionSource<string> Cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public ProviderPluginDescriptor Descriptor { get; } = new("codex", "Sign-in fixture",
-            ProviderCapabilities.Authentication | ProviderCapabilities.InteractiveAuthentication, []);
-        public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(ProviderConfig provider, CancellationToken cancellationToken) => GetAuthenticationStatusAsync(cancellationToken);
-        public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(CancellationToken cancellationToken) => Task.FromResult(new ProviderAuthenticationStatus(false, "none"));
-        public Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(string loginId, TimeSpan wait, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(string loginId, CancellationToken cancellationToken)
+        var root = Directory.CreateTempSubdirectory("harness-native-retention-").FullName;
+        try
         {
-            Cancelled.TrySetResult(loginId);
-            return Task.FromResult(new ProviderAuthenticationCompletion(ProviderAuthenticationCompletionState.Cancelled, DateTimeOffset.UtcNow));
+            var owner = Guid.NewGuid();
+            var now = DateTimeOffset.UtcNow;
+            var settings = new OwnerRuntimeSettings("harness-execution", "node", "exec", "native", "/h/w", "/h/n", "/h/c", "/h/t", root, root, Path.Combine(root, "control"), 2,
+                TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromMinutes(1));
+            var files = new OwnerRuntimeFiles(settings);
+            var home = settings.ServerNativeHome(owner);
+            string Write(string relative, TimeSpan age, long length = 1)
+            {
+                var path = Path.Combine(home, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                using (var stream = File.Create(path)) stream.SetLength(length); // Sparse: a budget test needs no real gigabytes.
+                File.SetLastWriteTimeUtc(path, (now - age).UtcDateTime);
+                return path;
+            }
+            var old = TimeSpan.FromDays(31);
+            var recent = TimeSpan.FromDays(1);
+            var expired = new[]
+            {
+                Write("codex/sessions/2026/01/01/rollout-old.jsonl", old), Write("claude/config/projects/-work/old.jsonl", old),
+                Write("codex/archived_sessions/rollout-old.jsonl", old), Write("claude/config/history.jsonl", old)
+            };
+            var kept = new[]
+            {
+                Write("codex/sessions/2026/11/01/rollout-new.jsonl", recent), Write("claude/config/projects/-work/new.jsonl", recent),
+                // As old as anything, and none of it session state.
+                Write("codex/auth.json", old), Write("claude/config/.credentials.json", old), Write("codex/.harness/authentication-scope", old),
+                Write("claude/.harness/authentication-scope", old), Write("codex/config.toml", old), Write("codex/work/file", old)
+            };
+
+            // Without a backing store this is another disk: nothing to reclaim, and no claim that it did.
+            Assert.Equal(0, files.SweepNativeSessions(owner, now));
+            File.WriteAllText(Path.Combine(root, WorkspaceSettings.BackingMarkerName), "");
+
+            Assert.Equal(expired.Length, files.SweepNativeSessions(owner, now));
+            foreach (var path in expired) Assert.False(File.Exists(path), path);
+            foreach (var path in kept) Assert.True(File.Exists(path), path);
+            Assert.False(Directory.Exists(Path.Combine(home, "codex/sessions/2026/01")), "An emptied directory goes with its files.");
+            Assert.True(Directory.Exists(Path.Combine(home, "codex/sessions")));
+
+            // Past the budget, oldest first, even inside the age window.
+            var older = Write("codex/sessions/2026/11/02/big-older.jsonl", TimeSpan.FromDays(3), OwnerRuntimeFiles.NativeSessionBudgetBytes);
+            var newer = Write("codex/sessions/2026/11/03/big-newer.jsonl", TimeSpan.FromHours(1), OwnerRuntimeFiles.NativeSessionBudgetBytes - 1024);
+            Assert.Equal(1, files.SweepNativeSessions(owner, now));
+            Assert.False(File.Exists(older));
+            Assert.True(File.Exists(newer));
+
+            // A link in the home is not followed, whichever step of the path it is.
+            var outside = Path.Combine(root, "outside");
+            Directory.CreateDirectory(outside);
+            var target = Path.Combine(outside, "precious.jsonl");
+            File.WriteAllText(target, "x");
+            File.SetLastWriteTimeUtc(target, (now - old).UtcDateTime);
+            Directory.Delete(Path.Combine(home, "codex/archived_sessions"), recursive: true);
+            Directory.CreateSymbolicLink(Path.Combine(home, "codex/archived_sessions"), outside);
+            Directory.CreateSymbolicLink(Path.Combine(home, "claude/config/sessions"), outside);
+            File.CreateSymbolicLink(Path.Combine(home, "codex/history.jsonl"), target);
+            files.SweepNativeSessions(owner, now);
+            Assert.True(File.Exists(target));
         }
-    }
-
-    [Fact]
-    public async Task AC56_AC82_AnEndedSessionsPendingSignInIsCancelledAndADatabaseBlipEndsNothing()
-    {
-        var plugin = new SignInPlugin();
-        var sessions = new NativeSignInSessions(TimeProvider.System);
-        var services = new ServiceCollection().AddSingleton(new ProviderAdapterCatalog([plugin])).BuildServiceProvider();
-        var registry = new AccountAuthorityRegistry(new NativeSignInRevocation(sessions, services, NullLogger<NativeSignInRevocation>.Instance));
-        var (owner, session) = (Guid.NewGuid(), Guid.NewGuid());
-        sessions.Bind("codex", "login-1", owner, session, DateTimeOffset.UtcNow.AddMinutes(15));
-
-        var before = registry.InvalidationSequence;
-        registry.InvalidateAll(); // A failed recheck closes delivery; it proves no session ended.
-        Assert.True(sessions.IsBoundTo("codex", "login-1", owner, session));
-        Assert.NotEqual(before, registry.InvalidationSequence);
-
-        registry.InvalidateSession(session);
-        Assert.False(sessions.IsBoundTo("codex", "login-1", owner, session));
-        Assert.Equal("login-1", await plugin.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5), Token));
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     [Fact]

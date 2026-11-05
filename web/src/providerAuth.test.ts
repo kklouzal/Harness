@@ -35,6 +35,26 @@ test('provider account decoding retains only non-secret presentation fields', ()
   ])
 })
 
+test('a last-known account keeps its freshness, and unknown is not signed out', () => {
+  const unknown = decodeProviderAccount({
+    authenticated: false, known: false, unresolved: false, accountType: null, displayIdentifier: null, planType: null, verifiedAt: null, runtimeState: 'stopped',
+  })
+  assert.equal(unknown.known, false)
+  assert.equal(unknown.authenticated, false)
+  assert.equal(unknown.verifiedAt, null)
+
+  const verifiedAt = '2026-11-05T12:00:00.000Z'
+  const known = decodeProviderAccount({
+    authenticated: true, known: true, unresolved: true, accountType: 'chatgpt', displayIdentifier: null, planType: null, verifiedAt, runtimeState: 'ready',
+  })
+  assert.equal(known.known, true)
+  assert.equal(known.unresolved, true)
+  assert.equal(known.verifiedAt, verifiedAt)
+
+  // A provider with no last-known state reports the present.
+  assert.equal(decodeProviderAccount({ authenticated: false, accountType: null, displayIdentifier: null, planType: null }).known, true)
+})
+
 test('provider account decoding accepts nullable capability detail', () => {
   const account = decodeProviderAccount({
     authenticated: false,

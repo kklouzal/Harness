@@ -7,11 +7,11 @@ internal interface IClaudeCodeRuntime
     Task<string> GetContinuationScopeAsync(ProviderConfig provider, CancellationToken cancellationToken);
 }
 
-internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, IClaudeCodeAccountService accounts) : IProviderPlugin,
-    IProviderChatCapability, IProviderTurnExecutor, IProviderStreamingChatCapability,
-    IProviderInlineToolExecutionCapability, IProviderNativeContinuationCapability,
-    IProviderReasoningEffortSelectionCapability, IProviderModelCatalogCapability,
-    IProviderHealthCapability, IProviderAuthenticationCapability, IProviderInteractiveAuthenticationCapability
+// The native worker's side (Execution/NativeWorkerHost.cs): this launches the CLI, so it runs only in an owner's
+// Pod. The server speaks to it through ClaudeCodeWorkerProviderAdapter, which declares the descriptor below.
+internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, IClaudeCodeAccountService accounts) :
+    IProviderTurnExecutor, IProviderNativeContinuationCapability, IProviderModelCatalogCapability,
+    IProviderHealthCapability, IProviderAuthenticationCapability, INativeAccountOperations
 {
     internal const string ProviderTypeName = ProviderTypes.ClaudeCode;
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(ProviderTypeName, "Claude Code",
@@ -19,8 +19,6 @@ internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, ICla
         | ProviderCapabilities.InlineToolExecution | ProviderCapabilities.NativeContinuation
         | ProviderCapabilities.ModelCatalog | ProviderCapabilities.ReasoningEffortSelection
         | ProviderCapabilities.Health | ProviderCapabilities.Authentication | ProviderCapabilities.InteractiveAuthentication, []);
-    public ProviderPluginDescriptor Descriptor => PluginDescriptor;
-    public IProviderTurnExecutor TurnExecutor => this;
     public string ProviderType => ProviderTypeName;
     public bool SupportsImageToolResults => true;
 
@@ -51,6 +49,8 @@ internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, ICla
         accounts.CancelAuthenticationAsync(loginId, cancellationToken);
     public Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(string loginId, string authorizationCode, CancellationToken cancellationToken) =>
         accounts.SubmitAuthenticationCodeAsync(loginId, authorizationCode, cancellationToken);
+
+    public Task EraseAccountAsync(CancellationToken cancellationToken) => accounts.EraseAccountAsync(cancellationToken);
 
     public async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         new((await runtime.ReadAuthenticationAsync(provider, cancellationToken)).Authenticated

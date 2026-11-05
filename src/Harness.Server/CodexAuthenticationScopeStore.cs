@@ -1,7 +1,4 @@
-using System.ComponentModel;
-using System.Runtime.InteropServices;
 using System.Text.Json;
-using Microsoft.Win32.SafeHandles;
 
 internal enum CodexAuthenticationOutcome { Succeeded, Unchanged, Unresolved }
 internal sealed record CodexAuthenticationAttempt(Guid Id, Guid? PreviousPending);
@@ -22,21 +19,19 @@ internal interface ICodexAuthenticationScopeStore
 // commit cannot attach an earlier account's continuation after a restart.
 internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : ICodexAuthenticationScopeStore
 {
-    private const int MaximumBytes = 1_024;
-    private readonly string _directory = Path.Combine(Path.GetFullPath(settings.HomePath), ".harness");
+    private const int MaximumBytes = NativeAuthenticationScopeFile.MaximumBytes;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly Action<string> _synchronizeDirectory =
-        path => LinuxDirectoryDurability.Synchronize(path, "Codex metadata directory");
+    private readonly NativeAuthenticationScopeFile _file = new(settings.HomePath, "Codex");
     private State? _state;
     private Guid? _activeAttempt;
     private int _users;
     private bool _diagnosticInspection;
     private Exception? _failure;
-    internal string FilePath => Path.Combine(_directory, "authentication-scope.json");
+    internal string FilePath => _file.FilePath;
 
     internal CodexAuthenticationScopeStore(CodexSettings settings, Action<string> synchronizeDirectory) : this(settings)
     {
-        _synchronizeDirectory = synchronizeDirectory ?? throw new ArgumentNullException(nameof(synchronizeDirectory));
+        _file = new(settings.HomePath, "Codex", synchronizeDirectory ?? throw new ArgumentNullException(nameof(synchronizeDirectory)));
     }
 
     public async Task<long> ReadGenerationAsync(CancellationToken cancellationToken = default)
@@ -165,7 +160,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
         try
         {
             if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Persistent Codex authentication requires the supported Linux server.");
-            await using var stream = OpenMetadataRead();
+            await using var stream = _file.OpenRead();
             if (stream.Length > MaximumBytes) throw new JsonException("Scope metadata exceeds its bound.");
             var bytes = new byte[MaximumBytes + 1];
             var length = 0;
@@ -211,118 +206,17 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
 
     private async Task PublishAsync(State next)
     {
-        string? temporary = null;
         try
         {
-            CheckLinks();
-            if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Persistent Codex authentication requires the supported Linux server.");
-            if (!Directory.Exists(settings.HomePath)) throw new IOException("The preexisting private Codex home is unavailable.");
-            Directory.CreateDirectory(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            if (File.GetUnixFileMode(_directory) != (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute))
-                throw new IOException("Codex authentication scope directory must have mode 0700.");
-            // Also persist creation of the metadata directory in the preexisting
-            // private Codex home before any native credential write is admitted.
-            _synchronizeDirectory(Path.GetDirectoryName(_directory)!);
-            temporary = Path.Combine(_directory, $".authentication-scope.{Guid.NewGuid():N}.tmp");
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(new
-            { version = 1, generation = next.Generation, pending = next.Pending?.ToString("D") });
-            await using (var stream = new FileStream(temporary, new FileStreamOptions
-            {
-                Mode = FileMode.CreateNew,
-                Access = FileAccess.Write,
-                Share = FileShare.None,
-                Options = FileOptions.Asynchronous | FileOptions.WriteThrough,
-                UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-            }))
-            {
-                await stream.WriteAsync(bytes);
-                stream.Flush(flushToDisk: true);
-            }
-            File.Move(temporary, FilePath, overwrite: true);
-            temporary = null;
-            _synchronizeDirectory(_directory);
+            await _file.PublishAsync(JsonSerializer.SerializeToUtf8Bytes(new
+            { version = 1, generation = next.Generation, pending = next.Pending?.ToString("D") }));
             _state = next;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or AggregateException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or AggregateException or PlatformNotSupportedException)
         {
             _failure = exception;
             throw new CodexAppServerProtocolException("Codex authentication scope could not be durably committed.", exception);
         }
-        finally
-        {
-            if (temporary is not null)
-            {
-                try { File.Delete(temporary); }
-                catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException)
-                {
-                    var combined = _failure is null ? cleanup : new AggregateException(_failure, cleanup);
-                    _failure = combined;
-                    throw new CodexAppServerProtocolException("Codex authentication scope temporary-file cleanup failed.", combined);
-                }
-            }
-        }
-    }
-
-    private void CheckLinks()
-    {
-        if (new DirectoryInfo(_directory).LinkTarget is not null || new FileInfo(FilePath).LinkTarget is not null)
-            throw new IOException("Codex authentication scope metadata must not use symbolic links.");
-    }
-
-    private FileStream OpenMetadataRead()
-    {
-        const int directoryFlags = 0x10000 | 0x80000 | 0x20000 | 0x800;
-        using var home = OpenPinnedDirectory(settings.HomePath, directoryFlags);
-        var directoryDescriptor = OpenAt(home, ".harness", directoryFlags);
-        if (directoryDescriptor < 0)
-        {
-            var error = Marshal.GetLastPInvokeError();
-            if (error == 2) throw new DirectoryNotFoundException("Codex scope directory does not exist.");
-            throw new IOException("Codex scope directory could not be safely opened.", new Win32Exception(error));
-        }
-        using var directory = new SafeFileHandle((IntPtr)directoryDescriptor, ownsHandle: true);
-        RequireTypeOwnerMode(directory, 0x4000, 0x1c0);
-        var fileDescriptor = OpenAt(directory, "authentication-scope.json", 0x80000 | 0x20000 | 0x800);
-        if (fileDescriptor < 0)
-        {
-            var error = Marshal.GetLastPInvokeError();
-            if (error == 2) throw new FileNotFoundException("Codex scope file does not exist.");
-            throw new IOException("Codex scope file could not be safely opened.", new Win32Exception(error));
-        }
-        var file = new SafeFileHandle((IntPtr)fileDescriptor, ownsHandle: true);
-        try
-        {
-            // O_NONBLOCK prevents FIFO admission from hanging; statx pins the
-            // exact opened object before any read. ReadAsync on this regular
-            // file uses the supported FileStream scheduling implementation.
-            RequireTypeOwnerMode(file, 0x8000, 0x180);
-            return new FileStream(file, FileAccess.Read, MaximumBytes, isAsync: false);
-        }
-        catch { file.Dispose(); throw; }
-    }
-
-    private static SafeFileHandle OpenPinnedDirectory(string path, int flags)
-    {
-        var descriptor = LinuxDirectoryDurability.OpenDirectory(path, flags);
-        if (descriptor < 0)
-        {
-            var error = Marshal.GetLastPInvokeError();
-            if (error == 2) throw new DirectoryNotFoundException("Codex home does not exist.");
-            throw new IOException("Codex home could not be safely opened.", new Win32Exception(error));
-        }
-        var handle = new SafeFileHandle((IntPtr)descriptor, ownsHandle: true);
-        try { RequireTypeOwnerMode(handle, 0x4000, 0x1c0); return handle; }
-        catch { handle.Dispose(); throw; }
-    }
-
-    private static void RequireTypeOwnerMode(SafeFileHandle handle, ushort type, ushort permissions)
-    {
-        const uint fields = 0x0001 | 0x0002 | 0x0008;
-        if (Statx(handle, "", 0x1000, fields, out var metadata) != 0)
-            throw new IOException("Codex metadata object could not be verified.", new Win32Exception(Marshal.GetLastPInvokeError()));
-        if ((metadata.Mask & fields) != fields || (metadata.Mode & 0xf000) != type
-            || (metadata.Mode & 0x0fff) != permissions || metadata.Uid != GetEffectiveUserId())
-            throw new IOException("Codex metadata requires the owned private directory and regular file.");
     }
 
     private void ThrowIfFailed()
@@ -330,24 +224,6 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
         if (_failure is not null)
             throw new CodexAppServerProtocolException("Codex authentication scope persistence is unavailable.", _failure);
     }
-
-    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
-    [DllImport("libc", EntryPoint = "openat", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)]
-    private static extern int OpenAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags);
-    [StructLayout(LayoutKind.Explicit, Size = 256)]
-    private struct FileMetadata
-    {
-        [FieldOffset(0)] internal uint Mask;
-        [FieldOffset(20)] internal uint Uid;
-        [FieldOffset(28)] internal ushort Mode;
-    }
-    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
-    [DllImport("libc", EntryPoint = "statx", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)]
-    private static extern int Statx(SafeFileHandle descriptor, [MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        int flags, uint mask, out FileMetadata metadata);
-    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
-    [DllImport("libc", EntryPoint = "geteuid", ExactSpelling = true)]
-    private static extern uint GetEffectiveUserId();
 
     private sealed record State(long Generation, Guid? Pending);
 }

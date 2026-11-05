@@ -314,7 +314,9 @@ internal sealed record HarnessTurnRequest(
     string? ContinuationScope = null,
     // An explicit sampling seed (OpenAI `seed`) for executors that declare
     // SupportsSamplingSeed; null keeps the provider's own seeding.
-    int? SamplingSeed = null);
+    int? SamplingSeed = null,
+    // The run this turn was admitted under, which a native bridge call is bound to.
+    Guid? RunId = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
@@ -479,6 +481,31 @@ internal sealed record HarnessMessage
             toolCallId,
             [])
         { Image = image, Video = video, Audio = audio };
+    }
+
+    // The native worker's side of the bridge: the same message the server admitted, field for field.
+    internal static HarnessMessage Rehydrate(
+        HarnessMessageKind kind, string? content, string? toolCallId, IReadOnlyList<HarnessToolCall> toolCalls,
+        string? reasoningContent, Guid? sourceMessageId, SkillGuidanceReference? skill, bool optionalSkill,
+        DateTimeOffset? guidanceCreatedAt, Guid? goalDeliveryId, bool goalSystemRole, bool pendingGoalGuidance,
+        bool runtimeStatusFrame, HarnessImageInput? image)
+    {
+        if (!Enum.IsDefined(kind) || kind != HarnessMessageKind.Assistant && content is null)
+            throw new ArgumentException("A bridged message has no content.", nameof(content));
+        ValidateToolCalls(toolCalls);
+        return new(kind, content, toolCallId, toolCalls)
+        {
+            ReasoningContent = reasoningContent,
+            SourceMessageId = sourceMessageId,
+            Skill = skill,
+            OptionalSkill = optionalSkill,
+            GuidanceCreatedAt = guidanceCreatedAt,
+            GoalDeliveryId = goalDeliveryId,
+            GoalSystemRole = goalSystemRole,
+            PendingGoalGuidance = pendingGoalGuidance,
+            RuntimeStatusFrame = runtimeStatusFrame,
+            Image = image
+        };
     }
 
     internal static HarnessMessage FromStoredText(string role, string content, string? reasoningContent = null)

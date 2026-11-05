@@ -233,9 +233,10 @@ public sealed class EndpointClassificationTests
         "POST /api/provider-plugins/{providerType}/authentication/login/{loginId}/code",
     ];
 
-    // Starting or replacing a native sign-in also needs a fresh password check.
+    // Starting or replacing a native sign-in, or erasing the account, also needs a fresh password check.
     private static readonly string[] OwnNativeFresh =
     [
+        "POST /api/account/providers/{kind}/erase",
         "POST /api/provider-plugins/{providerType}/authentication/login",
     ];
 

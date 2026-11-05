@@ -1800,8 +1800,7 @@ public sealed class ProviderRegistryTests
         var catalog = new SelectionCodexAccountService();
         static void Configure(IServiceCollection services, ICodexAccountService account)
         {
-            services.RemoveAll<ICodexAccountService>();
-            services.AddSingleton(account);
+            NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(account), durableMetadata: true);
             services.RemoveAll<LlamaCppSettings>();
             services.AddSingleton(new LlamaCppSettings(
                 new Uri("http://selection-provider.invalid/"),
@@ -1817,6 +1816,12 @@ public sealed class ProviderRegistryTests
             using var otherClient = otherFactory.CreateClient();
             var codex = await CreateProviderAsync(
                 client, "Selectable Codex", null, "codex-a", true, 1, type: "codex");
+            // Selection validates against the owner's verified catalog, which only an explicit refresh or a sign-in produces.
+            using (var unverified = await client.GetAsync($"/api/providers/{codex.Id}/models"))
+            using (var body = JsonDocument.Parse(await unverified.Content.ReadAsStringAsync()))
+                Assert.Equal("unavailable", body.RootElement.GetProperty("availability").GetString());
+            using (var refresh = await client.PostAsync("/api/account/providers/codex/refresh", null))
+                Assert.True(refresh.IsSuccessStatusCode, await refresh.Content.ReadAsStringAsync());
             using (var catalogResponse = await client.GetAsync($"/api/providers/{codex.Id}/models"))
             {
                 Assert.True(catalogResponse.IsSuccessStatusCode,
@@ -2281,7 +2286,7 @@ public sealed class ProviderRegistryTests
             throw new NotSupportedException();
 
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+            Task.FromResult(new CodexAccountStatus("chatgpt", "owner@example.test", "plus", true, false));
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
         public Task<CodexLoginCompletion> PollLoginCompletionAsync(

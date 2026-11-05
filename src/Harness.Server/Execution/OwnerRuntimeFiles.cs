@@ -9,6 +9,17 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
 {
     private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const string ExecutionTemporaryDirectory = "tmp";
+    internal static readonly TimeSpan NativeSessionRetention = TimeSpan.FromDays(30);
+    internal const long NativeSessionBudgetBytes = 2L * 1024 * 1024 * 1024;
+    // Relative to the owner's native home: each kind's sessions, rollouts and traces (Codex under CODEX_HOME, Claude under CLAUDE_CONFIG_DIR).
+    private static readonly string[] NativeSessionDirectories =
+    [
+        "codex/sessions", "codex/archived_sessions", "codex/log", "codex/attachments", "codex/shell_snapshots",
+        "claude/config/projects", "claude/config/sessions", "claude/config/todos", "claude/config/debug", "claude/config/shell-snapshots",
+        "claude/config/file-history", "claude/config/session-env", "claude/config/paste-cache"
+    ];
+    // Prompt histories each CLI appends to and recreates. Named files, since their directories also hold credentials.
+    private static readonly string[] NativeSessionFiles = ["codex/history.jsonl", "claude/config/history.jsonl"];
 
     internal void RequireBacking()
     {
@@ -45,6 +56,62 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
             });
             stream.Write(System.Text.Encoding.ASCII.GetBytes(Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))));
             stream.Flush(flushToDisk: true);
+        }
+    }
+
+    /// <summary>
+    /// Removes an owner's whole native home: both kinds' accounts, sessions and journals. Refuses a missing backing store, so an
+    /// unmounted disk cannot read as done, and a home replaced by a link. The caller proves nothing is running.
+    /// </summary>
+    internal void EraseNativeHome(Guid owner)
+    {
+        RequireBacking();
+        var home = new DirectoryInfo(settings.ServerNativeHome(owner));
+        if (!home.Exists && home.LinkTarget is null) return;
+        if (home.LinkTarget is not null)
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StorageUnavailable, "This account's native home is not a plain directory.");
+        home.Delete(recursive: true);
+    }
+
+    /// <summary>
+    /// Bounded retention of native session, rollout and trace files (spec 9.2.3): older than the window, or oldest first past the
+    /// owner's budget. The caller holds the owner's start gate with the runtime proved stopped, so nothing is writing and no link
+    /// can appear during the walk. Only these vendor directories are visited: credentials, configuration and Harness's own journals
+    /// are elsewhere in the home. A continuation whose file went is revalidated or rebuilt from settled history (spec 13.6).
+    /// </summary>
+    internal int SweepNativeSessions(Guid owner, DateTimeOffset now)
+    {
+        if (!File.Exists(Path.Combine(settings.ServerNativeRoot, OwnerRuntimeSettings.BackingMarkerName))) return 0;
+        var home = settings.ServerNativeHome(owner);
+        var roots = NativeSessionDirectories.Select(relative => Path.Combine(home, relative)).Where(root => IsPlainDirectoryPath(home, root)).ToArray();
+        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true };
+        var histories = NativeSessionFiles.Select(relative => new FileInfo(Path.Combine(home, relative)))
+            .Where(file => file.Exists && file.LinkTarget is null && IsPlainDirectoryPath(home, file.DirectoryName!));
+        var sessions = roots.SelectMany(root => new DirectoryInfo(root).EnumerateFiles("*", options)).Concat(histories).OrderBy(file => file.LastWriteTimeUtc).ToList();
+        var total = sessions.Sum(file => file.Length);
+        var removed = 0;
+        foreach (var file in sessions)
+        {
+            if (now - file.LastWriteTimeUtc < NativeSessionRetention && total <= NativeSessionBudgetBytes) break;
+            total -= file.Length;
+            file.Delete();
+            removed++;
+        }
+        if (removed > 0)
+            foreach (var root in roots)
+                foreach (var directory in new DirectoryInfo(root).EnumerateDirectories("*", options).OrderByDescending(item => item.FullName.Length))
+                    if (!directory.EnumerateFileSystemInfos().Any()) directory.Delete();
+        return removed;
+    }
+
+    // A worker with the home mounted could have planted a link anywhere on the way down.
+    private static bool IsPlainDirectoryPath(string home, string path)
+    {
+        for (var current = path; ; current = Path.GetDirectoryName(current)!)
+        {
+            var directory = new DirectoryInfo(current);
+            if (!directory.Exists || directory.LinkTarget is not null) return false;
+            if (current == home) return true;
         }
     }
 

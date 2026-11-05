@@ -126,6 +126,9 @@ function NativeKindCard({ kind, plugin, reload }: { kind: NativeProviderKind; pl
       {kind.status.planType && <div><dt>Plan</dt><dd>{kind.status.planType}</dd></div>}
     </dl>}
     {status && <p className="field-error" role="alert">{status}</p>}
+    {!login && <ConfirmButton className="danger-button" confirmLabel={`Confirm erase ${kind.displayName} account`} disabled={busy} label={`Erase ${kind.displayName} account`}
+      message={`This removes the ${kind.displayName} sign-in and session files Harness keeps for you, which may start your environment. Tokens already issued stay valid at the provider until they expire.`}
+      onConfirm={() => void act(() => api<unknown>(accountProviderPaths.erase(kind.kind), { method: 'POST' }), 'That account could not be erased. Work may still be using it.')}>Erase account</ConfirmButton>}
     {signIn.providerLoginError && <p className="provider-auth-login-error" role="alert">{signIn.providerLoginError}</p>}
     {!login && plugin && <button className="provider-auth-connect-button" disabled={signIn.providerLoginStarting} onClick={() => void signIn.startProviderLogin()} type="button">{signIn.providerLoginStarting ? `Starting ${kind.displayName} sign-in…` : `${kind.status.state === 'signed_in' ? 'Reconnect' : 'Sign in to'} ${kind.displayName}`}</button>}
     {login && <div className="provider-auth-login-flow">

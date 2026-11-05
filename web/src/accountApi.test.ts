@@ -38,6 +38,7 @@ test('only the two personal kinds are accepted, and malformed state is refused',
 
 test('account provider routes encode their arguments', () => {
   assert.equal(accountProviderPaths.refresh('claude-code'), '/api/account/providers/claude-code/refresh')
+  assert.equal(accountProviderPaths.erase('claude-code'), '/api/account/providers/claude-code/erase')
   assert.equal(accountProviderPaths.defaultChat('a/b'), '/api/providers/default-chat/a%2Fb')
   assert.equal(accountProviderPaths.defaultChat(), '/api/providers/default-chat')
 })

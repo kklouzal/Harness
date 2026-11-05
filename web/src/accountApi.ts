@@ -86,6 +86,7 @@ export function decodeMailSettings(value: unknown): MailSettings {
 export const accountProviderPaths = {
   list: '/api/account/providers',
   refresh: (kind: string) => `/api/account/providers/${encodeURIComponent(kind)}/refresh`,
+  erase: (kind: string) => `/api/account/providers/${encodeURIComponent(kind)}/erase`,
   defaultChat: (providerId?: string) => providerId ? `/api/providers/default-chat/${encodeURIComponent(providerId)}` : '/api/providers/default-chat',
 }
 

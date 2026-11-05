@@ -21,6 +21,7 @@ internal sealed class AccountPurge(
     ExecutionRootResolver roots,
     ConversationDeletionSettlement conversationDeletion,
     CodingService coding,
+    IOwnerNativeStateRetirement nativeState,
     ILogger<AccountPurge> logger,
     OwnerRuntimeSettings? runtimeSettings = null)
 {
@@ -166,37 +167,29 @@ internal sealed class AccountPurge(
     }
 
     /// <summary>
-    /// Removes the owner's workspace tree, native home and control leaves, through descriptors, following no link. A backing
-    /// store that is not mounted, or a mount still inside the tree, stops it: an absent tree on the wrong disk proves nothing,
-    /// and walking into a share would delete the user's remote data. Quarantined retirement copies live outside every owner tree.
+    /// Removes the owner's native home, workspace tree and control leaves. The native home goes through the owner's start gate and
+    /// refuses until the runtime is proved stopped, which settlement already required. The trees go through descriptors, following
+    /// no link. A backing store that is not mounted, or a mount still inside the tree, stops it: an absent tree on the wrong disk
+    /// proves nothing, and walking into a share would delete the user's remote data. Quarantined retirement copies live outside
+    /// every owner tree. All of it is safe to repeat.
     /// </summary>
-    internal Task DeleteFilesAsync(Guid owner, CancellationToken cancellationToken)
+    internal async Task DeleteFilesAsync(Guid owner, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (!File.Exists(Path.Combine(workspaces.ManagedRootPath, WorkspaceSettings.BackingMarkerName)))
+            throw new AccountPurgeBlockedException("storage_unavailable");
         var ownerRoot = workspaces.OwnerRoot(owner);
-        var trees = new List<(string Root, string Parent, string Name)>
-        {
-            (workspaces.ManagedRootPath, Path.Combine(workspaces.ManagedRootPath, WorkspaceSettings.UsersDirectory), owner.ToString("D"))
-        };
-        if (runtimeSettings is not null)
-        {
-            trees.Add((runtimeSettings.ServerNativeRoot, runtimeSettings.ServerNativeRoot, owner.ToString("D")));
-            trees.Add((runtimeSettings.ServerWorkspaceRoot, runtimeSettings.ServerControlRoot, owner.ToString("D")));
-        }
-        foreach (var (root, _, _) in trees)
-            if (!File.Exists(Path.Combine(root, WorkspaceSettings.BackingMarkerName)))
-                throw new AccountPurgeBlockedException("storage_unavailable");
         if (WorkspaceFileSystem.MountPointsBeneath(ownerRoot, File.ReadLines("/proc/self/mountinfo")).Any())
             throw new AccountPurgeBlockedException("share_still_mounted");
+        await nativeState.RetireNativeStateAsync(owner, cancellationToken);
         try
         {
-            foreach (var (_, parent, name) in trees) WorkspaceFileSystem.DeleteTreeAt(Path.Combine(parent, name));
+            WorkspaceFileSystem.DeleteTreeAt(ownerRoot);
+            if (runtimeSettings is not null) WorkspaceFileSystem.DeleteTreeAt(Path.Combine(runtimeSettings.ServerControlRoot, owner.ToString("D")));
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
         {
             throw new AccountPurgeBlockedException("storage_unavailable", failure);
         }
-        return Task.CompletedTask;
     }
 
     /// <summary>The tombstone: identifiers, timestamps and the count of receipts still open, with an audit row in the same commit.</summary>

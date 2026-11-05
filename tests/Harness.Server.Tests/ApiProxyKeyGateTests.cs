@@ -230,8 +230,6 @@ public sealed class ApiProxyKeyGateTests : IClassFixture<TestApplicationFactory>
         protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureServices(services =>
         {
             services.RemoveAll<IHostedService>();
-            services.RemoveAll<ICodexStartupAdmission>();
-            services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
         });
     }
 }
