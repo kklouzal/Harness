@@ -24,7 +24,7 @@ public sealed partial class SubagentStoreTests
             using var wakeSignal = new ConversationWakeSignal();
             try
             {
-                var workspaces = new WorkspaceSettings(root);
+                var workspaces = TestWorkspaces.Create(root);
                 var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
                 {
                     ["ConnectionStrings:Postgres"] = f.ConnectionString

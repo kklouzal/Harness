@@ -15,8 +15,6 @@ internal static class MediaCompressionRunner
     private const int Threads = 2;
     private static readonly SemaphoreSlim OneJob = new(1, 1);
 
-    internal static bool IsRunning => OneJob.CurrentCount == 0;
-
     internal static async Task<MediaCompressionOutcome> RunAsync(string workspaceRoot, MediaCompressionAttempt attempt, CancellationToken cancellationToken)
     {
         var directory = Path.Combine(workspaceRoot, MediaStorage.RootDirectory, MediaStorage.JobsDirectory, attempt.JobId.ToString("D"));

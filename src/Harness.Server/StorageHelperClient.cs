@@ -17,15 +17,15 @@ internal sealed class StorageHelperException(string code, string message, Except
 /// <summary>The privileged storage-mount helper (docs/remote-storage.md), as the server uses it.</summary>
 internal interface IStorageHelper
 {
-    Task<StorageMountStatus> MountAsync(Guid projectId, RemoteStorageSettings settings, SmbCredential? credential, CancellationToken cancellationToken);
+    Task<StorageMountStatus> MountAsync(Guid ownerId, Guid projectId, RemoteStorageSettings settings, SmbCredential? credential, CancellationToken cancellationToken);
 
-    Task<StorageMountStatus> GetStatusAsync(Guid projectId, bool probe, CancellationToken cancellationToken);
+    Task<StorageMountStatus> GetStatusAsync(Guid ownerId, Guid projectId, bool probe, CancellationToken cancellationToken);
 
     Task<StorageMountList> ListAsync(CancellationToken cancellationToken);
 
-    Task<StorageUnmountResult> UnmountAsync(Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken);
+    Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken);
 
-    Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid projectId, CancellationToken cancellationToken);
+    Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid ownerId, Guid projectId, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -69,31 +69,33 @@ internal sealed class StorageHelperClient : IStorageHelper, IDisposable
         _tokenPath = tokenPath;
     }
 
-    public Task<StorageMountStatus> MountAsync(Guid projectId, RemoteStorageSettings settings, SmbCredential? credential,
+    public Task<StorageMountStatus> MountAsync(Guid ownerId, Guid projectId, RemoteStorageSettings settings, SmbCredential? credential,
         CancellationToken cancellationToken) =>
-        SendAsync<StorageMountStatus>(() => new(HttpMethod.Post, Route(projectId))
+        SendAsync<StorageMountStatus>(() => new(HttpMethod.Post, Route(ownerId, projectId))
         {
             Content = JsonContent.Create(new StorageMountRequest(settings, credential), options: Json)
         }, MountDeadline, cancellationToken);
 
-    public Task<StorageMountStatus> GetStatusAsync(Guid projectId, bool probe, CancellationToken cancellationToken) =>
-        SendAsync<StorageMountStatus>(() => new(HttpMethod.Get, $"{Route(projectId)}?probe={(probe ? "true" : "false")}"),
+    public Task<StorageMountStatus> GetStatusAsync(Guid ownerId, Guid projectId, bool probe, CancellationToken cancellationToken) =>
+        SendAsync<StorageMountStatus>(() => new(HttpMethod.Get, $"{Route(ownerId, projectId)}?probe={(probe ? "true" : "false")}"),
             StatusDeadline, cancellationToken);
 
     public Task<StorageMountList> ListAsync(CancellationToken cancellationToken) =>
         SendAsync<StorageMountList>(() => new(HttpMethod.Get, "v1/mounts"), StatusDeadline, cancellationToken);
 
-    public Task<StorageUnmountResult> UnmountAsync(Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken) =>
+    public Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken) =>
         SendAsync<StorageUnmountResult>(() => new(HttpMethod.Delete,
-                $"{Route(projectId)}?force={(force ? "true" : "false")}&removeMountPoint={(removeMountPoint ? "true" : "false")}"),
+                $"{Route(ownerId, projectId)}?force={(force ? "true" : "false")}&removeMountPoint={(removeMountPoint ? "true" : "false")}"),
             UnmountDeadline, cancellationToken);
 
-    public Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid projectId, CancellationToken cancellationToken) =>
-        SendAsync<GitCompatibilityReport>(() => new(HttpMethod.Post, $"{Route(projectId)}/compatibility"),
+    public Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid ownerId, Guid projectId, CancellationToken cancellationToken) =>
+        SendAsync<GitCompatibilityReport>(() => new(HttpMethod.Post, $"{Route(ownerId, projectId)}/compatibility"),
             CompatibilityDeadline, cancellationToken);
 
-    private static string Route(Guid projectId) =>
-        projectId == Guid.Empty ? throw new ArgumentException("A project ID is required.", nameof(projectId)) : $"v1/mounts/{projectId:D}";
+    private static string Route(Guid ownerId, Guid projectId) =>
+        ownerId == Guid.Empty || projectId == Guid.Empty
+            ? throw new ArgumentException("An owner and a project ID are required.")
+            : $"v1/owners/{ownerId:D}/mounts/{projectId:D}";
 
     private async Task<T> SendAsync<T>(Func<HttpRequestMessage> create, TimeSpan budget, CancellationToken caller)
     {

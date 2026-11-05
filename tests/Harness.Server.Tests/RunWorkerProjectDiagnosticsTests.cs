@@ -56,10 +56,10 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         var packs = new TestPackSource(ProjectDiagnosticsTests.Pack("rust", "1"));
         var listing = new ListingRuntime();
-        var tools = new LanguageToolService(packs, listing, rig.Store.GetLanguageSettingsAsync);
+        var tools = new LanguageToolService(packs, new TestOwnerRuntimes(listing), rig.Store.GetLanguageSettingsAsync);
         var checks = new FakeProjectChecks();
         var store = new ProjectDiagnosticsStore(connectionString);
-        var executor = new ProjectAnalysisExecutor(rig.Service, tools, listing, checks, store, NullLogger<ProjectAnalysisExecutor>.Instance);
+        var executor = new ProjectAnalysisExecutor(rig.Service, tools, new TestOwnerRuntimes(listing), checks, store, NullLogger<ProjectAnalysisExecutor>.Instance);
         // Not started: the tests run analyses themselves, so every step is deterministic.
         var scheduler = new ProjectDiagnosticsScheduler(executor, NullLogger<ProjectDiagnosticsScheduler>.Instance);
         var service = new ProjectDiagnosticsService(store, scheduler, tools, NullLogger<ProjectDiagnosticsService>.Instance);
@@ -107,7 +107,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token));
             var (root, packs, changed) = Assert.Single(diagnostics.Checks.Calls);
-            Assert.Equal(ExecRootDescriptor.Worktree(fixture.AgentId, rig.ProjectId, fixture.ConversationId, CodingMode.Plan), root);
+            Assert.Equal(ExecRootDescriptor.Worktree(fixture.UserId, fixture.AgentId, rig.ProjectId, fixture.ConversationId, CodingMode.Plan), root);
             Assert.Equal(["rust"], packs);
             Assert.Null(changed); // the first analysis covers the whole root
             // The language servers are asked for what they already know, under the conversation's own descriptor.
@@ -347,7 +347,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await RunCodingTurnAsync(fixture, diagnostics.Coding, null,
                 FunctionCall(0, "a", FileTools.CreateName, new { path = "src/a.rs", content = "a\n" }));
             var conversation = fixture.ConversationId;
-            var root = ExecRootDescriptor.Worktree(fixture.AgentId, rig.ProjectId, conversation, CodingMode.Build);
+            var root = ExecRootDescriptor.Worktree(fixture.UserId, fixture.AgentId, rig.ProjectId, conversation, CodingMode.Build);
             async Task<JsonObject> ToolAsync(string json)
             {
                 Assert.True(LanguageTools.TryParseDiagnosticsArguments(json, out var arguments, out var error), error);
@@ -420,7 +420,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             // Agent roots have no project scope.
             Assert.True(LanguageTools.TryParseDiagnosticsArguments("{\"scope\":\"project\"}", out var arguments, out _));
-            var (agentContent, agentSuccess) = await diagnostics.Service.ToolAsync(fixture.UserId, ExecRootDescriptor.Agent(fixture.AgentId), rig.Worktree, arguments!, token);
+            var (agentContent, agentSuccess) = await diagnostics.Service.ToolAsync(fixture.UserId, ExecRootDescriptor.Agent(fixture.UserId, fixture.AgentId), rig.Worktree, arguments!, token);
             Assert.False(agentSuccess);
             Assert.Contains("coding conversations only", agentContent);
         }

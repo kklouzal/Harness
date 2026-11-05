@@ -496,7 +496,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
         // Without admission (a direct caller), the default limit applies and nothing is compressed.
         if (request.Media is null || request.Limits is null)
             return data.Length > MediaViewTool.MaxBytes ? null : await MediaViewTool.ReadSnapshotAsync(path, data, images, false, token, audio);
-        return await request.Media.AdmitAsync(new(path, data, request.Limits, images, false, audio, null, request.ExecutionId), token);
+        return await request.Media.AdmitAsync(new(request.OwnerUserId, path, data, request.Limits, images, false, audio, null, request.ExecutionId), token);
     }
 
     private static async Task SaveAsync(string workspace, string relativePath, byte[] content, CancellationToken token)

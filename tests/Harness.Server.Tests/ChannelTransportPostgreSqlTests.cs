@@ -2494,7 +2494,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal(4, plugin.DownloadCount);
             Assert.Equal(plugin.Bytes, await File.ReadAllBytesAsync(Path.Combine(
                 factory.Services.GetRequiredService<WorkspaceSettings>()
-                    .EnsureAgentWorkspace(conversation.AgentId),
+                    .EnsureAgentWorkspace(conversation.OwnerUserId, conversation.AgentId),
                 relative.Replace('/', Path.DirectorySeparatorChar))));
 
             plugin.Bytes = new byte[checked((int)AttachmentLimits.MaxFileBytes + 1)];
@@ -2526,7 +2526,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal(7, plugin.DownloadCount);
             Assert.Single(Directory.GetDirectories(Path.Combine(
                 factory.Services.GetRequiredService<WorkspaceSettings>()
-                    .EnsureAgentWorkspace(conversation.AgentId),
+                    .EnsureAgentWorkspace(conversation.OwnerUserId, conversation.AgentId),
                 "inbox")));
 
             await ExecuteAsync(connectionString,

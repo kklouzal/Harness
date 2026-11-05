@@ -33,6 +33,65 @@ spec:
       enableServiceLinks: false
       serviceAccountName: harness-server
       initContainers:
+        # The schema, with its own credentials: the serving role below cannot change it, and owns nothing.
+        - name: migrate-schema
+          image: harness-server:0103a060b707
+          imagePullPolicy: IfNotPresent
+          args:
+            - --migrate
+          env:
+            - name: POSTGRES_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-migration
+                  key: host
+            - name: POSTGRES_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-migration
+                  key: port
+            - name: POSTGRES_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-migration
+                  key: database
+            - name: POSTGRES_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-migration
+                  key: username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: harness-postgres-migration
+                  key: password
+            - name: ConnectionStrings__PostgresMigration
+              value: Host=$(POSTGRES_HOST);Port=$(POSTGRES_PORT);Database=$(POSTGRES_DATABASE);Username=$(POSTGRES_USERNAME);Password=$(POSTGRES_PASSWORD)
+            # The role row-level security applies to, and the one the serving connection logs in as.
+            - name: Database__RuntimeRole
+              value: harness_runtime
+            - name: LlamaCpp__ReservedCompletionTokens
+              value: "4096"
+            - name: Embeddings__Dimensions
+              value: "2560"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsGroup: 1654
+            runAsNonRoot: true
+            runAsUser: 1654
+            seccompProfile:
+              type: RuntimeDefault
         - name: initialize-workspace-permissions
           image: harness-server:0103a060b707
           imagePullPolicy: IfNotPresent
@@ -59,16 +118,13 @@ spec:
               chmod 0755 /var/lib/harness/tools
               chown 1654:1654 /var/lib/harness/storage-credentials
               chmod 0700 /var/lib/harness/storage-credentials
-              chown 0:1654 /run/harness-exec
-              chmod 0770 /run/harness-exec
-              umask 0027
-              dd if=/dev/urandom bs=32 count=1 status=none | base64 > /run/harness-exec/token
-              chown 0:1654 /run/harness-exec/token
-              chmod 0640 /run/harness-exec/token
-              install -d -m 0700 -o 1654 -g 1654 /run/harness-exec/tmp
+              # Parents of the per-owner native homes and the per-generation control leaves.
+              # /run/hc is cleared by a node reboot, when no generation can have survived.
+              chown 1654:1654 /var/lib/harness/native
+              chmod 0700 /var/lib/harness/native
+              chown 1654:1654 /run/hc
+              chmod 0700 /run/hc
               chmod 1777 /tmp
-              chmod 1777 /exec-tmp
-              chmod 1777 /dev/shm
           resources:
             requests:
               cpu: 5m
@@ -105,14 +161,12 @@ spec:
               mountPath: /var/lib/harness/tools
             - name: storage-credentials
               mountPath: /var/lib/harness/storage-credentials
+            - name: native-state
+              mountPath: /var/lib/harness/native
+            - name: execution-control
+              mountPath: /run/hc
             - name: temporary-files
               mountPath: /tmp
-            - name: exec-control
-              mountPath: /run/harness-exec
-            - name: execution-temporary-files
-              mountPath: /exec-tmp
-            - name: execution-shared-memory
-              mountPath: /dev/shm
       containers:
         - name: server
           image: harness-server:0103a060b707
@@ -122,8 +176,9 @@ spec:
           env:
             - name: HttpsAutomation__Enabled
               value: "true"
+            # A Pod here reaches only its own node's API address, so this is k8s-cp-03's (root-rotator.yaml).
             - name: HttpsAutomation__ApiBaseUrl
-              value: https://172.16.0.10:6443/
+              value: https://172.16.0.12:6443/
             - name: HttpsAutomation__Namespace
               value: harness
             - name: HttpsAutomation__IngressClassName
@@ -184,27 +239,27 @@ spec:
             - name: POSTGRES_HOST
               valueFrom:
                 secretKeyRef:
-                  name: harness-postgres-client
+                  name: harness-postgres-runtime
                   key: host
             - name: POSTGRES_PORT
               valueFrom:
                 secretKeyRef:
-                  name: harness-postgres-client
+                  name: harness-postgres-runtime
                   key: port
             - name: POSTGRES_DATABASE
               valueFrom:
                 secretKeyRef:
-                  name: harness-postgres-client
+                  name: harness-postgres-runtime
                   key: database
             - name: POSTGRES_USERNAME
               valueFrom:
                 secretKeyRef:
-                  name: harness-postgres-client
+                  name: harness-postgres-runtime
                   key: username
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: harness-postgres-client
+                  name: harness-postgres-runtime
                   key: password
             - name: ConnectionStrings__Postgres
               value: Host=$(POSTGRES_HOST);Port=$(POSTGRES_PORT);Database=$(POSTGRES_DATABASE);Username=$(POSTGRES_USERNAME);Password=$(POSTGRES_PASSWORD)
@@ -254,14 +309,34 @@ spec:
               value: /var/lib/harness/web-search
             - name: Upstream__CredentialKeyPath
               value: /var/lib/harness/upstream-key/credential-key
+            - name: Accounts__PublicOrigin
+              value: https://172.16.8.18
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
             - name: Tools__RootPath
               value: /var/lib/harness/tools
-            - name: ExecutionRuntime__SocketPath
-              value: /run/harness-exec/runtime.sock
-            - name: ExecutionRuntime__TokenPath
-              value: /run/harness-exec/token
+            # One on-demand Pod per owner (docs/execution.md#owner-pods). The image tags are the release tag, and
+            # with the node must equal what the admission policy in execution.yaml pins.
+            - name: Execution__Namespace
+              value: harness-execution
+            - name: Execution__Node
+              value: k8s-cp-03
+            - name: Execution__ExecutionImage
+              value: harness-exec-runtime:0103a060b707
+            - name: Execution__NativeImage
+              value: harness-native-worker:0103a060b707
+            - name: Execution__HostWorkspaceRoot
+              value: /srv/harness/workspaces
+            - name: Execution__HostNativeRoot
+              value: /srv/harness/native
+            - name: Execution__HostControlRoot
+              value: /run/hc
+            - name: Execution__HostToolsRoot
+              value: /srv/harness/tools
+            - name: Execution__ServerNativeRoot
+              value: /var/lib/harness/native
+            - name: Execution__ServerControlRoot
+              value: /run/hc
             - name: ProjectStorage__HelperSocketPath
               value: /run/harness-storage/helper.sock
             - name: ProjectStorage__HelperTokenPath
@@ -339,7 +414,7 @@ spec:
               type: RuntimeDefault
           volumeMounts:
             # HostToContainer: project shares the storage-mount helper mounts later beneath
-            # projects/<id> appear here without a Pod restart (docs/remote-storage.md).
+            # users/<owner>/projects/<id> appear here without a Pod restart (docs/remote-storage.md).
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
               mountPropagation: HostToContainer
@@ -357,8 +432,11 @@ spec:
               mountPath: /var/lib/harness/storage-credentials
             - name: temporary-files
               mountPath: /tmp
-            - name: exec-control
-              mountPath: /run/harness-exec
+            # The parents only: an owner Pod mounts exactly its own leaves.
+            - name: native-state
+              mountPath: /var/lib/harness/native
+            - name: execution-control
+              mountPath: /run/hc
             - name: storage-helper-control
               mountPath: /run/harness-storage
               readOnly: true
@@ -374,82 +452,6 @@ spec:
             - name: harness-public-device-ca
               mountPath: /var/run/harness-device-ca
               readOnly: true
-        - name: exec-runtime
-          image: harness-exec-runtime:0103a060b707
-          imagePullPolicy: IfNotPresent
-          env:
-            - name: HARNESS_EXEC_WORKSPACE_ROOT
-              value: /workspaces
-            - name: HARNESS_EXEC_RUNTIME_SOCKET
-              value: /run/harness-exec/runtime.sock
-            - name: HARNESS_EXEC_CONTROL_FILE
-              value: /run/harness-exec/token
-            - name: HARNESS_EXEC_LOCALE
-              value: en_US.UTF-8
-            - name: HARNESS_EXEC_TIME_ZONE
-              value: America/Phoenix
-            - name: TMPDIR
-              value: /run/harness-exec/tmp
-          readinessProbe:
-            exec:
-              command:
-                - /bin/sh
-                - -ec
-                - |
-                  token=$(tr -d '\n' < /run/harness-exec/token)
-                  curl --silent --fail --unix-socket /run/harness-exec/runtime.sock \
-                    --header "Authorization: Bearer ${token}" \
-                    http://localhost/health/live >/dev/null
-            initialDelaySeconds: 2
-            periodSeconds: 5
-            timeoutSeconds: 2
-            failureThreshold: 6
-          livenessProbe:
-            exec:
-              command:
-                - /bin/sh
-                - -ec
-                - |
-                  token=$(tr -d '\n' < /run/harness-exec/token)
-                  curl --silent --fail --unix-socket /run/harness-exec/runtime.sock \
-                    --header "Authorization: Bearer ${token}" \
-                    http://localhost/health/live >/dev/null
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 2
-            failureThreshold: 3
-          resources:
-            requests:
-              cpu: 50m
-              memory: 128Mi
-            limits:
-              cpu: "2"
-              memory: 3Gi
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-            readOnlyRootFilesystem: true
-            runAsGroup: 1654
-            runAsNonRoot: true
-            runAsUser: 1654
-            seccompProfile:
-              type: RuntimeDefault
-          volumeMounts:
-            - name: workspaces
-              mountPath: /workspaces
-              mountPropagation: HostToContainer
-            # Language packs; /opt is read/execute inside the command sandbox.
-            - name: tools
-              mountPath: /opt/harness-tools
-              readOnly: true
-            - name: exec-control
-              mountPath: /run/harness-exec
-            - name: execution-temporary-files
-              mountPath: /tmp
-            - name: execution-shared-memory
-              mountPath: /dev/shm
       securityContext:
         fsGroup: 1654
         fsGroupChangePolicy: OnRootMismatch
@@ -493,18 +495,16 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Gi
-        - name: exec-control
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-        - name: execution-shared-memory
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Gi
-        - name: execution-temporary-files
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Gi
+        # Must already exist on the real store: an unmounted disk stays unavailable, not empty (spec 12.2).
+        - name: native-state
+          hostPath:
+            path: /srv/harness/native
+            type: Directory
+        # Short on purpose: every control socket's whole path must fit in 107 bytes. Tmpfs, so creating it is safe.
+        - name: execution-control
+          hostPath:
+            path: /run/hc
+            type: DirectoryOrCreate
         - name: kubernetes-api-credentials
           projected:
             defaultMode: 288

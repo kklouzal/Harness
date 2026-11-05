@@ -94,9 +94,9 @@ internal sealed class NodeToolService(
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
 
     /// <summary>A private scratch directory for one call, outside every agent root; the caller deletes it.</summary>
-    internal string NewScratchDirectory()
+    internal string NewScratchDirectory(Guid ownerUserId)
     {
-        var directory = Path.Combine(workspaces.RootPath, MediaStorage.RootDirectory, "transfers", Guid.NewGuid().ToString("D"));
+        var directory = Path.Combine(workspaces.EnsureOwner(ownerUserId).RootPath, MediaStorage.RootDirectory, "transfers", Guid.NewGuid().ToString("D"));
         Directory.CreateDirectory(directory);
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);

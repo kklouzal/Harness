@@ -23,7 +23,7 @@ public sealed partial class SubagentStoreTests
                 {
                     ["ConnectionStrings:Postgres"] = f.ConnectionString
                 }).Build();
-                var workspaces = new WorkspaceSettings(root);
+                var workspaces = TestWorkspaces.Create(root);
                 var store = new ExecJobStore(configuration, workspaces.AgentRoots(), signal, broadcast, cancellation);
                 var ownJob = await EnqueueJob(f, store, f.Parent);
                 var childJob = await EnqueueJob(f, store, childClaim);
@@ -52,7 +52,7 @@ public sealed partial class SubagentStoreTests
                     Assert.Equal(ownJob, Assert.Single(scoped.RootElement.GetProperty("jobs").EnumerateArray()).GetProperty("job_id").GetGuid());
 
                 var path = ExecJobStore.JobOutputPath(child.Conversation, childJob, "stdout.log");
-                var directory = ExecJobStore.EnsureJobDirectory(workspaces.EnsureAgentWorkspace(f.Parent.AgentId), child.Conversation, childJob);
+                var directory = ExecJobStore.EnsureJobDirectory(workspaces.EnsureAgentWorkspace(f.Parent.OwnerUserId, f.Parent.AgentId), child.Conversation, childJob);
                 await File.WriteAllTextAsync(Path.Combine(directory, "stdout.log"), "Child-owned output", f.Token);
                 await f.Execute("UPDATE exec_jobs SET stdout_path=@path WHERE id=@job", ("path", path), ("job", childJob));
                 var actualConversation = (await store.ResolveAccessibleConversationAsync(f.Parent, childJob, f.Token))!.Value;

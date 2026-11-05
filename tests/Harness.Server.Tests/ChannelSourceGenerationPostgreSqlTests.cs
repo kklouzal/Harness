@@ -251,7 +251,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.False(await staleCleanup);
             Assert.Equal("new.txt", await ScalarAsync<string>(cs, "SELECT original_file_name FROM message_attachments WHERE id=@id", staged));
             var path = await ScalarAsync<string>(cs, "SELECT workspace_relative_path FROM message_attachments WHERE id=@id", staged);
-            var workspace = factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(conversation.AgentId);
+            var workspace = factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(conversation.OwnerUserId, conversation.AgentId);
             Assert.True(File.Exists(Path.Combine(workspace, path)));
             Assert.Equal("owned bytes", await File.ReadAllTextAsync(Path.Combine(workspace, path)));
         }

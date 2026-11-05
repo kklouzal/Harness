@@ -737,8 +737,10 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         internal Guid Account => account;
         // A coding conversation's copies live in its worktree, under .harness/.
         internal string AgentWorkspace => project is { } projectId
-            ? Path.Combine(root.FullName, "projects", projectId.ToString("D"), "worktrees", copy.ConversationId.ToString("D"))
-            : Path.Combine(root.FullName, copy.AgentId.ToString("D"));
+            ? Path.Combine(OwnerRoot, "projects", projectId.ToString("D"), "worktrees", copy.ConversationId.ToString("D"))
+            : Path.Combine(OwnerRoot, copy.AgentId.ToString("D"));
+        // The quarantine stays at the managed root, outside every owner's tree.
+        private string OwnerRoot => Path.Combine(root.FullName, WorkspaceSettings.UsersDirectory, copy.OwnerUserId.ToString("D"));
         internal ExecutionRootResolver Roots
         {
             get
@@ -751,7 +753,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         internal string SourcePath => Path.Combine(AgentWorkspace, copy.WorkspacePath);
         internal string QuarantinePath => Path.Combine(root.FullName, copy.QuarantinePath);
         internal string DeletePath => $"/api/conversations/{copy.ConversationId}/attachments/{copy.Id}";
-        internal WorkspaceSettings Settings => new(root.FullName);
+        internal WorkspaceSettings Settings => TestWorkspaces.Create(root.FullName);
         internal StorageGovernanceStore Store => new(cs, Settings.AgentRoots(), TimeProvider.System);
 
         internal static async Task<Fixture> CreateAsync(string source = "upload", bool oneConnectionPool = false,

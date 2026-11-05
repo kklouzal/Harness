@@ -11,6 +11,7 @@ internal enum CodingMode { Build, Plan }
 
 internal sealed record ExecutionRoot(
     ExecutionRootKind Kind,
+    Guid OwnerUserId,
     Guid AgentId,
     Guid? ProjectId,
     Guid? CodingConversationId,
@@ -19,8 +20,8 @@ internal sealed record ExecutionRoot(
     CodingMode Mode)
 {
     internal ExecRootDescriptor Descriptor => Kind == ExecutionRootKind.Agent
-        ? ExecRootDescriptor.Agent(AgentId)
-        : ExecRootDescriptor.Worktree(AgentId, ProjectId!.Value, CodingConversationId!.Value, Mode);
+        ? ExecRootDescriptor.Agent(OwnerUserId, AgentId)
+        : ExecRootDescriptor.Worktree(OwnerUserId, AgentId, ProjectId!.Value, CodingConversationId!.Value, Mode);
 
     internal string ManagedAreaDirectory(string area) =>
         ExecutionRootLayout.ManagedAreaDirectory(Kind == ExecutionRootKind.Worktree, area);
@@ -82,35 +83,35 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
             if (await codingRoots.FindCodingConversationAsync(ownerUserId, current, cancellationToken) is { } binding)
             {
                 if (projectTrees is not null) await projectTrees.RequireTreeAvailableAsync(binding.ProjectId, cancellationToken);
-                return Worktree(agentId, binding);
+                return Worktree(ownerUserId, agentId, binding);
             }
             if (depth == MaximumSubagentDepth)
                 throw new InvalidOperationException(
                     "Subagent parent chain exceeds its supported depth; no execution root was resolved.");
             if (await codingRoots.FindSubagentParentAsync(ownerUserId, current, cancellationToken) is not { } parent)
-                return Agent(agentId);
+                return Agent(ownerUserId, agentId);
             if (parent == Guid.Empty || parent == current)
                 throw new InvalidOperationException("Subagent parent mapping is invalid; no execution root was resolved.");
             current = parent;
         }
     }
 
-    internal ExecutionRoot Agent(Guid agentId)
+    internal ExecutionRoot Agent(Guid ownerUserId, Guid agentId)
     {
         if (agentId == Guid.Empty) throw new ArgumentException("Agent ID is required.", nameof(agentId));
         var relative = ExecutionRootLayout.AgentRelativePath(agentId);
-        return new(ExecutionRootKind.Agent, agentId, null, null, ServerPath(relative),
+        return new(ExecutionRootKind.Agent, ownerUserId, agentId, null, null, ServerPath(ownerUserId, relative),
             ExecutionRootLayout.ExecPath(relative), CodingMode.Build);
     }
 
-    private ExecutionRoot Worktree(Guid agentId, CodingRootBinding binding)
+    private ExecutionRoot Worktree(Guid ownerUserId, Guid agentId, CodingRootBinding binding)
     {
         if (binding.ProjectId == Guid.Empty || binding.CodingConversationId == Guid.Empty
             || !Enum.IsDefined(binding.Mode))
             throw new InvalidOperationException("Coding conversation binding is invalid; no execution root was resolved.");
         var relative = ExecutionRootLayout.WorktreeRelativePath(binding.ProjectId, binding.CodingConversationId);
-        return new(ExecutionRootKind.Worktree, agentId, binding.ProjectId, binding.CodingConversationId,
-            ServerPath(relative), ExecutionRootLayout.ExecPath(relative), binding.Mode);
+        return new(ExecutionRootKind.Worktree, ownerUserId, agentId, binding.ProjectId, binding.CodingConversationId,
+            ServerPath(ownerUserId, relative), ExecutionRootLayout.ExecPath(relative), binding.Mode);
     }
 
     /// <summary>
@@ -122,12 +123,12 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
     {
         if (root.Kind == ExecutionRootKind.Agent)
         {
-            _ = Workspaces.EnsureAgentWorkspace(root.AgentId);
+            _ = Workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId);
             return root;
         }
         try
         {
-            using var _ = WorkspaceFileSystem.OpenExistingDirectoryChain(Workspaces.RootPath,
+            using var _ = WorkspaceFileSystem.OpenExistingDirectoryChain(Workspaces.OwnerRoot(root.OwnerUserId),
                 ExecutionRootLayout.WorktreeSegments(root.ProjectId!.Value, root.CodingConversationId!.Value));
         }
         catch (IOException failure)
@@ -143,13 +144,13 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
         return root;
     }
 
-    private string ServerPath(string relative) =>
-        Path.Combine(Workspaces.RootPath, relative.Replace('/', Path.DirectorySeparatorChar));
+    private string ServerPath(Guid ownerUserId, string relative) =>
+        Path.Combine(Workspaces.OwnerRoot(ownerUserId), relative.Replace('/', Path.DirectorySeparatorChar));
 }
 
 /// <summary>
-/// The fixed workspace-volume layout shared by the server (under <c>Workspaces:RootPath</c>) and
-/// the sidecar (under <c>/workspaces</c>). IDs are GUIDs in "D" format, so every derived path is
+/// The fixed layout of one owner's tree, shared by the server (under <c>Workspaces:RootPath</c>/users/&lt;owner&gt;)
+/// and that owner's execution container (under <c>/workspaces</c>). IDs are GUIDs in "D" format, so every derived path is
 /// a fixed sequence of known names and canonical GUIDs.
 /// </summary>
 internal static class ExecutionRootLayout
@@ -247,18 +248,34 @@ internal sealed record ExecRootDescriptor(
     Guid? ConversationId = null,
     string? Mode = null)
 {
+    /// <summary>
+    /// Whose execution environment this root lives in. Server-side only and not on the wire (non-public, so
+    /// never serialized): the runtime mounts exactly one owner at <c>/workspaces</c> and has no use for it.
+    /// </summary>
+    internal Guid OwnerUserId { get; init; }
+
+    /// <summary>
+    /// A passive read: use this owner's runtime only if it is already running, and report <see cref="OwnerRuntimeUnavailableException.Stopped"/>
+    /// otherwise. Polling and background reads set this, so they never start a Pod (spec 13.2).
+    /// </summary>
+    internal bool RunningOnly { get; init; }
+
+    internal ExecRootDescriptor IfRunning() => this with { RunningOnly = true };
+
     internal const string AgentKind = "agent";
     internal const string WorktreeKind = "worktree";
     internal const string ProjectKind = "project";
     internal const string BuildMode = "build";
     internal const string PlanMode = "plan";
 
-    internal static ExecRootDescriptor Agent(Guid agentId) => new(AgentKind, agentId);
+    internal static ExecRootDescriptor Agent(Guid ownerUserId, Guid agentId) =>
+        new(AgentKind, agentId) { OwnerUserId = ownerUserId };
 
-    internal static ExecRootDescriptor Worktree(Guid agentId, Guid projectId, Guid conversationId, CodingMode mode) =>
-        new(WorktreeKind, agentId, projectId, conversationId, mode == CodingMode.Plan ? PlanMode : BuildMode);
+    internal static ExecRootDescriptor Worktree(Guid ownerUserId, Guid agentId, Guid projectId, Guid conversationId, CodingMode mode) =>
+        new(WorktreeKind, agentId, projectId, conversationId, mode == CodingMode.Plan ? PlanMode : BuildMode) { OwnerUserId = ownerUserId };
 
-    internal static ExecRootDescriptor Project(Guid agentId, Guid projectId) => new(ProjectKind, agentId, projectId);
+    internal static ExecRootDescriptor Project(Guid ownerUserId, Guid agentId, Guid projectId) =>
+        new(ProjectKind, agentId, projectId) { OwnerUserId = ownerUserId };
 
     /// <summary>Strict boundary validation; the sidecar never trusts the server's shape.</summary>
     internal static void Validate(ExecRootDescriptor? root, bool allowAgent, bool allowWorktree, bool allowProject)

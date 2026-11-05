@@ -256,7 +256,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         application = $"maintenance-delete-{Guid.NewGuid():N}";
         var settlement = new ConversationDeletionSettlement(
             PostgresTestSupport.Configuration(connectionString, application, "Deletion"),
-            new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(),
+            new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(),
             NullLogger<ConversationDeletionSettlement>.Instance);
         var deleter = connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString)
         { ApplicationName = application }.ConnectionString);

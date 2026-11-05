@@ -17,17 +17,19 @@ public sealed class ExecutionRootsTests : IDisposable
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
     }
 
+    private string OwnerRoot => Path.Combine(_root, WorkspaceSettings.UsersDirectory, TestWorkspaces.Owner.ToString("D"));
+
     [Fact]
     public async Task DefaultSourceResolvesEveryConversationToItsAgentWorkspaceWithoutEffects()
     {
-        var resolver = new WorkspaceSettings(_root).AgentRoots();
-        var root = await resolver.ResolveAsync(Guid.NewGuid(), _agent, _conversation, TestContext.Current.CancellationToken);
+        var resolver = TestWorkspaces.Create(_root).AgentRoots();
+        var root = await resolver.ResolveAsync(TestWorkspaces.Owner, _agent, _conversation, TestContext.Current.CancellationToken);
 
         Assert.Equal(ExecutionRootKind.Agent, root.Kind);
-        Assert.Equal(Path.Combine(_root, _agent.ToString("D")), root.ServerPath);
+        Assert.Equal(Path.Combine(OwnerRoot, _agent.ToString("D")), root.ServerPath);
         Assert.Equal($"/workspaces/{_agent:D}", root.ExecPath);
         Assert.Equal(CodingMode.Build, root.Mode);
-        Assert.Equal(ExecRootDescriptor.Agent(_agent), root.Descriptor);
+        Assert.Equal(ExecRootDescriptor.Agent(TestWorkspaces.Owner, _agent), root.Descriptor);
         Assert.Equal("inbox", root.ManagedAreaDirectory("inbox"));
         Assert.False(Directory.Exists(root.ServerPath), "Resolution must not create or repair a root.");
 
@@ -48,18 +50,18 @@ public sealed class ExecutionRootsTests : IDisposable
         var mode = planMode ? CodingMode.Plan : CodingMode.Build;
         var source = new TestCodingRoots();
         source.Bindings[_conversation] = new(_project, _conversation, mode);
-        var resolver = new ExecutionRootResolver(new WorkspaceSettings(_root), source);
+        var resolver = new ExecutionRootResolver(TestWorkspaces.Create(_root), source);
 
-        var root = await resolver.ResolveAsync(Guid.NewGuid(), _agent, _conversation, TestContext.Current.CancellationToken);
+        var root = await resolver.ResolveAsync(TestWorkspaces.Owner, _agent, _conversation, TestContext.Current.CancellationToken);
 
         Assert.Equal(ExecutionRootKind.Worktree, root.Kind);
         Assert.Equal(_project, root.ProjectId);
         Assert.Equal(_conversation, root.CodingConversationId);
         Assert.Equal(mode, root.Mode);
-        Assert.Equal(Path.Combine(_root, "projects", _project.ToString("D"), "worktrees", _conversation.ToString("D")),
+        Assert.Equal(Path.Combine(OwnerRoot, "projects", _project.ToString("D"), "worktrees", _conversation.ToString("D")),
             root.ServerPath);
         Assert.Equal($"/workspaces/projects/{_project:D}/worktrees/{_conversation:D}", root.ExecPath);
-        Assert.Equal(new ExecRootDescriptor("worktree", _agent, _project, _conversation, wireMode), root.Descriptor);
+        Assert.Equal(new ExecRootDescriptor("worktree", _agent, _project, _conversation, wireMode) { OwnerUserId = TestWorkspaces.Owner }, root.Descriptor);
         Assert.Equal(".harness/inbox", root.ManagedAreaDirectory("inbox"));
         Assert.Equal(".harness/outbox", root.ManagedAreaDirectory("outbox"));
         Assert.Throws<ArgumentException>(() => root.ManagedAreaDirectory("plans"));
@@ -72,7 +74,7 @@ public sealed class ExecutionRootsTests : IDisposable
         var child = Guid.NewGuid();
         source.Bindings[_conversation] = new(_project, _conversation, CodingMode.Plan);
         source.Parents[child] = _conversation;
-        var resolver = new ExecutionRootResolver(new WorkspaceSettings(_root), source);
+        var resolver = new ExecutionRootResolver(TestWorkspaces.Create(_root), source);
 
         var root = await resolver.ResolveAsync(Guid.NewGuid(), _agent, child, TestContext.Current.CancellationToken);
         Assert.Equal(ExecutionRootKind.Worktree, root.Kind);
@@ -107,8 +109,8 @@ public sealed class ExecutionRootsTests : IDisposable
     {
         var source = new TestCodingRoots();
         source.Bindings[_conversation] = new(_project, _conversation, CodingMode.Build);
-        var resolver = new ExecutionRootResolver(new WorkspaceSettings(_root), source);
-        var root = await resolver.ResolveAsync(Guid.NewGuid(), _agent, _conversation, TestContext.Current.CancellationToken);
+        var resolver = new ExecutionRootResolver(TestWorkspaces.Create(_root), source);
+        var root = await resolver.ResolveAsync(TestWorkspaces.Owner, _agent, _conversation, TestContext.Current.CancellationToken);
 
         Assert.Contains("unavailable", Assert.Throws<InvalidOperationException>(() => resolver.Prepare(root)).Message);
         Assert.False(Directory.Exists(root.ServerPath));
@@ -148,19 +150,21 @@ public sealed class ExecutionRootsTests : IDisposable
     public void RootDescriptorWireFormatRoundTripsAndIsStrict()
     {
         var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-        var worktree = ExecRootDescriptor.Worktree(_agent, _project, _conversation, CodingMode.Plan);
+        var worktree = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, _agent, _project, _conversation, CodingMode.Plan);
         var json = JsonSerializer.Serialize(worktree, web);
         Assert.Equal($$"""{"kind":"worktree","agentId":"{{_agent:D}}","projectId":"{{_project:D}}","conversationId":"{{_conversation:D}}","mode":"plan"}""", json);
-        Assert.Equal(worktree, JsonSerializer.Deserialize<ExecRootDescriptor>(json, web));
+        // The owner stays on the server: the runtime has one owner's tree and no use for an ID it could be told wrongly.
+        Assert.DoesNotContain(TestWorkspaces.Owner.ToString("D"), json, StringComparison.Ordinal);
+        Assert.Equal(worktree with { OwnerUserId = default }, JsonSerializer.Deserialize<ExecRootDescriptor>(json, web));
         Assert.Equal($$"""{"kind":"agent","agentId":"{{_agent:D}}","projectId":null,"conversationId":null,"mode":null}""",
-            JsonSerializer.Serialize(ExecRootDescriptor.Agent(_agent), web));
+            JsonSerializer.Serialize(ExecRootDescriptor.Agent(TestWorkspaces.Owner, _agent), web));
 
         ExecRootDescriptor.Validate(worktree, allowAgent: false, allowWorktree: true, allowProject: false);
-        ExecRootDescriptor.Validate(ExecRootDescriptor.Project(_agent, _project), false, false, allowProject: true);
+        ExecRootDescriptor.Validate(ExecRootDescriptor.Project(TestWorkspaces.Owner, _agent, _project), false, false, allowProject: true);
         foreach (var invalid in new ExecRootDescriptor?[]
                  {
                      null,
-                     ExecRootDescriptor.Agent(Guid.Empty),
+                     ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.Empty),
                      new("agent", _agent, _project),
                      new("agent", _agent, Mode: "build"),
                      new("worktree", _agent, _project, _conversation, "Build"),
@@ -174,9 +178,9 @@ public sealed class ExecutionRootsTests : IDisposable
             Assert.Throws<ArgumentException>(() =>
                 ExecRootDescriptor.Validate(invalid, allowAgent: true, allowWorktree: true, allowProject: true));
         Assert.Throws<ArgumentException>(() => ExecRootDescriptor.Validate(
-            ExecRootDescriptor.Project(_agent, _project), allowAgent: true, allowWorktree: true, allowProject: false));
+            ExecRootDescriptor.Project(TestWorkspaces.Owner, _agent, _project), allowAgent: true, allowWorktree: true, allowProject: false));
         Assert.Throws<ArgumentException>(() => ExecRootDescriptor.Validate(
-            ExecRootDescriptor.Agent(_agent), allowAgent: false, allowWorktree: true, allowProject: true));
+            ExecRootDescriptor.Agent(TestWorkspaces.Owner, _agent), allowAgent: false, allowWorktree: true, allowProject: true));
     }
 
     [Fact]
@@ -186,11 +190,11 @@ public sealed class ExecutionRootsTests : IDisposable
         var fence = new ExecFileFence(Guid.NewGuid(), 3);
         var job = Guid.NewGuid();
         var directory = $".harness/exec-jobs/{Guid.NewGuid():D}/{job:D}";
-        foreach (var root in new[] { ExecRootDescriptor.Agent(_agent), ExecRootDescriptor.Worktree(_agent, _project, _conversation, CodingMode.Plan) })
+        foreach (var root in new[] { ExecRootDescriptor.Agent(TestWorkspaces.Owner, _agent), ExecRootDescriptor.Worktree(TestWorkspaces.Owner, _agent, _project, _conversation, CodingMode.Plan) })
         {
             var background = new ExecRuntimeRequest(root, "true", null, job, $"{directory}/stdout.log", $"{directory}/stderr.log", fence);
             var wire = JsonSerializer.Deserialize<ExecRuntimeRequest>(JsonSerializer.Serialize(background, web), web)!;
-            Assert.Equal(root, wire.Root);
+            Assert.Equal(root with { OwnerUserId = default }, wire.Root);
             ExecRuntimeHost.Validate(wire);
             ExecRuntimeHost.Validate(new ExecRuntimeRequest(root, "true", 5, Guid.NewGuid(), null, null, fence, Guid.NewGuid()));
             Assert.Throws<ArgumentException>(() => ExecRuntimeHost.Validate(background with
@@ -205,7 +209,7 @@ public sealed class ExecutionRootsTests : IDisposable
             }));
         }
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.Validate(new ExecRuntimeRequest(
-            ExecRootDescriptor.Project(_agent, _project), "true", 5, Guid.NewGuid(), null, null, fence, Guid.NewGuid())));
+            ExecRootDescriptor.Project(TestWorkspaces.Owner, _agent, _project), "true", 5, Guid.NewGuid(), null, null, fence, Guid.NewGuid())));
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.Validate(new ExecRuntimeRequest(
             null!, "true", 5, Guid.NewGuid(), null, null, fence, Guid.NewGuid())));
     }
@@ -219,15 +223,15 @@ public sealed class ExecutionRootsTests : IDisposable
             "start", _agent, run, "bash", null, null, null, null, null, 0, null, null, 1, fence, root);
 
         Assert.Equal("start", ExecRuntimeHost.ValidateInteractive(
-            Start(ExecRootDescriptor.Worktree(_agent, _project, _conversation, CodingMode.Build)))!.Action);
-        Assert.Equal("start", ExecRuntimeHost.ValidateInteractive(Start(ExecRootDescriptor.Agent(_agent)))!.Action);
+            Start(ExecRootDescriptor.Worktree(TestWorkspaces.Owner, _agent, _project, _conversation, CodingMode.Build)))!.Action);
+        Assert.Equal("start", ExecRuntimeHost.ValidateInteractive(Start(ExecRootDescriptor.Agent(TestWorkspaces.Owner, _agent)))!.Action);
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidateInteractive(Start(null)));
         Assert.Contains("session agent", Assert.Throws<ArgumentException>(() =>
-            ExecRuntimeHost.ValidateInteractive(Start(ExecRootDescriptor.Agent(Guid.NewGuid())))).Message);
+            ExecRuntimeHost.ValidateInteractive(Start(ExecRootDescriptor.Agent(TestWorkspaces.Owner, Guid.NewGuid())))).Message);
         Assert.Throws<ArgumentException>(() =>
-            ExecRuntimeHost.ValidateInteractive(Start(ExecRootDescriptor.Project(_agent, _project))));
+            ExecRuntimeHost.ValidateInteractive(Start(ExecRootDescriptor.Project(TestWorkspaces.Owner, _agent, _project))));
         Assert.Contains("only when starting", Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidateInteractive(
             new InteractiveRuntimeRequest("list", _agent, run, null, null, null, null, null, null, null, null, null, null,
-                Root: ExecRootDescriptor.Agent(_agent)))).Message);
+                Root: ExecRootDescriptor.Agent(TestWorkspaces.Owner, _agent)))).Message);
     }
 }

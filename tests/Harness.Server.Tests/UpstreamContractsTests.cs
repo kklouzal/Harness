@@ -118,7 +118,7 @@ public sealed class UpstreamContractsTests
                 {
                     [UpstreamCredentialProtector.KeyPathSetting] = path,
                     ["Workspaces:RootPath"] = Path.Combine(root, "workspaces"),
-                    ["ExecutionRuntime:TokenPath"] = Path.Combine(root, "control", "token")
+                    ["Execution:ServerControlRoot"] = Path.Combine(root, "control")
                 }).Build());
             var project = Guid.NewGuid();
 

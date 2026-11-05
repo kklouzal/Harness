@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
 {
     private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+    private const string ExecutionTemporaryDirectory = "tmp";
 
     internal void RequireBacking()
     {
@@ -20,7 +21,7 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
     internal void PrepareOwner(Guid owner)
     {
         RequireBacking();
-        var users = Path.Combine(settings.ServerWorkspaceRoot, "users");
+        var users = Path.Combine(settings.ServerWorkspaceRoot, WorkspaceSettings.UsersDirectory);
         if (!Directory.Exists(users))
             throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed,
                 "The execution environment's storage is not provisioned.");
@@ -33,6 +34,8 @@ internal sealed class OwnerRuntimeFiles(OwnerRuntimeSettings settings)
         foreach (var component in new[] { OwnerRuntimeSettings.ComponentExecution, OwnerRuntimeSettings.ComponentNative })
         {
             Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, component), OwnerOnly);
+            if (component == OwnerRuntimeSettings.ComponentExecution)
+                Directory.CreateDirectory(Path.Combine(settings.ServerControlLeaf(owner, generation, component), ExecutionTemporaryDirectory), OwnerOnly);
             var tokenPath = settings.ControlTokenPath(owner, generation, component);
             using var stream = new FileStream(tokenPath, new FileStreamOptions
             {

@@ -22,14 +22,14 @@ internal sealed class RunWorker(
     ConversationWakeSignal conversationWakeSignal,
     AssistantAttachmentService assistantAttachments,
     DatabaseInitializationReadiness readiness,
-    RuntimeRecoveryReadiness runtimeRecoveryReadiness,
+    ServerRecoveryReadiness serverRecoveryReadiness,
     MemoryStore memoryStore,
     MemoryWikiStore memoryWikiStore,
     MemoryEditQueue memoryEditQueue,
     ToolPairCompactionMaintenance toolPairCompactionMaintenance,
     ConversationCompactionMaintenance conversationCompactionMaintenance,
     ExecJobStore execJobStore,
-    IExecRuntime execRuntime,
+    IOwnerRuntimes ownerRuntimes,
     IRuntimeSettingsAccessor runtimeSettingsAccessor,
     RuntimeContextStatusService runtimeContextStatusService,
     ContextStatusService contextStatusService,
@@ -67,12 +67,13 @@ internal sealed class RunWorker(
         try
         {
             await readiness.WaitAsync(stoppingToken);
-            await execRuntime.CloseAllInteractiveSessionsAsync(stoppingToken);
+            // Database only: every run lost its executor with the last process. A live generation's processes are
+            // joined when it reconnects, before anything new is admitted to it (OwnerGenerationRecovery).
             await FailInterruptedRunsAsync(
                 _connectionString, stoppingToken, deltaBroadcaster, voiceWakeSignal);
             if (subagents is not null) await subagents.RecoverAsync(stoppingToken);
-            runtimeRecoveryReadiness.MarkRunsRecovered();
-            await runtimeRecoveryReadiness.WaitAsync(stoppingToken);
+            serverRecoveryReadiness.MarkRunsRecovered();
+            await serverRecoveryReadiness.WaitAsync(stoppingToken);
             conversationWakeSignal.Signal();
             using var workersLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             var workers = Enumerable.Range(0, _maxConcurrency)
@@ -115,7 +116,7 @@ internal sealed class RunWorker(
         }
         catch (Exception exception)
         {
-            runtimeRecoveryReadiness.MarkFailed(exception);
+            serverRecoveryReadiness.MarkFailed(exception);
             throw;
         }
     }
@@ -134,6 +135,8 @@ internal sealed class RunWorker(
                 continue;
             }
             var claim = execution.Claim;
+            // Lazy: acquired by the run's first tool that needs the runtime, kept until its resources close.
+            var runtime = new RetainedExecRuntime(ownerRuntimes, claim.OwnerUserId, OwnerRuntimePurpose.Run);
 
             // A single admission signal may represent several queued conversations.
             wakeSignal.Signal();
@@ -179,7 +182,7 @@ internal sealed class RunWorker(
                     memoryStore, memoryWikiStore, memoryEditQueue,
                     toolPairCompactionMaintenance, timeProvider.GetUtcNow().UtcDateTime,
                     execJobStore, logger, runtimeSettingsAccessor, providerDisplayName,
-                    providerNativeContinuation, execRuntime,
+                    providerNativeContinuation, runtime,
                     conversationCompactionMaintenance,
                     runtimeContextStatusService,
                     providerRuntimeSystemMessage,
@@ -235,7 +238,7 @@ internal sealed class RunWorker(
                 cronJobWakeSignal.Signal();
                 conversationWakeSignal.Signal();
                 await _settlement.RetireAsync(execution,
-                    token => CloseRunResourcesAsync(claim, token), TimeSpan.FromSeconds(7), stoppingToken,
+                    token => CloseRunResourcesAsync(claim, runtime, token), TimeSpan.FromSeconds(7), stoppingToken,
                     pending: () =>
                     {
                         if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
@@ -254,17 +257,22 @@ internal sealed class RunWorker(
         }
     }
 
-    private async Task CloseRunResourcesAsync(RunClaim claim, CancellationToken stoppingToken)
+    private async Task CloseRunResourcesAsync(RunClaim claim, RetainedExecRuntime runtime, CancellationToken stoppingToken)
     {
-        await execRuntime.CloseInteractiveSessionsAsync(claim.AgentId, claim.Id, stoppingToken);
-        // D1.8: the turn commit; it records its own failures and never throws.
-        if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
-        if (claim.IsSubagent && subagents is not null)
+        try
         {
-            using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            settlement.CancelAfter(TimeSpan.FromSeconds(7));
-            await subagents.SettleAsync(claim.OwnerUserId, claim.Id, settlement.Token);
+            await runtime.CloseInteractiveSessionsAsync(claim.AgentId, claim.Id, stoppingToken);
+            // D1.8: the turn commit; it records its own failures and never throws.
+            if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
+            if (claim.IsSubagent && subagents is not null)
+            {
+                using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                settlement.CancelAfter(TimeSpan.FromSeconds(7));
+                await subagents.SettleAsync(claim.OwnerUserId, claim.Id, settlement.Token);
+            }
         }
+        // Anything a failed close left running is still live work, which pins the Pod without this lease.
+        finally { await runtime.DisposeAsync(); }
     }
 
     private async Task RecordRunCleanupFailureAsync(RunClaim claim, Exception exception)
@@ -3353,23 +3361,13 @@ internal sealed class RunWorker(
                         : (await context.RuntimeSettingsAccessor.GetAsync(cancellationToken))
                             .ForegroundExecTimeoutSeconds);
                 var timeout = TimeSpan.FromSeconds(timeoutSeconds);
-                if (context.ExecRuntime is null && context.Root.Kind != ExecutionRootKind.Agent)
-                    throw new InvalidOperationException(
-                        "Coding worktree commands require the isolated execution runtime; no command was run.");
-                var result = context.ExecRuntime is null
-                    ? await ExecTool.ExecuteAsync(
-                        command,
-                        context.Workspace,
-                        timeout,
-                        cancellationToken: cancellationToken,
-                        executionId: call.ExecutionId)
-                    : await context.ExecRuntime.ExecuteAsync(
-                        context.Root.Descriptor,
-                        context.Claim.Id,
-                        command,
-                        timeout,
-                        call.ExecutionId,
-                        cancellationToken);
+                var result = await RequireRuntime(context).ExecuteAsync(
+                    context.Root.Descriptor,
+                    context.Claim.Id,
+                    command,
+                    timeout,
+                    call.ExecutionId,
+                    cancellationToken);
                 content = ProviderToolResultContent(result);
                 if (context.Coding is { Mode: CodingMode.Build } coding)
                     content = await coding.AppendGuardAsync(content, cancellationToken);
@@ -3387,8 +3385,7 @@ internal sealed class RunWorker(
 
             if (call.Interactive is not null)
             {
-                if (context.ExecRuntime is null)
-                    throw new InvalidOperationException("Interactive execution runtime is unavailable.");
+                var interactiveRuntime = RequireRuntime(context);
                 int? activeSessionLimit = null;
                 if (call.Interactive.Action == "start")
                 {
@@ -3397,7 +3394,7 @@ internal sealed class RunWorker(
                         : (await context.RuntimeSettingsAccessor.GetAsync(cancellationToken))
                             .InteractiveSessionLimit;
                 }
-                var result = await context.ExecRuntime.ExecuteInteractiveAsync(
+                var result = await interactiveRuntime.ExecuteInteractiveAsync(
                     context.Root.Descriptor,
                     context.Claim.Id,
                     call.Interactive,
@@ -3422,9 +3419,7 @@ internal sealed class RunWorker(
 
             if (call.Playwright is not null)
             {
-                if (context.ExecRuntime is null)
-                    throw new InvalidOperationException("Playwright execution runtime is unavailable.");
-                var result = await context.ExecRuntime.ExecutePlaywrightAsync(
+                var result = await RequireRuntime(context).ExecutePlaywrightAsync(
                     context.AgentId,
                     context.Claim.Id,
                     context.Claim.ConversationId,
@@ -3973,6 +3968,16 @@ internal sealed class RunWorker(
             // Do not give the provider another tool boundary while an owned
             // command may still be live. Run-level cleanup fences and joins it.
             throw;
+        }
+        catch (OwnerRuntimeUnavailableException failure)
+        {
+            // Raised at admission, before anything was sent: the model is told plainly, and nothing ran anywhere else.
+            var content = JsonSerializer.Serialize(new { status = "execution_failed", code = failure.Code, error = failure.Message, executed = false });
+            EnsureProviderToolResultBound(content);
+            await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                call.ExecutionId, content, "execution_failed", TextBounds.BoundDiagnostic(failure.Message, ExecTool.MaxErrorLength), cancellationToken);
+            NotifyChanged();
+            return new(content, Success: false);
         }
         catch (ExecJobAdmissionException failure) when (call.Background && call.Command is not null)
         {
@@ -4888,7 +4893,7 @@ internal sealed class RunWorker(
             var useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
                 provider, providerRuntimeSystemMessage, cancellationToken);
             var status = await runtimeContextStatusService.CreateAsync(
-                provider, reasoningEffort, promptTokenCount, contextMaximum, cancellationToken,
+                statusSink.OwnerUserId, provider, reasoningEffort, promptTokenCount, contextMaximum, cancellationToken,
                 providerRuntimeSystemMessage.RuntimeSystemMessageTools);
             if (RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy))
@@ -5768,6 +5773,11 @@ internal sealed class RunWorker(
             cancellationToken,
             observedExecJobId, mediaPreview);
 
+    // No execution environment is not a reason to run anything elsewhere.
+    private static IExecRuntime RequireRuntime(ToolExecutionContext context) =>
+        context.ExecRuntime ?? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime,
+            "This run has no execution environment; nothing was run.");
+
     private static string ProviderToolResultContent(ExecTool.ExecResult result) =>
         ExecTool.ProviderContent(result);
 
@@ -6437,6 +6447,7 @@ internal sealed class RunWorker(
             OperationCanceledException => "Run was cancelled.",
             GoalLedgerUnavailableException => Bound(exception.Message, MaxErrorLength),
             ForegroundSettlementException => Bound(exception.Message, MaxErrorLength),
+            OwnerRuntimeUnavailableException => Bound(exception.Message, MaxErrorLength),
             InvalidOperationException => Bound(exception.Message, MaxErrorLength),
             _ => "Run failed unexpectedly."
         };
@@ -6580,7 +6591,7 @@ internal sealed class RunWorker(
         bool OmitCompactedPayloads = false)
     {
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
-            new(StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
+            new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
                 connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token));
     }
     internal sealed record PreparedPrompt(

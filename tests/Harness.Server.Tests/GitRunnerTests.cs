@@ -24,9 +24,9 @@ public sealed class GitRunnerTests
     public void RequestValidationAllowsOnlyLocalSubcommandsAndTheFixedEnvironment()
     {
         var agent = Guid.NewGuid();
-        var worktree = ExecRootDescriptor.Worktree(agent, Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build);
+        var worktree = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, agent, Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build);
         GitRunRequest.Validate(Request(worktree, "status", "--porcelain=v2"));
-        GitRunRequest.Validate(Request(ExecRootDescriptor.Project(agent, Guid.NewGuid()), "init", "--bare"));
+        GitRunRequest.Validate(Request(ExecRootDescriptor.Project(TestWorkspaces.Owner, agent, Guid.NewGuid()), "init", "--bare"));
         GitRunRequest.Validate(Request(worktree, "commit", "-m", "") with
         {
             Environment = new Dictionary<string, string>(Identity) { ["GIT_INDEX_FILE"] = "harness-index" },
@@ -35,7 +35,7 @@ public sealed class GitRunnerTests
 
         foreach (var invalid in new[]
                  {
-                     Request(ExecRootDescriptor.Agent(agent), "status"),
+                     Request(ExecRootDescriptor.Agent(TestWorkspaces.Owner, agent), "status"),
                      Request(worktree),
                      Request(worktree, "push", "origin"),
                      Request(worktree, "clone", "https://example.invalid/x"),
@@ -97,8 +97,8 @@ public sealed class GitRunnerTests
         var agent = Guid.NewGuid();
         foreach (var root in new[]
                  {
-                     ExecRootDescriptor.Worktree(agent, Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build),
-                     ExecRootDescriptor.Project(agent, Guid.NewGuid())
+                     ExecRootDescriptor.Worktree(TestWorkspaces.Owner, agent, Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build),
+                     ExecRootDescriptor.Project(TestWorkspaces.Owner, agent, Guid.NewGuid())
                  })
         {
             var refused = Assert.Throws<ArgumentException>(() => GitRunRequest.Validate(Request(root, subcommand)));
@@ -115,7 +115,7 @@ public sealed class GitRunnerTests
         Assert.Equal(["blame", "--no-textconv", "f"], GitRunner.BuildArguments(["blame", "f"])[10..]);
         Assert.Equal(["status"], GitRunner.BuildArguments(["status"])[10..]);
 
-        var root = new PreparedSandboxRoot(ExecRootDescriptor.Worktree(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build),
+        var root = new PreparedSandboxRoot(ExecRootDescriptor.Worktree(TestWorkspaces.Owner, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build),
             "/workspaces/projects/p/worktrees/c", new([new("/workspaces/projects/p", ExecSandboxAccess.ReadWrite)], []),
             "/workspaces/projects/p/repo.git/worktrees/c", "/workspaces/projects/p/repo.git", "/workspaces/projects/p/worktrees/c");
         var startInfo = new ProcessStartInfo();
@@ -163,8 +163,8 @@ public sealed class GitRunnerTests
     public async Task ClientValidatesBeforeTransportAndSendsATypedRequest()
     {
         var runtime = new CapturingRuntime();
-        var client = new GitRunnerClient(runtime);
-        var root = ExecRootDescriptor.Worktree(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build);
+        var client = new GitRunnerClient(new TestOwnerRuntimes(runtime));
+        var root = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build);
 
         var result = await client.RunAsync(root, ["hash-object", "--stdin"], Identity, "data"u8.ToArray(),
             TimeSpan.FromSeconds(2.5), TestContext.Current.CancellationToken);
@@ -180,7 +180,7 @@ public sealed class GitRunnerTests
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => client.RunAsync(root, ["status"],
             timeout: TimeSpan.FromHours(1), cancellationToken: TestContext.Current.CancellationToken));
         Assert.Single(runtime.Requests);
-        await Assert.ThrowsAsync<NotSupportedException>(() => new GitRunnerClient(new NoopExecRuntime())
+        await Assert.ThrowsAsync<NotSupportedException>(() => new GitRunnerClient(new TestOwnerRuntimes(new NoopExecRuntime()))
             .RunAsync(root, ["status"], cancellationToken: TestContext.Current.CancellationToken));
     }
 

@@ -380,7 +380,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             var plugin = new ScriptedPlugin(provider.Type, (call, sent) => Bind(respond(call, sent)));
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
-                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
+                new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
             // Freeze the packet without generation, exactly as foreground pressure would defer it.
             using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
             var context = new ScriptedContext(connection, store, worker, plugin, owner.Id, agent, conversation);
@@ -455,7 +455,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             var runtime = deferDuringSettings ? new PreflightRuntimeSettings(
                 () => foregroundDuringPreflight = activity.BeginForeground(provider)) : null;
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
-                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance, runtime);
+                new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance, runtime);
             using (var foreground = activity.BeginForeground(provider))
             {
                 Assert.True(await worker.ProcessOneAsync(ct));
@@ -642,7 +642,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(stats,
                 NullLogger<TensorFoldServerStatsReader>.Instance, clock), NullLogger<BackgroundProviderLoadGate>.Instance, clock);
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
-                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), new SkillProviderActivity(),
+                new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), new SkillProviderActivity(),
                 NullLogger<SkillLearningWorker>.Instance, loadGate: gate);
 
             Assert.True(await worker.ProcessOneAsync(ct));
@@ -816,7 +816,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             var plugin = new LearningPlugin(provider.Type, true, message, false, false, false, null, false, null, false, false, false);
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
-                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
+                new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
             using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
             var context = new PublishContext(cs, application, connection, catalog, store, worker, owner.Id, agent, conversation, message);
             await context.ExecuteAsync("UPDATE skill_learning_jobs SET available_at=clock_timestamp() WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);

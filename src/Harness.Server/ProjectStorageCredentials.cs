@@ -36,12 +36,11 @@ internal sealed class ProjectStorageCredentialStore
     public ProjectStorageCredentialStore(IConfiguration configuration)
         : this(configuration["ProjectStorage:CredentialPath"] ?? DefaultPath)
     {
-        var exposed = new[]
-        {
-            configuration["Workspaces:RootPath"] ?? "/var/lib/harness/workspaces",
-            Path.GetDirectoryName(configuration["ExecutionRuntime:TokenPath"] ?? "/run/harness-exec/token")!,
+        string[] exposed =
+        [
+            .. OwnerRuntimeSettings.ExposedRoots(configuration),
             Path.GetDirectoryName(configuration["ProjectStorage:HelperTokenPath"] ?? StorageHelperProtocol.DefaultTokenPath)!
-        };
+        ];
         foreach (var path in exposed.Select(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path))))
             if (_root == path || _root.StartsWith(path + Path.DirectorySeparatorChar, StringComparison.Ordinal)
                 || path.StartsWith(_root + Path.DirectorySeparatorChar, StringComparison.Ordinal))

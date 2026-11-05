@@ -226,6 +226,7 @@ function LanguagePackRuntimeStatus({ runtime }: { runtime: LanguagePackRuntime }
   return <>
     {runtime.status === 'unavailable' && <p className="muted">Language servers are unavailable{runtime.error ? `: ${runtime.error}` : '.'}</p>}
     {runtime.status === 'available' && runtime.error && <p className="muted">{runtime.error}</p>}
+    {runtime.status === 'stopped' && <p className="muted">Your execution environment is stopped. It starts when work needs it, and its language servers with it.</p>}
     {runtime.limits && <p className="muted">Up to {runtime.limits.maxSessions.toLocaleString()} sessions within
       {' '}{compactByteCount(runtime.limits.memoryBudgetBytes)} of memory; an idle session stops after its pack’s idle grace
       {' '}(default {idleDuration(runtime.limits.idleSeconds)}).</p>}

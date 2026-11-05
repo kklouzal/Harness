@@ -170,7 +170,7 @@ public sealed class ConversationWakePostgreSqlTests
                 setup.Parameters.AddWithValue("run", run);
                 await setup.ExecuteNonQueryAsync(token);
             }
-            var cron = new CronJobStore(config, new ConversationDeletionSettlement(config, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var cron = new CronJobStore(config, new ConversationDeletionSettlement(config, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var scheduled = Assert.Single((await cron.ListAsync(owner.Id, agent, token))!);
             Assert.Equal(job, scheduled.Id);
             var retirementCutoff = scheduled.CreatedAt;
@@ -328,9 +328,9 @@ public sealed class ConversationWakePostgreSqlTests
         return document.RootElement.GetProperty("subagent_id").GetGuid();
     }
 
-    private static RuntimeRecoveryReadiness RecoveredRuntime()
+    private static ServerRecoveryReadiness RecoveredRuntime()
     {
-        var readiness = new RuntimeRecoveryReadiness();
+        var readiness = new ServerRecoveryReadiness();
         readiness.MarkRunsRecovered();
         readiness.MarkJobsRecovered();
         return readiness;
@@ -347,7 +347,7 @@ public sealed class ConversationWakePostgreSqlTests
         using var broadcaster = new AssistantDeltaBroadcaster();
         var database = new DatabaseInitializationReadiness();
         database.MarkReady();
-        var runtime = new RuntimeRecoveryReadiness();
+        var runtime = new ServerRecoveryReadiness();
         using var worker = new ConversationWakeWorker(
             new ConversationWakeStore(configuration, wakeSignal), wakeSignal, runSignal,
             new RunSteeringCoordinator(), new ProviderPluginDescriptorCatalog([new TestChatPlugin()]),

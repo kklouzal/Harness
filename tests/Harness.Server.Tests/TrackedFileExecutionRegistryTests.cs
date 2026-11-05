@@ -86,7 +86,7 @@ public sealed class TrackedFileExecutionRegistryTests
         Assert.Equal(fence, result.Fence);
         Assert.Equal(id, result.ExecutionId);
         Assert.Equal(0, callbacks);
-        Assert.True(registry.Query(fence, id).SettlementConfirmed);
+        Assert.Equal(0, registry.State().Occupied);
     }
 
     [Fact]
@@ -95,12 +95,10 @@ public sealed class TrackedFileExecutionRegistryTests
         await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 1, 1);
         var fence = registry.State().Fence;
         var missing = Guid.NewGuid();
-        Assert.False(registry.Query(fence, missing).SettlementConfirmed);
         Assert.True((await registry.CancelAndJoinAsync(fence, Guid.NewGuid(), CancellationToken.None)).SettlementConfirmed);
         var exhausted = await registry.CancelAndJoinAsync(fence, missing, CancellationToken.None);
         Assert.False(exhausted.SettlementConfirmed);
         Assert.NotNull(exhausted.Error);
-        Assert.False(registry.Query(fence, missing).SettlementConfirmed);
         Assert.Equal(1, registry.State().Retained);
     }
 
@@ -116,12 +114,12 @@ public sealed class TrackedFileExecutionRegistryTests
         {
             await run.Entered.Task.WaitAsync(Deadline);
             AssertDispatchRejected(registry, fence, id);
-            Assert.False(registry.Query(fence, id).SettlementConfirmed);
+            Assert.Equal(1, registry.State().Occupied);
         }
         finally { run.Release.TrySetResult(); }
         Assert.True((await first.WaitAsync(Deadline)).ProcessSettlementConfirmed);
         AssertDispatchRejected(registry, fence, id);
-        Assert.True(registry.Query(fence, id).SettlementConfirmed);
+        Assert.Equal(0, registry.State().Occupied);
         Assert.Equal(1, registry.State().Retained);
         Assert.Equal(0, registry.State().Occupied);
     }
@@ -300,7 +298,7 @@ public sealed class TrackedFileExecutionRegistryTests
             caller.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => joining);
             Assert.Equal(1, registry.State().Occupied);
-            Assert.False(registry.Query(fence, id).SettlementConfirmed);
+            Assert.Equal(1, registry.State().Occupied);
             AssertDispatchRejected(registry, fence, Guid.NewGuid());
         }
         finally { run.Release.TrySetResult(); }
@@ -353,7 +351,7 @@ public sealed class TrackedFileExecutionRegistryTests
         try
         {
             Assert.False(result.ProcessSettlementConfirmed);
-            Assert.False(registry.Query(fence, id).SettlementConfirmed);
+            Assert.Equal(1, registry.State().Occupied);
             Assert.Equal(1, registry.State().Occupied);
             AssertDispatchRejected(registry, fence, Guid.NewGuid());
             Assert.False((await registry.CancelAndJoinAsync(fence, id, CancellationToken.None)).SettlementConfirmed);
@@ -615,7 +613,7 @@ public sealed class TrackedFileExecutionRegistryTests
     }
 
     [Fact]
-    public async Task ForeignAndFutureFencesCannotDispatchCancelQueryOrReset()
+    public async Task ForeignAndFutureFencesCannotDispatchCancelOrReset()
     {
         await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 4, 1);
         var fence = registry.State().Fence;
@@ -623,7 +621,6 @@ public sealed class TrackedFileExecutionRegistryTests
         foreach (var rejected in invalid)
         {
             AssertDispatchRejected(registry, rejected, Guid.NewGuid());
-            Assert.Throws<InvalidOperationException>(() => registry.Query(rejected, Guid.NewGuid()));
             await Assert.ThrowsAsync<InvalidOperationException>(() => registry.CancelAndJoinAsync(rejected, Guid.NewGuid(), CancellationToken.None));
             Assert.Throws<InvalidOperationException>(() => { _ = registry.ResetAsync(rejected, CancellationToken.None); });
         }

@@ -32,7 +32,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
         using var response = await client.PostAsync(
             $"/api/conversations/{fixture.Identity.ConversationId}/attachments", body);
         var workspace = factory.Services.GetRequiredService<WorkspaceSettings>()
-            .EnsureAgentWorkspace(fixture.Identity.AgentId);
+            .EnsureAgentWorkspace(fixture.Identity.OwnerUserId, fixture.Identity.AgentId);
         if (rejectInsert)
         {
             Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
@@ -121,7 +121,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             Assert.Equal($"/api/conversations/{fixture.Identity.ConversationId}/attachments/{receipt.Id}",
                 response.Headers.Location?.OriginalString);
             var workspace = factory.Services.GetRequiredService<WorkspaceSettings>()
-                .EnsureAgentWorkspace(fixture.Identity.AgentId);
+                .EnsureAgentWorkspace(fixture.Identity.OwnerUserId, fixture.Identity.AgentId);
             await using (var saved = File.OpenRead(System.IO.Path.Combine(workspace, receipt.WorkspacePath)))
             {
                 Assert.Equal(AttachmentLimits.MaxFileBytes, saved.Length);
@@ -244,8 +244,8 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
         await using var factory = new DatabaseApplicationFactory(requestConnection,
             new(fixture.Identity.OwnerUserId, "Upload deletion fixture"), fixture.Workspace, services =>
             {
-                services.RemoveAll<IExecRuntime>();
-                services.AddSingleton<IExecRuntime>(nativeBoundary);
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(nativeBoundary));
             });
         using var client = factory.CreateClient();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -320,7 +320,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
                     Assert.Equal(Fixture.Bytes.LongLength, receipt.ByteLength);
                     Assert.Equal(Convert.ToHexString(SHA256.HashData(Fixture.Bytes)).ToLowerInvariant(), receipt.Sha256);
                     Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(System.IO.Path.Combine(
-                        fixture.Workspace, fixture.Identity.AgentId.ToString("D"), receipt.WorkspacePath), deadline.Token));
+                        fixture.Workspace, WorkspaceSettings.UsersDirectory, fixture.Identity.OwnerUserId.ToString("D"), fixture.Identity.AgentId.ToString("D"), receipt.WorkspacePath), deadline.Token));
                 }
             }
             Assert.Equal(0L, await fixture.ConversationAttachmentCountAsync());
@@ -440,7 +440,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             new(fixture.Identity.OwnerUserId, "Managed assistant fixture"), fixture.Workspace);
         using var client = factory.CreateClient(); // Initialize actual dependency registration, no hosted workers.
         var workspace = factory.Services.GetRequiredService<WorkspaceSettings>()
-            .EnsureAgentWorkspace(fixture.Identity.AgentId);
+            .EnsureAgentWorkspace(fixture.Identity.OwnerUserId, fixture.Identity.AgentId);
         var source = System.IO.Path.Combine(workspace, "actual-source.txt");
         await File.WriteAllBytesAsync(source, Fixture.Bytes);
         await using var connection = await fixture.OpenAsync();

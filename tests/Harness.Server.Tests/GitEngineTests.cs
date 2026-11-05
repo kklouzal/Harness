@@ -27,7 +27,7 @@ internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRun
         GitRunRequest.Validate(request);
         Calls.Enqueue(request.Arguments);
         if (Intercept?.Invoke(request.Arguments) is { } injected) return injected;
-        var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
+        var root = ExecSandboxRoots.Prepare(workspaces.EnsureOwner(request.Root.OwnerUserId), request.Root);
         return await GitRunner.ExecuteAsync(root, request, token, useTrustedLauncher: false);
     }
 
@@ -57,13 +57,14 @@ internal sealed class EngineFixture : IDisposable
 {
     internal EngineFixture()
     {
-        Root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-engine-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(Root);
-        Workspaces = new(Root);
+        _managed = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-engine-" + Guid.NewGuid().ToString("N"));
+        Workspaces = TestWorkspaces.Create(_managed);
+        Root = Workspaces.EnsureOwner(TestWorkspaces.Owner).RootPath;
         Runtime = new(Workspaces);
-        Engine = new(new GitRunnerClient(Runtime), Clock);
+        Engine = new(new GitRunnerClient(new TestOwnerRuntimes(Runtime)), Clock);
     }
 
+    private readonly string _managed;
     internal string Root { get; }
     internal WorkspaceSettings Workspaces { get; }
     internal ManagedGitRuntime Runtime { get; }
@@ -71,11 +72,11 @@ internal sealed class EngineFixture : IDisposable
     internal GitEngine Engine { get; }
     internal Guid AgentId { get; } = Guid.NewGuid();
     internal Guid ProjectId { get; } = Guid.NewGuid();
-    internal ExecRootDescriptor Project => ExecRootDescriptor.Project(AgentId, ProjectId);
+    internal ExecRootDescriptor Project => ExecRootDescriptor.Project(TestWorkspaces.Owner, AgentId, ProjectId);
     internal string ProjectPath => Path.Combine(Root, "projects", ProjectId.ToString("D"));
     internal string Repository => Path.Combine(ProjectPath, "repo.git");
 
-    internal ExecRootDescriptor Build(Guid conversation) => ExecRootDescriptor.Worktree(AgentId, ProjectId, conversation, CodingMode.Build);
+    internal ExecRootDescriptor Build(Guid conversation) => ExecRootDescriptor.Worktree(TestWorkspaces.Owner, AgentId, ProjectId, conversation, CodingMode.Build);
     internal string Worktree(Guid conversation) => Path.Combine(ProjectPath, "worktrees", conversation.ToString("D"));
     internal string Administration(Guid conversation) => Path.Combine(Repository, "worktrees", conversation.ToString("D"));
 
@@ -103,10 +104,10 @@ internal sealed class EngineFixture : IDisposable
 
     public void Dispose()
     {
-        if (!Directory.Exists(Root)) return;
-        foreach (var file in Directory.EnumerateFileSystemEntries(Root, "*", SearchOption.AllDirectories))
+        if (!Directory.Exists(_managed)) return;
+        foreach (var file in Directory.EnumerateFileSystemEntries(_managed, "*", SearchOption.AllDirectories))
             if (File.Exists(file)) File.SetAttributes(file, FileAttributes.Normal);
-        Directory.Delete(Root, recursive: true);
+        Directory.Delete(_managed, recursive: true);
     }
 }
 

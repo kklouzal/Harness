@@ -285,7 +285,7 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
                 evidence.Broadcaster, deadline.Token,
                 runtimeSettingsAccessor: new CapturedSettings(snapshot.RuntimeSettings),
                 providerDisplayName: "TensorFold",
-                execRuntime: factory.Services.GetRequiredService<IExecRuntime>(),
+                execRuntime: ((TestOwnerRuntimes)factory.Services.GetRequiredService<IOwnerRuntimes>()).Runtime,
                 providerRuntimeSystemMessage: plugin as IProviderRuntimeSystemMessageCapability,
                 providerRegistry: registry,
                 assistantAttachments: factory.Services.GetRequiredService<AssistantAttachmentService>(),

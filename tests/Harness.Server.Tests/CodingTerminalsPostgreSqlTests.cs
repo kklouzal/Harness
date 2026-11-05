@@ -96,13 +96,13 @@ internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IEx
     public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId,
         ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) =>
         Sessions.ExecuteAsync(root.AgentId, runId, string.Empty, arguments, activeSessionLimit, cancellationToken, FileExecutionFence,
-            arguments.Action == "start" ? () => ExecSandboxRoots.Prepare(workspaces, root) : null);
+            arguments.Action == "start" ? () => ExecSandboxRoots.Prepare(workspaces.EnsureOwner(root.OwnerUserId), root) : null);
 
     public Task<InteractiveResult> StartWindowedInteractiveAsync(ExecRootDescriptor root, Guid scopeId, string command, int rows,
         int columns, CancellationToken cancellationToken) =>
         Sessions.ExecuteAsync(root.AgentId, scopeId, string.Empty,
             new("start", command, null, null, null, false, 0, rows, columns), 1, cancellationToken, FileExecutionFence,
-            () => ExecSandboxRoots.Prepare(workspaces, root), InteractiveRetention.Window);
+            () => ExecSandboxRoots.Prepare(workspaces.EnsureOwner(root.OwnerUserId), root), InteractiveRetention.Window);
 
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,
         PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -191,11 +191,11 @@ public sealed class CodingTerminalsPostgreSqlTests
         var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-terminal-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var clock = new ControlledClock(DateTimeOffset.UtcNow);
-        var runtime = new ManagedTerminalRuntime(new WorkspaceSettings(root));
+        var runtime = new ManagedTerminalRuntime(TestWorkspaces.Create(root));
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
         {
-            services.RemoveAll<IExecRuntime>();
-            services.AddSingleton<IExecRuntime>(runtime);
+            services.RemoveAll<IOwnerRuntimes>();
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
             services.RemoveAll<TimeProvider>();
             services.AddSingleton<TimeProvider>(clock);
         });
@@ -206,7 +206,7 @@ public sealed class CodingTerminalsPostgreSqlTests
 
     private static async Task RecoverAsync(Harness harness)
     {
-        var readiness = harness.Factory.Services.GetRequiredService<RuntimeRecoveryReadiness>();
+        var readiness = harness.Factory.Services.GetRequiredService<ServerRecoveryReadiness>();
         readiness.MarkRunsRecovered();
         readiness.MarkJobsRecovered();
         await harness.Terminals.RecoverAsync(Token);

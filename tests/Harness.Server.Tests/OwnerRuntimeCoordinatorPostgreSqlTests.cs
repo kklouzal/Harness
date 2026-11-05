@@ -53,7 +53,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
 
     private sealed class FakeRuntime : NoopExecRuntimeBase
     {
-        internal ExecLiveWork Work { get; set; } = new(0, 0, 0, false);
+        internal ExecLiveWork Work { get; set; } = new(0, 0, 0);
         public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(Work);
     }
 
@@ -113,7 +113,23 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         }
     }
 
-    private static async Task<Fixture> StartAsync(int maximumActivePods = 2)
+    private sealed class RecordingRecovery : IOwnerRuntimeRecovery
+    {
+        internal List<(string Event, Guid Owner, Guid Generation)> Calls { get; } = [];
+        internal Exception? FailReady { get; set; }
+        public Task OnGenerationReadyAsync(Guid owner, Guid generation, IExecRuntime runtime, CancellationToken cancellationToken)
+        {
+            lock (Calls) Calls.Add(("ready", owner, generation));
+            return FailReady is null ? Task.CompletedTask : Task.FromException(FailReady);
+        }
+        public Task OnGenerationStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
+        {
+            lock (Calls) Calls.Add(("stopped", owner, generation));
+            return Task.CompletedTask;
+        }
+    }
+
+    private static async Task<Fixture> StartAsync(int maximumActivePods = 2, IOwnerRuntimeRecovery? recovery = null)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -144,11 +160,56 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         var pods = new FakePods();
         var connector = new FakeConnector();
         var time = new Clock();
-        var coordinator = new OwnerRuntimeCoordinator(settings, store, new OwnerRuntimeFiles(settings), pods, connector, [], configuration, time,
+        var coordinator = new OwnerRuntimeCoordinator(settings, store, new OwnerRuntimeFiles(settings), pods, connector, recovery is null ? [] : [recovery], configuration, time,
             NullLogger<OwnerRuntimeCoordinator>.Instance);
         await coordinator.StartAsync(CancellationToken.None);
         await Task.Delay(50);
         return new Fixture { Root = root, Coordinator = coordinator, Store = store, Pods = pods, Connector = connector, Time = time, Settings = settings };
+    }
+
+    // AC41: a generation is recovered before anything is admitted to it, and a failure admits nothing.
+    [PostgreSqlFact]
+    public async Task RecoveryRunsBeforeAdmissionAndItsFailureLeavesTheGenerationUnavailable()
+    {
+        var recovery = new RecordingRecovery { FailReady = new InvalidOperationException("no proof") };
+        await using var fixture = await StartAsync(recovery: recovery);
+        var owner = await fixture.OwnerAsync();
+        var failed = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.StartFailed, failed.Code);
+        Assert.Equal("ready", Assert.Single(recovery.Calls).Event);
+        Assert.Null(fixture.Coordinator.TryRunning(owner));
+        Assert.Empty(fixture.Coordinator.RunningOwners);
+        Assert.Equal(OwnerRuntimeStates.Unavailable, (await fixture.Coordinator.GetStatusAsync(owner, CancellationToken.None)).State);
+    }
+
+    // AC35, AC47, AC42: idle stop keeps the owner's files, and settlement is told only once the end is proved.
+    [PostgreSqlFact]
+    public async Task IdleStopKeepsFilesAndTellsRecoveryOnlyAfterTerminationIsProved()
+    {
+        var recovery = new RecordingRecovery();
+        await using var fixture = await StartAsync(recovery: recovery);
+        var owner = await fixture.OwnerAsync();
+        Guid generation;
+        await using (var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None))
+        {
+            generation = lease.Generation;
+            Assert.Equal(new[] { ("ready", owner, generation) }, recovery.Calls);
+            Assert.Contains(owner, fixture.Coordinator.RunningOwners);
+        }
+        var file = Path.Combine(fixture.Settings.ServerOwnerRoot(owner), "kept.txt");
+        await File.WriteAllTextAsync(file, "kept");
+        var native = Path.Combine(fixture.Settings.ServerNativeHome(owner), "credential");
+        await File.WriteAllTextAsync(native, "kept");
+
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Stopped, (await fixture.Coordinator.GetStatusAsync(owner, CancellationToken.None)).State);
+        Assert.Equal(("stopped", owner, generation), recovery.Calls[^1]);
+        Assert.Equal("kept", await File.ReadAllTextAsync(file));
+        Assert.Equal("kept", await File.ReadAllTextAsync(native));
+        Assert.False(Directory.Exists(Path.Combine(fixture.Settings.ServerControlRoot, owner.ToString("D"), generation.ToString("D"))));
     }
 
     [PostgreSqlFact]
@@ -227,11 +288,11 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         await lease.DisposeAsync();
 
         fixture.Time.Advance(TimeSpan.FromMinutes(11));
-        fixture.Connector.Runtime.Work = new(1, 0, 0, false);
+        fixture.Connector.Runtime.Work = new(1, 0, 0);
         await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
         Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
 
-        fixture.Connector.Runtime.Work = new(0, 0, 0, false);
+        fixture.Connector.Runtime.Work = new(0, 0, 0);
         fixture.Connector.Native.State = new(0, 1, 0, false);
         await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
         Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);

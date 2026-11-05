@@ -73,8 +73,8 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         Directory.CreateDirectory(root);
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
         {
-            services.RemoveAll<IExecRuntime>();
-            services.AddSingleton<IExecRuntime>(new ManagedGitRuntime(new WorkspaceSettings(root)));
+            services.RemoveAll<IOwnerRuntimes>();
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(root))));
             services.AddSingleton<IChannelPlugin>(new CodingChannelPlugin());
         });
         var fixture = new Fixture { Owner = owner, Factory = factory, Client = factory.CreateClient(), Root = root };

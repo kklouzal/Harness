@@ -12,7 +12,7 @@ public sealed partial class RunWorkerContextToolsTests
     {
         await using var fixture = await Fixture.CreateAsync(native: native, largeHistory: true);
         var ct = TestContext.Current.CancellationToken;
-        var root = fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId);
+        var root = fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId);
         await File.WriteAllTextAsync(Path.Combine(root, "AGENTS.md"), "ROOT_RULE\n", ct);
         Directory.CreateDirectory(Path.Combine(root, "pkg"));
         await File.WriteAllTextAsync(Path.Combine(root, "pkg", "AGENTS.md"), "NESTED_RULE\n", ct);

@@ -188,13 +188,13 @@ internal sealed record CommandInterpolationOutcome(
     string? DeniedReason = null,
     string? Failure = null);
 
-// Runs a template's !`...` commands one after another through the exec runtime (the
-// sandbox, environment and output handling of the `exec` tool) or, without a runtime,
-// the managed exec path. Each command has its own timeout inside one total budget; a
-// command that cannot start in the remaining budget is recorded as not run. The
-// commands share one foreground scope, which is always closed and joined afterwards.
+// Runs a template's !`...` commands one after another through the owner's exec runtime
+// (the sandbox, environment and output handling of the `exec` tool). Each command has its
+// own timeout inside one total budget; a command that cannot start in the remaining budget
+// is recorded as not run. The commands share one foreground scope, which is always closed
+// and joined afterwards, under one lease that may start the owner's Pod.
 internal sealed class CommandInterpolationRunner(
-    IExecRuntime? execRuntime,
+    IOwnerRuntimes owners,
     ICommandInterpolationPolicy policy,
     ILogger<CommandInterpolationRunner> logger)
 {
@@ -229,6 +229,13 @@ internal sealed class CommandInterpolationRunner(
         var scope = Guid.NewGuid();
         var clock = Stopwatch.StartNew();
         string? failure = null;
+        OwnerRuntimeLease lease;
+        try { lease = await owners.AcquireAsync(route.OwnerUserId, OwnerRuntimePurpose.Command, cancellationToken); }
+        catch (OwnerRuntimeUnavailableException unavailable)
+        {
+            return new(records, Failure: $"The template's commands were not run: {unavailable.Message}");
+        }
+        var runtime = lease.Runtime;
         try
         {
             foreach (var command in commands)
@@ -244,16 +251,8 @@ internal sealed class CommandInterpolationRunner(
                 ExecTool.ExecResult result;
                 try
                 {
-                    if (execRuntime is null && root.Root.Kind != ExecutionRootKind.Agent)
-                    {
-                        failure = "Coding worktree commands require the isolated execution runtime; no command was run.";
-                        break;
-                    }
-                    result = execRuntime is null
-                        ? await ExecTool.ExecuteAsync(script, root.ServerPath, timeout,
-                            cancellationToken: cancellationToken, executionId: Guid.NewGuid())
-                        : await execRuntime.ExecuteAsync(root.Root.Descriptor, scope, script, timeout,
-                            Guid.NewGuid(), cancellationToken);
+                    result = await runtime.ExecuteAsync(root.Root.Descriptor, scope, script, timeout,
+                        Guid.NewGuid(), cancellationToken);
                 }
                 catch (ForegroundSettlementException exception)
                 {
@@ -265,17 +264,15 @@ internal sealed class CommandInterpolationRunner(
         }
         finally
         {
-            if (execRuntime is not null)
+            using var cleanup = new CancellationTokenSource(CleanupTimeout);
+            try { await runtime.CloseInteractiveSessionsAsync(root.AgentId, scope, cleanup.Token); }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
             {
-                using var cleanup = new CancellationTokenSource(CleanupTimeout);
-                try { await execRuntime.CloseInteractiveSessionsAsync(root.AgentId, scope, cleanup.Token); }
-                catch (Exception exception) when (exception is not OutOfMemoryException)
-                {
-                    if (logger.IsEnabled(LogLevel.Warning))
-                        logger.LogWarning(exception, "Command interpolation scope {Scope} could not be joined", scope);
-                    failure ??= "The interpolated commands' execution scope could not be closed and joined; their settlement is unconfirmed.";
-                }
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "Command interpolation scope {Scope} could not be joined", scope);
+                failure ??= "The interpolated commands' execution scope could not be closed and joined; their settlement is unconfirmed.";
             }
+            await lease.DisposeAsync();
         }
         cancellationToken.ThrowIfCancellationRequested();
         return new(records, Failure: failure);

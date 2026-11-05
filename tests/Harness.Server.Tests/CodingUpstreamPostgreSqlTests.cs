@@ -48,8 +48,8 @@ public sealed class CodingUpstreamPostgreSqlTests
         FixtureGit.Run(upstream, "update-ref", "refs/heads/main", seed);
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
         {
-            services.RemoveAll<IExecRuntime>();
-            services.AddSingleton<IExecRuntime>(new ManagedGitRuntime(new WorkspaceSettings(root)));
+            services.RemoveAll<IOwnerRuntimes>();
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(root))));
             services.RemoveAll<UpstreamEndpoints>();
             services.AddSingleton(UpstreamEndpoints.Loopback(git.BaseAddress, api.BaseAddress));
             services.RemoveAll<UpstreamCredentialProtector>();
@@ -76,7 +76,7 @@ public sealed class CodingUpstreamPostgreSqlTests
             var projectId = project.GetProperty("id").GetGuid();
             Assert.Equal(("main", seed), (project.GetProperty("defaultBranch").GetString(), project.GetProperty("mainCommit").GetString()));
             var service = factory.Services.GetRequiredService<CodingService>();
-            var projectRoot = ExecRootDescriptor.Project(agent, projectId);
+            var projectRoot = ExecRootDescriptor.Project(owner.Id, agent, projectId);
             var head = await service.Engine.RunAsync(projectRoot, ["symbolic-ref", "HEAD"], token: Token);
             Assert.Equal("refs/heads/main", System.Text.Encoding.UTF8.GetString(head.Stdout).Trim());
 

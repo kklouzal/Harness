@@ -32,8 +32,8 @@ public sealed partial class SkillEvidenceRegressionTests
         var directory = Directory.CreateTempSubdirectory("harness-skill-boundary-");
         try
         {
-            var settings = new WorkspaceSettings(directory.FullName);
-            var workspace = settings.EnsureAgentWorkspace(f.Claim.AgentId);
+            var settings = TestWorkspaces.Create(directory.FullName);
+            var workspace = settings.EnsureAgentWorkspace(f.Claim.OwnerUserId, f.Claim.AgentId);
             await File.WriteAllTextAsync(Path.Combine(workspace, "archive-note.txt"), "This is a bounded archive inspection fixture.", f.Token);
             StoredSkill? published = null;
             var rounds = 0;

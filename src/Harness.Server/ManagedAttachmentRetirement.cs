@@ -502,7 +502,7 @@ internal static class ManagedAttachmentRetirements
                 // A separate acknowledgement, never capture or deletion. The
                 // durable intent above survives an unknown final COMMIT so a
                 // later name cannot be adopted by automatic recovery.
-                using var destination = WorkspaceFileSystem.OpenRetirementDestination(workspaces.RootPath, copy.Id, copy.FileName);
+                using var destination = WorkspaceFileSystem.OpenRetirementDestination(workspaces.ManagedRootPath, copy.Id, copy.FileName);
                 using var source = sourceRoot is null ? null
                     : WorkspaceFileSystem.OpenParentIfExists(sourceRoot, copy.WorkspacePath);
                 if (destination.EntryExists() || source is not null && source.EntryExists())
@@ -519,7 +519,7 @@ internal static class ManagedAttachmentRetirements
             var needsCaptureProof = false;
             try
             {
-                using var destination = WorkspaceFileSystem.OpenRetirementDestination(workspaces.RootPath, copy.Id, copy.FileName);
+                using var destination = WorkspaceFileSystem.OpenRetirementDestination(workspaces.ManagedRootPath, copy.Id, copy.FileName);
                 var present = destination.EntryExists();
                 if (!present && !captured)
                 {
@@ -549,7 +549,7 @@ internal static class ManagedAttachmentRetirements
                 }
                 if (!needsCaptureProof && error is null)
                 {
-                    if (!WorkspaceFileSystem.TryDeleteFileAndEmptyParent(copy.QuarantinePath, workspaces.RootPath))
+                    if (!WorkspaceFileSystem.TryDeleteFileAndEmptyParent(copy.QuarantinePath, workspaces.ManagedRootPath))
                         error = "cleanup_unavailable";
                     else if (sourceRoot is not null)
                         WorkspaceFileSystem.PruneEmptyFileParent(copy.WorkspacePath, sourceRoot);

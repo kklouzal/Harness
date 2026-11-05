@@ -8,21 +8,20 @@ internal sealed class ExecJobWorker(
     ExecJobCancellationCoordinator cancellationCoordinator,
     DatabaseInitializationReadiness readiness,
     AssistantDeltaBroadcaster deltaBroadcaster,
-    IExecRuntime execRuntime,
+    IOwnerRuntimes owners,
     ILogger<ExecJobWorker> logger,
     ConversationWakeStore? conversationWakeStore = null,
     ConversationWakeSignal? conversationWakeSignal = null,
-    RuntimeRecoveryReadiness? runtimeRecoveryReadiness = null,
+    ServerRecoveryReadiness? serverRecoveryReadiness = null,
     ExecJobSchedulingPolicy? schedulingPolicy = null) : BackgroundService
 {
     private readonly ExecJobSchedulingPolicy _scheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
-    private Guid? observedRuntime;
-    private long observedDropped = -1;
+    private readonly ExecJobRecovery recovery = new(configuration, wakeSignal, deltaBroadcaster, cancellationCoordinator, conversationWakeStore, conversationWakeSignal);
+    private readonly Dictionary<Guid, ObservedRuntime> _observed = [];
     private DateTime nextLifecyclePoll;
-    private bool lifecycleUnavailable;
     private DateTime nextEvidencePoll;
     private readonly OwnerRotation _claimRotation = new();
     private readonly OwnerRotation _evidenceRotation = new();
@@ -34,16 +33,11 @@ internal sealed class ExecJobWorker(
         try
         {
             await readiness.WaitAsync(stoppingToken);
-            // Exactly one hosted scheduler exists (one Recreate replica). Fence
-            // old RPC arrivals and join native children before recovering rows.
-            var recoveryCutoff = await ReadDatabaseClockAsync(stoppingToken);
-            var recovery = await execRuntime.RecoverFileExecutionsAsync(stoppingToken);
-            if (!recovery.SettlementConfirmed || recovery.Fence.RuntimeInstanceId == Guid.Empty || recovery.Fence.Generation <= 0)
-                throw new InvalidOperationException(recovery.Error ?? "Background runtime recovery did not confirm process settlement.");
-            var recoveryBoundary = await InterruptRunningAsync(stoppingToken, recovery, recoveryCutoff);
-            runtimeRecoveryReadiness?.MarkJobsRecovered();
-            if (runtimeRecoveryReadiness is not null)
-                await runtimeRecoveryReadiness.WaitAsync(stoppingToken);
+            // Exactly one hosted scheduler exists (one Recreate replica), so no job here has a live worker.
+            var recoveryBoundary = await ReconcileAtServerStartAsync(stoppingToken);
+            serverRecoveryReadiness?.MarkJobsRecovered();
+            if (serverRecoveryReadiness is not null)
+                await serverRecoveryReadiness.WaitAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ObserveRuntimeAsync(stoppingToken);
@@ -78,7 +72,7 @@ internal sealed class ExecJobWorker(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         catch (Exception exception)
         {
-            runtimeRecoveryReadiness?.MarkFailed(exception);
+            serverRecoveryReadiness?.MarkFailed(exception);
             operationFailure = exception;
         }
         finally
@@ -90,39 +84,65 @@ internal sealed class ExecJobWorker(
         }
     }
 
+    // Passive: only owners whose runtime is already connected, so this poll never wakes a Pod. A runtime is
+    // tenant-side, so its reports are validated against the owner they came from when they are stored.
     internal async Task ObserveRuntimeAsync(CancellationToken token)
     {
         if (conversationWakeStore is null || DateTime.UtcNow < nextLifecyclePoll) return;
         nextLifecyclePoll = DateTime.UtcNow.AddSeconds(5);
+        var running = owners.RunningOwners;
+        foreach (var gone in _observed.Keys.Except(running).ToArray()) _observed.Remove(gone);
+        foreach (var owner in running)
+        {
+            if (owners.TryRunning(owner) is not { } runtime) continue;
+            try { await ObserveOwnerAsync(owner, runtime, token); }
+            catch (Exception exception) when (!token.IsCancellationRequested && exception is Npgsql.PostgresException or ObjectDisposedException)
+            {
+                // A report one Pod can make invalid, or a generation retired mid-poll, is that owner's problem only.
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Runtime lifecycle report of owner {Owner} could not be stored; it will be retried.", owner);
+            }
+        }
+    }
+
+    private sealed class ObservedRuntime
+    {
+        internal Guid Instance;
+        internal long Dropped = -1;
+        internal bool Unavailable;
+    }
+
+    private async Task ObserveOwnerAsync(Guid owner, IExecRuntime runtime, CancellationToken token)
+    {
+        if (!_observed.TryGetValue(owner, out var observed)) _observed[owner] = observed = new();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(1));
         RuntimeLifecycleSnapshot? snapshot;
-        try { snapshot = await execRuntime.GetLifecycleAsync(deadline.Token); }
+        try { snapshot = await runtime.GetLifecycleAsync(deadline.Token); }
         catch (Exception exception) when (!token.IsCancellationRequested &&
             (exception is HttpRequestException or IOException or System.Text.Json.JsonException
                 or UnauthorizedAccessException or OperationCanceledException))
         {
-            if (!lifecycleUnavailable)
+            if (!observed.Unavailable)
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Execution runtime lifecycle metadata is unavailable; notices will retry when it recovers.");
-            lifecycleUnavailable = true;
+            observed.Unavailable = true;
             return;
         }
         if (snapshot is null) return;
-        lifecycleUnavailable = false;
-        if (observedRuntime != snapshot.Runtime.InstanceId || observedDropped != snapshot.DroppedOldest)
+        observed.Unavailable = false;
+        if (observed.Instance != snapshot.Runtime.InstanceId || observed.Dropped != snapshot.DroppedOldest)
         {
-            await conversationWakeStore.EnqueueRuntimeBootAsync(snapshot.Runtime, snapshot.DroppedOldest, token);
-            observedRuntime = snapshot.Runtime.InstanceId;
-            observedDropped = snapshot.DroppedOldest;
+            await conversationWakeStore!.EnqueueRuntimeBootAsync(owner, snapshot.Runtime, snapshot.DroppedOldest, token);
+            observed.Instance = snapshot.Runtime.InstanceId;
+            observed.Dropped = snapshot.DroppedOldest;
         }
-        await conversationWakeStore.EnqueueRuntimeEventsAsync(snapshot.Events, token);
+        await conversationWakeStore!.EnqueueRuntimeEventsAsync(owner, snapshot.Events, token);
         if (snapshot.Events.Length > 0)
         {
             // Each event is committed before ack. A failed ack is safe to repeat:
             // the existing wake unique key prevents duplicate conversation delivery.
             using var ackDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             ackDeadline.CancelAfter(TimeSpan.FromSeconds(1));
-            try { await execRuntime.AcknowledgeLifecycleAsync(snapshot.Runtime.InstanceId, snapshot.Events[^1].Sequence, ackDeadline.Token); }
+            try { await runtime.AcknowledgeLifecycleAsync(snapshot.Runtime.InstanceId, snapshot.Events[^1].Sequence, ackDeadline.Token); }
             catch (Exception exception) when (!token.IsCancellationRequested &&
                 exception is HttpRequestException or IOException or OperationCanceledException)
             {
@@ -131,80 +151,21 @@ internal sealed class ExecJobWorker(
         }
     }
 
-    // Reads no table, so it needs no owner.
-    private async Task<DateTime> ReadDatabaseClockAsync(CancellationToken token)
+    // No job has an executor at server start, so every running row needs settling, and this needs no live
+    // runtime. An owner stopped, or a row from before the current generation, has proof its process ended: a
+    // generation only starts after the previous one was proved terminated. A row in an owner's live generation
+    // is left for that generation's connection or termination (OwnerGenerationRecovery). Every account in any
+    // state, one owner's transaction at a time; a failure stops this worker and the next start repeats it.
+    internal async Task<DateTime> ReconcileAtServerStartAsync(CancellationToken token = default)
     {
-        await using var connection = await SystemDb.OpenAsync(_connectionString, token);
-        await using var clock = new NpgsqlCommand("SELECT clock_timestamp()", connection);
-        return (DateTime)(await clock.ExecuteScalarAsync(token))!;
-    }
-
-    // Startup recovery spans every account in any state, one owner's transaction at a time; a failure
-    // stops this worker, and the next start repeats it for any owner not reached.
-    internal async Task<DateTime> InterruptRunningAsync(CancellationToken token = default,
-        ExecFileControlResult? recovery = null, DateTime? cutoff = null)
-    {
-        var recoveryBoundary = await ReadDatabaseClockAsync(token);
+        var boundary = await recovery.ReadDatabaseClockAsync(token);
         foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(_connectionString, token))
-            await InterruptRunningForOwnerAsync(ownerUserId, token, recovery, cutoff);
-        return recoveryBoundary;
-    }
-
-    private async Task InterruptRunningForOwnerAsync(Guid ownerUserId, CancellationToken token,
-        ExecFileControlResult? recovery, DateTime? cutoff)
-    {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, token);
-        var connection = ownerDb.Connection;
-        var transaction = ownerDb.Transaction;
-        if (recovery is { SettlementConfirmed: true } && cutoff is { } boundary)
         {
-            await using var settle = new NpgsqlCommand("""
-                UPDATE exec_jobs SET process_settled_at=clock_timestamp()
-                WHERE owner_user_id=@owner AND started_at<=@cutoff AND process_settled_at IS NULL AND device_id IS NULL;
-                """, connection, transaction);
-            settle.Parameters.AddWithValue("owner", ownerUserId);
-            settle.Parameters.AddWithValue("cutoff", boundary);
-            await settle.ExecuteNonQueryAsync(token);
+            var runtime = await owners.GetStatusAsync(ownerUserId, token);
+            await recovery.SettleOwnerAsync(ownerUserId, new ExecJobSelection.NotInGeneration(runtime.Generation), boundary,
+                ExecJobRecovery.ServerRestartedError, token);
         }
-        await using var command = new NpgsqlCommand("""
-            UPDATE exec_jobs SET status = 'interrupted',
-                completed_at = GREATEST(clock_timestamp(), started_at),
-                error = 'Server restarted while this background command was executing; process completion is unknown. Inspect the process and logs before restarting it. No command was replayed.'
-            WHERE owner_user_id = @owner AND status = 'running' AND device_id IS NULL
-            RETURNING id, owner_user_id, conversation_id, command, status,
-                      completed_at, exit_code, error, stdout_bytes, stderr_bytes;
-            """, connection, transaction);
-        command.Parameters.AddWithValue("owner", ownerUserId);
-        var interrupted = new List<CompletedJob>();
-        await using var reader = await command.ExecuteReaderAsync(token);
-        while (await reader.ReadAsync(token))
-        {
-            interrupted.Add(new(
-                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
-                reader.IsDBNull(6) ? null : reader.GetInt32(6),
-                reader.IsDBNull(7) ? null : reader.GetString(7),
-                reader.GetInt64(8), reader.GetInt64(9)));
-        }
-        await reader.DisposeAsync();
-        if (conversationWakeStore is not null)
-        {
-            foreach (var job in interrupted)
-            {
-                await conversationWakeStore.EnqueueExecCompletionAsync(
-                    connection, transaction, job.Id, job.OwnerUserId, job.ConversationId,
-                    job.Command, job.Status, job.CompletedAt, job.ExitCode, job.Error,
-                    job.StdoutBytes, job.StderrBytes, token);
-            }
-        }
-        await transaction.CommitAsync(token);
-        foreach (var job in interrupted)
-        {
-            wakeSignal.SignalCompleted(job.Id);
-            deltaBroadcaster.NotifyDurableStateChanged(
-                job.OwnerUserId, job.ConversationId);
-        }
-        if (interrupted.Count > 0) conversationWakeSignal?.Signal();
+        return boundary;
     }
 
     // One owner's claim. The capacity counts are the shared lanes' occupancy across every owner: the
@@ -297,6 +258,7 @@ internal sealed class ExecJobWorker(
         var dispatched = false;
         var processSettled = false;
         ExecFileFence? fence = null;
+        OwnerRuntimeLease? lease = null;
         string status;
         int? exitCode = null;
         string? error = null;
@@ -314,12 +276,14 @@ internal sealed class ExecJobWorker(
                 await executionRoots.ResolveAsync(claim.OwnerId, claim.AgentId, claim.ConversationId, jobToken));
             workspace = root.ServerPath;
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
-            fence = execRuntime.FileExecutionFence
+            // This job's own admission: it pins the Pod until the job settles, and may start it.
+            lease = await owners.AcquireAsync(claim.OwnerId, OwnerRuntimePurpose.Job, jobToken);
+            fence = lease.Runtime.FileExecutionFence
                 ?? throw new InvalidOperationException("Background execution has no confirmed runtime generation; command was not dispatched.");
             await PersistOutputPathsAsync(
-                claim, stdoutRelative, stderrRelative, fence, jobToken);
+                claim, stdoutRelative, stderrRelative, fence, lease.Generation, jobToken);
             dispatched = true;
-            var result = await execRuntime.ExecuteBackgroundAsync(
+            var result = await lease.Runtime.ExecuteBackgroundAsync(
                 root.Descriptor,
                 claim.Id, fence,
                 ExecTool.WithConversationBrowserSession(
@@ -365,7 +329,7 @@ internal sealed class ExecJobWorker(
             using var cleanupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
             try
             {
-                var proof = await execRuntime.CancelFileExecutionAsync(fence!, claim.Id, cleanupDeadline.Token);
+                var proof = await lease!.Runtime.CancelFileExecutionAsync(fence!, claim.Id, cleanupDeadline.Token);
                 processSettled = proof.SettlementConfirmed && proof.Fence == fence && proof.ExecutionId == claim.Id;
                 if (!processSettled) error = Bound((error ?? "Background command ended.") + " Process settlement is unconfirmed; lease remains held. " + proof.Error, 1000);
                 else if (proof.Error is not null) error = Bound((error ?? "Background command ended.") + " Cleanup warning: " + proof.Error, 1000);
@@ -396,6 +360,7 @@ internal sealed class ExecJobWorker(
         finally
         {
             cancellationCoordinator.Complete(claim.Id);
+            if (lease is not null) await lease.DisposeAsync();
         }
     }
 
@@ -404,6 +369,7 @@ internal sealed class ExecJobWorker(
         string stdoutRelativePath,
         string stderrRelativePath,
         ExecFileFence fence,
+        Guid lifecycleGeneration,
         CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, claim.OwnerId, token);
@@ -411,7 +377,8 @@ internal sealed class ExecJobWorker(
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs
             SET stdout_path=@stdout_path, stderr_path=@stderr_path,
-                execution_runtime_instance_id=@instance,execution_runtime_generation=@generation
+                execution_runtime_instance_id=@instance,execution_runtime_generation=@generation,
+                execution_lifecycle_generation=@lifecycle
             WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
               AND status='running';
             """, connection);
@@ -422,6 +389,7 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("stderr_path", stderrRelativePath);
         command.Parameters.AddWithValue("instance", fence.RuntimeInstanceId);
         command.Parameters.AddWithValue("generation", fence.Generation);
+        command.Parameters.AddWithValue("lifecycle", lifecycleGeneration);
         if (await command.ExecuteNonQueryAsync(token) != 1)
             throw new OperationCanceledException("Background job is no longer active; no command was dispatched.", token);
         await ownerDb.CommitAsync(token);

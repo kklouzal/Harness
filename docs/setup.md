@@ -2,7 +2,9 @@
 
 ## Deployment boundary
 
-Use a trusted LAN and a Linux container host with functioning Landlock support. Harness starts execution with a separate non-root sidecar, dropped capabilities, a read-only system tree, and an authenticated local control socket. Failure to establish confinement is an error, not permission to run unconstrained.
+Use a trusted LAN and a Linux container host with functioning Landlock support. In Kubernetes, Harness runs each owner's commands in that owner's own on-demand Pod, non-root, with dropped capabilities, a read-only system tree and authenticated local control sockets ([Owner Pods](execution.md#owner-pods)). Failure to establish confinement is an error, not permission to run unconstrained.
+
+**Compose has no execution.** Commands, terminals, the browser, git and language servers need the Kubernetes deployment; under Compose those tools and coding projects report `execution_unsupported`, and nothing runs on the server instead. Compose remains for the web interface, chat with HTTP providers and development.
 
 The configured identity key maps requests to one stable local user; it is not a browser login system. Protect the web service and ingress. The Compose database credentials and `local-user` fallback are development defaults, not an Internet deployment policy. Compose publishes the web port on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` names another address; arrange host firewall or trusted ingress restrictions before publishing it on a reachable interface.
 
@@ -12,11 +14,7 @@ The server requires the web proxy key `HARNESS_PROXY_KEY` (Compose) or the `harn
 
 The owner API refuses any `Host` it does not know ([Trust boundaries](architecture.md#trust-boundaries)), which stops DNS rebinding. Loopback names always work. Binding Compose to a LAN address needs that address or name in `HARNESS_ALLOWED_HOSTS`, for example `HARNESS_BIND_ADDRESS=192.168.1.10 HARNESS_ALLOWED_HOSTS=192.168.1.10`.
 
-### Compose network isolation
-
-The `exec-runtime` service, where agent commands run, is on its own `execution` network: it has outbound access but no route to the `server`, `web` or `postgres` containers, by name or address (it reaches the server only through the shared control socket). This matters beyond the API: the Compose database password is a public default. The init container has no network. What Compose cannot isolate is the host itself: a port published on every interface (`HARNESS_BIND_ADDRESS=0.0.0.0`) is reachable from the execution network through its gateway address, and through it the web proxy and the owner API. Publish on loopback (the default) and reach it through a trusted reverse proxy or SSH forward, or add a host firewall rule (for example in Docker's `DOCKER-USER` chain) that drops traffic from the execution network to the published port. Services on the host or LAN, such as model endpoints, stay reachable from commands.
-
-Commands have normal network access unless the operator restricts it externally. A model, repository, page, or document can contain untrusted instructions. Provider credentials and runtime-control state are not mounted into the command workspace, but credentials deliberately stored inside an agent’s workspace are accessible to that agent’s tools and browser.
+In Kubernetes, commands reach only DNS and the public Internet unless an Administrator allows more for an account. A model, repository, page, or document can contain untrusted instructions. Provider credentials and runtime-control state are not mounted into the command workspace, but credentials deliberately stored inside an agent’s workspace are accessible to that agent’s tools and browser.
 
 ## Compose startup
 
@@ -45,7 +43,7 @@ curl --fail http://localhost:8080/api/health/ready
 curl --fail http://localhost:8080/api/runtime
 curl --fail http://localhost:8080/api/provider/status
 docker compose ps
-docker compose logs --tail=100 server exec-runtime
+docker compose logs --tail=100 server
 ```
 
 Liveness identifies the responding runtime. Readiness checks database availability. Runtime status exposes execution-side availability and lifecycle data. Provider status/capabilities diagnose model reachability and supported primitives; none of these is a substitute for a bounded real tool turn or the test suite. Keep diagnostics scoped and do not paste credential-bearing logs into public issues.
@@ -66,10 +64,9 @@ dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status
 | Compose volume | Contents and handling |
 |---|---|
 | `postgres-data` | Canonical conversations, configuration, attachments, queues, goals, skills and memory. Use PostgreSQL-aware backup/restore. |
-| `workspace-data` | Agent files, source, build output, private home/temp/tool directories and artifacts. May contain user-provisioned credentials. |
+| `workspace-data` | Per-owner trees under `users/`, with a `.harness-backing` marker the server requires before creating one. Agent files, source, build output, private home/temp/tool directories and artifacts. May contain user-provisioned credentials. |
 | `codex-data` | Native provider authentication/state. Back up privately; do not mount it in exec. |
 | `channel-data` | Channel identity, credentials and encryption keys. Preserve account identity and key state together. |
-| `exec-control` | Server/sidecar local socket and control token. Do not expose it to commands or treat it as user data. |
 
 Keep the trusted-LAN identity key stable when restoring the database. Changing it selects a different user, not a rename. Changing display name alone updates that user. Preserve the persistent volumes and credential-bearing state according to the deployment’s backup policy; a copied transcript summary is not a backup of original files or keys.
 

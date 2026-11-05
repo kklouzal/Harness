@@ -43,7 +43,7 @@ public sealed class ExternalForegroundSettlementTests
             Assert.False(result.ProcessSettlementConfirmed);
             Assert.Equal(failCallback ? "execution_failed" : "succeeded", result.Status);
             Assert.Equal(1, registry.State().Occupied);
-            Assert.False(registry.Query(fence, id).SettlementConfirmed);
+            Assert.Equal(1, registry.State().Occupied);
             await Assert.ThrowsAsync<InvalidOperationException>(() => registry.DispatchAsync(fence, id,
                 (_, _) => Task.FromResult(Success()), default, scope));
         }

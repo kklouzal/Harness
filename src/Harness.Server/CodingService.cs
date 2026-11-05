@@ -6,7 +6,9 @@ using Npgsql;
 /// <summary>A coding conversation's worktree with its build descriptor and server-side paths.</summary>
 internal sealed record CodingWorktree(CodingBranch Branch, string ServerPath, string ServerAdministration)
 {
-    internal ExecRootDescriptor Root => Branch.BuildRoot;
+    /// <summary>A passive read: its git runs only in an environment already running (<see cref="ExecRootDescriptor.IfRunning"/>).</summary>
+    internal bool Passive { get; init; }
+    internal ExecRootDescriptor Root => Passive ? Branch.BuildRoot.IfRunning() : Branch.BuildRoot;
     internal Guid ConversationId => Branch.ConversationId;
 }
 
@@ -161,14 +163,14 @@ internal sealed class CodingService(
 
     /// <summary>The project descriptor for Harness reads of a project's repository (the files API, branch counts).</summary>
     internal static ExecRootDescriptor ProjectRoot(CodingProject project) =>
-        ExecRootDescriptor.Project(project.DefaultAgentId ?? project.Id, project.Id);
+        ExecRootDescriptor.Project(project.OwnerUserId, project.DefaultAgentId ?? project.Id, project.Id);
 
-    internal string ProjectPath(Guid projectId) =>
-        Path.Combine(workspaces.RootPath, ExecutionRootLayout.ProjectsDirectory, projectId.ToString("D"));
+    internal string ProjectPath(Guid ownerUserId, Guid projectId) =>
+        Path.Combine(workspaces.OwnerRoot(ownerUserId), ExecutionRootLayout.ProjectsDirectory, projectId.ToString("D"));
 
     internal CodingWorktree Worktree(CodingBranch branch)
     {
-        var project = ProjectPath(branch.ProjectId);
+        var project = ProjectPath(branch.OwnerUserId, branch.ProjectId);
         return new(branch,
             Path.Combine(project, ExecutionRootLayout.WorktreesDirectory, branch.ConversationId.ToString("D")),
             Path.Combine(project, ExecutionRootLayout.RepositoryDirectory, ExecutionRootLayout.WorktreesDirectory,
@@ -228,16 +230,17 @@ internal sealed class CodingService(
             ?? throw new CodingConflictException("Create an agent before creating a coding project.");
         var project = await Store.InsertProjectAsync(ownerUserId, name, defaultBranch, defaultAgentId, defaultProviderId,
             defaultModel, cancellationToken, storage);
-        var root = ExecRootDescriptor.Project(setupAgent, project.Id);
+        var root = ExecRootDescriptor.Project(ownerUserId, setupAgent, project.Id);
         try
         {
+            workspaces.EnsureOwner(ownerUserId);
             GitCompatibilityReport? compatibility = null;
             if (storage is not null)
                 compatibility = await PrepareRemoteStorageAsync(ownerUserId, project.Id, storage, storageCredential, cancellationToken);
             if (language is not null) await Store.SetLanguageSettingsAsync(ownerUserId, project.Id, language, cancellationToken);
             await engine.InitializeRepositoryAsync(root, defaultBranch, cancellationToken);
             if (compatibility is not null) await engine.ApplyStorageConfigAsync(root, compatibility.GitConfig, cancellationToken);
-            WriteRepositoryExclude(project.Id);
+            WriteRepositoryExclude(ownerUserId, project.Id);
             string main;
             ProjectImport.Result? imported = null;
             IReadOnlyList<string> omitted = [];
@@ -258,11 +261,11 @@ internal sealed class CodingService(
                 await engine.AddOrphanWorktreeAsync(root, importId, defaultBranch, cancellationToken);
                 try
                 {
-                    var importTree = Path.Combine(ProjectPath(project.Id), ExecutionRootLayout.WorktreesDirectory, importId.ToString("D"));
-                    imported = ProjectImport.Copy(workspaces.RootPath, agent, importPath ?? ".", importTree, cancellationToken);
+                    var importTree = Path.Combine(ProjectPath(ownerUserId, project.Id), ExecutionRootLayout.WorktreesDirectory, importId.ToString("D"));
+                    imported = ProjectImport.Copy(workspaces.OwnerRoot(ownerUserId), agent, importPath ?? ".", importTree, cancellationToken);
                     if (!string.IsNullOrEmpty(gitIgnoreAddition))
                         await AppendGitIgnoreAsync(importTree, gitIgnoreAddition, cancellationToken);
-                    var worktreeRoot = ExecRootDescriptor.Worktree(agent, project.Id, importId, CodingMode.Build);
+                    var worktreeRoot = ExecRootDescriptor.Worktree(ownerUserId, agent, project.Id, importId, CodingMode.Build);
                     var (commit, tree) = await engine.CommitImportAsync(worktreeRoot, importTree, defaultBranch,
                         $"Import {(importPath is null or "." ? "the agent workspace" : importPath)} into {name}", cancellationToken);
                     main = commit;
@@ -301,11 +304,11 @@ internal sealed class CodingService(
         if (credential is not null)
             await storageCredentials!.UpdateAsync(projectId,
                 new("replace", credential.Username, credential.Password, credential.Domain), cancellationToken);
-        await projectStorage!.EnsureMountedAsync(projectId, storage, cancellationToken);
-        var report = await projectStorage.CheckGitCompatibilityAsync(projectId, cancellationToken);
+        await projectStorage!.EnsureMountedAsync(ownerUserId, projectId, storage, cancellationToken);
+        var report = await projectStorage.CheckGitCompatibilityAsync(ownerUserId, projectId, cancellationToken);
         if (!report.Supported)
             throw new CodingConflictException($"The share cannot hold a git project: {report.RefusalReason}");
-        using (var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+        using (var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
                    ExecutionRootLayout.ProjectSegments(projectId)))
         {
             var existing = directory.EnumerateEntryNames().Take(3).ToArray();
@@ -343,23 +346,25 @@ internal sealed class CodingService(
     /// </summary>
     private async Task RemoveCreatedShareContentAsync(CodingProject project, CancellationToken cancellationToken)
     {
-        await projectStorage!.EnsureMountedAsync(project.Id, project.Storage!, cancellationToken);
-        using var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+        await projectStorage!.EnsureMountedAsync(project.OwnerUserId, project.Id, project.Storage!, cancellationToken);
+        using var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(project.OwnerUserId),
             ExecutionRootLayout.ProjectSegments(project.Id));
         foreach (var entry in ExecutionRootLayout.ProjectEntries) directory.DeleteTree(entry);
     }
 
-    internal void DeleteProjectDirectory(Guid projectId)
+    internal void DeleteProjectDirectory(Guid ownerUserId, Guid projectId)
     {
-        using var root = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath, []);
+        // An owner whose tree was never created has no project directory to remove.
+        if (!Directory.Exists(workspaces.OwnerRoot(ownerUserId))) return;
+        using var root = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId), []);
         using var projects = root.TryOpenExistingDirectory(ExecutionRootLayout.ProjectsDirectory);
         projects?.DeleteTree(projectId.ToString("D"));
     }
 
     // D1.4/D3: runtime directories are repository-excluded, versioned .harness content is not.
-    private void WriteRepositoryExclude(Guid projectId)
+    private void WriteRepositoryExclude(Guid ownerUserId, Guid projectId)
     {
-        using var info = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+        using var info = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
             [.. ExecutionRootLayout.ProjectSegments(projectId), ExecutionRootLayout.RepositoryDirectory]);
         using var directory = info.EnsureDirectory("info", "repository info");
         var temporary = $".exclude-{Guid.NewGuid():N}";
@@ -422,7 +427,7 @@ internal sealed class CodingService(
         if (!project.IsRemote)
         {
             if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken)) return false;
-            DeleteProjectDirectory(projectId);
+            DeleteProjectDirectory(ownerUserId, projectId);
             return true;
         }
         // Never DeleteTree a mount point: it would walk into the share. The unmount runs inside the
@@ -448,7 +453,7 @@ internal sealed class CodingService(
 
         async Task UnmountAsync(CancellationToken token)
         {
-            try { await projectStorage.UnmountAsync(projectId, removeMountPoint: true, token); }
+            try { await projectStorage.UnmountAsync(ownerUserId, projectId, removeMountPoint: true, token); }
             catch (StorageHelperException failure)
             {
                 throw new CodingConflictException(
@@ -467,7 +472,7 @@ internal sealed class CodingService(
         ValidateStorageCredentialUpdate(project, update);
         var view = await storageCredentials!.UpdateAsync(project.Id, update, cancellationToken);
         if (update.Action == "replace" && !await projectStorage!.IsAvailableAsync(project.Id, cancellationToken))
-            try { await projectStorage.EnsureMountedAsync(project.Id, project.Storage!, cancellationToken); }
+            try { await projectStorage.EnsureMountedAsync(project.OwnerUserId, project.Id, project.Storage!, cancellationToken); }
             catch (ProjectStorageOfflineException) { } // The status reports why; the credential is saved.
         return view;
     }
@@ -675,7 +680,7 @@ internal sealed class CodingService(
             start = checkpoint.CommitSha;
         }
         else
-            start = await engine.ResolveAsync(ExecRootDescriptor.Project(agent, project.Id), $"refs/heads/{project.DefaultBranch}",
+            start = await engine.ResolveAsync(ExecRootDescriptor.Project(project.OwnerUserId, agent, project.Id), $"refs/heads/{project.DefaultBranch}",
                         cancellationToken)
                     ?? throw new InvalidOperationException($"The project's {project.DefaultBranch} branch is missing.");
         var branch = await Store.InsertConversationAsync(ownerUserId, project, agent, title, start, forkFromCheckpointId,
@@ -1373,7 +1378,8 @@ internal sealed class CodingService(
     internal async Task<IReadOnlyDictionary<string, (int Ahead, int Behind)>> BranchAheadBehindAsync(CodingProject project,
         CancellationToken cancellationToken)
     {
-        var root = ProjectRoot(project);
+        // Read by the project rail, repeatedly: only from a running environment.
+        var root = ProjectRoot(project).IfRunning();
         var tips = await engine.BranchTipsAsync(root, project.DefaultBranch, cancellationToken);
         if (!tips.TryGetValue($"refs/heads/{project.DefaultBranch}", out var main))
             throw new GitOperationException($"The project's {project.DefaultBranch} branch is missing.");

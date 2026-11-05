@@ -82,7 +82,7 @@ internal sealed partial class NodeRunSession
         if (stat.Size > MaxLocalCopyBytes)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.FileTooLarge,
                 $"{devicePath} on {target.Label} is {stat.Size} bytes, over the {MaxLocalCopyBytes}-byte limit of file_read on a device. Use exec to read part of it, or node_copy to bring it to Harness.", Available(book)));
-        var scratch = Service.NewScratchDirectory();
+        var scratch = Service.NewScratchDirectory(Claim.OwnerUserId);
         try
         {
             var name = DevicePaths.BaseName(devicePath);
@@ -103,7 +103,7 @@ internal sealed partial class NodeRunSession
         if (stat!.Size > FileTools.MaxMutationFileBytes)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.FileTooLarge,
                 $"{devicePath} is {stat.Size} bytes, over the {FileTools.MaxMutationFileBytes}-byte file_edit limit. Nothing changed.", Available(book)));
-        var scratch = Service.NewScratchDirectory();
+        var scratch = Service.NewScratchDirectory(Claim.OwnerUserId);
         try
         {
             var name = DevicePaths.BaseName(devicePath);

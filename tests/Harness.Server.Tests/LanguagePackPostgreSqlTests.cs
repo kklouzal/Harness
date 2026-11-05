@@ -330,8 +330,8 @@ public sealed class LanguagePackPostgreSqlTests
             await ClearAsync();
             await using var factory = new DatabaseApplicationFactory(ConnectionString, user, root, services =>
             {
-                services.RemoveAll<IExecRuntime>();
-                services.AddSingleton<IExecRuntime>(new ManagedGitRuntime(new WorkspaceSettings(root)));
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(root))));
                 services.RemoveAll<LanguagePackInstaller>();
                 services.AddSingleton(new LanguagePackInstaller(new LanguagePackFiles(tools.FullName),
                     new LanguagePackDownloader(new HttpMessageInvoker(new ArtifactHandler([], false)))));
@@ -385,7 +385,7 @@ public sealed class LanguagePackPostgreSqlTests
             Assert.True(stored.FormatOnEdit);
 
             // Imports extend the imported .gitignore, adding only the missing patterns.
-            var source = Path.Combine(root, agent.ToString("D"), "app");
+            var source = Path.Combine(root, WorkspaceSettings.UsersDirectory, user.Id.ToString("D"), agent.ToString("D"), "app");
             Directory.CreateDirectory(source);
             await File.WriteAllTextAsync(Path.Combine(source, ".gitignore"), "*.o", token);
             using (var imported = await client.PostAsJsonAsync("/api/projects", new

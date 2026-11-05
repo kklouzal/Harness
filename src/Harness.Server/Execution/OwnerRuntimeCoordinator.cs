@@ -33,6 +33,8 @@ internal interface IOwnerRuntimes
     Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken);
     IExecRuntime? TryRunning(Guid owner);
     INativeWorkerClient? TryRunningNative(Guid owner);
+    /// <summary>Owners with a connected generation right now, for passive observation. Never wakes anything.</summary>
+    IReadOnlyCollection<Guid> RunningOwners { get; }
     Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken);
     void MarkActivity(Guid owner);
 }
@@ -55,10 +57,13 @@ internal sealed record OwnerRuntimeConnection(IExecRuntime Execution, INativeWor
     }
 }
 
-/// <summary>Runs once a generation is connected, before any work is admitted to it.</summary>
+/// <summary>What a generation's start and end owe the owner's durable state.</summary>
 internal interface IOwnerRuntimeRecovery
 {
-    Task OnGenerationReadyAsync(Guid owner, IExecRuntime runtime, CancellationToken cancellationToken);
+    /// <summary>A generation connected, new or after a server restart. Runs before any work is admitted to it.</summary>
+    Task OnGenerationReadyAsync(Guid owner, Guid generation, IExecRuntime runtime, CancellationToken cancellationToken);
+    /// <summary>The generation's termination was proved.</summary>
+    Task OnGenerationStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -76,7 +81,8 @@ internal sealed class OwnerRuntimeCoordinator(
     IEnumerable<IOwnerRuntimeRecovery> recoveries,
     IConfiguration configuration,
     TimeProvider timeProvider,
-    ILogger<OwnerRuntimeCoordinator> logger) : BackgroundService, IOwnerRuntimes
+    ILogger<OwnerRuntimeCoordinator> logger,
+    DatabaseInitializationReadiness? readiness = null) : BackgroundService, IOwnerRuntimes
 {
     internal static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
@@ -105,6 +111,9 @@ internal sealed class OwnerRuntimeCoordinator(
     public INativeWorkerClient? TryRunningNative(Guid owner) =>
         _entries.TryGetValue(owner, out var entry) ? entry.Connection?.Native : null;
 
+    public IReadOnlyCollection<Guid> RunningOwners =>
+        _entries.Where(entry => entry.Value.Connection is not null).Select(entry => entry.Key).ToArray();
+
     public void MarkActivity(Guid owner)
     {
         if (_entries.TryGetValue(owner, out var entry))
@@ -121,7 +130,12 @@ internal sealed class OwnerRuntimeCoordinator(
 
     public async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
     {
-        await _reconciled.Task.WaitAsync(cancellationToken);
+        try { await _reconciled.Task.WaitAsync(settings.StartupDeadline, timeProvider, cancellationToken); }
+        catch (TimeoutException)
+        {
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed,
+                "Execution environments are not available yet: the server has not finished reconciling them.");
+        }
         if (purpose != OwnerRuntimePurpose.Settlement)
         {
             var active = await AccountDirectory.IsActiveAsync(ConnectionString, owner, cancellationToken);
@@ -194,7 +208,7 @@ internal sealed class OwnerRuntimeCoordinator(
             await WaitForRunningAsync(podName, deadline, cancellationToken);
             var connection = await connector.ConnectAsync(owner, generation, uid, cancellationToken);
             foreach (var recovery in recoveries)
-                await recovery.OnGenerationReadyAsync(owner, connection.Execution, cancellationToken);
+                await recovery.OnGenerationReadyAsync(owner, generation, connection.Execution, cancellationToken);
             await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Ready, uid, null, null, cancellationToken);
             entry.Generation = generation;
             entry.Connection = connection;
@@ -263,6 +277,15 @@ internal sealed class OwnerRuntimeCoordinator(
     {
         if (!await store.MarkStoppedAsync(owner, generation, cancellationToken)) return;
         files.RetireGeneration(owner, generation);
+        foreach (var recovery in recoveries)
+        {
+            // The owner is already stopped. A failure here leaves rows for the next generation's recovery, never a stuck owner.
+            try { await recovery.OnGenerationStoppedAsync(owner, generation, cancellationToken); }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Settling stopped generation {Generation} failed; the next generation retries it", generation);
+            }
+        }
         if (_entries.TryGetValue(owner, out var entry) && entry.Generation == generation)
         {
             var connection = entry.Connection;
@@ -273,7 +296,18 @@ internal sealed class OwnerRuntimeCoordinator(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await ReconcileAtStartupAsync(stoppingToken);
+        if (readiness is not null) await readiness.WaitAsync(stoppingToken);
+        // Server readiness never depends on this: while Kubernetes is unreachable, accounts and pages work,
+        // and acquisition reports execution unavailable.
+        while (true)
+        {
+            try { await ReconcileAtStartupAsync(stoppingToken); break; }
+            catch (Exception exception) when (exception is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Owner runtime startup reconciliation failed; retrying.");
+                await Task.Delay(ReconcileInterval, timeProvider, stoppingToken);
+            }
+        }
         _reconciled.TrySetResult();
         using var timer = new PeriodicTimer(ReconcileInterval, timeProvider);
         while (await timer.WaitForNextTickAsync(stoppingToken))
@@ -309,9 +343,10 @@ internal sealed class OwnerRuntimeCoordinator(
                     try
                     {
                         var entry = EntryFor(row.OwnerUserId);
+                        if (entry.Connection is not null && entry.Generation == generation) continue; // A retried pass.
                         var connection = await connector.ConnectAsync(row.OwnerUserId, generation, uid, cancellationToken);
                         foreach (var recovery in recoveries)
-                            await recovery.OnGenerationReadyAsync(row.OwnerUserId, connection.Execution, cancellationToken);
+                            await recovery.OnGenerationReadyAsync(row.OwnerUserId, generation, connection.Execution, cancellationToken);
                         entry.Generation = generation;
                         entry.PodUid = uid;
                         entry.Connection = connection;
@@ -367,6 +402,8 @@ internal sealed class OwnerRuntimeCoordinator(
         }
         if (Volatile.Read(ref entry.Leases) > 0 || entry.Connection is null) return;
         var last = new DateTimeOffset(Volatile.Read(ref entry.LastActivityTicks), TimeSpan.Zero);
+        // Status reads the durable row, with the server's own clock; a client's timestamp never reaches this.
+        if (last > row.LastActivityAt) await store.TouchAsync(row.OwnerUserId, cancellationToken);
         if (timeProvider.GetUtcNow() - last < settings.IdleTimeout) return;
         if (!await entry.Gate.WaitAsync(0, cancellationToken)) return;
         try

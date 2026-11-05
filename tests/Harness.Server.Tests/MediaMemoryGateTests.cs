@@ -132,11 +132,11 @@ public sealed class MediaMemoryGateTests
             var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==");
             await File.WriteAllBytesAsync(Path.Combine(workspace, "a.png"), png, Token);
             var gate = new MediaMemoryGate(1024);
-            var admission = new MediaAdmission(new WorkspaceSettings(workspace), null, new ConfigurationBuilder().Build(), TimeProvider.System, memory: gate);
+            var admission = new MediaAdmission(TestWorkspaces.Create(workspace), new TestOwnerRuntimes(), new ConfigurationBuilder().Build(), TimeProvider.System, memory: gate);
             using var leases = new MediaMemoryLeases();
 
             var viewed = await MediaViewTool.ReadAsync("a.png", workspace, true, false, Token, false, admission,
-                MediaLimits.Resolve("{}", null), null, Guid.NewGuid(), leases);
+                MediaLimits.Resolve("{}", null), Claim(), Guid.NewGuid(), leases);
             Assert.NotNull(viewed.Image);
             Assert.True(gate.HeldBytes > 0, "the result still holds the file until the next request has been served");
 
@@ -146,9 +146,9 @@ public sealed class MediaMemoryGateTests
             // A full queue answers at once. The waiting path is the same refusal after MediaMemoryGate.ToolWait.
             var full = new MediaMemoryGate(1024, maximumWaiters: 0);
             using var held = await full.AcquireAsync(1024, Long, Token);
-            var busy = new MediaAdmission(new WorkspaceSettings(workspace), null, new ConfigurationBuilder().Build(), TimeProvider.System, memory: full);
+            var busy = new MediaAdmission(TestWorkspaces.Create(workspace), new TestOwnerRuntimes(), new ConfigurationBuilder().Build(), TimeProvider.System, memory: full);
             var refusal = await Assert.ThrowsAsync<MediaRefusalException>(() => MediaViewTool.ReadAsync("a.png", workspace, true, false, Token, false, busy,
-                MediaLimits.Resolve("{}", null), null, Guid.NewGuid(), leases));
+                MediaLimits.Resolve("{}", null), Claim(), Guid.NewGuid(), leases));
             Assert.Equal(NodeErrors.MediaBusy, refusal.Code);
             using var receipt = JsonDocument.Parse(refusal.ToolResult());
             Assert.True(receipt.RootElement.GetProperty("retryable").GetBoolean());
@@ -220,4 +220,7 @@ public sealed class MediaMemoryGateTests
             Directory.Delete(workspace, recursive: true);
         }
     }
+
+    private static RunWorker.RunClaim Claim() => new(Guid.NewGuid(), TestWorkspaces.Owner, Guid.NewGuid(), Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
+        null, "model", null, TimeSpan.FromSeconds(30));
 }

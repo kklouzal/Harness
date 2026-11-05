@@ -7,8 +7,9 @@ namespace Harness.Server.Tests;
 
 public sealed class PlaywrightPageToolTests : IDisposable
 {
-    private readonly string _workspaceRoot = Path.Combine(
-        Path.GetTempPath(), "harness-playwright-tests", Guid.NewGuid().ToString("N"));
+    // A runtime's tree is its mount: it exists before anything runs.
+    private readonly string _workspaceRoot = Directory.CreateDirectory(Path.Combine(
+        Path.GetTempPath(), "harness-playwright-tests", Guid.NewGuid().ToString("N"))).FullName;
 
     [Theory]
     [InlineData("screenshot")]
@@ -501,7 +502,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             return Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action,
                 PlaywrightPageTool.SessionLabel(arguments), null, null));
         }
-        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run, sessionClosed: closed.Add);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
@@ -540,7 +541,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
                 arguments.Action == "state_load" && !loadSucceeds ? "failed" : "succeeded",
                 arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
         }
-        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
@@ -563,7 +564,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
                 "succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
         PlaywrightSessionManager? manager = null;
         PlaywrightPageResult? restored = null;
-        await using var owned = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        await using var owned = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run, sessionClosed: closed =>
             {
                 if (closed.Reason == "idle")
@@ -588,7 +589,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             CancellationToken ___) => Task.FromResult(new PlaywrightPageResult(
                 arguments.Action == "close" && !closeSucceeds ? "failed" : "succeeded",
                 arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
-        var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run, sessionClosed: closed.Add,
             terminateSession: (_, _) => Task.FromResult(false));
         await manager.ExecuteAsync(Guid.NewGuid(), Guid.NewGuid(),
@@ -626,7 +627,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             }
             return new("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null);
         }
-        var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
@@ -663,7 +664,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
                 arguments.Action == "close" && !allowCleanup ? "failed" : "succeeded",
                 arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
         }
-        var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot), startSweeper: false,
+        var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot), startSweeper: false,
             runner: Run, terminateSession: (_, _) => Task.FromResult(false), sessionClosed: closed.Add);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
@@ -693,7 +694,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
                 PlaywrightPageTool.SessionLabel(arguments), null,
                 arguments.Action == failedAction ? "restore fixture failed" : null));
         }
-        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
@@ -709,7 +710,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task SessionManagerEnforcesCapsAndReleasesClosedCapacity()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         static Task<PlaywrightPageResult> Succeed(
             string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
             Task.FromResult(new PlaywrightPageResult(
@@ -764,7 +765,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             return Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action,
                 PlaywrightPageTool.SessionLabel(arguments), null, null));
         }
-        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run, executionScopes: scopes);
         var agent = Guid.NewGuid();
         var selected = Guid.NewGuid();
@@ -807,7 +808,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             if (arguments.Action == "open") { entered.TrySetResult(); await release.Task.WaitAsync(token); }
             return new("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null);
         }
-        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run, executionScopes: scopes);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
@@ -850,7 +851,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             return Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action,
                 PlaywrightPageTool.SessionLabel(arguments), null, null));
         }
-        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+        await using var manager = new PlaywrightSessionManager(new OwnerWorkspace(_workspaceRoot),
             startSweeper: false, runner: Run, executionScopes: scopes);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
@@ -908,7 +909,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         }
 
         await using var manager = new PlaywrightSessionManager(
-            new WorkspaceSettings(_workspaceRoot), startSweeper: false, runner: Run);
+            new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Run);
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
         var closing = manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"close\"}"), default);
@@ -944,7 +945,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         }
 
         await using var manager = new PlaywrightSessionManager(
-            new WorkspaceSettings(_workspaceRoot), startSweeper: false, runner: Run,
+            new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Run,
             terminateSession: (_, _) => Task.FromResult(false));
         var agent = Guid.NewGuid();
         try
@@ -976,7 +977,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task SessionManagerSerializesOperationsAndClosesIdleSessions()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var active = 0;
         var maximumActive = 0;
         var actions = new List<string>();
@@ -1018,7 +1019,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task SessionManagerReapsExpiredAndExcessUnmanagedCliSessions()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         static Task<PlaywrightPageResult> Succeed(
             string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
             Task.FromResult(new PlaywrightPageResult(
@@ -1079,7 +1080,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task QueuedOpenCanRecoverFromFailedInitialOpenAndRemainsTracked()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var firstEntered = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseFirst = new TaskCompletionSource(
@@ -1122,7 +1123,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task FailedReopenClosesUnknownDaemonStateAndReleasesSession()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var openCalls = 0;
         var closeCalls = 0;
         Task<PlaywrightPageResult> Run(
@@ -1157,7 +1158,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task CancelledStartedOpenClosesUnknownDaemonStateAndReleasesCapacity()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var entered = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var closeCalls = 0;
@@ -1195,7 +1196,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task CancelledStartedActionPreservesItsOpenSession()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var entered = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var closeCalls = 0;
@@ -1237,7 +1238,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task FailedOpenCleanupRemainsAccountedUntilIdleRetrySucceeds()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var closeCalls = 0;
         Task<PlaywrightPageResult> Run(
             string _, Guid __, PlaywrightPageTool.Arguments arguments,
@@ -1273,7 +1274,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task OversizedOpenResultKeepsSessionAvailableForBoundedFollowup()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var closeCalls = 0;
         Task<PlaywrightPageResult> Run(
             string _, Guid __, PlaywrightPageTool.Arguments arguments,
@@ -1304,7 +1305,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task TimedOutActionPreservesSessionUntilIdleCleanup()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var closeCalls = 0;
         Task<PlaywrightPageResult> Run(
             string _, Guid __, PlaywrightPageTool.Arguments arguments,
@@ -1353,7 +1354,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task FailedCloseUsesOnlyTheMatchingDaemonFallback()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var closeCalls = 0;
         string? terminated = null;
         var agent = Guid.NewGuid();
@@ -1399,7 +1400,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task CancelledInitialOpensDoNotConsumeSessionCapacity()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         static Task<PlaywrightPageResult> Succeed(
             string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___) =>
             Task.FromResult(new PlaywrightPageResult(
@@ -1423,7 +1424,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task FailedIdleCloseStaysTrackedAndIsRetried()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var closeCalls = 0;
         Task<PlaywrightPageResult> Run(
             string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___)
@@ -1461,7 +1462,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
     [Fact]
     public async Task IdleCloseOperationalExceptionStaysTrackedAndIsRetried()
     {
-        var workspaces = new WorkspaceSettings(_workspaceRoot);
+        var workspaces = new OwnerWorkspace(_workspaceRoot);
         var closeCalls = 0;
         Task<PlaywrightPageResult> Run(
             string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___)

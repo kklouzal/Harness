@@ -2,20 +2,20 @@ namespace Harness.Storage;
 
 /// <summary>
 /// Storage-mount helper control protocol (HTTP/1.1 + JSON over a Unix socket, bearer token).
-/// Routes (all under <c>/v1</c>, project IDs in canonical "D" form):
+/// Routes (all under <c>/v1</c>, owner and project IDs in canonical "D" form):
 /// <list type="bullet">
 /// <item><c>GET /v1/health</c> → <see cref="StorageHelperHealth"/>.</item>
 /// <item><c>GET /v1/mounts</c> → <see cref="StorageMountList"/> (mount table only, no probes).</item>
-/// <item><c>GET /v1/mounts/{id}?probe=true|false</c> → <see cref="StorageMountStatus"/>.</item>
-/// <item><c>POST /v1/mounts/{id}</c> with <see cref="StorageMountRequest"/> → <see cref="StorageMountStatus"/>.</item>
-/// <item><c>POST /v1/mounts/{id}/compatibility</c> → <see cref="GitCompatibilityReport"/>.</item>
-/// <item><c>DELETE /v1/mounts/{id}?force=true|false&amp;removeMountPoint=true|false</c> → <see cref="StorageUnmountResult"/>.</item>
+/// <item><c>GET /v1/owners/{owner}/mounts/{id}?probe=true|false</c> → <see cref="StorageMountStatus"/>.</item>
+/// <item><c>POST /v1/owners/{owner}/mounts/{id}</c> with <see cref="StorageMountRequest"/> → <see cref="StorageMountStatus"/>.</item>
+/// <item><c>POST /v1/owners/{owner}/mounts/{id}/compatibility</c> → <see cref="GitCompatibilityReport"/>.</item>
+/// <item><c>DELETE /v1/owners/{owner}/mounts/{id}?force=true|false&amp;removeMountPoint=true|false</c> → <see cref="StorageUnmountResult"/>.</item>
 /// </list>
 /// Failures return <see cref="StorageHelperError"/> with a stable <see cref="StorageHelperError.Error"/> code.
 /// </summary>
 public static class StorageHelperProtocol
 {
-    public const int Version = 1;
+    public const int Version = 2;
     public const string DefaultSocketPath = "/run/harness-storage/helper.sock";
     public const string DefaultTokenPath = "/run/harness-storage/token";
     public const int MinimumTokenLength = 32;
@@ -31,7 +31,7 @@ public static class StorageHelperProtocol
     public const string OperationBlocked = "operation_blocked";
     public const string UnmountFailed = "unmount_failed";
     public const string ProbeFailed = "probe_failed";
-    /// <summary>The workspace root or projects directory lost its root ownership or mode 1770 (see the helper's WorkspaceLayout).</summary>
+    /// <summary>The backing store is absent, or a directory on the way to the mount point lost its root ownership or mode 1770 (see the helper's WorkspaceLayout).</summary>
     public const string WorkspaceUnsafe = "workspace_unsafe";
 }
 
@@ -56,7 +56,9 @@ public sealed record StorageMountStatus(
     long? ProbeMilliseconds,
     string? Detail);
 
-public sealed record StorageMountList(IReadOnlyList<StorageMountStatus> Mounts);
+public sealed record StorageOwnedMount(Guid OwnerId, StorageMountStatus Mount);
+
+public sealed record StorageMountList(IReadOnlyList<StorageOwnedMount> Mounts);
 
 /// <summary>
 /// <see cref="Forced"/>: a normal unmount was busy or blocked (or force was requested), so the

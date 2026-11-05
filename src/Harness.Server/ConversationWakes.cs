@@ -107,21 +107,16 @@ internal sealed class ConversationWakeStore(
     private readonly IPendingConversationRewindSource _pendingRewinds =
         pendingRewinds ?? NoPendingConversationRewindSource.Instance;
 
-    // The runtime's events name a conversation, not its owner, so each owner's transaction inserts the
-    // events of its own conversations. Every account, as settlement: a lost handle's notice stays durable
-    // for a disabled account, and starts nothing while it is disabled. A repeat is safe (unique source).
-    internal async Task EnqueueRuntimeEventsAsync(IReadOnlyList<RuntimeLifecycleEvent> items, CancellationToken token)
+    // A runtime sits in a tenant Pod, so everything it reports is that tenant's own claim. An event only ever
+    // wakes a conversation this owner has, under this agent. A wake's source is derived with the owner in it and
+    // its id is generated here, so a chosen id can neither collide with another owner's wake nor suppress it.
+    // Time comes no later than now. Any account state: a lost handle's notice stays durable for a disabled
+    // account, and starts nothing while it is disabled. A repeat is safe (unique source).
+    internal async Task EnqueueRuntimeEventsAsync(Guid ownerUserId, IReadOnlyList<RuntimeLifecycleEvent> items, CancellationToken token)
     {
         if (items.Count == 0) return;
         if (items.Count > RuntimeLifecycleJournal.Capacity) throw new ArgumentOutOfRangeException(nameof(items));
         foreach (var item in items) EnsureContent(RuntimeLifecycleJournal.Content(item));
-        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(_connectionString, token))
-            await EnqueueRuntimeEventsForOwnerAsync(ownerUserId, items, token);
-        wakeSignal.Signal();
-    }
-
-    private async Task EnqueueRuntimeEventsForOwnerAsync(Guid ownerUserId, IReadOnlyList<RuntimeLifecycleEvent> items, CancellationToken token)
-    {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -131,12 +126,13 @@ internal sealed class ConversationWakeStore(
             var content = RuntimeLifecycleJournal.Content(item);
             var command = new NpgsqlBatchCommand("""
             INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at,channel_origin_event_id)
-            SELECT @id,c.owner_user_id,c.id,'runtime',@id,@content,@at,
+            SELECT gen_random_uuid(),c.owner_user_id,c.id,'runtime',md5(@identity)::uuid,@content,LEAST(@at,clock_timestamp()),
                 (SELECT channel_origin_event_id FROM runs WHERE conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1)
             FROM conversations c WHERE c.id=@conversation AND c.agent_id=@agent AND c.owner_user_id=@owner
             ON CONFLICT (kind,source_id) DO NOTHING;
             """);
-            command.Parameters.AddWithValue("id", item.Id);
+            // MD5 is only a deterministic deduplication identity, never authentication.
+            command.Parameters.AddWithValue("identity", $"runtime-event:{ownerUserId:D}:{item.Id:D}");
             command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("conversation", item.ConversationId);
             command.Parameters.AddWithValue("agent", item.AgentId);
@@ -146,9 +142,10 @@ internal sealed class ConversationWakeStore(
         }
         await batch.ExecuteNonQueryAsync(token);
         await transaction.CommitAsync(token);
+        wakeSignal.Signal();
     }
 
-    internal async Task EnqueueRuntimeBootAsync(RuntimeIdentity runtime, long droppedOldest, CancellationToken token)
+    internal async Task EnqueueRuntimeBootAsync(Guid ownerUserId, RuntimeIdentity runtime, long droppedOldest, CancellationToken token)
     {
         // Notify recently used browser conversations, not every historical conversation.
         // Two hours is the maximum supported idle lifetime. A notice does not assert
@@ -160,14 +157,14 @@ internal sealed class ConversationWakeStore(
             "delivered conversation events are durable.";
         EnsureContent(content);
         var observation = droppedOldest == 0 ? runtime.StartedAt.UtcDateTime : DateTime.UtcNow;
-        // Every account, as with the runtime's events above; a repeat is safe (deterministic source).
-        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(_connectionString, token))
+        // Only this owner's conversations; a repeat is safe (deterministic source). The start time is the
+        // runtime's own claim, so it can name no time later than now.
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, token))
         {
-            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, token);
             await using var command = new NpgsqlCommand("""
                 INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at,channel_origin_event_id)
                 SELECT gen_random_uuid(),c.owner_user_id,c.id,'runtime',
-                    md5(@identity || ':' || c.id::text)::uuid,@content,@at,
+                    md5(@identity || ':' || c.id::text)::uuid,@content,LEAST(@at,clock_timestamp()),
                     (SELECT channel_origin_event_id FROM runs WHERE conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1)
                 FROM conversations c WHERE c.owner_user_id=@owner AND EXISTS (
                     SELECT 1 FROM tool_executions t WHERE t.conversation_id=c.id
@@ -176,7 +173,7 @@ internal sealed class ConversationWakeStore(
                 """, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", ownerUserId);
             // MD5 is only a deterministic deduplication identity, never authentication.
-            command.Parameters.AddWithValue("identity", $"runtime:{runtime.InstanceId:D}:{droppedOldest}");
+            command.Parameters.AddWithValue("identity", $"runtime:{ownerUserId:D}:{runtime.InstanceId:D}:{droppedOldest}");
             command.Parameters.AddWithValue("content", content);
             command.Parameters.AddWithValue("at", runtime.StartedAt.UtcDateTime);
             command.Parameters.AddWithValue("since", observation.AddHours(-2));
@@ -1055,7 +1052,7 @@ internal sealed class ConversationWakeWorker(
     ProviderPluginDescriptorCatalog providerPlugins,
     AssistantDeltaBroadcaster deltaBroadcaster,
     DatabaseInitializationReadiness readiness,
-    RuntimeRecoveryReadiness runtimeReadiness,
+    ServerRecoveryReadiness runtimeReadiness,
     TimeProvider timeProvider,
     ILogger<ConversationWakeWorker> logger,
     GoalLedgerObserver? goalLedgerObserver = null) : BackgroundService

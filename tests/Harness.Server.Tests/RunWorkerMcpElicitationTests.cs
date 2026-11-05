@@ -13,7 +13,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 {
     private static McpToolExecutor.Request ElicitingRequest(Fixture fixture, McpServerConfig server, Guid execution,
         Action<McpProgress>? progress = null) =>
-        new(fixture.UserId, fixture.ConversationId, fixture.RunId, execution, Workspace(fixture).RootPath,
+        new(fixture.UserId, fixture.ConversationId, fixture.RunId, execution, Workspace(fixture).EnsureOwner(fixture.UserId).RootPath,
             new(server.Id, server.Name, "ask", new string('a', 64)), """{"text":"x"}""", false, false, progress);
 
     private static async Task<McpElicitationService.View> PendingAsync(Fixture fixture, int count = 1)

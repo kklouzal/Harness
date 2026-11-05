@@ -59,7 +59,7 @@ export type LanguagePackSession = {
   error: string | null
 }
 export type LanguagePackRuntime = {
-  status: 'available' | 'unavailable'
+  status: 'available' | 'unavailable' | 'stopped'
   error: string | null
   limits: { maxSessions: number; memoryBudgetBytes: number; idleSeconds: number } | null
   sessions: LanguagePackSession[]
@@ -209,7 +209,7 @@ export function readLanguagePackRuntime(value: unknown): LanguagePackRuntime {
   const limits = body.limits === null ? null : record(body.limits, 'runtime.limits')
   if (!Array.isArray(body.sessions)) fail('runtime.sessions')
   return {
-    status: oneOf(body.status, ['available', 'unavailable'] as const, 'runtime.status'),
+    status: oneOf(body.status, ['available', 'unavailable', 'stopped'] as const, 'runtime.status'),
     error: optionalText(body.error, 'runtime.error'),
     limits: limits && {
       maxSessions: count(limits.maxSessions, 'runtime.limits.maxSessions'),

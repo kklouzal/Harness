@@ -198,7 +198,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 UPDATE channel_inbound_events SET created_at=clock_timestamp() - interval '200 days',
                     updated_at=clock_timestamp() WHERE owner_user_id=@id
                 """, voice.Owner);
-            await new StorageGovernanceStore(voice.Cs, new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), TimeProvider.System)
+            await new StorageGovernanceStore(voice.Cs, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), TimeProvider.System)
                 .PruneDuplicateChannelPayloadsAsync(CancellationToken.None);
             foreach (var id in new[] { first, second })
             {

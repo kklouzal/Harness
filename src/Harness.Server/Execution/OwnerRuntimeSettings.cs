@@ -26,7 +26,9 @@ internal sealed record OwnerRuntimeSettings(
     internal const string ComponentNative = "native";
     internal const string SocketFileName = "runtime.sock";
     internal const string TokenFileName = "token";
-    internal const string BackingMarkerName = ".harness-backing";
+    internal const string BackingMarkerName = WorkspaceSettings.BackingMarkerName;
+    internal const string DefaultServerControlRoot = "/run/hc";
+    internal const string DefaultServerNativeRoot = "/var/lib/harness/native";
 
     internal static OwnerRuntimeSettings? FromConfiguration(IConfiguration configuration)
     {
@@ -42,7 +44,8 @@ internal sealed record OwnerRuntimeSettings(
             Required(section, "HostNativeRoot"),
             Required(section, "HostControlRoot"),
             Required(section, "HostToolsRoot"),
-            Required(section, "ServerWorkspaceRoot"),
+            // The same managed root everything else uses: one setting, so the two cannot disagree.
+            ConfigurationValue.Required(configuration["Workspaces:RootPath"], "Workspaces:RootPath"),
             Required(section, "ServerNativeRoot"),
             Required(section, "ServerControlRoot"),
             section.GetValue("MaximumActivePods", 6),
@@ -52,6 +55,17 @@ internal sealed record OwnerRuntimeSettings(
         settings.Validate();
         return settings;
     }
+
+    /// <summary>
+    /// Paths a Pod can see or the server shares with one, which server-only secrets must stay out of: the managed
+    /// workspace root, the native-state root and the control root. Works with or without owner Pods configured.
+    /// </summary>
+    internal static string[] ExposedRoots(IConfiguration configuration) =>
+    [
+        Path.GetFullPath(configuration["Workspaces:RootPath"] ?? "/var/lib/harness/workspaces"),
+        Path.GetFullPath(configuration["Execution:ServerControlRoot"] ?? DefaultServerControlRoot),
+        Path.GetFullPath(configuration["Execution:ServerNativeRoot"] ?? DefaultServerNativeRoot)
+    ];
 
     private static string Required(IConfigurationSection section, string key) =>
         ConfigurationValue.Required(section[key], $"Execution:{key}");

@@ -23,7 +23,7 @@ internal static class InteractiveTerminalEvents
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         IHostApplicationLifetime applicationLifetime,
-        IExecRuntime execRuntime,
+        IOwnerRuntimes ownerRuntimes,
         ILoggerFactory loggerFactory)
     {
         if (!TryReadOffset(context.Request, ExecInteractiveTool.MaxSessionOutputBytes, out var offset))
@@ -51,6 +51,12 @@ internal static class InteractiveTerminalEvents
         {
             await DeviceTerminals.StreamAsync(context, applicationLifetime, context.RequestServices.GetRequiredService<ExecutionRootResolver>(),
                 loggerFactory.CreateLogger("InteractiveTerminalEvents"), connectionString, currentIdentity.User.Id, agentId.Value, conversationId, runId, sessionId, offset);
+            return;
+        }
+        // An observer never starts a Pod: with none running, the session is gone.
+        if (ownerRuntimes.TryRunning(currentIdentity.User.Id) is not { } execRuntime)
+        {
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
             return;
         }
         await StreamSessionAsync(context, applicationLifetime, execRuntime, loggerFactory, agentId.Value, runId, sessionId,

@@ -108,6 +108,11 @@ internal static class CodingEndpoints
             return Results.Json(new { error = exception.Message, code = ProjectStorageOfflineException.Code },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
+        catch (OwnerRuntimeUnavailableException exception)
+        {
+            return Results.Json(new { error = exception.Message, code = exception.Code },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
         catch (UpstreamException exception)
         {
             return Results.Json(new { error = exception.Message, code = exception.Code }, statusCode: UpstreamApi.Status(exception.Code));
@@ -347,6 +352,8 @@ internal static class CodingEndpoints
             // The git calls pass the storage gate (GitEngine.RunAsync). An offline share leaves the rows
             // (database state) listed with unknown counts, as the coding state reports it in gitError.
             catch (ProjectStorageOfflineException) { }
+            // A passive read, so a stopped environment is not started for it: the counts are simply unknown.
+            catch (OwnerRuntimeUnavailableException) { }
             catch (Exception failure) when (failure is GitOperationException or InvalidOperationException or IOException)
             {
                 // The rail shows unknown counts; the selected conversation's coding state reports git errors.
@@ -419,7 +426,9 @@ internal static class CodingEndpoints
         {
             try
             {
-                var worktree = service.Worktree(branch);
+                // This view is re-read on every state change, so it never starts a Pod. Stopped, the git
+                // part is absent: not an error, and the rest of the view is the database's.
+                var worktree = service.Worktree(branch) with { Passive = true };
                 var engine = service.Engine;
                 var head = await engine.CurrentBranchAsync(worktree.Root, cancellationToken);
                 var (ahead, behind) = await engine.AheadBehindAsync(worktree.Root, $"refs/heads/{branch.DefaultBranch}", cancellationToken);
@@ -437,7 +446,8 @@ internal static class CodingEndpoints
                     invariantViolations = violations
                 };
             }
-            catch (Exception exception) when (exception is GitOperationException or ProjectStorageOfflineException)
+            catch (OwnerRuntimeUnavailableException exception) when (exception.Code == OwnerRuntimeUnavailableException.Stopped) { }
+            catch (Exception exception) when (exception is GitOperationException or ProjectStorageOfflineException or OwnerRuntimeUnavailableException)
             { gitError = exception.Message; }
         }
         return Results.Ok(new
@@ -916,7 +926,7 @@ internal static class CodingEndpoints
         var measurement = measured is null ? null
             : System.Text.Json.JsonSerializer.Deserialize<CodingStorageMeasurement>(measured, CodingMaintenance.JsonOptions);
         // Free space is the workspace disk's; a remote project's share is not inspected here.
-        var disk = project.IsRemote ? null : CodingMaintenance.Disk(workspaces.RootPath);
+        var disk = project.IsRemote ? null : CodingMaintenance.Disk(workspaces.ManagedRootPath);
         var warnings = (await CodingStore.ListOpenDiagnosticsAsync(connection, ownerDb.Transaction, projectId, null, 20, cancellationToken))
             .Where(diagnostic => diagnostic.Kind is "storage_warning" or "maintenance_failed");
         return Results.Ok(new

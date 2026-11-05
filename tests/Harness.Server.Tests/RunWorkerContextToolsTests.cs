@@ -376,7 +376,7 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.Equal("malformed_arguments", (await fixture.ToolStateAsync("mixed-invalid")).Status);
         Assert.Equal("succeeded", (await fixture.ToolStateAsync("mixed-valid")).Status);
         Assert.Equal("x", await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "mixed-effects")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "mixed-effects")));
         Assert.Equal(2, metrics.CountCalls);
         Assert.Equal(0, metrics.CompletionCalls);
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
@@ -438,7 +438,7 @@ public sealed partial class RunWorkerContextToolsTests
 
         Assert.Equal(2, turns);
         Assert.Equal("x", await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "checkpoint-count")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "checkpoint-count")));
         Assert.Equal(("succeeded", "no_eligible_history"), await fixture.ToolStateAsync("compact"));
         Assert.Equal(2, await fixture.ToolCountAsync());
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
@@ -641,7 +641,7 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.Equal(3, await fixture.ToolCountAsync());
         Assert.Equal("provider_turn", await fixture.LatestCompactionCutoffKindAsync());
         Assert.Equal("xxx", await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "pressure-effects")));
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
@@ -680,7 +680,7 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.Equal(0, fixture.SummaryMetrics!.CompletionCalls);
         Assert.Equal(4, await fixture.ToolCountAsync());
         Assert.Equal("xxx", await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "pressure-effects")));
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
@@ -728,7 +728,7 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.Equal(total, await fixture.ToolCountAsync());
         Assert.Equal(total, await fixture.VerbatimSuccessfulPressureToolCountAsync());
         Assert.Equal(new string('x', total), await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "pressure-effects")));
     }
 
     [PostgreSqlFact]
@@ -773,7 +773,7 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.True(record.Before > HarnessProviderLimits.MaxConversationContextContentBytes);
         Assert.Equal(total, await fixture.ToolCountAsync());
         Assert.Equal(new string('x', total), await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "pressure-effects")));
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
@@ -822,7 +822,7 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.InRange(record.Before, byteTrigger, HarnessProviderLimits.MaxConversationContextContentBytes);
         Assert.Equal(5 * batch, await fixture.ToolCountAsync());
         Assert.Equal(new string('x', 5 * batch), await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "pressure-effects")));
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
@@ -935,7 +935,7 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.Equal("provider_turn", await fixture.LatestCompactionCutoffKindAsync());
         Assert.Equal(8, await fixture.ToolCountAsync());
         Assert.Equal("xxxxxxxx", await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "pressure-effects")));
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
@@ -1037,7 +1037,7 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.InRange(metrics.CompletionCalls, 1, 2);
         Assert.Equal(4, await fixture.ToolCountAsync());
         Assert.Equal("xxxx", await File.ReadAllTextAsync(Path.Combine(
-            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.User.Id, fixture.AgentId), "pressure-effects")));
     }
 
     private const int LargestSupportedWindow = 1_048_576;

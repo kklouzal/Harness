@@ -86,7 +86,8 @@ internal sealed class KubernetesOwnerPodApi(OwnerRuntimeSettings settings, Kuber
                 total++;
                 var state = container.GetProperty("state");
                 if (state.TryGetProperty("terminated", out _)) terminated++;
-                if (state.TryGetProperty("running", out _)) running++;
+                // Started, not merely running: a container counts once its startup probe saw its socket answer.
+                if (state.TryGetProperty("running", out _) && container.TryGetProperty("started", out var started) && started.ValueKind == JsonValueKind.True) running++;
                 if (state.TryGetProperty("waiting", out var wait) && wait.TryGetProperty("reason", out var reason)) waiting = reason.GetString();
             }
         return new OwnerPodObservation(metadata.GetProperty("name").GetString()!, metadata.GetProperty("uid").GetString()!, owner, generation, phase,

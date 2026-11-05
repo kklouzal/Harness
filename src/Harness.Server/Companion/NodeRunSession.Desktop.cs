@@ -367,7 +367,7 @@ internal sealed partial class NodeRunSession
             receipt["warning"] = "This model cannot see video, so the recording was saved but not shown to you. It stays available to the user and to attach_file.";
             return NodeToolOutcome.Succeeded(receipt.ToJsonString(ModelInputJson.Options));
         }
-        var admitted = await Service.Media.AdmitAsync(new(relative!, bytes!, request.Limits, false, true, request.SupportsAudio, Claim, request.ExecutionId), cancellationToken);
+        var admitted = await Service.Media.AdmitAsync(new(Claim.OwnerUserId, relative!, bytes!, request.Limits, false, true, request.SupportsAudio, Claim, request.ExecutionId), cancellationToken);
         var inner = JsonNode.Parse(admitted.Content)!.AsObject();
         foreach (var (key, value) in receipt) inner[key] = value?.DeepClone();
         return new(admitted with { Content = inner.ToJsonString(ModelInputJson.Options) }, null);

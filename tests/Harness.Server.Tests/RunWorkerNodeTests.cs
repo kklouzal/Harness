@@ -25,7 +25,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal required FakeDeviceRouter Router { get; init; }
         internal required NodeToolService Service { get; init; }
         internal required WorkspaceSettings Workspaces { get; init; }
-        internal string WorkspaceOf => Workspaces.EnsureAgentWorkspace(Fixture.AgentId);
+        internal string WorkspaceOf => Workspaces.EnsureAgentWorkspace(Fixture.UserId, Fixture.AgentId);
         internal CancellationToken Token => TestContext.Current.CancellationToken;
 
         public async ValueTask DisposeAsync() => await PostgresTestSupport.DeleteUsers(Fixture.ConnectionString, Fixture.UserId);
@@ -87,7 +87,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         if (online) router.Presences[device] = Present(fixture.UserId, device, hostname);
         var workspaces = Workspace(fixture);
         var service = new NodeToolService(router, new PostgresDeviceCallJournal(configuration), new CompanionNodeBookSource(new CompanionDeviceStore(configuration)),
-            configuration, workspaces, TimeProvider.System, new MediaAdmission(workspaces, null, configuration, TimeProvider.System),
+            configuration, workspaces, TimeProvider.System, new MediaAdmission(workspaces, new TestOwnerRuntimes(), configuration, TimeProvider.System),
             options: new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) });
         return new NodeRig { Fixture = fixture, Device = device, Router = router, Service = service, Workspaces = workspaces };
     }
@@ -919,7 +919,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
         return new(rig.Router, new PostgresDeviceCallJournal(configuration),
             new CompanionNodeBookSource(new CompanionDeviceStore(configuration)), configuration, rig.Workspaces, TimeProvider.System,
-            new MediaAdmission(rig.Workspaces, null, configuration, TimeProvider.System), supervisor,
+            new MediaAdmission(rig.Workspaces, new TestOwnerRuntimes(), configuration, TimeProvider.System), supervisor,
             new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) });
     }
 
@@ -1115,8 +1115,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             """, ("tool", tool), ("run", claim.Id), ("job", tool));
         var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
         var worker = new ExecJobWorker(configuration, new ExecutionRootResolver(rig.Workspaces, NoCodingRootSource.Instance), new ExecJobWakeSignal(), new ExecJobCancellationCoordinator(),
-            new DatabaseInitializationReadiness(), new AssistantDeltaBroadcaster(), new RecordingExecRuntime(rig.Workspaces), NullLogger<ExecJobWorker>.Instance);
-        await worker.InterruptRunningAsync(rig.Token);
+            new DatabaseInitializationReadiness(), new AssistantDeltaBroadcaster(), new TestOwnerRuntimes(new RecordingExecRuntime(rig.Workspaces)), NullLogger<ExecJobWorker>.Instance);
+        await worker.ReconcileAtServerStartAsync(rig.Token);
         Assert.Equal("running", await rig.ScalarAsync<string>("SELECT status FROM exec_jobs WHERE id=@id", ("id", tool)));
 
         var (supervisor, store, _) = JobRig(rig);

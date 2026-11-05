@@ -3,7 +3,7 @@ using System.Text.Json;
 
 internal sealed class RuntimeContextStatusService(
     TimeProvider? timeProvider = null,
-    IExecRuntime? execRuntime = null)
+    IOwnerRuntimes? ownerRuntimes = null)
 {
     internal const int MaxSupportProbeCacheEntries = 256;
     private readonly object supportGate = new();
@@ -11,32 +11,39 @@ internal sealed class RuntimeContextStatusService(
     private readonly LinkedList<ProviderIdentity> supportOrder = [];
     private readonly TimeProvider timeProvider = timeProvider ?? TimeProvider.System;
     private readonly object budgetGate = new();
-    private Task<ExecutionResourceBudget>? budgetSnapshot;
-    private DateTimeOffset budgetExpiresAt;
+    // By owner: each figure is one Pod's cgroup, and must not reach another owner's status.
+    private readonly Dictionary<Guid, (Task<ExecutionResourceBudget> Snapshot, DateTimeOffset ExpiresAt)> budgets = [];
+    private const int MaximumCachedBudgets = 256;
 
     internal async Task<string> CreateAsync(
-        ProviderConfig provider, string? reasoningEffort, int promptTokens, int contextMaximum,
+        Guid ownerUserId, ProviderConfig provider, string? reasoningEffort, int promptTokens, int contextMaximum,
         CancellationToken cancellationToken, IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        // Passive: reports what a running Pod says, and starting one for a status line would defeat idle stop.
+        var runtime = ownerRuntimes?.TryRunning(ownerUserId);
+        if (runtime is null) return Create(provider, reasoningEffort, promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools);
         Task<ExecutionResourceBudget> snapshot;
         lock (budgetGate)
         {
-            if (budgetSnapshot is null || timeProvider.GetUtcNow() >= budgetExpiresAt)
+            var now = timeProvider.GetUtcNow();
+            if (!budgets.TryGetValue(ownerUserId, out var cached) || now >= cached.ExpiresAt)
             {
-                budgetSnapshot = ReadBudgetAsync();
-                budgetExpiresAt = timeProvider.GetUtcNow().AddSeconds(30);
+                if (budgets.Count >= MaximumCachedBudgets)
+                    foreach (var expired in budgets.Where(entry => now >= entry.Value.ExpiresAt).Select(entry => entry.Key).ToArray())
+                        budgets.Remove(expired);
+                if (budgets.Count >= MaximumCachedBudgets) budgets.Clear();
+                budgets[ownerUserId] = cached = (ReadBudgetAsync(runtime), now.AddSeconds(30));
             }
-            snapshot = budgetSnapshot;
+            snapshot = cached.Snapshot;
         }
         // Cancellation of one run does not cancel a shared, independently bounded read.
         var budget = await snapshot.WaitAsync(cancellationToken);
         return Create(provider, reasoningEffort, promptTokens, contextMaximum, budget, tools);
     }
 
-    private async Task<ExecutionResourceBudget> ReadBudgetAsync()
+    private async Task<ExecutionResourceBudget> ReadBudgetAsync(IExecRuntime execRuntime)
     {
-        if (execRuntime is null) return ExecutionResourceBudget.Unknown;
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(1), timeProvider);
         try
         {

@@ -46,10 +46,8 @@ internal sealed class WebSearchSettingsStore
     public WebSearchSettingsStore(IConfiguration configuration) : this(
         configuration["WebSearch:StatePath"] ?? "/var/lib/harness/web-search")
     {
-        var workspaces = Path.GetFullPath(configuration["Workspaces:RootPath"] ?? "/var/lib/harness/workspaces");
-        var control = Path.GetFullPath(Path.GetDirectoryName(configuration["ExecutionRuntime:TokenPath"] ?? "/run/harness-exec/token")!);
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        foreach (var exposed in new[] { workspaces, control })
+        foreach (var exposed in OwnerRuntimeSettings.ExposedRoots(configuration))
             if (string.Equals(root.TrimEnd(Path.DirectorySeparatorChar), exposed.TrimEnd(Path.DirectorySeparatorChar), comparison)
                 || root.StartsWith(exposed.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, comparison))
                 throw new InvalidOperationException("Web Search state must be outside agent workspaces and shared execution-control mounts.");

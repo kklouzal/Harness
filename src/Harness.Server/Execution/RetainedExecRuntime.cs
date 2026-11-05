@@ -1,0 +1,63 @@
+/// <summary>
+/// A run's hold on its owner's execution environment (spec 13.3). Nothing happens until the run first needs
+/// the runtime, so a run with no shell, PTY or browser work starts no Pod. From then on the lease is kept
+/// across the gaps between tool calls, so its browser and PTY state outlive them, and is released once the
+/// run's resources are closed. Waiting for a cold start spends none of a tool's own timeout: each timeout
+/// starts when the call reaches the runtime.
+/// </summary>
+internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, OwnerRuntimePurpose purpose) : IExecRuntime, IAsyncDisposable
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private OwnerRuntimeLease? _lease;
+
+    private async Task<IExecRuntime> RuntimeAsync(CancellationToken cancellationToken)
+    {
+        if (Volatile.Read(ref _lease) is { } held) return held.Runtime;
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var lease = _lease ?? await owners.AcquireAsync(owner, purpose, cancellationToken);
+            Volatile.Write(ref _lease, lease);
+            return lease.Runtime;
+        }
+        finally { _gate.Release(); }
+    }
+
+    public ExecFileFence? FileExecutionFence => Volatile.Read(ref _lease)?.Runtime.FileExecutionFence;
+
+    public async Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
+        Guid executionId, CancellationToken cancellationToken) =>
+        await (await RuntimeAsync(cancellationToken)).ExecuteAsync(root, runId, command, timeout, executionId, cancellationToken);
+
+    public async Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
+        int? activeSessionLimit, CancellationToken cancellationToken) =>
+        await (await RuntimeAsync(cancellationToken)).ExecuteInteractiveAsync(root, runId, arguments, activeSessionLimit, cancellationToken);
+
+    public async Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,
+        PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) =>
+        await (await RuntimeAsync(cancellationToken)).ExecutePlaywrightAsync(agentId, runId, conversationId, arguments, cancellationToken);
+
+    public async Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
+        CancellationToken cancellationToken) =>
+        await (await RuntimeAsync(cancellationToken)).ReadInteractiveAsync(agentId, runId, sessionId, offset, waitSeconds, cancellationToken);
+
+    // A run that never reached the runtime owns nothing in it, so closing must not start a Pod to find that out.
+    public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) =>
+        Volatile.Read(ref _lease) is { } lease
+            ? lease.Runtime.ListInteractiveSessionsAsync(agentId, runId, cancellationToken)
+            : Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);
+
+    public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) =>
+        Volatile.Read(ref _lease) is { } lease
+            ? lease.Runtime.CloseInteractiveSessionsAsync(agentId, runId, cancellationToken)
+            : Task.CompletedTask;
+
+    public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
+        throw new NotSupportedException("A run closes only its own scope; a generation's recovery closes everything.");
+
+    public ValueTask DisposeAsync()
+    {
+        _gate.Dispose();
+        return Interlocked.Exchange(ref _lease, null)?.DisposeAsync() ?? ValueTask.CompletedTask;
+    }
+}

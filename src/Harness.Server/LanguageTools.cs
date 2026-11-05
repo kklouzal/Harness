@@ -245,7 +245,7 @@ internal sealed record LanguageEditBaseline(string Path, InstalledLanguagePack P
 /// beyond its bounds: every problem becomes an explicit status in the result.
 /// </summary>
 /// <param name="projectSettings">A coding project's language settings by project id (the projects store).</param>
-internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntime runtime,
+internal sealed class LanguageToolService(ILanguagePackSource packs, IOwnerRuntimes owners,
     Func<Guid, CancellationToken, Task<ProjectLanguageSettings?>>? projectSettings = null)
 {
     internal static readonly TimeSpan EditDiagnosticsWait = TimeSpan.FromSeconds(5);
@@ -326,7 +326,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         // A missing baseline text (new file, or one too large/unreadable before the edit) lets the
         // sidecar use an already-open document's previous analysis instead.
         var baselineText = baseline.Existed ? baseline.Text : null;
-        var reply = await CallAsync<LanguageSyncReply>("v1/language/sync",
+        var reply = await CallAsync<LanguageSyncReply>(root, "v1/language/sync",
             new LanguageSyncRequest(root, new LanguagePackReference(pack.Id, pack.Version), baseline.Path, text, baselineText,
                 (int)EditDiagnosticsWait.TotalMilliseconds), EditDiagnosticsWait, cancellationToken);
         if (reply.Failure is { } failure) return Status(pack, LanguageStatus.Unavailable, failure);
@@ -361,7 +361,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
                 ["formatter"] = formatter.Id,
                 ["error"] = "The file changed after the edit; the in-place formatter was not run."
             }, null);
-        var reply = await CallAsync<LanguageFormatReply>("v1/language/format",
+        var reply = await CallAsync<LanguageFormatReply>(root, "v1/language/format",
             new LanguageFormatRequest(root, new LanguagePackReference(pack.Id, pack.Version), path,
                 stdin ? Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) : null),
             TimeSpan.FromSeconds(formatter.TimeoutSeconds), cancellationToken);
@@ -505,7 +505,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
                 $"No installed language pack handles {path}. Installed: {string.Join(", ", installed.Select(pack => $"{pack.Id} ({string.Join(" ", pack.Manifest.Files.Select(file => file.Pattern))})"))}.");
         foreach (var pack in targets)
         {
-            var reply = await CallAsync<LanguageDiagnosticsReply>("v1/language/diagnostics",
+            var reply = await CallAsync<LanguageDiagnosticsReply>(root, "v1/language/diagnostics",
                 new LanguageDiagnosticsRequest(root, new LanguagePackReference(pack.Id, pack.Version), path, directory,
                     (int)ToolDiagnosticsWait.TotalMilliseconds), ToolDiagnosticsWait, cancellationToken);
             if (reply.Failure is { } failure) { statuses.Add(LanguageStatus.Unavailable); messages.Add($"{pack.Id}: {failure}"); continue; }
@@ -539,7 +539,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         if (PackFor(path, settings) is not { } pack)
             return Receipt(LanguageStatus.Unsupported,
                 $"No applicable language pack handles {path}. Available here: {string.Join(", ", Applicable(settings).Select(item => item.Id))}. Use file_search for text matches.");
-        var reply = await CallAsync<LanguageNavigateReply>("v1/language/navigate",
+        var reply = await CallAsync<LanguageNavigateReply>(root, "v1/language/navigate",
             new LanguageNavigateRequest(root, new LanguagePackReference(pack.Id, pack.Version),
                 arguments.Action, path, arguments.Line, arguments.Column, arguments.NewName, arguments.Query),
             TimeSpan.FromSeconds(20), cancellationToken);
@@ -578,16 +578,20 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
 
     private sealed record Reply<T>(T? Value, string? Failure);
 
-    private async Task<Reply<T>> CallAsync<T>(string path, object request, TimeSpan wait, CancellationToken cancellationToken)
+    // Language work is a reason to run the owner's Pod; this call's short lease starts it when needed. The
+    // transport budget starts once it is ready, so a cold start spends none of it.
+    private async Task<Reply<T>> CallAsync<T>(ExecRootDescriptor root, string path, object request, TimeSpan wait, CancellationToken cancellationToken)
         where T : class
     {
         try
         {
-            return new Reply<T>(await runtime.PostLanguageRuntimeAsync<T>(path, request, wait + TransportGrace, cancellationToken), null);
+            await using var lease = await owners.AcquireAsync(root.OwnerUserId, OwnerRuntimePurpose.Language, cancellationToken);
+            return new Reply<T>(await lease.Runtime.PostLanguageRuntimeAsync<T>(path, request, wait + TransportGrace, cancellationToken), null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception) when (exception is NotSupportedException or HttpRequestException or TimeoutException
-                                          or InvalidOperationException or JsonException or IOException or OperationCanceledException)
+                                          or InvalidOperationException or JsonException or IOException or OperationCanceledException
+                                          or OwnerRuntimeUnavailableException)
         {
             return new Reply<T>(null, "The execution runtime's language service is unavailable: " + TextBounds.BoundDiagnostic(exception.Message, 300));
         }

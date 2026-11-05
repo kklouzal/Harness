@@ -25,7 +25,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         FixtureGit.InitBare(_upstream);
         _seed = FixtureGit.Commit(_upstream, null, "seed", "seed");
         FixtureGit.Run(_upstream, "update-ref", "refs/heads/main", _seed);
-        _runner = new UpstreamGitRunner(_layout.Workspaces, UpstreamEndpoints.Loopback(_server.BaseAddress, _server.BaseAddress));
+        _runner = new UpstreamGitRunner(_layout.Settings, UpstreamEndpoints.Loopback(_server.BaseAddress, _server.BaseAddress));
     }
 
     public async ValueTask DisposeAsync()
@@ -42,7 +42,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         Assert.SkipWhen(!Supported, "Network git needs Linux Landlock and /usr/bin/git.");
         var token = TestContext.Current.CancellationToken;
         var config = File.ReadAllText(Path.Combine(_layout.Repository, "config"));
-        var repository = _runner.OpenRepository(_layout.ProjectId);
+        var repository = _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId);
 
         var first = await _runner.FetchDefaultBranchAsync(repository, Remote, Token, "main", "main", UpstreamGitRunner.FetchTimeout, token);
         Assert.All(first, item => Assert.Equal('*', item.Flag));
@@ -89,7 +89,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
     {
         Assert.SkipWhen(!Supported, "Network git needs Linux Landlock and /usr/bin/git.");
         var token = TestContext.Current.CancellationToken;
-        var repository = _runner.OpenRepository(_layout.ProjectId);
+        var repository = _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId);
         await _runner.FetchDefaultBranchAsync(repository, Remote, Token, "main", "main", UpstreamGitRunner.FetchTimeout, token);
         var one = FixtureGit.Commit(_layout.Repository, _seed, "one", "one");
         var two = FixtureGit.Commit(_layout.Repository, one, "two", "two");
@@ -117,7 +117,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
     {
         Assert.SkipWhen(!Supported, "Network git needs Linux Landlock and /usr/bin/git.");
         var token = TestContext.Current.CancellationToken;
-        var repository = _runner.OpenRepository(_layout.ProjectId);
+        var repository = _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId);
 
         var rejected = await Assert.ThrowsAsync<UpstreamException>(() =>
             _runner.FetchDefaultBranchAsync(repository, Remote, "github_pat_wrong", "main", "main", UpstreamGitRunner.FetchTimeout, token));
@@ -140,7 +140,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
     [Fact]
     public void TheTokenTravelsOnlyAsAHostScopedHeaderInAFreshEnvironment()
     {
-        var repository = new UpstreamRepository(Guid.NewGuid(), "/srv/projects/p", "/srv/projects/p/repo.git");
+        var repository = new UpstreamRepository(TestWorkspaces.Owner, Guid.NewGuid(), "/srv/projects/p", "/srv/projects/p/repo.git");
         var start = _runner.StartInfo(repository, ["push", "--porcelain", "https://example.invalid/x.git", "a:b"], Token);
         Assert.DoesNotContain(start.ArgumentList, argument => argument.Contains(Token, StringComparison.Ordinal)
             || argument.Contains("extraHeader", StringComparison.OrdinalIgnoreCase));
@@ -169,7 +169,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         Assert.False(anonymous.Environment.ContainsKey("GIT_CONFIG_COUNT"));
 
         // Production allows HTTPS to github.com only.
-        var production = new UpstreamGitRunner(_layout.Workspaces, UpstreamEndpoints.GitHub);
+        var production = new UpstreamGitRunner(_layout.Settings, UpstreamEndpoints.GitHub);
         var productionArguments = production.StartInfo(repository, ["fetch"], Token).ArgumentList.ToList();
         Assert.Contains("protocol.https.allow=always", productionArguments);
         Assert.DoesNotContain("protocol.http.allow=always", productionArguments);
@@ -184,22 +184,22 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
     {
         var information = Path.Combine(_layout.Repository, "objects", "info");
         Directory.CreateDirectory(information);
-        _runner.OpenRepository(_layout.ProjectId);
+        _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId);
         foreach (var name in new[] { "alternates", "http-alternates" })
         {
             var path = Path.Combine(information, name);
             File.WriteAllText(path, "/elsewhere/objects\n");
-            Assert.Equal("repository_alternates", Assert.Throws<UpstreamException>(() => _runner.OpenRepository(_layout.ProjectId)).Code);
+            Assert.Equal("repository_alternates", Assert.Throws<UpstreamException>(() => _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId)).Code);
             File.Delete(path);
             File.CreateSymbolicLink(path, "/nonexistent/target");
-            Assert.Equal("repository_alternates", Assert.Throws<UpstreamException>(() => _runner.OpenRepository(_layout.ProjectId)).Code);
+            Assert.Equal("repository_alternates", Assert.Throws<UpstreamException>(() => _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId)).Code);
             File.Delete(path);
         }
         Directory.Delete(information);
         Directory.CreateSymbolicLink(information, Path.Combine(_layout.Root, "github"));
-        Assert.Equal("repository_unavailable", Assert.Throws<UpstreamException>(() => _runner.OpenRepository(_layout.ProjectId)).Code);
+        Assert.Equal("repository_unavailable", Assert.Throws<UpstreamException>(() => _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId)).Code);
         Directory.Delete(information);
-        Assert.Equal("repository_unavailable", Assert.Throws<UpstreamException>(() => _runner.OpenRepository(Guid.NewGuid())).Code);
+        Assert.Equal("repository_unavailable", Assert.Throws<UpstreamException>(() => _runner.OpenRepository(TestWorkspaces.Owner, Guid.NewGuid())).Code);
     }
 
     [Fact]
@@ -211,7 +211,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         var foreign = Path.Combine(_layout.Root, "projects", Guid.NewGuid().ToString("D"), "repo.git");
         FixtureGit.InitBare(foreign);
         var secret = FixtureGit.Run(foreign, Encoding.UTF8.GetBytes("other project's data"), "hash-object", "-w", "--stdin");
-        var repository = _runner.OpenRepository(_layout.ProjectId);
+        var repository = _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId);
         // Planted after the refusal check (the race the sandbox closes).
         var information = Path.Combine(_layout.Repository, "objects", "info");
         Directory.CreateDirectory(information);
@@ -243,7 +243,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
             if (status / 100 == 3) context.Response.Headers.Location = "/octo/elsewhere.git/info/refs?service=git-upload-pack";
             return Task.FromResult(true);
         };
-        var repository = _runner.OpenRepository(_layout.ProjectId);
+        var repository = _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId);
         var failure = await Assert.ThrowsAsync<UpstreamException>(() => _runner.FetchDefaultBranchAsync(repository,
             new GitHubRepository("octo", name), Token, "main", "main", UpstreamGitRunner.FetchTimeout, TestContext.Current.CancellationToken));
         Assert.Equal(code, failure.Code);
@@ -261,7 +261,7 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
             catch (OperationCanceledException) { }
             return true;
         };
-        var repository = _runner.OpenRepository(_layout.ProjectId);
+        var repository = _runner.OpenRepository(TestWorkspaces.Owner, _layout.ProjectId);
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         var fetch = _runner.FetchDefaultBranchAsync(repository, Remote, Token, "main", "main", UpstreamGitRunner.FetchTimeout, cancellation.Token);
         await stalled.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);

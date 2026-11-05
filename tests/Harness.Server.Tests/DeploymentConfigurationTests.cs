@@ -9,7 +9,6 @@ namespace Harness.Server.Tests;
 public sealed class DeploymentConfigurationTests
 {
     [Theory]
-    [InlineData("compose.yaml", "exec-init:", "command:")]
     [InlineData("deploy/kubernetes/server.yaml", "name: initialize-workspace-permissions", "resources:")]
     public async Task InitEntropyPipelineCannotMaskItsProducerFailure(string file, string start, string end)
     {
@@ -151,37 +150,17 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void ExecutionRuntimeProvidesPortableEnvironmentAndGeneralPurposeTools()
     {
-        var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
-        var kubernetes = File.ReadAllText(Path.Combine(
-            RepositoryRoot, "deploy/kubernetes/server.yaml"));
         var dockerfile = File.ReadAllText(Path.Combine(
             RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var template = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Execution/OwnerPodTemplate.cs"));
 
-        Assert.Contains("shm_size: 1gb", compose, StringComparison.Ordinal);
-        Assert.Matches(
-            "(?s)" + Regex.Escape("trap 'init_exit=$$?; chown 1654:1654 /workspaces || init_exit=1; chmod 0750 /workspaces || init_exit=1; exit \"$${init_exit}\"' EXIT")
-            + @"\s+chown 0:0 /workspaces\s+chmod 0700 /workspaces\s+if \[ -e /workspaces/\.harness-volume \] \|\| \[ -L /workspaces/\.harness-volume \]; then\s+test ! -L /workspaces/\.harness-volume\s+test -f /workspaces/\.harness-volume\s+else\s+install -m 0640 -o 1654 -g 1654 /dev/null /workspaces/\.harness-volume\s+fi\s+chown 1654:1654 /workspaces/\.harness-volume\s+chmod 0640 /workspaces/\.harness-volume\s+chown 1654:1654 /workspaces\s+chmod 0750 /workspaces\s+trap - EXIT",
-            compose);
-        Assert.Contains("curl --silent --fail --unix-socket /run/harness-exec/runtime.sock",
-            compose, StringComparison.Ordinal);
-        Assert.Contains(
-            "HARNESS_EXEC_LOCALE: ${HARNESS_EXEC_LOCALE:-en_US.UTF-8}",
-            compose,
-            StringComparison.Ordinal);
-        Assert.Contains(
-            "HARNESS_EXEC_TIME_ZONE: ${HARNESS_EXEC_TIME_ZONE:-America/Phoenix}",
-            compose,
-            StringComparison.Ordinal);
-
-        Assert.Matches(
-            @"(?s)name: execution-shared-memory\s+emptyDir:\s+medium: Memory\s+sizeLimit: 1Gi",
-            kubernetes);
-        Assert.Matches(
-            @"(?s)name: HARNESS_EXEC_LOCALE\s+value: en_US\.UTF-8.*name: HARNESS_EXEC_TIME_ZONE\s+value: America/Phoenix",
-            kubernetes);
-        Assert.Equal(2, Regex.Matches(
-            kubernetes,
-            "curl --silent --fail --unix-socket /run/harness-exec/runtime\\.sock").Count);
+        // Owner Pods take these from the image; a Pod sets only its identity and scratch location.
+        Assert.Contains("ENV HARNESS_EXEC_LOCALE=en_US.UTF-8", dockerfile, StringComparison.Ordinal);
+        Assert.Contains("ENV HARNESS_EXEC_TIME_ZONE=America/Phoenix", dockerfile, StringComparison.Ordinal);
+        Assert.Contains("Memory(\"exec-shm\", \"1Gi\")", template, StringComparison.Ordinal);
+        // The probe needs no token: anything bearing one on argv would be readable through /proc.
+        Assert.Contains("http://runtime/healthz", template, StringComparison.Ordinal);
+        Assert.DoesNotContain("Authorization", template, StringComparison.Ordinal);
 
         foreach (var package in new[]
                  {
@@ -195,21 +174,14 @@ public sealed class DeploymentConfigurationTests
     public void ExecutionRuntimeProvidesBoundedMemoryBackedTemporaryFiles()
     {
         var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
-        var kubernetes = File.ReadAllText(Path.Combine(
-            RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var template = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Execution/OwnerPodTemplate.cs"));
         var launcher = File.ReadAllText(Path.Combine(
             RepositoryRoot, "src/Harness.ExecLauncher/launcher.c"));
 
         Assert.Contains("/tmp:size=1073741824,mode=1777", compose, StringComparison.Ordinal);
-        Assert.Matches(
-            @"(?s)name: execution-temporary-files\s+emptyDir:\s+medium: Memory\s+sizeLimit: 1Gi",
-            kubernetes);
-        Assert.Matches(
-            @"(?s)- name: exec-runtime.*?limits:\s+cpu: \""2\""\s+memory: 3Gi.*?name: execution-temporary-files\s+mountPath: /tmp",
-            kubernetes);
-        Assert.Matches(
-            @"(?s)chmod 1777 /exec-tmp.*?name: execution-temporary-files\s+mountPath: /exec-tmp",
-            kubernetes);
+        Assert.Contains("Memory(\"exec-tmp\", \"1Gi\")", template, StringComparison.Ordinal);
+        Assert.Contains("new { name = \"exec-tmp\", mountPath = \"/tmp\" }", template, StringComparison.Ordinal);
+        Assert.Matches("(?s)name = \"exec\".*?limits = new \\{ cpu = \"2\", memory = \"3Gi\" \\}", template);
         Assert.Contains(
             "const char *writable_temporary[] = { \"/tmp\", \"/dev/shm\" };",
             launcher,
@@ -439,12 +411,12 @@ public sealed class DeploymentConfigurationTests
         var workspaceStorage = Read("workspace-storage.yaml");
         string Section(string start, string end) => server[server.IndexOf(start, StringComparison.Ordinal)..server.IndexOf(end, StringComparison.Ordinal)];
         var init = Section("- name: initialize-workspace-permissions", "      containers:");
-        var core = Section("        - name: server\n", "        - name: exec-runtime");
-        var execution = Section("        - name: exec-runtime", "      securityContext:\n        fsGroup");
+        var core = Section("        - name: server\n", "      securityContext:\n        fsGroup");
+        var execution = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Execution/OwnerPodTemplate.cs"));
 
-        // New shares beneath projects/<id> reach the server and sidecar without a Pod restart.
+        // New shares beneath users/<owner>/projects/<id> reach the server and that owner's Pod without a restart.
         Assert.Matches(@"name: workspaces\s+mountPath: /var/lib/harness/workspaces\s+mountPropagation: HostToContainer", core);
-        Assert.Matches(@"name: workspaces\s+mountPath: /workspaces\s+mountPropagation: HostToContainer", execution);
+        Assert.Contains("mountPath = \"/workspaces\", mountPropagation = \"HostToContainer\"", execution, StringComparison.Ordinal);
         Assert.DoesNotContain("mountPropagation", init, StringComparison.Ordinal);
         Assert.DoesNotContain("Bidirectional", server, StringComparison.Ordinal);
         Assert.DoesNotContain("privileged", server, StringComparison.Ordinal);
@@ -470,7 +442,7 @@ public sealed class DeploymentConfigurationTests
         Assert.DoesNotContain("containerPort", helper, StringComparison.Ordinal);
         Assert.DoesNotContain("RoleBinding", helper, StringComparison.Ordinal);
         Assert.Equal(2, Regex.Matches(helper, "automountServiceAccountToken: false").Count);
-        Assert.Contains("kubernetes.io/hostname: k8s-cp-01", helper, StringComparison.Ordinal);
+        Assert.Contains("kubernetes.io/hostname: k8s-cp-03", helper, StringComparison.Ordinal);
         Assert.Contains("hostNetwork: true", helper, StringComparison.Ordinal);
         Assert.Contains("privileged: true", helper, StringComparison.Ordinal);
         Assert.Contains("readOnlyRootFilesystem: true", helper, StringComparison.Ordinal);
@@ -497,11 +469,78 @@ public sealed class DeploymentConfigurationTests
         // Mounted once, read-only, and only in the server container (never the execution sidecar).
         var mounts = Regex.Matches(kubernetes, @"- name: upstream-credential-key\s+mountPath: (?<path>\S+)\s+readOnly: true");
         Assert.Equal("/var/lib/harness/upstream-key", Assert.Single(mounts).Groups["path"].Value);
-        var exec = kubernetes[kubernetes.IndexOf("- name: exec-runtime", StringComparison.Ordinal)..];
-        Assert.DoesNotContain("upstream-credential-key\n              mountPath", exec[..exec.IndexOf("volumes:", StringComparison.Ordinal)],
+        Assert.DoesNotContain("upstream-credential-key", File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Execution/OwnerPodTemplate.cs")),
             StringComparison.Ordinal);
-        Assert.True(kubernetes.IndexOf("- name: upstream-credential-key\n              mountPath", StringComparison.Ordinal)
-            < kubernetes.IndexOf("- name: exec-runtime", StringComparison.Ordinal));
+    }
+
+    // Milestone 4: one on-demand Pod per owner replaces the sidecar. Server, admission and storage must agree.
+    [Fact]
+    public void OwnerPodsReplaceTheSidecarAndEveryManifestAgrees()
+    {
+        var server = Deploy("kubernetes/server.yaml");
+        var execution = Deploy("kubernetes/execution.yaml");
+        var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        string Value(string name) => Assert.Single(Regex.Matches(server, $@"(?m)^\s+- name: {name}\r?\n\s+value: (.+)$")).Groups[1].Value.TrimEnd();
+
+        Assert.DoesNotContain("name: exec-runtime", server, StringComparison.Ordinal);
+        Assert.DoesNotContain("exec-control", server, StringComparison.Ordinal);
+        Assert.DoesNotContain("execution-temporary-files", server, StringComparison.Ordinal);
+        Assert.DoesNotContain("execution-shared-memory", server, StringComparison.Ordinal);
+        Assert.DoesNotContain("ExecutionRuntime__", server, StringComparison.Ordinal);
+        Assert.DoesNotContain("IMAGE_TAG", execution, StringComparison.Ordinal);
+        Assert.DoesNotContain("STORAGE_NODE", execution, StringComparison.Ordinal);
+        Assert.Contains("- execution.yaml", Deploy("kubernetes/kustomization.yaml"), StringComparison.Ordinal);
+
+        // One release tag, rewritten with every other harness-*:<tag>, and what the admission policy pins.
+        var tag = Regex.Match(server, @"image: harness-server:(?<tag>\S+)").Groups["tag"].Value;
+        Assert.Equal($"harness-exec-runtime:{tag}", Value("Execution__ExecutionImage"));
+        Assert.Equal($"harness-native-worker:{tag}", Value("Execution__NativeImage"));
+        Assert.Contains($"'harness-exec-runtime:{tag}'", execution, StringComparison.Ordinal);
+        Assert.Contains($"'harness-native-worker:{tag}'", execution, StringComparison.Ordinal);
+        Assert.Equal("harness-execution", Value("Execution__Namespace"));
+        var node = Value("Execution__Node");
+        Assert.Contains($"== '{node}'", execution, StringComparison.Ordinal);
+        foreach (var file in new[] { "kubernetes/workspace-storage.yaml", "kubernetes/storage-credentials.yaml" })
+        {
+            var storage = Deploy(file);
+            Assert.DoesNotContain("DirectoryOrCreate", storage, StringComparison.Ordinal);
+            Assert.DoesNotContain("k8s-cp-01", storage, StringComparison.Ordinal);
+            Assert.Contains($"- {node}", storage, StringComparison.Ordinal);
+        }
+        // The admission policy names the same host paths the server is told to use.
+        Assert.Contains($"'{Value("Execution__HostWorkspaceRoot")}/users/' + variables.owner", execution, StringComparison.Ordinal);
+        Assert.Contains($"'{Value("Execution__HostToolsRoot")}'", execution, StringComparison.Ordinal);
+        Assert.Contains($"'{Value("Execution__HostNativeRoot")}/' + variables.owner", execution, StringComparison.Ordinal);
+        Assert.Contains($"'{Value("Execution__HostControlRoot")}/' + variables.owner", execution, StringComparison.Ordinal);
+        Assert.Matches(@"name: native-state\s+hostPath:\s+path: /srv/harness/native\s+type: Directory\n", server);
+
+        // The schema has its own credentials; the serving role cannot change it.
+        var migrate = server[server.IndexOf("- name: migrate-schema", StringComparison.Ordinal)..server.IndexOf("- name: initialize-workspace-permissions", StringComparison.Ordinal)];
+        Assert.Contains("- --migrate", migrate, StringComparison.Ordinal);
+        Assert.Contains("name: harness-postgres-migration", migrate, StringComparison.Ordinal);
+        Assert.Contains("name: ConnectionStrings__PostgresMigration", migrate, StringComparison.Ordinal);
+        Assert.Contains("name: Database__RuntimeRole", migrate, StringComparison.Ordinal);
+        Assert.DoesNotContain("harness-postgres-client", server, StringComparison.Ordinal);
+        var core = server[server.IndexOf("        - name: server\n", StringComparison.Ordinal)..];
+        Assert.Contains("name: harness-postgres-runtime", core, StringComparison.Ordinal);
+        Assert.DoesNotContain("harness-postgres-migration", core, StringComparison.Ordinal);
+        Assert.StartsWith("https://", Value("Accounts__PublicOrigin"), StringComparison.Ordinal);
+
+        // A small worker stage, and the server image stays the file's default target.
+        var worker = dockerfile.Split(" AS native-worker", StringSplitOptions.None)[1].Split("\nFROM ", StringSplitOptions.None)[0];
+        Assert.Contains("--harness-native-worker", worker, StringComparison.Ordinal);
+        Assert.Contains("COPY --from=codex /usr/local/bin/codex ", worker, StringComparison.Ordinal);
+        Assert.Contains("COPY --from=claude-code /usr/local/bin/claude ", worker, StringComparison.Ordinal);
+        Assert.DoesNotContain("cloak", worker, StringComparison.OrdinalIgnoreCase);
+        Assert.EndsWith("AS final", Regex.Matches(dockerfile, @"(?m)^FROM .+$")[^1].Value.TrimEnd(), StringComparison.Ordinal);
+
+        // Compose has no shared executor left behind the login screen (spec 14.4).
+        var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
+        foreach (var gone in new[] { "exec-runtime", "exec-init", "exec-control", "ExecutionRuntime__", "Execution__" })
+            Assert.DoesNotContain(gone, compose, StringComparison.Ordinal);
+
+        // AC49: no quota is claimed, so PV capacity cannot be taken for one.
+        Assert.Contains("not a quota", File.ReadAllText(Path.Combine(RepositoryRoot, "docs/execution.md")), StringComparison.Ordinal);
     }
 
     private static string Deploy(string file) => File.ReadAllText(Path.Combine(RepositoryRoot, "deploy", file));
@@ -542,8 +581,8 @@ public sealed class DeploymentConfigurationTests
         // The web and execution containers never see the companion key; only the server's gate does.
         Assert.DoesNotContain("harness-companion-proxy-key", web, StringComparison.Ordinal);
         var server = Deploy("kubernetes/server.yaml");
-        var core = server[server.IndexOf("        - name: server\n", StringComparison.Ordinal)..server.IndexOf("        - name: exec-runtime", StringComparison.Ordinal)];
-        var execution = server[server.IndexOf("        - name: exec-runtime", StringComparison.Ordinal)..];
+        var core = server[server.IndexOf("        - name: server\n", StringComparison.Ordinal)..];
+        var execution = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Execution/OwnerPodTemplate.cs"));
         Assert.Matches(@"(?s)name: ApiAccess__CompanionProxyKey\s+valueFrom:\s+secretKeyRef:\s+name: harness-companion-proxy-key", core);
         Assert.DoesNotContain("harness-companion-proxy-key", execution, StringComparison.Ordinal);
         Assert.DoesNotContain("companion-tls", server, StringComparison.Ordinal);

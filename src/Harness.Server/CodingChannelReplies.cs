@@ -53,7 +53,7 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
         }
         if (turn is null) return null;
 
-        var root = ExecRootDescriptor.Project(turn.AgentId, turn.ProjectId);
+        var root = ExecRootDescriptor.Project(ownerUserId, turn.AgentId, turn.ProjectId);
         var lines = new List<string>
         {
             $"Changed {turn.FilesChanged} file(s), +{turn.Insertions}/-{turn.Deletions}, on {turn.BranchName} (commit {turn.Commit[..12]})."

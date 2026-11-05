@@ -3,8 +3,7 @@ services:
     build:
       context: .
       dockerfile: web/Dockerfile
-    # Loopback by default: a port published on every interface is also reachable from the
-    # execution network through its gateway (docs/setup.md#compose-network-isolation).
+    # Loopback by default: nothing here is an account-checked public service (docs/setup.md).
     ports:
       - "${HARNESS_BIND_ADDRESS:-127.0.0.1}:${HARNESS_PORT:-8080}:80"
     # The web proxy key: rendered into the /api proxy's X-Harness-Proxy-Key header at start
@@ -68,8 +67,6 @@ services:
       WebSearch__StatePath: /var/lib/harness/web-search
       Workspaces__RootPath: /var/lib/harness/workspaces
       Tools__RootPath: /var/lib/harness/tools
-      ExecutionRuntime__SocketPath: /run/harness-exec/runtime.sock
-      ExecutionRuntime__TokenPath: /run/harness-exec/token
       CODEX_HOME: /var/lib/harness/codex
       Codex__ExecutablePath: /usr/local/bin/codex
       Codex__HomePath: /var/lib/harness/codex
@@ -87,7 +84,6 @@ services:
       - channel-data:/var/lib/harness/channels
       - web-search-data:/var/lib/harness/web-search
       - tools-data:/var/lib/harness/tools
-      - exec-control:/run/harness-exec
     tmpfs:
       - /tmp:size=1073741824,mode=1777
     read_only: true
@@ -102,14 +98,37 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      exec-runtime:
-        condition: service_healthy
+      volume-init:
+        condition: service_completed_successfully
+      migrate-schema:
+        condition: service_completed_successfully
 
-  exec-init:
+  # The one schema path; the serving process refuses a schema version other than its own.
+  migrate-schema:
     build:
       context: .
       dockerfile: src/Harness.Server/Dockerfile
-      target: exec-runtime
+    command: ["--migrate"]
+    environment:
+      ConnectionStrings__PostgresMigration: Host=postgres;Port=5432;Database=harness;Username=harness;Password=harness;Timeout=3
+      LlamaCpp__ReservedCompletionTokens: ${HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS:-4096}
+      Embeddings__Dimensions: ${HARNESS_EMBEDDINGS_DIMENSIONS:-768}
+    read_only: true
+    user: "1654:1654"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Compose has no owner Pods: the server reports execution as unsupported (docs/setup.md), with no shell,
+  # git or language work, and never runs any of it itself. It still needs its own storage laid out.
+  volume-init:
+    build:
+      context: .
+      dockerfile: src/Harness.Server/Dockerfile
     entrypoint:
       - /bin/bash
       - -euo
@@ -117,44 +136,18 @@ services:
       - -c
     command:
       - |
-        # An empty named volume can be repopulated from the image on a later
-        # mount, restoring root ownership. Keep one inert file as its anchor.
-        # Reclaim only the volume root long enough to create or validate the
-        # inert anchor. Root has no DAC override capability, so this ordering
-        # is required when a prior init already made the root private to 1654.
-        trap 'init_exit=$$?; chown 1654:1654 /workspaces || init_exit=1; chmod 0750 /workspaces || init_exit=1; exit "$${init_exit}"' EXIT
-        chown 0:0 /workspaces
-        chmod 0700 /workspaces
-        if [ -e /workspaces/.harness-volume ] || [ -L /workspaces/.harness-volume ]; then
-          test ! -L /workspaces/.harness-volume
-          test -f /workspaces/.harness-volume
-        else
-          install -m 0640 -o 1654 -g 1654 /dev/null /workspaces/.harness-volume
-        fi
-        chown 1654:1654 /workspaces/.harness-volume
-        chmod 0640 /workspaces/.harness-volume
+        # The named volume is the store, so the marker that says so belongs in it.
         chown 1654:1654 /workspaces
         chmod 0750 /workspaces
-        trap - EXIT
-        chown 0:1654 /run/harness-exec
-        chmod 0770 /run/harness-exec
-        umask 0027
-        if [ ! -s /run/harness-exec/token ]; then
-          dd if=/dev/urandom bs=32 count=1 status=none | base64 > /run/harness-exec/token.new
-          chown 0:1654 /run/harness-exec/token.new
-          chmod 0640 /run/harness-exec/token.new
-          mv /run/harness-exec/token.new /run/harness-exec/token
+        install -d -m 0750 -o 1654 -g 1654 /workspaces/users
+        if [ ! -e /workspaces/.harness-backing ]; then
+          install -m 0640 -o 1654 -g 1654 /dev/null /workspaces/.harness-backing
         fi
-        chown 0:1654 /run/harness-exec/token
-        chmod 0640 /run/harness-exec/token
-        install -d -m 0700 -o 1654 -g 1654 /run/harness-exec/tmp
-        # Language packs: written by the server, mounted read-only into the sidecar.
         chown 1654:1654 /tools
         chmod 0755 /tools
     volumes:
       - workspace-data:/workspaces
       - tools-data:/tools
-      - exec-control:/run/harness-exec
     network_mode: none
     read_only: true
     user: "0:0"
@@ -165,46 +158,6 @@ services:
       - FOWNER
     security_opt:
       - no-new-privileges:true
-
-  exec-runtime:
-    build:
-      context: .
-      dockerfile: src/Harness.Server/Dockerfile
-      target: exec-runtime
-    environment:
-      HARNESS_EXEC_WORKSPACE_ROOT: /workspaces
-      HARNESS_EXEC_RUNTIME_SOCKET: /run/harness-exec/runtime.sock
-      HARNESS_EXEC_CONTROL_FILE: /run/harness-exec/token
-      HARNESS_EXEC_LOCALE: ${HARNESS_EXEC_LOCALE:-en_US.UTF-8}
-      HARNESS_EXEC_TIME_ZONE: ${HARNESS_EXEC_TIME_ZONE:-America/Phoenix}
-      TMPDIR: /run/harness-exec/tmp
-    # Agent commands run here. The server is reached only through the exec-control socket, so
-    # this service has its own network: outbound access, but no route to the server, web or
-    # PostgreSQL containers (docs/setup.md#compose-network-isolation).
-    networks:
-      - execution
-    volumes:
-      - workspace-data:/workspaces
-      - tools-data:/opt/harness-tools:ro
-      - exec-control:/run/harness-exec
-    read_only: true
-    shm_size: 1gb
-    tmpfs:
-      - /tmp:size=1073741824,mode=1777
-    user: "1654:1654"
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    healthcheck:
-      test: ["CMD-SHELL", "token=$$(tr -d '\\n' </run/harness-exec/token) && curl --silent --fail --unix-socket /run/harness-exec/runtime.sock --header \"Authorization: Bearer $${token}\" http://localhost/health/live >/dev/null"]
-      interval: 2s
-      timeout: 2s
-      retries: 15
-    stop_grace_period: 15s
-    depends_on:
-      exec-init:
-        condition: service_completed_successfully
 
   postgres:
     image: pgvector/pgvector:pg18
@@ -221,12 +174,6 @@ services:
       timeout: 3s
       retries: 15
 
-networks:
-  # web, server and postgres.
-  default: {}
-  # exec-runtime only.
-  execution: {}
-
 volumes:
   postgres-data:
   workspace-data:
@@ -235,4 +182,3 @@ volumes:
   channel-data:
   web-search-data:
   tools-data:
-  exec-control:

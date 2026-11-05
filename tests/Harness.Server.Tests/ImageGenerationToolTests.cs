@@ -240,7 +240,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     : Sse(HttpStatusCode.OK, TextStream("Image result.")))));
             var workspace = Workspace(fixture);
             if (sourceImage)
-                await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "source.png"), bytes);
+                await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "source.png"), bytes);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             await ExecuteClaimedRunAsync(fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
@@ -279,7 +279,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.Equal(42, result.RootElement.GetProperty("generation").GetProperty("seed").GetInt64());
                     var relativePath = result.RootElement.GetProperty("workspace_path").GetString()!;
                     Assert.Equal(expectedBytes, await File.ReadAllBytesAsync(Path.Combine(
-                        workspace.EnsureAgentWorkspace(fixture.AgentId), relativePath)));
+                        workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), relativePath)));
                 }
                 else if (!configured) Assert.Contains("image-generation default", content, StringComparison.Ordinal);
                 Assert.False(await reader.ReadAsync());
@@ -308,7 +308,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
             if (!succeeds)
             {
-                var outbox = Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "outbox");
+                var outbox = Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "outbox");
                 Assert.True(!Directory.Exists(outbox) || !Directory.EnumerateFiles(outbox, "*", SearchOption.AllDirectories).Any());
             }
             await using var toolIdQuery = new NpgsqlCommand(

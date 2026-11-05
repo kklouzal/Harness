@@ -81,7 +81,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "wav" => "audio/wav",
                     _ => "video/x-matroska"
                 };
-                var source = Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "viewed.bin");
+                var source = Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "viewed.bin");
                 await File.WriteAllBytesAsync(source, bytes);
                 var executor = new DelegateTurnExecutor(async (_, request, token) =>
                 {
@@ -106,7 +106,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 query.Parameters.AddWithValue("run", fixture.RunId);
                 var toolId = (Guid)(await query.ExecuteScalarAsync())!;
                 await using var factory = new DatabaseApplicationFactory(fixture.ConnectionString,
-                    new CurrentUser(fixture.UserId, "Preview owner"), workspace.RootPath);
+                    new CurrentUser(fixture.UserId, "Preview owner"), workspace.ManagedRootPath);
                 using var client = factory.CreateClient();
                 var endpoint = $"/api/tool-executions/{toolId}/media";
                 using var metadata = await client.GetAsync(endpoint);
@@ -129,7 +129,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(bytes, await download.Content.ReadAsByteArrayAsync());
                 Assert.Equal("attachment", download.Content.Headers.ContentDisposition?.DispositionType);
                 await using var hiddenFactory = new DatabaseApplicationFactory(fixture.ConnectionString,
-                    new CurrentUser(Guid.NewGuid(), "Other owner"), workspace.RootPath);
+                    new CurrentUser(Guid.NewGuid(), "Other owner"), workspace.ManagedRootPath);
                 using var hiddenClient = hiddenFactory.CreateClient();
                 using var hiddenMetadata = await hiddenClient.GetAsync(endpoint);
                 using var hiddenContent = await hiddenClient.GetAsync(endpoint + "/content");
@@ -149,7 +149,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             finally
             {
                 await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-                Directory.Delete(workspace.RootPath, true);
+                Directory.Delete(workspace.ManagedRootPath, true);
             }
         }
     }

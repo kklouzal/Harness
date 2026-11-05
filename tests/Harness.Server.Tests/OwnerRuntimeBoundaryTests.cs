@@ -1,0 +1,399 @@
+using System.Net;
+using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// What a consumer of owner runtimes may and may not do (spec 12, 13.2, 13.3, AC33, AC36, AC38-40, AC44, AC50,
+// AC80, AC85). Real Pods are the staging suite's: every Kubernetes and component fact here is a test double,
+// except the socket-path test, which makes real connections at the longest supported path.
+public sealed class OwnerRuntimeBoundaryTests : IDisposable
+{
+    private readonly string _root = Directory.CreateTempSubdirectory("harness-owner-boundary-").FullName;
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    public void Dispose() { if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true); }
+
+    private sealed class PerOwner(params (Guid Owner, IExecRuntime Runtime)[] runtimes) : IOwnerRuntimes
+    {
+        internal List<(Guid, OwnerRuntimePurpose)> Acquired { get; } = [];
+        public IReadOnlyCollection<Guid> RunningOwners => runtimes.Select(item => item.Owner).ToArray();
+        public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
+        {
+            Acquired.Add((owner, purpose));
+            return Task.FromResult(new OwnerRuntimeLease(owner, Guid.NewGuid(), Runtime(owner), null!, () => { }));
+        }
+        private IExecRuntime Runtime(Guid owner) => runtimes.Single(item => item.Owner == owner).Runtime;
+        public IExecRuntime? TryRunning(Guid owner) => runtimes.Where(item => item.Owner == owner).Select(item => item.Runtime).FirstOrDefault();
+        public INativeWorkerClient? TryRunningNative(Guid owner) => null;
+        public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) =>
+            Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
+        public void MarkActivity(Guid owner) { }
+    }
+
+    private sealed class Git : IExecRuntime
+    {
+        internal List<GitRunRequest> Requests { get; } = [];
+        public Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token)
+        {
+            Requests.Add(request);
+            return Task.FromResult(new GitRunResult("succeeded", 0, [], [], false, false, 0, null));
+        }
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    // AC33: the root names its owner, the owner selects the runtime, and the owner never goes on the wire.
+    [Fact]
+    public async Task GitGoesToTheRootsOwnerAndARootWithoutOneIsRefused()
+    {
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        var (firstRuntime, secondRuntime) = (new Git(), new Git());
+        var owners = new PerOwner((first, firstRuntime), (second, secondRuntime));
+        var client = new GitRunnerClient(owners);
+        var agent = Guid.NewGuid();
+
+        var project = Guid.NewGuid();
+        await client.RunAsync(ExecRootDescriptor.Project(first, agent, project), ["status"], cancellationToken: Token);
+        Assert.Single(firstRuntime.Requests);
+        Assert.Empty(secondRuntime.Requests);
+        Assert.Equal((first, OwnerRuntimePurpose.Git), Assert.Single(owners.Acquired));
+
+        await client.RunAsync(ExecRootDescriptor.Project(second, agent, project), ["status"], cancellationToken: Token);
+        Assert.Single(secondRuntime.Requests);
+        Assert.DoesNotContain(second.ToString("D"), JsonSerializer.Serialize(secondRuntime.Requests[0], new JsonSerializerOptions(JsonSerializerDefaults.Web)), StringComparison.Ordinal);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => client.RunAsync(ExecRootDescriptor.Project(Guid.Empty, agent, project), ["status"], cancellationToken: Token));
+    }
+
+    // AC36: a passive git read reports the stopped environment and starts nothing.
+    [Fact]
+    public async Task APassiveGitReadOnAStoppedEnvironmentStartsNothing()
+    {
+        var owners = new TestOwnerRuntimes();
+        var client = new GitRunnerClient(owners);
+        var root = ExecRootDescriptor.Project(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()).IfRunning();
+        var stopped = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => client.RunAsync(root, ["status"], cancellationToken: Token));
+        Assert.Equal(OwnerRuntimeUnavailableException.Stopped, stopped.Code);
+        Assert.Equal(0, owners.AcquireAttempts);
+
+        // The same read of an explicit action may start it, and here says plainly that it cannot.
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            client.RunAsync(root with { RunningOnly = false }, ["status"], cancellationToken: Token));
+        Assert.Equal(OwnerRuntimeUnavailableException.NoRuntime, refused.Code);
+        Assert.Equal(1, owners.AcquireAttempts);
+    }
+
+    // AC85 (HTTP half), AC36: a run that never needs the runtime never acquires it, and closing it starts nothing.
+    [Fact]
+    public async Task ARunHoldsNoLeaseUntilItNeedsTheRuntimeThenOneUntilClosed()
+    {
+        var runtime = new NoopExecRuntime();
+        var owners = new TestOwnerRuntimes(runtime);
+        var owner = Guid.NewGuid();
+        var retained = new RetainedExecRuntime(owners, owner, OwnerRuntimePurpose.Run);
+        await retained.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), Token);
+        Assert.Empty(await retained.ListInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), Token));
+        Assert.Null(retained.FileExecutionFence);
+        Assert.Empty(owners.Acquired);
+
+        // First use acquires; the gap between tool calls keeps it, and many calls share it.
+        await Assert.ThrowsAsync<NotSupportedException>(() => retained.ExecuteAsync(
+            ExecRootDescriptor.Agent(owner, Guid.NewGuid()), Guid.NewGuid(), "true", TimeSpan.FromSeconds(1), Guid.NewGuid(), Token));
+        await Assert.ThrowsAsync<NotSupportedException>(() => retained.ExecuteAsync(
+            ExecRootDescriptor.Agent(owner, Guid.NewGuid()), Guid.NewGuid(), "true", TimeSpan.FromSeconds(1), Guid.NewGuid(), Token));
+        Assert.Equal((owner, OwnerRuntimePurpose.Run), Assert.Single(owners.Acquired));
+        Assert.Equal(1, owners.LiveLeases);
+        Assert.NotNull(retained.FileExecutionFence);
+        await retained.DisposeAsync();
+        Assert.Equal(0, owners.LiveLeases);
+    }
+
+    // AC40: a failed start reaches the caller as the coordinator's own error, with nothing run anywhere.
+    [Fact]
+    public async Task AnUnavailableRuntimeIsAnExplicitErrorAndNotAFallback()
+    {
+        await using var retained = new RetainedExecRuntime(new UnsupportedOwnerRuntimes(), Guid.NewGuid(), OwnerRuntimePurpose.Run);
+        var marker = Path.Combine(_root, "must-not-exist");
+        var failure = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => retained.ExecuteAsync(
+            ExecRootDescriptor.Agent(Guid.NewGuid(), Guid.NewGuid()), Guid.NewGuid(), $"touch {marker}", TimeSpan.FromSeconds(1), Guid.NewGuid(), Token));
+        Assert.Equal(OwnerRuntimeUnavailableException.NoRuntime, failure.Code);
+        Assert.False(File.Exists(marker));
+    }
+
+    // AC44, spec 12.2: an owner's tree appears only on the provisioned store, through no link.
+    [Fact]
+    public void AnOwnersTreeIsCreatedOnlyOnTheProvisionedStore()
+    {
+        var owner = Guid.NewGuid();
+        var workspaces = new WorkspaceSettings(_root);
+        Assert.Equal(Path.Combine(_root, "users", owner.ToString("D")), workspaces.OwnerRoot(owner));
+        Assert.Throws<ArgumentException>(() => workspaces.OwnerRoot(Guid.Empty));
+
+        var unmounted = Assert.Throws<OwnerRuntimeUnavailableException>(() => workspaces.EnsureOwner(owner));
+        Assert.Equal(OwnerRuntimeUnavailableException.StorageUnavailable, unmounted.Code);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(_root));
+
+        // The marker without users: provisioning did not finish. Nothing is created to make up for it.
+        File.WriteAllText(Path.Combine(_root, WorkspaceSettings.BackingMarkerName), "");
+        Assert.Throws<OwnerRuntimeUnavailableException>(() => workspaces.EnsureOwner(owner));
+        Assert.False(Directory.Exists(Path.Combine(_root, "users")));
+
+        // users replaced by a link leads somewhere else, and is refused.
+        var elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        Directory.CreateSymbolicLink(Path.Combine(_root, "users"), elsewhere);
+        Assert.Throws<OwnerRuntimeUnavailableException>(() => workspaces.EnsureOwner(owner));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(elsewhere));
+        File.Delete(Path.Combine(_root, "users"));
+
+        Directory.CreateDirectory(Path.Combine(_root, "users"));
+        Assert.Equal(workspaces.OwnerRoot(owner), workspaces.EnsureOwner(owner).RootPath);
+        var agent = Guid.NewGuid();
+        Assert.Equal(Path.Combine(workspaces.OwnerRoot(owner), agent.ToString("D")), workspaces.EnsureAgentWorkspace(owner, agent));
+    }
+
+    // AC33: two owners' same IDs are two places on the server and one shape inside each Pod.
+    [Fact]
+    public async Task TwoOwnersResolveToTheirOwnTreesAndTheSameInsideEachPod()
+    {
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        var resolver = TestWorkspaces.Create(_root).AgentRoots();
+        var (agent, conversation) = (Guid.NewGuid(), Guid.NewGuid());
+        var one = await resolver.ResolveAsync(first, agent, conversation, Token);
+        var two = await resolver.ResolveAsync(second, agent, conversation, Token);
+        Assert.NotEqual(one.ServerPath, two.ServerPath);
+        Assert.StartsWith(Path.Combine(_root, "users", first.ToString("D")), one.ServerPath, StringComparison.Ordinal);
+        Assert.Equal(one.ExecPath, two.ExecPath);
+        Assert.Equal($"/workspaces/{agent:D}", one.ExecPath);
+        // The lexical helpers look only at trailing segments, so the longer prefix changes nothing.
+        Assert.Equal(one.ExecPath, ExecutionRootLayout.ExecVisiblePath(one.ServerPath));
+        Assert.Equal("inbox", ExecutionRootLayout.ManagedAreaDirectory(one.ServerPath, "inbox"));
+    }
+
+    // Spec 12.1: secrets stay out of everything a Pod or the shared parents can reach.
+    [Theory]
+    [InlineData("/var/lib/harness/workspaces/users/key")]
+    [InlineData("/var/lib/harness/native/key")]
+    [InlineData("/run/hc/key")]
+    public void ServerOnlySecretsAreRefusedInsideEveryExposedRoot(string path)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [UpstreamCredentialProtector.KeyPathSetting] = path,
+            ["WebSearch:StatePath"] = Path.GetDirectoryName(path),
+            ["ProjectStorage:CredentialPath"] = Path.GetDirectoryName(path)
+        }).Build();
+        Assert.Throws<InvalidOperationException>(() => new UpstreamCredentialProtector(configuration));
+        Assert.Throws<InvalidOperationException>(() => new WebSearchSettingsStore(configuration));
+        Assert.Throws<InvalidOperationException>(() => new ProjectStorageCredentialStore(configuration));
+    }
+
+    // Spec 14: the fixed template, with the admission policy that pins it.
+    [Fact]
+    public void ThePodTemplateIsWhatTheAdmissionPolicyPins()
+    {
+        var settings = new OwnerRuntimeSettings("harness-execution", "k8s-cp-03", "harness-exec-runtime:t", "harness-native-worker:t",
+            "/srv/harness/workspaces", "/srv/harness/native", "/run/hc", "/srv/harness/tools", "/var/lib/harness/workspaces", "/var/lib/harness/native", "/run/hc",
+            6, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1));
+        var (owner, generation) = (Guid.NewGuid(), Guid.NewGuid());
+        using var pod = JsonDocument.Parse(JsonSerializer.Serialize(OwnerPodTemplate.Build(settings, owner, generation)));
+        var spec = pod.RootElement.GetProperty("spec");
+        JsonElement Container(string name) => spec.GetProperty("containers").EnumerateArray().Single(item => item.GetProperty("name").GetString() == name);
+        string[] Mounts(string name) => Container(name).GetProperty("volumeMounts").EnumerateArray().Select(item => item.GetProperty("name").GetString()!).ToArray();
+
+        // AC50: the native worker sees no workspace, so no nested remote mount can reach it, and neither sees the other's control.
+        Assert.DoesNotContain("workspaces", Mounts("native"));
+        Assert.DoesNotContain("exec-control", Mounts("native"));
+        Assert.DoesNotContain("native-home", Mounts("exec"));
+        Assert.DoesNotContain("native-control", Mounts("exec"));
+        Assert.Equal("HostToContainer", Container("exec").GetProperty("volumeMounts").EnumerateArray()
+            .Single(item => item.GetProperty("name").GetString() == "workspaces").GetProperty("mountPropagation").GetString());
+        var volumes = spec.GetProperty("volumes").EnumerateArray().ToDictionary(item => item.GetProperty("name").GetString()!);
+        Assert.Equal($"/srv/harness/workspaces/users/{owner:D}", volumes["workspaces"].GetProperty("hostPath").GetProperty("path").GetString());
+        Assert.All(volumes.Values.Where(volume => volume.TryGetProperty("hostPath", out _)),
+            volume => Assert.Equal("Directory", volume.GetProperty("hostPath").GetProperty("type").GetString()));
+        Assert.Contains(Container("exec").GetProperty("env").EnumerateArray(), item => item.GetProperty("name").GetString() == "TMPDIR");
+
+        var policy = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../deploy/kubernetes/execution.yaml"));
+        Assert.Contains(OwnerPodTemplate.InitializerCommand, policy, StringComparison.Ordinal);
+        Assert.Equal(OwnerPodTemplate.InitializerCommand,
+            spec.GetProperty("initContainers")[0].GetProperty("command")[2].GetString());
+    }
+
+    // AC80: the longest component path is exactly the platform's bound, and real connections work at it.
+    [Fact]
+    public async Task BothComponentsAnswerAtTheLongestSupportedSocketPathAndLongerIsRefused()
+    {
+        var (owner, generation) = (Guid.NewGuid(), Guid.NewGuid());
+        // <control>/<36>/<36>/native/runtime.sock leaves 13 bytes of the 107 for the root. Not the configured
+        // temporary directory, which may already be longer than that.
+        var control = "/tmp/" + Guid.NewGuid().ToString("N")[..8];
+        var parent = Directory.CreateDirectory(control).FullName;
+        OwnerRuntimeSettings Settings(string root) => new("ns", "node", "e", "n", "/h/w", "/h/n", "/h/c", "/h/t", _root, _root, root,
+            1, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+        var settings = Settings(control);
+        settings.Validate();
+        var longest = settings.ControlSocketPath(owner, generation, OwnerRuntimeSettings.ComponentNative);
+        Assert.Equal(OwnerRuntimeSettings.MaximumSocketPathBytes, System.Text.Encoding.UTF8.GetByteCount(longest));
+        Assert.Throws<InvalidOperationException>(() => Settings(control + "x").Validate());
+
+        const string podUid = "pod-uid";
+        await using var execution = await ComponentAsync(settings, owner, generation, OwnerRuntimeSettings.ComponentExecution, podUid, ExecRuntimeClient.ControlProtocolVersion);
+        await using var native = await ComponentAsync(settings, owner, generation, OwnerRuntimeSettings.ComponentNative, podUid, NativeWorkerClient.ProtocolVersion);
+        var connector = new OwnerRuntimeConnector(settings, TimeProvider.System);
+        await using var connection = await connector.ConnectAsync(owner, generation, podUid, Token);
+        Assert.False(await connector.BothComponentsGoneAsync(owner, generation, Token));
+
+        // A recycled name is not continuity: another Pod's identity is refused.
+        await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() => connector.ConnectAsync(owner, generation, "another-pod", Token));
+        Directory.Delete(parent, recursive: true);
+    }
+
+    private static async Task<WebApplication> ComponentAsync(OwnerRuntimeSettings settings, Guid owner, Guid generation, string component, string podUid, int protocol)
+    {
+        Directory.CreateDirectory(settings.ServerControlLeaf(owner, generation, component));
+        await File.WriteAllTextAsync(settings.ControlTokenPath(owner, generation, component), new string('t', 44));
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseKestrel(options => options.ListenUnixSocket(settings.ControlSocketPath(owner, generation, component)));
+        var app = builder.Build();
+        app.MapGet("/v1/identity", () => Results.Ok(new { owner, generation, podUid, protocol, runtime = RuntimeIdentity.Current }));
+        await app.StartAsync();
+        return app;
+    }
+
+    // The coordinator sits under everything that takes a lease, and its recovery touches durable stores: this is
+    // the composition production runs, whose validation would refuse a dependency cycle at start.
+    [PostgreSqlFact]
+    public async Task ThePodCoordinatorComposesWithTheWholeServer()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"compose-{Guid.NewGuid():N}", "Compose"));
+        try
+        {
+            var settings = new OwnerRuntimeSettings("harness-execution", "node", "e", "n", "/h/w", "/h/n", "/h/c", "/h/t", _root, _root, "/run/hc",
+                1, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
+            await using var factory = new DatabaseApplicationFactory(cs, owner, _root, services =>
+            {
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddOwnerRuntimes(settings);
+                services.RemoveAll<IHostedService>();
+            });
+            using var client = factory.CreateClient();
+            Assert.IsType<OwnerRuntimeCoordinator>(factory.Services.GetRequiredService<IOwnerRuntimes>());
+            Assert.IsType<OwnerGenerationRecovery>(Assert.Single(factory.Services.GetServices<IOwnerRuntimeRecovery>()));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    // Spec 13.2: these answer from a stopped environment, and starting one would defeat idle stop.
+    [PostgreSqlFact]
+    public async Task PollingRoutesReportStoppedAndWakeNothing()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"passive-{Guid.NewGuid():N}", "Passive"));
+        var owners = new TestOwnerRuntimes();
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, owner, _root, services =>
+            {
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(owners);
+            });
+            using var client = factory.CreateClient();
+            using var runtime = await client.GetAsync("/api/runtime", Token);
+            Assert.Equal(HttpStatusCode.OK, runtime.StatusCode);
+            using (var body = JsonDocument.Parse(await runtime.Content.ReadAsStringAsync(Token)))
+                Assert.Equal("stopped", body.RootElement.GetProperty("execution_status").GetString());
+            using var packs = await client.GetAsync("/api/language-packs/runtime", Token);
+            Assert.Equal(HttpStatusCode.OK, packs.StatusCode);
+            using (var body = JsonDocument.Parse(await packs.Content.ReadAsStringAsync(Token)))
+                Assert.Equal("stopped", body.RootElement.GetProperty("status").GetString());
+            Assert.Equal(0, owners.AcquireAttempts);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    // AC36: the status line of one owner carries no other owner's cgroup, and a stopped Pod is not asked.
+    [Fact]
+    public async Task ResourceBudgetsAreKeptPerOwnerAndAStoppedPodIsNotAsked()
+    {
+        var (first, second, stopped) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var owners = new PerOwner((first, new Budget("1 vCPU")), (second, new Budget("9 vCPU")));
+        var service = new RuntimeContextStatusService(ownerRuntimes: owners);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "provider", "llama.cpp",
+            new Uri("http://localhost/"), "model", TimeSpan.FromSeconds(30), true, 0);
+        Assert.Contains("1 vCPU", await service.CreateAsync(first, provider, null, 100, 1000, Token), StringComparison.Ordinal);
+        var other = await service.CreateAsync(second, provider, null, 100, 1000, Token);
+        Assert.Contains("9 vCPU", other, StringComparison.Ordinal);
+        Assert.DoesNotContain("1 vCPU", other, StringComparison.Ordinal);
+        var none = await service.CreateAsync(stopped, provider, null, 100, 1000, Token);
+        Assert.DoesNotContain("vCPU /", none, StringComparison.Ordinal);
+        Assert.Empty(owners.Acquired);
+    }
+
+    private sealed class Budget(string cpu) : IExecRuntime
+    {
+        public Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
+            Task.FromResult(new ExecutionResourceBudget(cpu, "3.0 GiB", "100 pids"));
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    // AC38: compression is fenced on the wire, so a stale generation refuses it and the drain sees it as live work.
+    [Fact]
+    public async Task CompressionTravelsUnderTheGenerationFence()
+    {
+        var token = Path.Combine(_root, "token");
+        await File.WriteAllTextAsync(token, new string('t', 44), Token);
+        string? body = null;
+        using var http = new HttpClient(new StubHandler(async request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/v1/media/compress") body = await request.Content!.ReadAsStringAsync();
+            if (request.RequestUri!.AbsolutePath == "/v1/file-executions/state")
+                return Reply("""{"fence":{"runtimeInstanceId":"11111111-1111-4111-8111-111111111111","generation":0},"resetting":false,"occupied":0,"retained":0,"capacity":65536}""");
+            if (request.RequestUri!.AbsolutePath == "/v1/file-executions/reset")
+                return Reply("""{"fence":{"runtimeInstanceId":"11111111-1111-4111-8111-111111111111","generation":1},"settlementConfirmed":true}""");
+            if (request.RequestUri!.AbsolutePath == "/health/live") return Reply("{}");
+            return Reply("""{"succeeded":true,"error":null}""");
+        }))
+        { BaseAddress = new Uri("http://harness-exec-runtime/") };
+        using var client = new ExecRuntimeClient(http, token);
+        var attempt = new MediaCompressionAttempt(Guid.NewGuid(), "wav", "wav", "output.wav", 30);
+
+        // Before this generation's recovery there is no fence to send, so nothing is sent.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.CompressMediaAsync(attempt, Token));
+        Assert.Null(body);
+
+        await client.RecoverFileExecutionsAsync(Token);
+        Assert.True((await client.CompressMediaAsync(attempt, Token)).Succeeded);
+        using var wire = JsonDocument.Parse(body!);
+        Assert.Equal(1, wire.RootElement.GetProperty("fileFence").GetProperty("generation").GetInt64());
+        Assert.NotEqual(Guid.Empty, wire.RootElement.GetProperty("executionId").GetGuid());
+        Assert.Equal(attempt.JobId, wire.RootElement.GetProperty("attempt").GetProperty("jobId").GetGuid());
+    }
+
+    private static HttpResponseMessage Reply(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json") };
+
+    private sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => respond(request);
+    }
+}

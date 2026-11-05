@@ -23,7 +23,7 @@ internal static class ConversationEvents
         IHostApplicationLifetime applicationLifetime,
         AssistantDeltaBroadcaster deltaBroadcaster,
         SseBaselineIdGenerator baselineIds,
-        IExecRuntime execRuntime,
+        IOwnerRuntimes ownerRuntimes,
         ExecJobSchedulingPolicy schedulingPolicy,
         ILoggerFactory loggerFactory)
     {
@@ -90,7 +90,7 @@ internal static class ConversationEvents
                     conversationId,
                     currentIdentity.User.Id,
                     queryPlan,
-                    execRuntime,
+                    ownerRuntimes,
                     schedulingPolicy,
                     logger,
                     cancellationToken);
@@ -206,7 +206,7 @@ internal static class ConversationEvents
                         conversationId,
                         currentIdentity.User.Id,
                         queryPlan,
-                        execRuntime,
+                        ownerRuntimes,
                         schedulingPolicy,
                         logger,
                         cancellationToken,
@@ -278,7 +278,7 @@ internal static class ConversationEvents
                     || snapshot.InteractiveSessions.Any(session => session.CompletedAt is null))
                 {
                     var interactiveSessions = await TryListInteractiveSessionsAsync(
-                        execRuntime,
+                        ownerRuntimes,
                         configuration.GetConnectionString("Postgres"),
                         currentIdentity.User.Id,
                         snapshot.AgentId,
@@ -741,7 +741,7 @@ internal static class ConversationEvents
         Guid conversationId,
         Guid ownerUserId,
         SnapshotQueryPlan queryPlan,
-        IExecRuntime execRuntime,
+        IOwnerRuntimes ownerRuntimes,
         ExecJobSchedulingPolicy schedulingPolicy,
         ILogger logger,
         CancellationToken cancellationToken,
@@ -876,7 +876,7 @@ internal static class ConversationEvents
         }
         await transaction.CommitAsync(cancellationToken);
         var listedInteractiveSessions = await TryListInteractiveSessionsAsync(
-            execRuntime, connectionString, ownerUserId, agentId, runs, logger, cancellationToken);
+            ownerRuntimes, connectionString, ownerUserId, agentId, runs, logger, cancellationToken);
         var interactiveSessions = listedInteractiveSessions
             ?? interactiveFallback
             ?? [];
@@ -910,7 +910,7 @@ internal static class ConversationEvents
     }
 
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
-        IExecRuntime execRuntime,
+        IOwnerRuntimes ownerRuntimes,
         string? connectionString,
         Guid ownerUserId,
         Guid agentId,
@@ -923,8 +923,10 @@ internal static class ConversationEvents
             return [];
         try
         {
-            var harness = await execRuntime.ListInteractiveSessionsAsync(
-                agentId, activeRun.Id, cancellationToken);
+            // Passive: a stopped environment has no sessions to report, and this never starts one.
+            IReadOnlyList<InteractiveSessionSummary> harness = ownerRuntimes.TryRunning(ownerUserId) is { } runtime
+                ? await runtime.ListInteractiveSessionsAsync(agentId, activeRun.Id, cancellationToken)
+                : [];
             var devices = await DeviceTerminals.ListAsync(connectionString, ownerUserId, agentId, activeRun.Id, cancellationToken);
             return devices.Count == 0 ? harness : [.. harness, .. devices];
         }

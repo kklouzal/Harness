@@ -117,6 +117,7 @@ internal sealed class DatabaseApplicationFactory(
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        if (workspaceRoot is not null) TestWorkspaces.Provision(workspaceRoot);
         builder.ConfigureAppConfiguration(configuration => configuration.AddInMemoryCollection(
             new Dictionary<string, string?>
             {
@@ -130,8 +131,8 @@ internal sealed class DatabaseApplicationFactory(
             services.AddSingleton<ICodexStartupAdmission, TestCodexStartupAdmission>();
             services.RemoveAll<CurrentIdentity>();
             services.AddSingleton(new CurrentIdentity(user));
-            services.RemoveAll<IExecRuntime>();
-            services.AddSingleton<IExecRuntime, NoopExecRuntime>();
+            services.RemoveAll<IOwnerRuntimes>();
+            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new NoopExecRuntime()));
             configureServices?.Invoke(services);
         });
     }

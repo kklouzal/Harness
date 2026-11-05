@@ -8,8 +8,8 @@ namespace Harness.Server.Tests;
 // unambiguous corrections are applied, always with a reported note.
 public sealed class PlaywrightPageUsabilityTests : IDisposable
 {
-    private readonly string _workspaceRoot = Path.Combine(
-        Path.GetTempPath(), "harness-playwright-usability", Guid.NewGuid().ToString("N"));
+    private readonly string _workspaceRoot = Directory.CreateDirectory(Path.Combine(
+        Path.GetTempPath(), "harness-playwright-usability", Guid.NewGuid().ToString("N"))).FullName;
 
     // Exact stdout of pinned @playwright/cli 0.1.19 `--json open -- http://127.0.0.1:8765/`
     // with nothing listening (exit code 1): the cause is nested under "result".
@@ -323,7 +323,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
                 outcome == "succeeded" ? null : "Error: net::ERR_CONNECTION_REFUSED"));
         }
         return new PlaywrightSessionManager(
-            new WorkspaceSettings(_workspaceRoot), startSweeper: false, runner: Run);
+            new OwnerWorkspace(_workspaceRoot), startSweeper: false, runner: Run);
     }
 
     private static PlaywrightPageTool.Arguments Parse(string json)

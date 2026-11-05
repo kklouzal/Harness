@@ -10,8 +10,8 @@ its measured bounds, and the known differences of shares.
 ## Layout: the share is the project directory
 
 The share is mounted **directly at the project directory**,
-`<workspace root>/projects/<project-id>` (host `/srv/harness/workspaces/projects/<id>`, server
-`Workspaces:RootPath/projects/<id>`, sidecar `/workspaces/projects/<id>`).
+`<workspace root>/users/<owner-id>/projects/<project-id>` (host `/srv/harness/workspaces/users/<owner>/projects/<id>`, server
+`Workspaces:RootPath/users/<owner>/projects/<id>`, that owner's execution container `/workspaces/projects/<id>`).
 
 This is a recorded deviation from the report's wording (`/srv/harness/workspaces/remote/<project-id>`).
 Mounting at `remote/<id>` would need a second layout everywhere a project path is derived, and
@@ -97,11 +97,11 @@ Requests are at most 16 KiB; unknown or duplicate JSON members are refused.
 | Route | Result |
 |---|---|
 | `GET /v1/health` | `{protocolVersion: 1, status}` |
-| `GET /v1/mounts` | every project mount in the helper's mount table (no probes) |
-| `GET /v1/mounts/{id}?probe=true` | `{projectId, mounted, fileSystemType, source, responsive, probeMilliseconds, detail}` |
-| `POST /v1/mounts/{id}` `{settings, credential}` | mounts (idempotent for the same source), probes, returns the status |
-| `POST /v1/mounts/{id}/compatibility` | the git compatibility report |
-| `DELETE /v1/mounts/{id}?force=&removeMountPoint=` | `{projectId, wasMounted, forced, mountPointRemoved, detail}` |
+| `GET /v1/mounts` | every project mount in the helper's mount table, with its owner (no probes) |
+| `GET /v1/owners/{owner}/mounts/{id}?probe=true` | `{projectId, mounted, fileSystemType, source, responsive, probeMilliseconds, detail}` |
+| `POST /v1/owners/{owner}/mounts/{id}` `{settings, credential}` | mounts (idempotent for the same source), probes, returns the status |
+| `POST /v1/owners/{owner}/mounts/{id}/compatibility` | the git compatibility report |
+| `DELETE /v1/owners/{owner}/mounts/{id}?force=&removeMountPoint=` | `{projectId, wasMounted, forced, mountPointRemoved, detail}` |
 
 `{id}` must be a canonical lowercase UUID; the target path is computed from it and never taken
 from a request. Errors are `{error, message, field?}` with codes `invalid_request` (400),

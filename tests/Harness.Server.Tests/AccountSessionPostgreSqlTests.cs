@@ -37,8 +37,8 @@ public sealed class AccountSessionPostgreSqlTests
                 services.RemoveAll<IHostedService>();
                 services.RemoveAll<TimeProvider>();
                 services.AddSingleton<TimeProvider>(Time);
-                services.RemoveAll<IExecRuntime>();
-                services.AddSingleton<IExecRuntime, NoopExecRuntime>();
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new NoopExecRuntime()));
             });
         }
 

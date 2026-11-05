@@ -109,7 +109,11 @@ The first reserved-headroom and summary-target values can be seeded from the dep
 
 ## Container paths and toolchain
 
-Compose fixes the server workspace root to `/var/lib/harness/workspaces`, the execution view to `/workspaces`, and the local execution socket/token beneath `/run/harness-exec`. Keep these paired mounts and ownership rules consistent. `ExecutionRuntime:SocketPath` and `ExecutionRuntime:TokenPath` identify the server’s control transport; the sidecar uses `HARNESS_EXEC_RUNTIME_SOCKET` and `HARNESS_EXEC_CONTROL_FILE`.
+`Workspaces:RootPath` is the managed root: each owner's tree is `users/<owner>` beneath it, and `.harness-retirements` stays directly in it, outside every owner's tree. The server creates an owner's tree only when `.harness-backing` exists in the root and `users` is provisioned, so an unmounted store is unavailable rather than empty.
+
+`Execution:*` configures owner Pods ([Owner Pods](execution.md#owner-pods)). With `Execution:Namespace` absent, as under Compose, execution reports unsupported. Otherwise `Node`, `ExecutionImage`, `NativeImage`, `HostWorkspaceRoot`, `HostNativeRoot`, `HostControlRoot`, `HostToolsRoot`, `ServerNativeRoot` and `ServerControlRoot` are required; `MaximumActivePods` (6), `IdleTimeoutSeconds` (600), `StartupDeadlineSeconds` (120) and `TerminationGraceSeconds` (60) are optional. Host paths are what Pods mount, the others what the server sees. A `ServerControlRoot` that would make any control socket's complete path longer than 107 bytes stops the server at start: there is no other transport.
+
+Inside its Pod, an execution container always uses `/workspaces` and `/run/harness-exec/{runtime.sock,token}`; the server reaches them through its own view of that generation's control leaf. The server-only credential paths must lie outside the workspace, native-state and control roots, which is checked at start.
 
 The sidecar accepts `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, defaulting to `en_US.UTF-8` and `America/Phoenix`. The locale and IANA zone must exist in its image. Host clock synchronization does not choose either value. Per-agent `$HOME`, `$TMPDIR` and `.tools` are persistent workspace directories; global `/tmp` and `/dev/shm` are bounded volatile mounts.
 

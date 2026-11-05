@@ -23,7 +23,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var capability = new RuntimeStatusCapability(systemRole);
             var status = new RuntimeContextStatusService();
             var workspaceSettings = Workspace(fixture);
-            var agentsFile = Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.AgentId), "AGENTS.md");
+            var agentsFile = Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "AGENTS.md");
             await File.WriteAllTextAsync(agentsFile, "Rule one.\n");
             var runs = new List<Guid> { fixture.RunId };
             async Task RunAsync()
@@ -81,7 +81,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var executor = StatusRunExecutor(observed);
             var metrics = new RuntimeStatusPromptMetrics();
             var workspaceSettings = Workspace(fixture);
-            await File.WriteAllTextAsync(Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.AgentId), "AGENTS.md"), "Rule.\n");
+            await File.WriteAllTextAsync(Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "AGENTS.md"), "Rule.\n");
             var firstClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ProviderReasoningEffort = "high" };
             await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspaceSettings, null, firstClaim,
                 providerTurnExecutor: executor, providerPromptMetrics: metrics,
@@ -117,7 +117,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             var observed = new List<HarnessTurnRequest>();
             var workspaceSettings = Workspace(fixture);
-            var root = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var root = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             var outside = Path.Combine(Path.GetTempPath(), "harness-instructions-outside-" + Guid.NewGuid().ToString("N"));
             await File.WriteAllTextAsync(outside, "outside text\n");
             File.CreateSymbolicLink(Path.Combine(root, "AGENTS.md"), outside);
@@ -155,7 +155,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         try
         {
             var workspaceSettings = Workspace(fixture);
-            var root = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var root = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             Directory.CreateDirectory(Path.Combine(root, "pkg", "sub"));
             await File.WriteAllTextAsync(Path.Combine(root, "pkg", "AGENTS.md"), "Nested rule.\n");
             await File.WriteAllTextAsync(Path.Combine(root, "pkg", "sub", "file.txt"), "content\n");
@@ -262,7 +262,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await ConfigureCodexProvider(fixture);
             var workspaceSettings = Workspace(fixture);
-            var root = workspaceSettings.EnsureAgentWorkspace(fixture.AgentId);
+            var root = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
             await File.WriteAllTextAsync(Path.Combine(root, "AGENTS.md"), "Native rule one.\n");
             Directory.CreateDirectory(Path.Combine(root, "pkg"));
             await File.WriteAllTextAsync(Path.Combine(root, "pkg", "AGENTS.md"), "Native nested rule.\n");

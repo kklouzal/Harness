@@ -27,10 +27,10 @@ public sealed class RuntimeLifecyclePostgreSqlTests
             runtime.OnAck = async () =>
             {
                 Assert.Equal(1L, await Scalar<long>(cs,
-                    "SELECT count(*) FROM conversation_wakes WHERE source_id=@id AND kind='runtime'", item.Id));
+                    $"SELECT count(*) FROM conversation_wakes WHERE source_id=md5('runtime-event:{owner.Id:D}:' || @id::text)::uuid AND kind='runtime'", item.Id));
             };
-            ExecJobWorker Worker() => new(config, new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), jobs, cancel,
-                new DatabaseInitializationReadiness(), broadcaster, runtime,
+            ExecJobWorker Worker() => new(config, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), jobs, cancel,
+                new DatabaseInitializationReadiness(), broadcaster, new TestOwnerRuntimes(runtime, [owner.Id]),
                 NullLogger<ExecJobWorker>.Instance, store, signal);
             using (var worker = Worker()) await worker.ObserveRuntimeAsync(TestContext.Current.CancellationToken);
             using (var worker = Worker()) await worker.ObserveRuntimeAsync(TestContext.Current.CancellationToken);
@@ -38,20 +38,90 @@ public sealed class RuntimeLifecyclePostgreSqlTests
             Assert.Equal(2L, await Scalar<long>(cs,
                 "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", conversation));
             Assert.Equal(owner.Id, await Scalar<Guid>(cs,
-                "SELECT owner_user_id FROM conversation_wakes WHERE source_id=@id", item.Id));
+                $"SELECT owner_user_id FROM conversation_wakes WHERE source_id=md5('runtime-event:{owner.Id:D}:' || @id::text)::uuid", item.Id));
             var due = await store.PeekDueAsync(DateTime.UtcNow.AddSeconds(2), TestContext.Current.CancellationToken);
             Assert.Null(due); // Lifecycle notices wait for a natural provider boundary.
             Assert.Equal(2L, await Scalar<long>(cs,
                 "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id AND delivered_at IS NULL", conversation));
             Assert.Contains(boot.StartedAt.ToString("O"), await Scalar<string>(cs,
                 "SELECT string_agg(content, E'\\n') FROM conversation_wakes WHERE conversation_id=@id", conversation), StringComparison.Ordinal);
-            await store.EnqueueRuntimeEventsAsync([item with { Id = Guid.NewGuid(), AgentId = Guid.NewGuid() }], TestContext.Current.CancellationToken);
+            await store.EnqueueRuntimeEventsAsync(owner.Id, [item with { Id = Guid.NewGuid(), AgentId = Guid.NewGuid() }], TestContext.Current.CancellationToken);
             Assert.Equal(2L, await Scalar<long>(cs,
                 "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", conversation));
             runtime.Snapshot = new(boot, 0, [item with { Id = Guid.NewGuid(), Session = new string('x', 3_000) }]);
             using (var worker = Worker())
                 await Assert.ThrowsAsync<InvalidOperationException>(() => worker.ObserveRuntimeAsync(TestContext.Current.CancellationToken));
             Assert.Equal(2, runtime.Acknowledgements);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    // AC33: a runtime sits in a tenant Pod. What it names is checked against whose Pod it is.
+    [PostgreSqlFact]
+    public async Task AReportedEventWakesOnlyItsOwnersConversationAndCannotCollideOrScheduleAhead()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var firstConfig = PostgresTestSupport.Configuration(cs, $"runtime-{Guid.NewGuid():N}", "First");
+        var first = await TestDatabase.InitializeAsync(firstConfig);
+        var second = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"runtime-{Guid.NewGuid():N}", "Second"));
+        var (firstAgent, firstConversation, firstRun) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var (secondAgent, secondConversation, secondRun) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        using var signal = new ConversationWakeSignal();
+        try
+        {
+            await InsertScope(cs, first.Id, firstAgent, firstConversation, firstRun);
+            await InsertScope(cs, second.Id, secondAgent, secondConversation, secondRun);
+            var store = new ConversationWakeStore(firstConfig, signal);
+            var now = DateTimeOffset.UtcNow;
+            var shared = Guid.NewGuid();
+
+            // The first owner's runtime names the second owner's conversation: nothing happens there.
+            await store.EnqueueRuntimeEventsAsync(first.Id,
+                [new(Guid.NewGuid(), 1, secondAgent, secondConversation, "browser", "idle", now)], TestContext.Current.CancellationToken);
+            Assert.Equal(0L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", secondConversation));
+            Assert.Equal(0L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", firstConversation));
+
+            // Its own conversation with another owner's agent is no match either.
+            await store.EnqueueRuntimeEventsAsync(first.Id,
+                [new(Guid.NewGuid(), 1, secondAgent, firstConversation, "browser", "idle", now)], TestContext.Current.CancellationToken);
+            Assert.Equal(0L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", firstConversation));
+
+            // One owner choosing an ID another owner's event uses suppresses nothing, and cannot schedule ahead.
+            await store.EnqueueRuntimeEventsAsync(second.Id,
+                [new(shared, 1, secondAgent, secondConversation, "browser", "idle", now)], TestContext.Current.CancellationToken);
+            await store.EnqueueRuntimeEventsAsync(first.Id,
+                [new(shared, 1, firstAgent, firstConversation, "browser", "idle", now.AddYears(5))], TestContext.Current.CancellationToken);
+            Assert.Equal(1L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", firstConversation));
+            Assert.Equal(1L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", secondConversation));
+            Assert.True(await Scalar<bool>(cs, "SELECT wake_at <= clock_timestamp() FROM conversation_wakes WHERE conversation_id=@id", firstConversation));
+
+            // The boot notice stays with its owner.
+            await store.EnqueueRuntimeBootAsync(first.Id, new RuntimeIdentity(Guid.NewGuid(), now), 0, TestContext.Current.CancellationToken);
+            Assert.Equal(2L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", firstConversation));
+            Assert.Equal(1L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", secondConversation));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, first.Id, second.Id); }
+    }
+
+    // Spec 13.2: the 5 s observation visits only runtimes already connected.
+    [PostgreSqlFact]
+    public async Task ObservationLeavesAStoppedRuntimeAlone()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"runtime-{Guid.NewGuid():N}", "Stopped");
+        var owner = await TestDatabase.InitializeAsync(config);
+        using var signal = new ConversationWakeSignal();
+        using var jobs = new ExecJobWakeSignal();
+        using var cancel = new ExecJobCancellationCoordinator();
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        try
+        {
+            var owners = new TestOwnerRuntimes(new NoopExecRuntime());
+            using var worker = new ExecJobWorker(config, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), jobs, cancel,
+                new DatabaseInitializationReadiness(), broadcaster, owners,
+                NullLogger<ExecJobWorker>.Instance, new ConversationWakeStore(config, signal), signal);
+            await worker.ObserveRuntimeAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(0, owners.AcquireAttempts);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
@@ -83,11 +153,11 @@ public sealed class RuntimeLifecyclePostgreSqlTests
                 Assert.Equal(1, await command.ExecuteNonQueryAsync());
             }
             var store = new ConversationWakeStore(config, signal);
-            using var worker = new ExecJobWorker(config, new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), jobs, cancel,
-                new DatabaseInitializationReadiness(), broadcaster, new SnapshotRuntime(new(RuntimeIdentity.Current, 0, [])),
+            using var worker = new ExecJobWorker(config, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), jobs, cancel,
+                new DatabaseInitializationReadiness(), broadcaster, new TestOwnerRuntimes(new SnapshotRuntime(new(RuntimeIdentity.Current, 0, []))),
                 NullLogger<ExecJobWorker>.Instance, store, signal);
-            await worker.InterruptRunningAsync();
-            await worker.InterruptRunningAsync();
+            await worker.ReconcileAtServerStartAsync();
+            await worker.ReconcileAtServerStartAsync();
             Assert.Equal("interrupted", await Scalar<string>(cs, "SELECT status FROM exec_jobs WHERE id=@id", job));
             Assert.Equal(1L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE source_id=@id", job));
             var due = await store.PeekDueAsync(DateTime.UtcNow.AddSeconds(2), TestContext.Current.CancellationToken);

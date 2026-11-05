@@ -677,8 +677,8 @@ public sealed partial class ConversationEventsTests
                 user,
                 configureServices: services =>
                 {
-                    services.RemoveAll<IExecRuntime>();
-                    services.AddSingleton<IExecRuntime>(runtime);
+                    services.RemoveAll<IOwnerRuntimes>();
+                    services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
                 });
             using var client = factory.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;
@@ -730,8 +730,8 @@ public sealed partial class ConversationEventsTests
                 user,
                 configureServices: services =>
                 {
-                    services.RemoveAll<IExecRuntime>();
-                    services.AddSingleton<IExecRuntime>(runtime);
+                    services.RemoveAll<IOwnerRuntimes>();
+                    services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
                 });
             using var client = factory.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;

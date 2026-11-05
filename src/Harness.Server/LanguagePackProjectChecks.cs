@@ -55,7 +55,7 @@ internal sealed record LanguageProjectCheckRequest(ExecRootDescriptor Root, IRea
 /// runtime failures become one <c>unavailable</c> result per requested pack, never an exception
 /// (cancellation excepted).
 /// </summary>
-internal sealed class LanguagePackProjectChecks(ILanguagePackSource packs, IExecRuntime runtime) : IProjectCheckRunner
+internal sealed class LanguagePackProjectChecks(ILanguagePackSource packs, IOwnerRuntimes owners) : IProjectCheckRunner
 {
     internal const int MaximumTimeoutSeconds = 1_800;
     internal const int MaximumChangedPaths = 2_000;
@@ -94,14 +94,15 @@ internal sealed class LanguagePackProjectChecks(ILanguagePackSource packs, IExec
         if (changed is { Length: > MaximumChangedPaths }) changed = null; // Too many changes to scope: check everything.
         try
         {
-            return await runtime.PostLanguageRuntimeAsync<ProjectCheckReply>("v1/language/project-check",
+            await using var lease = await owners.AcquireAsync(root.OwnerUserId, OwnerRuntimePurpose.Language, token);
+            return await lease.Runtime.PostLanguageRuntimeAsync<ProjectCheckReply>("v1/language/project-check",
                 new LanguageProjectCheckRequest(root, selected, (int)Math.Ceiling(timeout.TotalSeconds), changed),
                 timeout + TransportGrace, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception exception) when (exception is NotSupportedException or HttpRequestException or TimeoutException
                                           or InvalidOperationException or System.Text.Json.JsonException or IOException
-                                          or OperationCanceledException)
+                                          or OperationCanceledException or OwnerRuntimeUnavailableException)
         {
             var message = "The execution runtime's project checks are unavailable: " + TextBounds.BoundDiagnostic(exception.Message, 300);
             return new ProjectCheckReply(selected.Select(id =>

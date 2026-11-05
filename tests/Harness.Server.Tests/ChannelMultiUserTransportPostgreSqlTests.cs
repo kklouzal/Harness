@@ -35,7 +35,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var bindingId = Guid.NewGuid();
             await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId,
                 conversation.AgentId, conversation.Id, multiUser: true);
-            WriteTemplate(root, conversation.AgentId, ".harness/commands", "greet.md", "Greet $1 warmly.");
+            WriteTemplate(root, owner.Id, conversation.AgentId, ".harness/commands", "greet.md", "Greet $1 warmly.");
             var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
             var worker = CreateInboxWorker(factory, inbox);
             var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
@@ -379,7 +379,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 UPDATE channel_inbound_events SET created_at=clock_timestamp() - interval '200 days',
                     updated_at=clock_timestamp() WHERE owner_user_id=@owner
                 """, Guid.Empty, owner.Id);
-            await new StorageGovernanceStore(cs, new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), TimeProvider.System)
+            await new StorageGovernanceStore(cs, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), TimeProvider.System)
                 .PruneDuplicateChannelPayloadsAsync(token);
             foreach (var id in new[] { first.Id, second.Id, third.Id })
             {

@@ -198,7 +198,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 (oldStaged, "old.txt"), (recentStaged, "recent.txt"), (attached, "attached.txt")
             })
             {
-                var directory = Path.Combine(workspaceRoot, agent.ToString("D"), "inbox", id.ToString("D"));
+                var directory = Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), agent.ToString("D"), "inbox", id.ToString("D"));
                 Directory.CreateDirectory(directory);
                 await File.WriteAllTextAsync(Path.Combine(directory, name), name);
             }
@@ -298,7 +298,7 @@ public sealed class StorageGovernancePostgreSqlTests
             }
 
             var store = new StorageGovernanceStore(
-                connectionString, new WorkspaceSettings(workspaceRoot).AgentRoots(), TimeProvider.System);
+                connectionString, TestWorkspaces.Create(workspaceRoot).AgentRoots(), TimeProvider.System);
             Assert.Equal(1, await store.RemoveAbandonedStagedFilesAsync());
             Assert.Equal(1, await store.PruneDuplicateChannelPayloadsAsync());
             Assert.Equal(1, await store.RemoveAppliedChannelTopologyEventsAsync());
@@ -329,11 +329,11 @@ public sealed class StorageGovernancePostgreSqlTests
                 "SELECT count(*) FROM channel_message_mutations WHERE id=@id", recentMutation));
             Assert.Equal(1L, await ScalarAsync(verify,
                 "SELECT count(*) FROM channel_message_mutations WHERE id=@id", failedMutation));
-            Assert.False(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),
+            Assert.False(File.Exists(Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), agent.ToString("D"),
                 "inbox", oldStaged.ToString("D"), "old.txt")));
-            Assert.True(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),
+            Assert.True(File.Exists(Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), agent.ToString("D"),
                 "inbox", recentStaged.ToString("D"), "recent.txt")));
-            Assert.True(File.Exists(Path.Combine(workspaceRoot, agent.ToString("D"),
+            Assert.True(File.Exists(Path.Combine(workspaceRoot, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), agent.ToString("D"),
                 "inbox", attached.ToString("D"), "attached.txt")));
         }
         finally
@@ -482,7 +482,7 @@ public sealed class StorageGovernancePostgreSqlTests
             try
             {
                 var store = new StorageGovernanceStore(
-                    connectionString, new WorkspaceSettings(workspace).AgentRoots(), TimeProvider.System);
+                    connectionString, TestWorkspaces.Create(workspace).AgentRoots(), TimeProvider.System);
                 await using (var skippedPass = new NpgsqlConnection(connectionString))
                 {
                     await skippedPass.OpenAsync();
@@ -695,7 +695,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 var deleteApplication = $"governance-delete-{Guid.NewGuid():N}";
                 var store = new StorageGovernanceStore(
                     new NpgsqlConnectionStringBuilder(connectionString) { ApplicationName = retireApplication }.ConnectionString,
-                    new WorkspaceSettings(workspace).AgentRoots(), TimeProvider.System);
+                    TestWorkspaces.Create(workspace).AgentRoots(), TimeProvider.System);
                 await using var monitor = new NpgsqlConnection(connectionString);
                 await monitor.OpenAsync(deadline.Token);
                 async Task WaitForLockWaitAsync(string application, int? blocker)
@@ -729,7 +729,7 @@ public sealed class StorageGovernancePostgreSqlTests
 
                 var deletionSettlement = new ConversationDeletionSettlement(
                     PostgresTestSupport.Configuration(connectionString, deleteApplication, "Deletion"),
-                    new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(),
+                    new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(),
                     Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance);
                 await using var deleter = new NpgsqlConnection(
                     new NpgsqlConnectionStringBuilder(connectionString) { ApplicationName = deleteApplication }.ConnectionString);
@@ -841,7 +841,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 await seed.ExecuteNonQueryAsync();
             }
             var store = new StorageGovernanceStore(connectionString,
-                new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), TimeProvider.System);
+                TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), TimeProvider.System);
             Assert.True(await store.RemoveTerminalMaintenanceRunsAsync() >= 3);
             await using var remaining = new NpgsqlCommand(
                 "SELECT array_agg(id) FROM memory_maintenance_runs WHERE owner_user_id=@owner", connection);

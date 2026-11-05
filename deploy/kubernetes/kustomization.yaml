@@ -7,6 +7,7 @@ resources:
   - root-rotator.yaml
   - workspace-storage.yaml
   - storage-credentials.yaml
+  - execution.yaml
   - server.yaml
   - network-policy.yaml
   - web.yaml

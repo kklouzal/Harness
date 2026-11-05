@@ -12,7 +12,7 @@ internal sealed class ExecJobStore(
     ConversationWakeStore? conversationWakeStore = null,
     ConversationWakeSignal? conversationWakeSignal = null,
     ExecJobSchedulingPolicy? schedulingPolicy = null,
-    IExecRuntime? execRuntime = null)
+    IOwnerRuntimes? ownerRuntimes = null)
 {
     internal const int TailBytes = 32_768;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -326,7 +326,8 @@ internal sealed class ExecJobStore(
             if (reader.IsDBNull(1) || !reader.IsDBNull(2)) return new(true, true, null);
             fence = reader.IsDBNull(3) || reader.IsDBNull(4) ? null : new(reader.GetGuid(3), reader.GetInt64(4));
         }
-        if (fence is null || execRuntime is null)
+        // Asks only a runtime already running. A stopped generation's rows settle when its end is proved, never by starting a Pod.
+        if (fence is null || ownerRuntimes?.TryRunning(ownerId) is not { } execRuntime)
             return new(true, false, "No matching authenticated execution fence is available; controlled isolated-runtime/server startup recovery is required. No command was replayed.");
         ExecFileControlResult proof;
         try { proof = await execRuntime.CancelFileExecutionAsync(fence, jobId, token); }
