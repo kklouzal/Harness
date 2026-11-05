@@ -222,7 +222,7 @@ try {
     runtimeFails: true, authenticationReads: 0 }
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
-    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
+    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [] }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
@@ -532,6 +532,27 @@ try {
       await option.check()
       await save()
       assert.equal(multiUserSaves.at(-1).multiUser, true)
+    })
+    await check('a binding stays restricted until unticked, warns for every device even on Harness, and keeps the choice', async () => {
+      const restrict = page.getByRole('checkbox', { name: 'Restrict to this node only', exact: true })
+      const everyDevice = page.getByText(/run commands on every device/)
+      const line = page.getByText('Harness by default; any device can be used', { exact: true })
+      await edit()
+      assert.equal(await restrict.isChecked(), true)
+      assert.equal(await everyDevice.count(), 0)
+      await restrict.uncheck()
+      await everyDevice.waitFor()
+      await save()
+      assert.equal(multiUserSaves.at(-1).nodeRestricted, false)
+      await line.waitFor()
+      await edit()
+      assert.equal(await restrict.isChecked(), false)
+      await everyDevice.waitFor()
+      await restrict.check()
+      assert.equal(await everyDevice.count(), 0)
+      await save()
+      assert.equal(multiUserSaves.at(-1).nodeRestricted, true)
+      await line.waitFor({ state: 'hidden' })
     })
     await check('the option applies to group text and voice formats alike', async () => {
       await edit()

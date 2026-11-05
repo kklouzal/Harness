@@ -144,6 +144,10 @@ export const multiUserDeviceWarning = (label: string): string =>
 export const multiUserEveryDeviceWarning =
   'Everyone allowed on this binding can then run commands on every device, as the user who installed each companion.'
 
+/** A saved binding's Tools run on line: an unrestricted one must not read as if it stayed on that node. */
+export const bindingNodeSummary = (label: string, restricted: boolean): string =>
+  restricted ? label : `${label} by default; any device can be used`
+
 const NODE_CHANGE_NOTE = 'Changing it applies from the next run and starts one new model continuation.'
 
 /** The help under Tools run on. Cron forms and restricted bindings hold tools to the node; an unrestricted binding only defaults to it. */

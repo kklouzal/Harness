@@ -4,6 +4,7 @@ import {
   decodeNodeAssignment,
   decodeNodeList,
   decodeNodeSelection,
+  bindingNodeSummary,
   multiUserDeviceWarning,
   multiUserEveryDeviceWarning,
   nodeFieldHelp,
@@ -94,4 +95,6 @@ test('the help says whether a model can pick another node', () => {
   assert.match(nodeRestrictionHelp(true), /Turn off to let the agent/)
   assert.match(nodeRestrictionHelp(false), /anyone who can talk to this binding can ask it to/)
   assert.match(multiUserEveryDeviceWarning, /run commands on every device/)
+  assert.equal(bindingNodeSummary('Harness', true), 'Harness')
+  assert.equal(bindingNodeSummary('Harness', false), 'Harness by default; any device can be used')
 })

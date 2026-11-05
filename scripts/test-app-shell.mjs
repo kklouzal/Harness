@@ -2039,7 +2039,7 @@ try {
     const binding = { id: uuid(801), accountId: account.id, accountName: account.name, channelType: account.type,
       agentId: agentA, agentName: 'Alpha agent', conversationId: alpha, providerId: 'provider-a', providerName: 'Fixture provider',
       selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Text room', conversationKind: 'group', nativeScopeId: 'server',
-      nativeConversationId: 'text-room', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, projectId: null, projectName: null, attachDiff: false,
+      nativeConversationId: 'text-room', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, projectId: null, projectName: null, attachDiff: false,
       showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null,
       nativeObservedAt: null, revision: 3, createdAt: stamp(0), updatedAt: stamp(0),
       allowedUsers: [{ id: uuid(850), nativeUserId: 'speaker', displayName: 'Speaker', enabled: true, createdAt: stamp(0), updatedAt: stamp(0) },
