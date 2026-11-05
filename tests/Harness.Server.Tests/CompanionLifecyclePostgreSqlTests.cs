@@ -37,7 +37,6 @@ public sealed class CompanionLifecyclePostgreSqlTests(PrivatePostgresSchema sche
             var fixture = new Fixture { ConnectionString = schema.ConnectionString };
             fixture.Owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
                 fixture.ConnectionString, $"lifecycle-{Guid.NewGuid():N}", "Lifecycle"));
-            await schema.GrantRuntimeAsync();
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(
                 [new KeyValuePair<string, string?>("ConnectionStrings:Postgres", schema.RuntimeConnectionString)]).Build();
             await fixture.ResetInstanceAsync();

@@ -26,7 +26,6 @@ public sealed class AccountBootstrapPostgreSqlTests(PrivatePostgresSchema schema
             ["Embeddings:Dimensions"] = "3"
         };
         await TestDatabase.EnsureMigratedAsync(new ConfigurationBuilder().AddInMemoryCollection(settings).Build(), Token);
-        await schema.GrantRuntimeAsync();
         settings["ConnectionStrings:Postgres"] = schema.RuntimeConnectionString;
         return new AccountStore(new ConfigurationBuilder().AddInMemoryCollection(settings).Build(),
             new PasswordHasher<HarnessAccount>(), TimeProvider.System, new AccountAuthorityRegistry());

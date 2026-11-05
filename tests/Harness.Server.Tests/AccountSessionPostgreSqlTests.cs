@@ -671,7 +671,6 @@ public sealed class AccountSessionPostgreSqlTests
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "Unused"));
-        await schema.GrantRuntimeAsync();
         await using var factory = new RealSessionFactory(schema.ConnectionString);
         var store = factory.Services.GetRequiredService<AccountStore>();
         var issued = await store.OperatorBootstrapNewInstanceAsync("first-admin", "First Admin", CancellationToken.None);
@@ -921,7 +920,6 @@ public sealed class AccountSessionPostgreSqlTests
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "unused"));
-        await schema.GrantRuntimeAsync();
         await using var fixture = new Fixture { ConnectionString = schema.ConnectionString, Factory = new RealSessionFactory(schema.ConnectionString) };
         var (_, name) = await fixture.AccountAsync();
         using var browser = await fixture.LoggedInAsync(name);
@@ -1012,7 +1010,6 @@ public sealed class AccountSessionPostgreSqlTests
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "unused"));
-        await schema.GrantRuntimeAsync();
         var hasher = new CountingHasher();
         await using var fixture = new Fixture
         {
@@ -1149,7 +1146,6 @@ public sealed class AccountSessionPostgreSqlTests
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "unused"));
-        await schema.GrantRuntimeAsync();
         await using var other = new RealSessionFactory(schema.ConnectionString);
         using (var foreign = await WithCookieAsync(other, "/api/me", cookie, browser.Context))
             Assert.Equal(HttpStatusCode.Unauthorized, foreign.StatusCode);

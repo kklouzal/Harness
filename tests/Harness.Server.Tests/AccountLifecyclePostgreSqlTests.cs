@@ -118,7 +118,6 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
             ["Embeddings:Model"] = "test-embedding-model",
             ["Embeddings:Dimensions"] = "3"
         }).Build(), Token);
-        await schema.GrantRuntimeAsync();
         var root = Path.Combine(Path.GetTempPath(), "harness-lifecycle-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         var workspaces = TestWorkspaces.Create(Path.Combine(root, "workspaces"));
