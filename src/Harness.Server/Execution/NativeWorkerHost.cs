@@ -53,6 +53,7 @@ internal static class NativeWorkerHost
         if (Environment.ProcessId != 1)
             throw new InvalidOperationException("The native worker must own PID 1 of its container.");
         ExecSandbox.ProtectRuntimeOwner();
+        ComponentLifetime.HoldUntilExit(control);
         await using var app = await StartAsync(options);
         await app.WaitForShutdownAsync();
     }

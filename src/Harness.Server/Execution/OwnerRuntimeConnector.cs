@@ -109,9 +109,13 @@ internal sealed class OwnerRuntimeConnector(OwnerRuntimeSettings settings, TimeP
         }
     }
 
+    // A refused socket alone only says the listener closed, which a host stopping on SIGTERM does first, with its commands still being
+    // ended. The lifetime lock is what goes with the process itself, and with PID 1 gone its namespace's processes go too.
     public async Task<bool> BothComponentsGoneAsync(Guid owner, Guid generation, CancellationToken cancellationToken) =>
         await RefusesAsync(settings.ControlSocketPath(owner, generation, OwnerRuntimeSettings.ComponentExecution), cancellationToken)
-        && await RefusesAsync(settings.ControlSocketPath(owner, generation, OwnerRuntimeSettings.ComponentNative), cancellationToken);
+        && await RefusesAsync(settings.ControlSocketPath(owner, generation, OwnerRuntimeSettings.ComponentNative), cancellationToken)
+        && !ComponentLifetime.IsHeld(settings.ServerControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentExecution))
+        && !ComponentLifetime.IsHeld(settings.ServerControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentNative));
 
     // A stuck process still accepts connections through its backlog, so a refusal means no listener exists.
     private async Task<bool> RefusesAsync(string socketPath, CancellationToken cancellationToken)
@@ -131,5 +135,41 @@ internal sealed class OwnerRuntimeConnector(OwnerRuntimeSettings settings, TimeP
             return true;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { return false; }
+    }
+}
+
+/// <summary>
+/// An advisory lock in a component's control leaf, taken before its socket exists and never released: only the process's end frees it,
+/// however it ends. The descriptor is close-on-exec, so no command inherits it, and sandboxed commands cannot reach the leaf.
+/// </summary>
+internal static class ComponentLifetime
+{
+    internal const string FileName = "alive";
+    private static FileStream? _held;
+
+    private static FileStream Open(string leaf, FileMode mode) => new(Path.Combine(leaf, FileName), mode, FileAccess.ReadWrite, FileShare.None);
+
+    /// <summary>For the process's whole life. A server checking this leaf at that instant holds it only for the check, so this tries again.</summary>
+    internal static void HoldUntilExit(string leaf)
+    {
+        for (var attempt = 0; ; attempt++)
+            try
+            {
+                _held = Open(leaf, FileMode.OpenOrCreate);
+                return;
+            }
+            catch (IOException) when (attempt < 20) { Thread.Sleep(100); }
+    }
+
+    /// <summary>A leaf whose component never started has no file, and so nothing holding it.</summary>
+    internal static bool IsHeld(string leaf)
+    {
+        try
+        {
+            using var free = Open(leaf, FileMode.Open);
+            return false;
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (IOException) { return true; }
     }
 }
