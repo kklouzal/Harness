@@ -26,6 +26,9 @@ internal interface IStorageHelper
     Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken);
 
     Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid ownerId, Guid projectId, CancellationToken cancellationToken);
+
+    /// <summary>Removes a purged owner's root-owned directories, once the server has deleted everything it can.</summary>
+    Task<StorageOwnerRetirement> RetireOwnerAsync(Guid ownerId, CancellationToken cancellationToken);
 }
 
 /// <summary>
@@ -91,6 +94,9 @@ internal sealed class StorageHelperClient : IStorageHelper, IDisposable
     public Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid ownerId, Guid projectId, CancellationToken cancellationToken) =>
         SendAsync<GitCompatibilityReport>(() => new(HttpMethod.Post, $"{Route(ownerId, projectId)}/compatibility"),
             CompatibilityDeadline, cancellationToken);
+
+    public Task<StorageOwnerRetirement> RetireOwnerAsync(Guid ownerId, CancellationToken cancellationToken) =>
+        SendAsync<StorageOwnerRetirement>(() => new(HttpMethod.Post, $"v1/owners/{ownerId:D}/retire"), UnmountDeadline, cancellationToken);
 
     private static string Route(Guid ownerId, Guid projectId) =>
         ownerId == Guid.Empty || projectId == Guid.Empty

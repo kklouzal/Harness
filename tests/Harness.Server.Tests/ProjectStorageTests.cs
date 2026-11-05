@@ -421,6 +421,7 @@ public sealed class ProjectStorageTests : IDisposable
 
     private sealed class FakeHelper : IStorageHelper
     {
+        public Task<StorageOwnerRetirement> RetireOwnerAsync(Guid ownerId, CancellationToken cancellationToken) => Task.FromResult(new StorageOwnerRetirement(ownerId, 0));
         internal bool Mounted;
         internal bool Responsive = true;
         internal int Mounts;

@@ -271,6 +271,15 @@ internal sealed class MountManager(
             $"The SMB server name {storage.Server} has no IPv4 address; SMB shares are mounted over IPv4.");
     }
 
+    /// <summary>The last step of an account purge: see <see cref="WorkspaceLayout.RemoveOwnerSkeleton"/>. Refuses while anything is mounted beneath the owner.</summary>
+    internal StorageOwnerRetirement RetireOwner(Guid ownerId)
+    {
+        var prefix = Path.Combine(options.UsersDirectory, ownerId.ToString("D")) + Path.DirectorySeparatorChar;
+        if (readMountTable().Any(entry => entry.MountPoint.StartsWith(prefix, StringComparison.Ordinal)))
+            throw new StorageOperationException(StorageHelperProtocol.MountConflict, 409, "A share is still mounted beneath this owner; nothing was removed.");
+        return new(ownerId, WorkspaceLayout.RemoveOwnerSkeleton(options, ownerId));
+    }
+
     internal async Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
     {
         var key = (ownerId, projectId);

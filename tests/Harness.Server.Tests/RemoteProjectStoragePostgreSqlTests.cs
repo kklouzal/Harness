@@ -27,6 +27,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
 
     private sealed class ShareHelper(string workspaceRoot, string shares) : IStorageHelper
     {
+        public Task<StorageOwnerRetirement> RetireOwnerAsync(Guid ownerId, CancellationToken cancellationToken) => Task.FromResult(new StorageOwnerRetirement(ownerId, 0));
         private readonly HashSet<Guid> _mounted = [];
         private readonly Dictionary<Guid, string> _sources = [];
         internal GitCompatibilityReport Report = SmbLike;

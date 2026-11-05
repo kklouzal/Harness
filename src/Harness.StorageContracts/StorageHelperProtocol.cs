@@ -67,6 +67,9 @@ public sealed record StorageMountList(IReadOnlyList<StorageOwnedMount> Mounts);
 /// </summary>
 public sealed record StorageUnmountResult(Guid ProjectId, bool WasMounted, bool Forced, bool MountPointRemoved, string? Detail);
 
+/// <summary>An owner's root-owned directories are gone: what the workspace user cannot remove itself when an account is purged.</summary>
+public sealed record StorageOwnerRetirement(Guid OwnerId, int MountPointsRemoved);
+
 public sealed record StorageHelperError(string Error, string Message, string? Field = null);
 
 /// <summary>
