@@ -8,7 +8,7 @@ import {
   type McpServerStatus, type McpToolKind, type McpTotals,
 } from './mcp.ts'
 
-// The owner's MCP server registry (Settings → MCP servers; MCP-DESIGN.md "Server API"), OAuth sign-in, and the
+// The instance's MCP server registry (Settings → MCP servers; MCP-DESIGN.md "Server API"), OAuth sign-in, and the
 // conversation selection panel's editing. Loaded with those views, not at first paint; the decoding rules are
 // mcp.ts's.
 
@@ -107,6 +107,8 @@ export type McpServer = {
   allowPrivateNetwork: boolean
   trustAnnotations: boolean
   defaultEnabled: boolean
+  /** Off fences every account: no new selection, session or call. */
+  enabled: boolean
   connectTimeoutSeconds: number
   callTimeoutSeconds: number
   resultModelBytes: number
@@ -149,6 +151,8 @@ export type McpTool = McpToolDefinition & {
   pendingSha256: string | null
   defaultEnabled: boolean
   readOnly: boolean
+  /** Automatic discovery found it; no conversation can use it until an Administrator approves it. */
+  awaitingApproval: boolean
   /** Set when the tool cannot be advertised (unsafe schema, name collision). */
   schemaError: string | null
   tokenEstimate: number
@@ -235,6 +239,7 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
     allowPrivateNetwork: flag(s.allowPrivateNetwork, `${path}.allowPrivateNetwork`),
     trustAnnotations: flag(s.trustAnnotations, `${path}.trustAnnotations`),
     defaultEnabled: flag(s.defaultEnabled, `${path}.defaultEnabled`),
+    enabled: flag(s.enabled, `${path}.enabled`),
     connectTimeoutSeconds: positive(s.connectTimeoutSeconds, `${path}.connectTimeoutSeconds`),
     callTimeoutSeconds,
     resultModelBytes: positive(s.resultModelBytes, `${path}.resultModelBytes`),
@@ -263,7 +268,7 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
   }
 }
 
-/** `GET /api/mcp/servers`. Names are unique per owner (they are the tool prefix). */
+/** `GET /api/mcp/servers`, for Administrators. Names are unique on the instance (they are the tool prefix). */
 export function readMcpServerList(value: unknown): McpServer[] {
   const body = record(value, 'body')
   if (!Array.isArray(body.servers)) fail('servers')
@@ -300,6 +305,7 @@ export function readMcpTool(value: unknown, path = 'tool'): McpTool {
     pendingSha256,
     defaultEnabled: flag(t.defaultEnabled, `${path}.defaultEnabled`),
     readOnly: flag(t.readOnly, `${path}.readOnly`),
+    awaitingApproval: flag(t.awaitingApproval, `${path}.awaitingApproval`),
     schemaError: optionalText(t.schemaError, MAX_MESSAGE, `${path}.schemaError`),
     tokenEstimate: count(t.tokenEstimate, `${path}.tokenEstimate`),
     firstSeenAt: timestamp(t.firstSeenAt, `${path}.firstSeenAt`),
@@ -385,6 +391,7 @@ export type McpServerDraft = {
   allowPrivateNetwork: boolean
   trustAnnotations: boolean
   defaultEnabled: boolean
+  enabled: boolean
   offerPrompts: boolean
   connectTimeoutSeconds: string
   callTimeoutSeconds: string
@@ -403,7 +410,7 @@ export type McpServerField = 'name' | 'url' | 'transport' | 'authKind' | 'creden
 export type McpServerDraftErrors = Partial<Record<McpServerField, string>>
 
 export const emptyMcpServerDraft = (): McpServerDraft => ({
-  name: '', url: '', transport: 'auto', authKind: 'none', allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false,
+  name: '', url: '', transport: 'auto', authKind: 'none', allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true,
   offerPrompts: true, connectTimeoutSeconds: String(MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS), callTimeoutSeconds: String(MCP_DEFAULT_CALL_TIMEOUT_SECONDS),
   resultModelBytes: String(MCP_DEFAULT_RESULT_MODEL_BYTES), credentialAction: 'replace', headers: [{ name: '', value: '' }], token: '',
   clientId: '', clientSecret: '',
@@ -412,7 +419,7 @@ export const emptyMcpServerDraft = (): McpServerDraft => ({
 /** The edit form of a saved server. Secrets are write-only: the draft never holds a saved value. */
 export const mcpServerDraft = (server: McpServer): McpServerDraft => ({
   name: server.name, url: server.url, transport: server.transport, authKind: server.authKind,
-  allowPrivateNetwork: server.allowPrivateNetwork, trustAnnotations: server.trustAnnotations, defaultEnabled: server.defaultEnabled,
+  allowPrivateNetwork: server.allowPrivateNetwork, trustAnnotations: server.trustAnnotations, defaultEnabled: server.defaultEnabled, enabled: server.enabled,
   offerPrompts: server.offerPrompts, connectTimeoutSeconds: String(server.connectTimeoutSeconds), callTimeoutSeconds: String(server.callTimeoutSeconds),
   resultModelBytes: String(server.resultModelBytes),
   credentialAction: server.credential.configured ? 'keep' : 'replace',
@@ -515,7 +522,7 @@ export function mcpServerRequestBody(draft: McpServerDraft, saved: McpServer | n
   const body: Record<string, unknown> = {
     ...(saved === null ? { name: draft.name } : { expectedRevision: saved.revision }),
     url: draft.url.trim(), transport: draft.transport, authKind: draft.authKind,
-    allowPrivateNetwork: draft.allowPrivateNetwork, trustAnnotations: draft.trustAnnotations, defaultEnabled: draft.defaultEnabled,
+    allowPrivateNetwork: draft.allowPrivateNetwork, trustAnnotations: draft.trustAnnotations, defaultEnabled: draft.defaultEnabled, enabled: draft.enabled,
     offerPrompts: draft.offerPrompts, connectTimeoutSeconds: Number(draft.connectTimeoutSeconds), callTimeoutSeconds: Number(draft.callTimeoutSeconds),
     resultModelBytes: Number(draft.resultModelBytes),
   }
@@ -529,7 +536,7 @@ export function mcpServerDraftChanged(draft: McpServerDraft, saved: McpServer): 
   const base = mcpServerDraft(saved)
   return draft.url !== base.url || draft.transport !== base.transport || draft.authKind !== base.authKind
     || draft.allowPrivateNetwork !== base.allowPrivateNetwork || draft.trustAnnotations !== base.trustAnnotations
-    || draft.defaultEnabled !== base.defaultEnabled || draft.offerPrompts !== base.offerPrompts || draft.connectTimeoutSeconds !== base.connectTimeoutSeconds
+    || draft.defaultEnabled !== base.defaultEnabled || draft.enabled !== base.enabled || draft.offerPrompts !== base.offerPrompts || draft.connectTimeoutSeconds !== base.connectTimeoutSeconds
     || draft.callTimeoutSeconds !== base.callTimeoutSeconds || draft.resultModelBytes !== base.resultModelBytes
     || mcpEffectiveCredentialAction(draft, saved) !== 'keep'
 }
@@ -577,7 +584,7 @@ export const listedMcpTools = (tools: readonly McpTool[]) => tools.filter(tool =
 
 /** What new conversations get from this server's defaults. */
 export function mcpDefaultTotals(tools: readonly McpTool[]): McpTotals {
-  const shown = listedMcpTools(tools).filter(tool => tool.defaultEnabled && tool.schemaError === null)
+  const shown = listedMcpTools(tools).filter(tool => tool.defaultEnabled && tool.schemaError === null && !tool.awaitingApproval)
   return { enabledTools: shown.length, tokenEstimate: shown.reduce((sum, tool) => sum + tool.tokenEstimate, 0) }
 }
 

@@ -67,7 +67,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var pic = await ProcessAsync(Envelope("pic", "allowed", "/chan-pic the harbour"));
             var run = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", pic.Id);
             var content = await ScalarAsync<string>(connectionString, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run);
-            Assert.StartsWith("[Harness command /chan-pic · MCP server 'ref' prompt 'pic']\n", content, StringComparison.Ordinal);
+            Assert.StartsWith("[Harness command /chan-pic · MCP server 'chan' prompt 'pic']\n", content, StringComparison.Ordinal);
             Assert.Contains("Describe the harbour", content, StringComparison.Ordinal);
             Assert.Contains("[Attached the image as chan-pic-2.png (image/png,", content, StringComparison.Ordinal);
             Assert.Equal("chan-pic-2.png", await ScalarAsync<string>(connectionString, """

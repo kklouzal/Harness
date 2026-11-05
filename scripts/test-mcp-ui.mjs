@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
-import { fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { authState, fixtureStorageKey, fixtureUserId, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 
@@ -42,7 +42,7 @@ let server, browser
 const conversation = (id, title) => ({ id, ownerUserId: 'fixture-user', agentId: agentA, title, providerId: 'provider-a',
   providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null })
 const mcpServer = (id, name, overrides = {}) => ({ id, name, url: `https://${name}.mcp.example.com/mcp`, transport: 'auto', authKind: 'none',
-  credential: { configured: false, headerNames: [] }, allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false,
+  credential: { configured: false, headerNames: [] }, allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true,
   connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768, status: null, lastError: null, lastCheckedAt: null,
   oauth: null, protocolEra: null, serverInfo: null, instructions: null, offerPrompts: true, capabilities: null, promptCount: 0, resources: null,
   revision: 1, createdAt: stamp(0), updatedAt: stamp(0), ...overrides })
@@ -68,7 +68,7 @@ const signIn = (current) => Object.assign(current, { status: 'connected', lastEr
 const definition = (title, description, properties = { query: { type: 'string', description: 'What to look for.' } }) =>
   ({ title, description, inputSchema: { type: 'object', properties, required: Object.keys(properties) }, outputSchema: null, annotations: null })
 const mcpTool = (name, overrides = {}) => ({ name, kind: 'tool', harnessName: `github__${name}`, ...definition(null, `${name} tool.`), definitionSha256: sha('a'),
-  pendingDefinition: null, pendingSha256: null, defaultEnabled: false, readOnly: false, schemaError: null, tokenEstimate: 300,
+  pendingDefinition: null, pendingSha256: null, defaultEnabled: false, readOnly: false, awaitingApproval: false, schemaError: null, tokenEstimate: 300,
   firstSeenAt: stamp(1), lastSeenAt: stamp(5), removedAt: null, ...overrides })
 
 function fixture() {
@@ -297,7 +297,7 @@ async function route(state, request) {
     const value = mcpServer(created, request.name, { url: request.url, transport: request.transport, authKind: request.authKind,
       oauth: request.authKind === 'oauth' ? signedOut() : null, status: request.authKind === 'oauth' ? 'sign_in_required' : null,
       credential: credentialView(request) ?? { configured: false, headerNames: [] }, allowPrivateNetwork: request.allowPrivateNetwork,
-      trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled, offerPrompts: request.offerPrompts,
+      trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled, enabled: request.enabled, offerPrompts: request.offerPrompts,
       connectTimeoutSeconds: request.connectTimeoutSeconds, callTimeoutSeconds: request.callTimeoutSeconds, resultModelBytes: request.resultModelBytes })
     state.servers.push(value)
     state.tools[created] = []
@@ -318,7 +318,7 @@ async function route(state, request) {
       const oauth = request.authKind !== 'oauth' ? null : current.oauth === null || request.credential.action !== 'keep' ? signedOut() : current.oauth
       if (oauth?.signedIn === false) Object.assign(current, { status: 'sign_in_required' })
       Object.assign(current, { oauth, url: request.url, transport: request.transport, authKind: request.authKind,
-        allowPrivateNetwork: request.allowPrivateNetwork, trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled,
+        allowPrivateNetwork: request.allowPrivateNetwork, trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled, enabled: request.enabled,
         offerPrompts: request.offerPrompts, connectTimeoutSeconds: request.connectTimeoutSeconds, callTimeoutSeconds: request.callTimeoutSeconds, resultModelBytes: request.resultModelBytes,
         credential: request.credential.action === 'remove' ? { configured: false, headerNames: [] } : credentialView(request) ?? current.credential,
         revision: current.revision + 1, updatedAt: stamp(30) })
@@ -370,6 +370,11 @@ async function route(state, request) {
       if (!tool) return json({ error: 'No such tool.' }, 404)
       const request = body()
       if (toolMatch[2]) {
+        if (tool.awaitingApproval && tool.pendingSha256 === null) {
+          if (request.pendingSha256 !== tool.definitionSha256) return json({ error: 'The definition changed; review it again.' }, 409)
+          tool.awaitingApproval = false
+          return json(tool)
+        }
         if (request.pendingSha256 !== tool.pendingSha256) return json({ error: 'The pending definition changed; review it again.' }, 409)
         Object.assign(tool, tool.pendingDefinition, { definitionSha256: tool.pendingSha256, pendingDefinition: null, pendingSha256: null })
         return json(tool)
@@ -462,7 +467,7 @@ async function check(name, action) {
 const settingsNavigation = { view: 'settings', agentId: agentA, conversationId: chat, settingsSection: 'mcp', settingsRegistry: 'mcp', chatMode: 'conversation' }
 const chatNavigation = { view: 'chat', agentId: agentA, conversationId: chat, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'conversation' }
 
-async function open({ viewport = { width: 1440, height: 900 }, navigation, forcedColors = 'none', setup = null } = {}) {
+async function open({ viewport = { width: 1440, height: 900 }, navigation, forcedColors = 'none', setup = null, role = 'Administrator' } = {}) {
   const state = fixture()
   setup?.(state)
   const context = await browser.newContext({ viewport, locale: 'en-US', colorScheme: 'dark', forcedColors, reducedMotion: 'reduce' })
@@ -496,7 +501,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation, force
     state.errors.push(`unexpected API request: ${request.method()} ${url.pathname}${url.search}`)
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
-  await installSessionRoutes(page)
+  await installSessionRoutes(page, { auth: () => authState({ user: { id: fixtureUserId, username: 'fixture', displayName: 'Fixture user', role } }) })
   await page.goto(origin + '/#/' + navigation.view)
   const emitState = async (conversationId, options) => {
     const match = `/conversations/${conversationId}/events`
@@ -609,6 +614,24 @@ try {
       assert.equal(await row('create_issue').getByText('Changed · awaiting approval').count(), 0)
       assert.equal(await tools.getByText('1 awaiting approval').count(), 0)
     })
+    await check('a tool automatic discovery held back is marked and approved by its definition hash after confirmation', async () => {
+      state.tools[github].push(mcpTool('triage', { awaitingApproval: true, definitionSha256: sha('c'), defaultEnabled: true, tokenEstimate: 111 }))
+      await tools.getByRole('button', { name: 'Reload' }).click()
+      await row('triage').getByText('New · awaiting approval').waitFor()
+      await tools.getByText('1 awaiting approval').waitFor()
+      await tools.getByText(/The server added a tool since the last refresh/).waitFor()
+      // Defaults count only what a new conversation would really get.
+      await tools.getByText('4 tools advertised · 2 tools on by default (~3.1k tokens)').waitFor()
+      await row('triage').getByRole('button', { name: 'Approve the new tool triage' }).click()
+      assert.equal(state.bodies.some(item => item.path.endsWith('/tools/triage/approve')), false, 'the first press only arms the approval')
+      await row('triage').getByRole('button', { name: 'Confirm approval' }).click()
+      await content.getByText('triage: approved; it can now be selected in conversations.').waitFor()
+      assert.deepEqual(state.bodies.find(item => item.path.endsWith('/tools/triage/approve')).body, { pendingSha256: sha('c') })
+      assert.equal(await row('triage').getByText('New · awaiting approval').count(), 0)
+      state.tools[github].pop()
+      await tools.getByRole('button', { name: 'Reload' }).click()
+      await tools.getByText('3 tools advertised · 2 tools on by default (~3.1k tokens)').waitFor()
+    })
     await check('test connection reports a failure with its error and a success with the tool count', async () => {
       await rail.getByRole('button', { name: /docs/ }).click()
       const status = content.getByRole('region', { name: 'Connection', exact: true })
@@ -693,7 +716,7 @@ try {
       await content.getByText('lan-wiki added. Test the connection to list its tools.').waitFor()
       const posted = state.bodies.filter(item => item.path === '/api/mcp/servers').at(-1).body
       assert.deepEqual(posted, { name: 'lan-wiki', url: 'http://10.0.0.8:8080/mcp', transport: 'sse', authKind: 'headers', allowPrivateNetwork: true,
-        trustAnnotations: false, defaultEnabled: false, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768,
+        trustAnnotations: false, defaultEnabled: false, enabled: true, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768,
         credential: { action: 'replace', headers: { 'X-Api-Key': HEADER_SECRET } } })
       await content.getByRole('heading', { name: 'lan-wiki', level: 2 }).waitFor()
       await content.getByText('Stored headers: X-Api-Key.').waitFor()
@@ -1038,6 +1061,32 @@ try {
     await context.close()
   }
 
+  // 2b'. A User consumes from the same panel: what an Administrator must do is named, and nothing administrative is requested.
+  {
+    const { context, page, state, emitState } = await open({ navigation: chatNavigation, role: 'User', setup: (fixture) => {
+      withOAuthServers(fixture)
+      Object.assign(fixture.servers.find(item => item.name === 'github'), { status: 'disabled', lastError: 'An Administrator disabled MCP server \'github\'.' })
+      Object.assign(fixture.servers.find(item => item.name === 'docs'), { status: 'failed', lastError: 'no response within 30 s.' })
+      fixture.selections[chat][docs] = { enabled: true, tools: {} }
+    } })
+    await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
+    await emitState(chat)
+    const dialog = page.getByRole('dialog', { name: 'MCP tools' })
+    await check('a User sees why each shared server is unavailable and how to retry its own connection, with no sign-in', async () => {
+      await page.locator('.conversation-mcp-button').click()
+      await loaded(dialog)
+      await dialog.getByText('Its tools cannot be called until an Administrator signs this server in; your selection here is kept.').first().waitFor()
+      assert.equal(await dialog.getByRole('button', { name: /^Sign in/ }).count(), 0)
+      await dialog.getByText(/An Administrator disabled MCP server 'github'\. Its tools cannot be called; your selection here is kept\./).waitFor()
+      await dialog.locator('.mcp-panel-warning', { hasText: 'no response within 30 s.' }).locator('code', { hasText: '/mcp reconnect docs' }).waitFor()
+    })
+    await check('a User: no request reaches the administrative MCP routes, and no page errors', () => {
+      assert.deepEqual(state.requests.filter(item => item.path.startsWith('/api/mcp/')), [])
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
   // 2c. Elicitation cards and tool progress in the transcript of a running conversation.
   {
     const { context, page, state, shot } = await open({ navigation: chatNavigation })
@@ -1363,7 +1412,7 @@ try {
       await content.getByText('github: settings saved.').waitFor()
       const puts = () => state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${github}`).map(item => item.body)
       const expected = (revision, offerPrompts) => ({ expectedRevision: revision, url: 'https://github.mcp.example.com/mcp', transport: 'auto', authKind: 'bearer',
-        allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: true, offerPrompts, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
+        allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: true, enabled: true, offerPrompts, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
         resultModelBytes: 32768, credential: { action: 'keep' } })
       assert.deepEqual(puts(), [expected(4, false)])
       await prompts.getByText('2 prompts listed · not offered as commands').waitFor()
