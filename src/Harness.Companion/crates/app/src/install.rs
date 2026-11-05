@@ -66,8 +66,8 @@ impl SetupStep {
         match self {
             Self::Prepare => "Getting ready",
             Self::Files => "Copying the program files",
-            Self::Trust => "Adding the Harness root certificate",
-            Self::Register => "Registering this computer",
+            Self::Trust => platform::TRUST_STEP,
+            Self::Register => "Saving this computer's connection details",
             Self::Menu => "Adding the menu entry and start at sign-in",
             Self::Start => "Starting Harness Companion",
         }
@@ -89,6 +89,12 @@ impl SetupReport {
         let verb = if self.repair { "repaired" } else { "installed" };
         let menu = self.menu_note.as_deref().map_or_else(String::new, |note| format!(" {note}"));
         format!("Harness Companion {verb}. {}{menu}", self.trust_note)
+    }
+
+    /// For the wizard's finish page: a blocked root is what is left to do, and anything else is a note.
+    pub fn summary(self) -> harness_companion_ui::SetupSummary {
+        let (attention, trust_note) = if self.trust_blocked { (Some(self.trust_note), None) } else { (None, Some(self.trust_note)) };
+        harness_companion_ui::SetupSummary { notes: trust_note.into_iter().chain(self.menu_note).collect(), attention }
     }
 }
 
@@ -113,6 +119,24 @@ impl SetupPlan {
     pub fn repair(&self) -> bool {
         self.repair
     }
+
+    /// The same setup with the registration file already chosen, so nobody is asked for it twice.
+    pub fn retry_options(&self) -> SetupOptions {
+        SetupOptions { registration: self.registration_file.clone().or_else(|| self.options.registration.clone()), ..self.options.clone() }
+    }
+
+    /// Decides again from what is on this computer now. A person can leave the wizard's first page open
+    /// for as long as they like, and something may have been installed or enrolled meanwhile.
+    pub fn refreshed(&self) -> Result<Self, Failure> {
+        prepare_setup(&self.retry_options())
+    }
+}
+
+/// What this setup will do to what is installed, or why it must not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetupDecision {
+    pub repair: bool,
+    pub replaces_identity: bool,
 }
 
 /// Installs or repairs from this setup binary. Everything here runs as the desktop user, except the
@@ -130,8 +154,14 @@ pub fn prepare_setup(options: &SetupOptions) -> Result<SetupPlan, Failure> {
     let paths = Paths::for_user()?;
     let machine = MachinePaths::system();
     let (registration, registration_file) = load_registration(&executable, options)?;
-    let existing = ConfigStore::load(&paths)?.get();
+    let existing = crate::state::read_config(&paths)?;
     let now = harness_companion_trust::now_unix();
+    let SetupDecision { repair, replaces_identity } = decide_setup(options, &existing, &registration, &machine, now)?;
+    Ok(SetupPlan { options: options.clone(), executable, paths, machine, registration, registration_file, replaces_identity, repair, now })
+}
+
+/// Every rule about the setup file against what is installed. Reads only the ledger.
+pub fn decide_setup(options: &SetupOptions, existing: &crate::state::Config, registration: &Registration, machine: &MachinePaths, now: i64) -> Result<SetupDecision, Failure> {
 
     let replaces_pending = existing.enrollment_unbound() && existing.instance_id == registration.instance_id;
     let repair = existing.state != RegistrationState::Unconfigured && existing.instance_id == registration.instance_id && !options.replace && !replaces_pending;
@@ -146,10 +176,9 @@ pub fn prepare_setup(options: &SetupOptions) -> Result<SetupPlan, Failure> {
         return Err(Failure::new(codes::SETUP_EXPIRED, "This setup file has expired. Download a new one from the Add device page."));
     }
     if repair {
-        check_no_rollback(&machine, &registration)?;
+        check_no_rollback(machine, registration)?;
     }
-    let replaces_identity = options.replace && existing.state != RegistrationState::Unconfigured;
-    Ok(SetupPlan { options: options.clone(), executable, paths, machine, registration, registration_file, replaces_identity, repair, now })
+    Ok(SetupDecision { repair, replaces_identity: options.replace && existing.state != RegistrationState::Unconfigured })
 }
 
 impl SetupPlan {
@@ -500,6 +529,16 @@ mod tests {
         let downloaded = root.join("Downloads").join("harness-companion-setup-1.0.0-x86_64");
         assert!(!is_installed_layout(&downloaded), "a downloaded setup file");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_blocked_root_is_what_is_left_to_do_and_anything_else_is_a_note() {
+        let blocked = SetupReport { repair: false, trust_note: "Not installed.".into(), trust_blocked: true, menu_note: Some("No menu.".into()) }.summary();
+        assert_eq!(blocked.attention.as_deref(), Some("Not installed."));
+        assert_eq!(blocked.notes, ["No menu."]);
+        let fine = SetupReport { repair: false, trust_note: "Installed.".into(), trust_blocked: false, menu_note: None }.summary();
+        assert_eq!(fine.attention, None);
+        assert_eq!(fine.notes, ["Installed."]);
     }
 
     #[test]

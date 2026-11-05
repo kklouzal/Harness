@@ -98,6 +98,9 @@ pub fn has_display() -> bool {
 }
 
 /// What the wizard says about the one elevated step.
+/// The progress page's trust step. The question can come in a terminal, which is behind this window.
+#[cfg(unix)]
+pub const TRUST_STEP: &str = "Adding the Harness root certificate (if it seems stuck, look for a password window or a question in your terminal)";
 #[cfg(unix)]
 pub const ELEVATION_NOTE: &str = "Your system may ask for your password for that one step.";
 #[cfg(unix)]
@@ -257,7 +260,7 @@ mod windows {
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, INFINITE, WaitForSingleObject};
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW};
     use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, MessageBoxW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const RUN_VALUE: &str = "Harness Companion";
@@ -324,6 +327,7 @@ mod windows {
     }
 
     /// What the wizard says about the one elevated step.
+    pub const TRUST_STEP: &str = "Adding the Harness root certificate (answer the Windows prompt if it asks)";
     pub const ELEVATION_NOTE: &str = "Windows may ask for your permission for that one step, and the prompt will say the publisher is unknown, because this program is not code-signed.";
     pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray, which may be under the arrow by the clock. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
 
@@ -336,7 +340,7 @@ mod windows {
     pub fn confirm(title: &str, text: &str) -> bool {
         let (title, text) = (wide(title), wide(text));
         // SAFETY: both strings are NUL-terminated; a null owner is permitted.
-        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) == IDYES }
     }
 
     pub fn run_elevated(program: &Path, args: &[&str]) -> Result<bool, Failure> {

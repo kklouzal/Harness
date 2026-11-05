@@ -8,7 +8,7 @@ use harness_companion::paths::Paths;
 use harness_companion::registration::read_trailer;
 use harness_companion::tls::TrustSource;
 use harness_companion::update::{self, LauncherOutcome};
-use harness_companion_ui::{SetupEvent, SetupIntro, SetupOutcome, SetupSummary};
+use harness_companion_ui::{SetupEvent, SetupIntro, SetupOutcome};
 use harness_companion::{VERSION, keystore, platform};
 use harness_companion_trust::MachinePaths;
 use std::sync::Arc;
@@ -59,6 +59,7 @@ fn run_setup_with_wizard() -> Result<(), Failure> {
         return run_setup(&[]);
     }
     let plan = install::prepare_setup(&SetupOptions::default())?;
+    let retry = plan.retry_options();
     let intro = SetupIntro {
         harness_url: plan.harness_url().to_owned(),
         computer_name: platform::hostname(),
@@ -73,11 +74,8 @@ fn run_setup_with_wizard() -> Result<(), Failure> {
                 let _ = events.send(SetupEvent::Step(index));
             }
         };
-        let event = match plan.run(&mut progress) {
-            Ok(report) => {
-                let (attention, notes) = if report.trust_blocked { (Some(report.trust_note), Vec::new()) } else { (None, vec![report.trust_note]) };
-                SetupEvent::Finished(SetupSummary { notes: notes.into_iter().chain(report.menu_note).collect(), attention })
-            }
+        let event = match plan.refreshed().and_then(|current| current.run(&mut progress)) {
+            Ok(report) => SetupEvent::Finished(report.summary()),
             Err(failure) => SetupEvent::Failed(format!("{} ({})", failure.message, failure.code)),
         };
         let _ = events.send(event);
@@ -86,9 +84,16 @@ fn run_setup_with_wizard() -> Result<(), Failure> {
         Ok(SetupOutcome::Cancelled | SetupOutcome::Finished) => Ok(()),
         // The window already said why.
         Ok(SetupOutcome::Failed) => std::process::exit(1),
+        Ok(SetupOutcome::Unseen { message, failed }) => {
+            platform::notify_user(TITLE, &message);
+            if failed {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Err(unavailable) => {
             eprintln!("harness-companion: the setup window could not open: {unavailable}");
-            run_setup(&[])
+            install_plainly(&retry)
         }
     }
 }
@@ -105,7 +110,11 @@ fn run_setup(args: &[String]) -> Result<(), Failure> {
             other => return Err(Failure::new(codes::INVALID_PARAMS, format!("Unknown setup option {other}."))),
         }
     }
-    let message = install::run_setup(&options)?;
+    install_plainly(&options)
+}
+
+fn install_plainly(options: &SetupOptions) -> Result<(), Failure> {
+    let message = install::run_setup(options)?;
     platform::notify_user(TITLE, &message);
     Ok(())
 }

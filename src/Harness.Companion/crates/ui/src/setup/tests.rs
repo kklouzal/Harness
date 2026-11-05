@@ -106,6 +106,8 @@ fn the_welcome_page_says_where_this_connects_and_what_it_allows() {
     // Friendly is not the same as silent: the grant and the elevation are both said before anything happens.
     assert!(text.contains("run commands, change files, and see and control the desktop"), "{text}");
     assert!(text.contains("Windows may ask for your permission"), "{text}");
+    assert!(text.contains("for everyone on this computer"), "{text}");
+    assert!(text.contains("can vouch for any website"), "{text}");
     assert!(rig.wizard.can_close());
     assert_eq!(rig.wizard.outcome(), SetupOutcome::Cancelled);
 }
@@ -242,6 +244,52 @@ fn a_failure_is_shown_and_ends_as_failed() {
     assert!(text.contains("The disk is full."), "{text}");
     assert_eq!(rig.wizard.outcome(), SetupOutcome::Failed);
     assert_eq!(rig.click("Close"), Action::Close);
+}
+
+#[test]
+fn a_window_that_dies_mid_install_still_waits_for_and_returns_the_result() {
+    let (sender, receiver) = channel();
+    let mut wizard = Wizard::new(intro(false));
+    wizard.begin(receiver);
+    sender.send(SetupEvent::Step(0)).unwrap();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        sender.send(SetupEvent::Failed("The disk is full.".into())).unwrap();
+    });
+    assert_eq!(wizard.finish_unseen(), Some(("The disk is full.".to_owned(), true)));
+    worker.join().unwrap();
+    assert_eq!(wizard.finish_unseen(), None, "said once");
+
+    let (sender, receiver) = channel();
+    let mut wizard = Wizard::new(intro(false));
+    wizard.begin(receiver);
+    sender.send(SetupEvent::Finished(SetupSummary { notes: vec!["Restart your browsers.".into()], attention: Some("The root was not installed.".into()) })).unwrap();
+    drop(sender);
+    assert_eq!(wizard.finish_unseen(), Some(("The root was not installed. Restart your browsers.".to_owned(), false)));
+}
+
+#[test]
+fn a_result_still_waiting_its_turn_is_not_lost_when_the_thread_has_already_ended() {
+    let (sender, receiver) = channel();
+    let mut wizard = Wizard::new(intro(false));
+    wizard.begin(receiver);
+    sender.send(SetupEvent::Step(0)).unwrap();
+    sender.send(SetupEvent::Failed("The disk is full.".into())).unwrap();
+    drop(sender);
+    // The first step is on screen, the failure waits behind it, and the thread is gone.
+    wizard.poll(Instant::now());
+    assert_eq!(wizard.page, Page::Installing);
+    assert_eq!(wizard.finish_unseen(), Some(("The disk is full.".to_owned(), true)));
+}
+
+#[test]
+fn a_thread_that_dies_with_no_result_at_all_is_a_failure_when_the_window_is_gone_too() {
+    let (sender, receiver) = channel::<SetupEvent>();
+    let mut wizard = Wizard::new(intro(false));
+    wizard.begin(receiver);
+    drop(sender);
+    let (message, failed) = wizard.finish_unseen().unwrap();
+    assert!(failed && message.contains("stopped unexpectedly"), "{message}");
 }
 
 #[test]

@@ -30,7 +30,7 @@ pub struct SetupIntro {
 }
 
 /// What the finish page says.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SetupSummary {
     /// Said plainly on the page, such as restarting browsers.
     pub notes: Vec<String>,
@@ -54,6 +54,8 @@ pub enum SetupOutcome {
     Finished,
     /// The window showed this failure, so the caller need not say it again.
     Failed,
+    /// The window died after Next, so nobody has seen this result yet. The work did finish.
+    Unseen { message: String, failed: bool },
 }
 
 type Start = Box<dyn FnOnce(Sender<SetupEvent>) + Send>;
@@ -62,14 +64,8 @@ type Start = Box<dyn FnOnce(Sender<SetupEvent>) + Send>;
 enum Page {
     Welcome,
     Installing,
-    Finished(SetupSummaryPage),
+    Finished(SetupSummary),
     Failed(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct SetupSummaryPage {
-    notes: Vec<String>,
-    attention: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +103,7 @@ impl Wizard {
                     Ok(event) => self.waiting.push_back(event),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        // The thread ended without a result, which a panic does; say so rather than wait forever.
+                        // The thread could not start or ended without a result; say so rather than wait forever.
                         self.events = None;
                         if !self.waiting.iter().any(|event| matches!(event, SetupEvent::Finished(_) | SetupEvent::Failed(_))) {
                             self.waiting.push_back(SetupEvent::Failed("Setup stopped unexpectedly before it finished. Run this setup file again.".to_owned()));
@@ -128,13 +124,47 @@ impl Wizard {
                     self.step_since = Some(now);
                 }
                 Some(SetupEvent::Finished(summary)) => {
-                    self.page = Page::Finished(SetupSummaryPage { notes: summary.notes, attention: summary.attention });
+                    self.page = Page::Finished(summary);
                     return;
                 }
                 Some(SetupEvent::Failed(message)) => {
                     self.page = Page::Failed(message);
                     return;
                 }
+            }
+        }
+    }
+
+    /// The window is gone and the work may not be: waits for it, and returns what nobody has seen.
+    pub(crate) fn finish_unseen(&mut self) -> Option<(String, bool)> {
+        if self.page != Page::Installing {
+            return None;
+        }
+        let mut result = None;
+        let pending: Vec<SetupEvent> = self.waiting.drain(..).collect();
+        for event in pending.into_iter().chain(self.events.take().into_iter().flatten()) {
+            if !matches!(event, SetupEvent::Step(_)) {
+                result = Some(event);
+            }
+        }
+        match result {
+            Some(SetupEvent::Finished(summary)) => {
+                let mut lines: Vec<String> = summary.attention.iter().cloned().collect();
+                lines.extend(summary.notes.iter().cloned());
+                if lines.is_empty() {
+                    lines.push("Harness Companion is installed.".to_owned());
+                }
+                self.page = Page::Finished(summary);
+                Some((lines.join(" "), false))
+            }
+            Some(SetupEvent::Failed(message)) => {
+                self.page = Page::Failed(message.clone());
+                Some((message, true))
+            }
+            _ => {
+                let message = "Setup stopped unexpectedly before it finished. Run this setup file again.".to_owned();
+                self.page = Page::Failed(message.clone());
+                Some((message, true))
             }
         }
     }
@@ -251,7 +281,7 @@ fn draw_welcome(ui: &mut egui::Ui, intro: &SetupIntro) {
     ui.label("Anyone who can use your Harness web page can have an agent run commands, change files, and see and control the desktop here, as your user account. You can stop the agent or exit at any time from its tray icon.");
     ui.add_space(10.0);
     ui.label(egui::RichText::new("What setup will do").strong());
-    ui.label(format!("It installs the program for your user account and adds the Harness root certificate, so this computer and your browsers trust your server. {}", intro.permission_note));
+    ui.label(format!("It installs the program for your user account and adds the Harness root certificate for everyone on this computer, so it and your browsers trust your server. A root certificate can vouch for any website, so only do this for a Harness you trust. {}", intro.permission_note));
 }
 
 fn draw_progress(ui: &mut egui::Ui, steps: &[String], current: usize) {
@@ -301,7 +331,7 @@ fn step_mark(ui: &mut egui::Ui, state: StepState) {
     }
 }
 
-fn draw_finished(ui: &mut egui::Ui, intro: &SetupIntro, summary: &SetupSummaryPage) {
+fn draw_finished(ui: &mut egui::Ui, intro: &SetupIntro, summary: &SetupSummary) {
     if let Some(attention) = &summary.attention {
         ui.label("Harness Companion is installed, but one thing is left before this computer can connect.");
         ui.add_space(8.0);
@@ -345,28 +375,6 @@ impl WizardApp {
             Err(error) => eprintln!("harness-companion: setup could not start: {error}"),
         }
     }
-
-    /// The installer's result when no window is left to show it: the work still has to finish first.
-    fn finish_without_window(&mut self) -> Option<String> {
-        if self.wizard.page != Page::Installing {
-            return None;
-        }
-        let events = self.wizard.events.take()?;
-        let mut failure = None;
-        for event in self.wizard.waiting.drain(..).chain(events.iter()) {
-            match event {
-                SetupEvent::Step(_) => {}
-                SetupEvent::Finished(summary) => {
-                    self.wizard.page = Page::Finished(SetupSummaryPage { notes: summary.notes, attention: summary.attention });
-                }
-                SetupEvent::Failed(message) => {
-                    self.wizard.page = Page::Failed(message.clone());
-                    failure = Some(message);
-                }
-            }
-        }
-        failure
-    }
 }
 
 impl eframe::App for WizardApp {
@@ -377,9 +385,15 @@ impl eframe::App for WizardApp {
             ctx.request_repaint_after(REPAINT);
         } else if self.was_installing {
             // The permission prompt took the foreground, and the result is what the person is waiting for.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.was_installing = installing;
+        // Here rather than in `ui`, which does not run while the window is minimized or hidden, and the
+        // taskbar can still close it then.
+        if ctx.input(|input| input.viewport().close_requested()) && !self.wizard.can_close() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if self.icon.is_none() {
             const ICON: usize = 96;
             let image = egui::ColorImage::from_rgba_unmultiplied([ICON, ICON], &render_icon(TrayState::Idle, ICON as u32));
@@ -389,9 +403,6 @@ impl eframe::App for WizardApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if ctx.input(|input| input.viewport().close_requested()) && !self.wizard.can_close() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
         let icon = self.icon.clone();
         match self.wizard.draw(ui, icon.as_ref()) {
             Action::None => {}
@@ -413,14 +424,14 @@ pub fn run_setup_wizard(intro: SetupIntro, start: impl FnOnce(Sender<SetupEvent>
         }
         eprintln!("harness-companion: the setup window closed early: {error}");
     }
-    let failure = app.finish_without_window();
+    let unseen = app.wizard.finish_unseen();
     if let Some(worker) = app.worker.take() {
         let _ = worker.join();
     }
-    if let Some(failure) = failure {
-        eprintln!("{failure}");
-    }
-    Ok(app.wizard.outcome())
+    Ok(match unseen {
+        Some((message, failed)) => SetupOutcome::Unseen { message, failed },
+        None => app.wizard.outcome(),
+    })
 }
 
 #[cfg(test)]

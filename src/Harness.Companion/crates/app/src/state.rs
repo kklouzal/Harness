@@ -86,6 +86,22 @@ impl Config {
 
 pub const CONFIG_SCHEMA: u32 = 1;
 
+/// What is on disk now, with defaults for a fresh computer. Creates nothing, so setup can decide before anyone agrees to it.
+pub fn read_config(paths: &Paths) -> Result<Config, Failure> {
+    let config = match std::fs::read(paths.config()) {
+        Ok(bytes) => {
+            let config: Config = serde_json::from_slice(&bytes).map_err(|e| Failure::new(codes::SETUP_INVALID, format!("The companion's configuration is unreadable: {e}")))?;
+            if config.schema != CONFIG_SCHEMA {
+                return Err(Failure::new(codes::SETUP_INVALID, format!("Configuration schema {} is not supported.", config.schema)));
+            }
+            config
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config { schema: CONFIG_SCHEMA, start_at_sign_in: true, ..Config::default() },
+        Err(e) => return Err(Failure::io("configuration", e)),
+    };
+    Ok(config)
+}
+
 /// The single owner of `config.json`. Every change is durable before it is visible to callers.
 #[derive(Clone)]
 pub struct ConfigStore {
@@ -96,19 +112,8 @@ pub struct ConfigStore {
 impl ConfigStore {
     pub fn load(paths: &Paths) -> Result<Self, Failure> {
         ensure_private_dir(&paths.data)?;
-        let path = paths.config();
-        let config = match std::fs::read(&path) {
-            Ok(bytes) => {
-                let config: Config = serde_json::from_slice(&bytes).map_err(|e| Failure::new(codes::SETUP_INVALID, format!("The companion's configuration is unreadable: {e}")))?;
-                if config.schema != CONFIG_SCHEMA {
-                    return Err(Failure::new(codes::SETUP_INVALID, format!("Configuration schema {} is not supported.", config.schema)));
-                }
-                config
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config { schema: CONFIG_SCHEMA, start_at_sign_in: true, ..Config::default() },
-            Err(e) => return Err(Failure::io("configuration", e)),
-        };
-        Ok(Self { path, inner: Arc::new(Mutex::new(config)) })
+        let config = read_config(paths)?;
+        Ok(Self { path: paths.config(), inner: Arc::new(Mutex::new(config)) })
     }
 
     pub fn get(&self) -> Config {

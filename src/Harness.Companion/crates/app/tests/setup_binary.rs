@@ -170,6 +170,38 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
     assert_eq!(env.config()["instance_id"], "6f3e1a44-5c0e-4f6a-9d7e-999999999999");
 }
 
+/// What the wizard does when Next is pressed: decide again, from what is installed by then.
+#[tokio::test]
+async fn setup_decisions_create_nothing_and_follow_what_is_installed_now() {
+    use harness_companion::failure::codes;
+    use harness_companion::install::{SetupOptions, decide_setup};
+    use harness_companion::paths::Paths;
+    use harness_companion::state::{ConfigStore, RegistrationState, read_config};
+    let harness = FakeHarness::start().await;
+    let registration = harness.registration(now() + 3600);
+    let env = Env::new();
+    let root = env.root.join("computer");
+    let paths = Paths::under(&root);
+    let machine = harness_companion_trust::MachinePaths { ledger: root.join("ledger.json"), spool: root.join("spool"), helper: root.join("helper") };
+    let options = SetupOptions::default();
+    let decide = |paths: &Paths| decide_setup(&options, &read_config(paths).unwrap(), &registration, &machine, now());
+
+    assert!(!decide(&paths).unwrap().repair, "a fresh computer installs");
+    assert!(!root.exists(), "a person who exits at the welcome page leaves nothing behind");
+
+    // Enrolled by something else while the welcome page was open: this is now a repair, not a new identity.
+    let store = ConfigStore::load(&paths).unwrap();
+    store.update(|config| {
+        config.state = RegistrationState::Active;
+        config.instance_id = registration.instance_id.clone();
+    }).unwrap();
+    assert!(decide(&paths).unwrap().repair);
+
+    // Registered with another Harness meanwhile: refused, where the decision from before would have overwritten it.
+    store.update(|config| config.instance_id = "another-instance".to_owned()).unwrap();
+    assert_eq!(decide(&paths).unwrap_err().code, codes::WRONG_INSTANCE);
+}
+
 #[tokio::test]
 async fn a05_an_expired_setup_on_a_fresh_computer_is_refused() {
     let harness = FakeHarness::start().await;
