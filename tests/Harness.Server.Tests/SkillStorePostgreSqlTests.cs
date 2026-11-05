@@ -21,7 +21,7 @@ public sealed class SkillStorePostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'skills','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill source');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user',@content);
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user',@content);
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
@@ -108,7 +108,7 @@ public sealed class SkillStorePostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'skills','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Source');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','zebra evidence');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','zebra evidence');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id); seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
@@ -135,8 +135,8 @@ public sealed class SkillStorePostgreSqlTests
             await using (var ordinaryDelete = new NpgsqlCommand("DELETE FROM messages WHERE id=@id", connection))
             { ordinaryDelete.Parameters.AddWithValue("id", message); await ordinaryDelete.ExecuteNonQueryAsync(ct); }
             Assert.Single(await store.SearchForLearningAsync(owner.Id, agent, "zebra", ct));
-            await using (var restoreFixture = new NpgsqlCommand("INSERT INTO messages(id,conversation_id,role,content) VALUES(@id,@conversation,'user','zebra evidence')", connection))
-            { restoreFixture.Parameters.AddWithValue("id", message); restoreFixture.Parameters.AddWithValue("conversation", conversation); await restoreFixture.ExecuteNonQueryAsync(ct); }
+            await using (var restoreFixture = new NpgsqlCommand("INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@id,@owner,@conversation,'user','zebra evidence')", connection))
+            { restoreFixture.Parameters.AddWithValue("id", message); restoreFixture.Parameters.AddWithValue("owner", owner.Id); restoreFixture.Parameters.AddWithValue("conversation", conversation); await restoreFixture.ExecuteNonQueryAsync(ct); }
             await using (var expire = new NpgsqlCommand("UPDATE skills SET activated_at=clock_timestamp()-interval '121 days' WHERE owner_user_id=@owner", connection))
             { expire.Parameters.AddWithValue("owner", owner.Id); await expire.ExecuteNonQueryAsync(ct); }
             Assert.Equal(1, await store.RetireInactiveAsync(ct));
@@ -171,7 +171,7 @@ public sealed class SkillStorePostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'dedup','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Independent evidence');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@first,@conversation,'user','first demonstrated method'),(@second,@conversation,'user','later demonstrated method');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@first,@owner,@conversation,'user','first demonstrated method'),(@second,@owner,@conversation,'user','later demonstrated method');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("owner", owner.Id); seed.Parameters.AddWithValue("agent", agent);
@@ -224,7 +224,7 @@ public sealed class SkillStorePostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'retention','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Retention');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','zebra evidence');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','zebra evidence');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
@@ -297,7 +297,7 @@ public sealed class SkillStorePostgreSqlTests
             await Execute("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'retention','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Retention');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','zebra evidence'),(@newer,@conversation,'user','zebra revision evidence');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','zebra evidence'),(@newer,@owner,@conversation,'user','zebra revision evidence');
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@run,@owner,@conversation,'running',clock_timestamp());
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at)
                     VALUES(@old,@owner,@conversation,'succeeded',clock_timestamp()-interval '122 days',clock_timestamp()-interval '121 days');

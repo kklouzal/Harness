@@ -40,6 +40,17 @@ public sealed class RowLevelSecurityPostgreSqlTests
         return (alice.Id, bob.Id, agent);
     }
 
+    // Conversations need a chat default, which a provisioned account gets from the provider import.
+    private static async Task<(Guid Alice, Guid Bob, Guid AliceAgent)> TwoProvidedOwnersAsync()
+    {
+        var alice = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(Owner, "rls-" + Guid.NewGuid(), "Alice"));
+        var bob = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(Owner, "rls-" + Guid.NewGuid(), "Bob"));
+        var agent = Guid.NewGuid();
+        await ExecuteAsOwnerRoleAsync("INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@id, @owner, 'Private', 'Prompt')",
+            ("id", agent), ("owner", alice.Id));
+        return (alice.Id, bob.Id, agent);
+    }
+
     private static async Task<long> CountAgentAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid agent)
     {
         await using var command = new NpgsqlCommand("SELECT count(*) FROM agents WHERE id=@id", connection, transaction);
@@ -109,6 +120,187 @@ public sealed class RowLevelSecurityPostgreSqlTests
                 Assert.Equal(0L, await CountAgentAsync(other.Connection, other.Transaction, agent));
             await using (var owner = await OwnerDb.BeginAsync(Runtime, alice, CancellationToken.None))
                 Assert.Equal(1L, await CountAgentAsync(owner.Connection, owner.Transaction, agent));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(Owner, alice, bob);
+        }
+    }
+
+    private static async Task ExecuteAsOwnerRoleAsync(string sql, params (string Name, object Value)[] values)
+    {
+        await using var connection = new NpgsqlConnection(Owner);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in values) command.Parameters.AddWithValue(name, value);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<long> CountAsOwnerRoleAsync(string sql, params (string Name, object Value)[] values)
+    {
+        await using var connection = new NpgsqlConnection(Owner);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in values) command.Parameters.AddWithValue(name, value);
+        return (long)(await command.ExecuteScalarAsync())!;
+    }
+
+    // harness_reject_successful_compaction_mutation lets a delete through when the conversation row is absent.
+    // Under row-level security absence could also mean hidden, so the owner's own delete must still be refused.
+    [PostgreSqlFact]
+    public async Task ASuccessfulCompactionIsImmutableForItsOwnerUnreachableForOthersAndFollowsItsConversation()
+    {
+        await MigrateAsync();
+        var (alice, bob, agent) = await TwoProvidedOwnersAsync();
+        var conversation = Guid.NewGuid();
+        var compaction = Guid.NewGuid();
+        try
+        {
+            await ExecuteAsOwnerRoleAsync("""
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Compacted');
+                INSERT INTO conversation_compactions (id, owner_user_id, conversation_id, status, cutoff_kind, cutoff_source_id,
+                    cutoff_created_at, source_unit_count, source_rendered_tokens, source_digest, model)
+                VALUES (@compaction, @owner, @conversation, 'pending', 'ordinary_turn', gen_random_uuid(), clock_timestamp(), 2, 100,
+                    '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'summary-model');
+                UPDATE conversation_compactions SET status = 'succeeded', content = 'summary', recent_content = '',
+                    output_rendered_tokens = 10, completed_at = clock_timestamp() WHERE id = @compaction;
+                """, ("conversation", conversation), ("owner", alice), ("agent", agent), ("compaction", compaction));
+
+            await using (var owner = await OwnerDb.BeginAsync(Runtime, alice, CancellationToken.None))
+            {
+                await using var delete = new NpgsqlCommand("DELETE FROM conversation_compactions WHERE id = @id", owner.Connection, owner.Transaction);
+                delete.Parameters.AddWithValue("id", compaction);
+                var refused = await Assert.ThrowsAsync<PostgresException>(() => delete.ExecuteNonQueryAsync());
+                Assert.Equal(PostgresErrorCodes.IntegrityConstraintViolation, refused.SqlState);
+            }
+            await using (var other = await OwnerDb.BeginAsync(Runtime, bob, CancellationToken.None))
+            {
+                await using var delete = new NpgsqlCommand("DELETE FROM conversation_compactions WHERE id = @id", other.Connection, other.Transaction);
+                delete.Parameters.AddWithValue("id", compaction);
+                Assert.Equal(0, await delete.ExecuteNonQueryAsync());
+                await other.CommitAsync(CancellationToken.None);
+            }
+            Assert.Equal(1L, await CountAsOwnerRoleAsync("SELECT count(*) FROM conversation_compactions WHERE id = @id", ("id", compaction)));
+
+            await using (var owner = await OwnerDb.BeginAsync(Runtime, alice, CancellationToken.None))
+            {
+                await using var delete = new NpgsqlCommand("DELETE FROM conversations WHERE id = @id", owner.Connection, owner.Transaction);
+                delete.Parameters.AddWithValue("id", conversation);
+                Assert.Equal(1, await delete.ExecuteNonQueryAsync());
+                await owner.CommitAsync(CancellationToken.None);
+            }
+            Assert.Equal(0L, await CountAsOwnerRoleAsync("SELECT count(*) FROM conversation_compactions WHERE id = @id", ("id", compaction)));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(Owner, alice, bob);
+        }
+    }
+
+    // Attachment ids are global and a pending journal row reserves one, whoever owns it. The journal is private,
+    // so a check that ran with the writer's visibility would admit the id for every other account.
+    [PostgreSqlFact]
+    public async Task AnotherOwnersPendingRetirementStillReservesTheAttachmentIdentity()
+    {
+        await MigrateAsync();
+        var (alice, bob, agent) = await TwoProvidedOwnersAsync();
+        var conversation = Guid.NewGuid();
+        var bobAgent = Guid.NewGuid();
+        var bobConversation = Guid.NewGuid();
+        var attachment = Guid.NewGuid();
+        var path = $"inbox/{attachment:D}/fixture.txt";
+        try
+        {
+            await ExecuteAsOwnerRoleAsync("""
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @alice, @agent, 'Retired');
+                INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@bob_agent, @bob, 'Other', 'Prompt');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@bob_conversation, @bob, @bob_agent, 'Other');
+                INSERT INTO managed_attachment_retirements (attachment_id, owner_user_id, agent_id, conversation_id,
+                    workspace_relative_path, original_file_name, managed_area, byte_length, sha256, reason)
+                VALUES (@attachment, @alice, @agent, @conversation, @path, 'fixture.txt', 'inbox', 1, @hash, 'user_deleted');
+                """, ("conversation", conversation), ("alice", alice), ("agent", agent), ("bob_agent", bobAgent), ("bob", bob),
+                ("bob_conversation", bobConversation), ("attachment", attachment), ("path", path), ("hash", new byte[32]));
+
+            await using var other = await OwnerDb.BeginAsync(Runtime, bob, CancellationToken.None);
+            await using (var hidden = new NpgsqlCommand("SELECT count(*) FROM managed_attachment_retirements WHERE attachment_id = @id", other.Connection, other.Transaction))
+            {
+                hidden.Parameters.AddWithValue("id", attachment);
+                Assert.Equal(0L, (long)(await hidden.ExecuteScalarAsync())!);
+            }
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO message_attachments (id, owner_user_id, agent_id, conversation_id, original_file_name, kind,
+                    media_type, byte_length, sha256, content, workspace_relative_path)
+                VALUES (@id, @owner, @agent, @conversation, 'fixture.txt', 'file', 'text/plain', 1, @hash, @content, @path)
+                """, other.Connection, other.Transaction);
+            insert.Parameters.AddWithValue("id", attachment);
+            insert.Parameters.AddWithValue("owner", bob);
+            insert.Parameters.AddWithValue("agent", bobAgent);
+            insert.Parameters.AddWithValue("conversation", bobConversation);
+            insert.Parameters.AddWithValue("hash", System.Security.Cryptography.SHA256.HashData(new byte[] { 1 }));
+            insert.Parameters.AddWithValue("content", new byte[] { 1 });
+            insert.Parameters.AddWithValue("path", path);
+            var refused = await Assert.ThrowsAsync<PostgresException>(() => insert.ExecuteNonQueryAsync());
+            Assert.Equal(PostgresErrorCodes.CheckViolation, refused.SqlState);
+            Assert.Contains("pending physical retirement", refused.MessageText, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await ExecuteAsOwnerRoleAsync("DELETE FROM managed_attachment_retirements WHERE attachment_id = @id", ("id", attachment));
+            await PostgresTestSupport.DeleteUsers(Owner, alice, bob);
+        }
+    }
+
+    // withdraw_skill_contexts tells account deletion from an ordinary skill delete by the owner row, which
+    // row-level security does not cover: an owner's delete records tombstones, and the cascade leaves no rows.
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SkillWithdrawalTellsAnOrdinaryDeleteFromAccountDeletion(bool ownerContext)
+    {
+        await MigrateAsync();
+        var (alice, bob, agent) = await TwoProvidedOwnersAsync();
+        var conversation = Guid.NewGuid();
+        var message = Guid.NewGuid();
+        var token = CancellationToken.None;
+        const string evidence = "List zebra archive members before extraction; all extracted paths remained beneath the destination.";
+        try
+        {
+            await ExecuteAsOwnerRoleAsync("""
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Source');
+                INSERT INTO messages (id, owner_user_id, conversation_id, role, content) VALUES (@message, @owner, @conversation, 'user', @content);
+                """, ("conversation", conversation), ("owner", alice), ("agent", agent), ("message", message), ("content", evidence));
+            var store = new SkillStore(Owner);
+            await store.SetModeAsync(alice, SkillMode.Active, token);
+            var proof = new SkillSourceProof("message", message, SkillContract.HashContent(evidence));
+            StoredSkill first;
+            await using (var publish = await OwnerDb.BeginAsync(Owner, alice, token))
+            {
+                first = (await store.PublishAsync(publish.Connection, publish.Transaction, alice, agent, SkillContractTests.Example, [proof], false, token))!;
+                await publish.CommitAsync(token);
+            }
+
+            await using (var owner = await OwnerDb.BeginAsync(Runtime, alice, token))
+            {
+                await using var delete = new NpgsqlCommand("DELETE FROM skills WHERE id = @id", owner.Connection, owner.Transaction);
+                delete.Parameters.AddWithValue("id", first.Id);
+                Assert.Equal(1, await delete.ExecuteNonQueryAsync(token));
+                await owner.CommitAsync(token);
+            }
+            Assert.NotEqual(0L, await CountAsOwnerRoleAsync("SELECT count(*) FROM skill_source_tombstones WHERE owner_user_id = @owner", ("owner", alice)));
+            Assert.NotEqual(0L, await CountAsOwnerRoleAsync("SELECT count(*) FROM skill_revision_tombstones WHERE owner_user_id = @owner", ("owner", alice)));
+
+            await using (var connection = new NpgsqlConnection(Runtime))
+            {
+                await connection.OpenAsync(token);
+                await using var transaction = await connection.BeginTransactionAsync(token);
+                if (ownerContext) await OwnerDb.SetOwnerAsync(connection, transaction, alice, token);
+                await using var delete = new NpgsqlCommand("DELETE FROM users WHERE id = @id", connection, transaction);
+                delete.Parameters.AddWithValue("id", alice);
+                Assert.Equal(1, await delete.ExecuteNonQueryAsync(token));
+                await transaction.CommitAsync(token);
+            }
+            foreach (var table in new[] { "skills", "skill_source_tombstones", "skill_revision_tombstones", "messages", "conversations", "agents" })
+                Assert.Equal(0L, await CountAsOwnerRoleAsync($"SELECT count(*) FROM {table} WHERE owner_user_id = @owner", ("owner", alice)));
         }
         finally
         {

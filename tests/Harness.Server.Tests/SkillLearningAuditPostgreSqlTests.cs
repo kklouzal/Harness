@@ -122,11 +122,11 @@ public sealed class SkillLearningAuditPostgreSqlTests
         await connection.OpenAsync(ct);
         var liveMessage = Guid.NewGuid();
         await using (var append = new NpgsqlCommand("""
-            INSERT INTO messages(id,conversation_id,role,content) VALUES(@id,@conversation,'user','New live evidence after opt-in');
+            INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@id,@owner,@conversation,'user','New live evidence after opt-in');
             UPDATE skill_learning_scopes SET last_checked_at='-infinity' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation);
             """, connection))
         {
-            append.Parameters.AddWithValue("id", liveMessage); append.Parameters.AddWithValue("conversation", fixture.Conversation);
+            append.Parameters.AddWithValue("id", liveMessage); append.Parameters.AddWithValue("owner", fixture.Owner); append.Parameters.AddWithValue("conversation", fixture.Conversation);
             await append.ExecuteNonQueryAsync(ct);
         }
         var live = await fixture.Store.NextAsync(ct);
@@ -207,7 +207,7 @@ public sealed class SkillLearningAuditPostgreSqlTests
             INSERT INTO conversations(id,owner_user_id,agent_id,title)
               SELECT gen_random_uuid(),@owner,@agent,'Empty historical scope' FROM generate_series(1,40);
             INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@ready,@owner,@agent,'Ready scope');
-            INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@ready,'user','A useful new source');
+            INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@ready,'user','A useful new source');
             INSERT INTO skill_learning_scopes(scope_id,after_at,history_before)
               SELECT s.id,settings.learning_started_at,settings.learning_started_at FROM execution_scopes s
               JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id WHERE s.owner_user_id=@owner
@@ -235,8 +235,8 @@ public sealed class SkillLearningAuditPostgreSqlTests
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync(ct);
         var secondSource = Guid.NewGuid();
-        await using (var append = new NpgsqlCommand("INSERT INTO messages(id,conversation_id,role,content) VALUES(@id,@conversation,'user','Second original source')", connection))
-        { append.Parameters.AddWithValue("id", secondSource); append.Parameters.AddWithValue("conversation", fixture.Conversation); await append.ExecuteNonQueryAsync(ct); }
+        await using (var append = new NpgsqlCommand("INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@id,@owner,@conversation,'user','Second original source')", connection))
+        { append.Parameters.AddWithValue("id", secondSource); append.Parameters.AddWithValue("owner", fixture.Owner); append.Parameters.AddWithValue("conversation", fixture.Conversation); await append.ExecuteNonQueryAsync(ct); }
         var job = await fixture.Store.NextAsync(ct);
         Assert.NotNull(job); Assert.Equal(2, job.State.Sources.Length);
         await fixture.Store.SaveAsync(job, "review", job.State with { Candidate = SkillContractTests.Example }, ct);
@@ -400,11 +400,11 @@ public sealed class SkillLearningAuditPostgreSqlTests
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync(ct);
         await using (var seed = new NpgsqlCommand("""
-            INSERT INTO messages(id,conversation_id,role,content) VALUES(@id,@conversation,'assistant','New verified method result');
+            INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@id,@owner,@conversation,'assistant','New verified method result');
             UPDATE skill_learning_scopes SET last_checked_at='-infinity' WHERE scope_id=@scope;
             """, connection))
         {
-            seed.Parameters.AddWithValue("id", outcome); seed.Parameters.AddWithValue("conversation", fixture.Conversation);
+            seed.Parameters.AddWithValue("id", outcome); seed.Parameters.AddWithValue("owner", fixture.Owner); seed.Parameters.AddWithValue("conversation", fixture.Conversation);
             seed.Parameters.AddWithValue("scope", first.Scope); await seed.ExecuteNonQueryAsync(ct);
         }
         var next = (await fixture.Store.NextAsync(ct))!;
@@ -460,7 +460,7 @@ public sealed class SkillLearningAuditPostgreSqlTests
                 await using var seed = new NpgsqlCommand("""
                     INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill audit','');
                     INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill audit source');
-                    INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','Original verified source');
+                    INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','Original verified source');
                     """, connection);
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
                 seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);

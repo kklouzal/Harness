@@ -320,7 +320,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var session = f.Session("failed-reselection", new SkillStore(limited));
         var prepared = await session.PrepareAsync(f.Input, "zebra archive", f.Token);
         Assert.Single(prepared, message => message.OptionalSkill);
-        await using var occupied = new NpgsqlConnection(limited);
+        await using var occupied = new NpgsqlConnection(OwnerDb.Resolve(limited));
         await occupied.OpenAsync(f.Token);
         try
         {

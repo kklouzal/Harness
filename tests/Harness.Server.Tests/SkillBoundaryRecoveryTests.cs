@@ -17,7 +17,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var expected = Assert.Single(input, message => message.Skill is not null).Content;
         var limited = new NpgsqlConnectionStringBuilder(f.ConnectionString)
         { MaxPoolSize = 1, Timeout = 30, ApplicationName = $"required-skill-load-{Guid.NewGuid():N}" }.ConnectionString;
-        await using var occupied = new NpgsqlConnection(limited);
+        await using var occupied = new NpgsqlConnection(OwnerDb.Resolve(limited));
         await occupied.OpenAsync(f.Token);
         var session = new SkillContextSession(limited, f.Store, f.Claim, f.Claim.AgentId, f.Scope,
             "required-load", "zebra archive");
@@ -63,7 +63,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var session = f.Session("loaded-search-failure", new SkillStore(limited));
         var input = await session.SubmitAsync(await session.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
         await session.AcceptAsync(f.Token);
-        await using var occupied = new NpgsqlConnection(limited);
+        await using var occupied = new NpgsqlConnection(OwnerDb.Resolve(limited));
         await occupied.OpenAsync(f.Token);
         try
         {

@@ -49,14 +49,24 @@ internal sealed class SubagentStore(
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_run_idx ON subagent_tasks(parent_run_id);
         -- ReadListAsync tells a parent's continuation runs (wake deliveries) from the runs that start a turn.
         CREATE INDEX IF NOT EXISTS conversation_wakes_turn_run_idx ON conversation_wakes(delivered_run_id) WHERE delivery_kind='turn';
-        CREATE OR REPLACE FUNCTION harness_delete_subagent_conversations() RETURNS trigger LANGUAGE plpgsql AS $body$
-        BEGIN
-            DELETE FROM conversations WHERE id IN (SELECT child_conversation_id FROM subagent_tasks WHERE parent_conversation_id=OLD.id);
-            RETURN OLD;
-        END $body$;
+        -- A subagent's conversation does not outlive its task. This fires after the deleting statement, because a
+        -- statement deleting a parent and its child together (an agent's or account's whole history) cannot have
+        -- a BEFORE trigger of its own remove a row it has yet to reach: PostgreSQL refuses with 27000.
         DROP TRIGGER IF EXISTS harness_delete_subagent_conversations_trigger ON conversations;
-        CREATE TRIGGER harness_delete_subagent_conversations_trigger BEFORE DELETE ON conversations
-            FOR EACH ROW EXECUTE FUNCTION harness_delete_subagent_conversations();
+        DO $superseded$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'harness_delete_subagent_conversations'
+                    AND pronamespace = current_schema()::regnamespace) THEN
+                DROP FUNCTION harness_delete_subagent_conversations();
+            END IF;
+        END $superseded$;
+        CREATE OR REPLACE FUNCTION harness_delete_subagent_conversation() RETURNS trigger LANGUAGE plpgsql AS $body$
+        BEGIN
+            DELETE FROM conversations WHERE id=OLD.child_conversation_id AND owner_user_id=OLD.owner_user_id;
+            RETURN NULL;
+        END $body$;
+        DROP TRIGGER IF EXISTS subagent_tasks_delete_conversation ON subagent_tasks;
+        CREATE TRIGGER subagent_tasks_delete_conversation AFTER DELETE ON subagent_tasks
+            FOR EACH ROW EXECUTE FUNCTION harness_delete_subagent_conversation();
         """;
 
     private readonly string connectionString = configuration.GetConnectionString("Postgres")

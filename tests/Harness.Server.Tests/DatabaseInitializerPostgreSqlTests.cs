@@ -6,6 +6,40 @@ namespace Harness.Server.Tests;
 
 public sealed class DatabaseInitializerPostgreSqlTests
 {
+    // Found installed by hand in a long-lived database's public schema, in no revision of the schema path: a
+    // database with it would accept an ownerless message that a fresh one refuses. Migration removes it.
+    [PostgreSqlFact]
+    public async Task MigrationRemovesTheHandInstalledMessageOwnerTrigger()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var configuration = PostgresTestSupport.Configuration(schema.ConnectionString, $"legacy-owner-{Guid.NewGuid():N}", "Legacy owner");
+        await DatabaseInitializer.MigrateAsync(configuration);
+        await using var connection = new NpgsqlConnection(schema.ConnectionString);
+        await connection.OpenAsync();
+        await using (var install = new NpgsqlCommand("""
+            CREATE FUNCTION harness_set_message_owner_user_id() RETURNS trigger LANGUAGE plpgsql AS $body$
+            BEGIN
+                IF NEW.owner_user_id IS NULL THEN
+                    SELECT owner_user_id INTO NEW.owner_user_id FROM conversations WHERE id = NEW.conversation_id;
+                END IF;
+                RETURN NEW;
+            END $body$;
+            CREATE TRIGGER messages_set_owner_user_id BEFORE INSERT ON messages FOR EACH ROW
+                EXECUTE FUNCTION harness_set_message_owner_user_id();
+            """, connection))
+            await install.ExecuteNonQueryAsync();
+
+        await DatabaseInitializer.MigrateAsync(configuration);
+        await DatabaseInitializer.MigrateAsync(configuration);
+
+        await using var remaining = new NpgsqlCommand("""
+            SELECT (SELECT count(*) FROM pg_trigger WHERE tgname = 'messages_set_owner_user_id' AND tgrelid = to_regclass('messages'))
+                + (SELECT count(*) FROM pg_proc WHERE proname = 'harness_set_message_owner_user_id' AND pronamespace = current_schema()::regnamespace)
+            """, connection);
+        Assert.Equal(0L, (long)(await remaining.ExecuteScalarAsync())!);
+    }
+
     [PostgreSqlFact]
     public async Task FreshSchemaInitializationCreatesDreamAndConsolidationDependenciesInOrder()
     {

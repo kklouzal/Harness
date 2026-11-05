@@ -212,6 +212,33 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // One statement deletes the parent and its children here. A trigger that removed a child this statement
+    // had yet to reach failed the whole deletion with 27000, so the seq scan puts each parent before its children.
+    [PostgreSqlTheory]
+    [InlineData("DELETE FROM agents WHERE id=@agent")]
+    [InlineData("DELETE FROM conversations WHERE owner_user_id=@owner")]
+    [InlineData("DELETE FROM users WHERE id=@owner")]
+    public async Task DeletingAParentAndItsChildrenInOneStatementIsNotRefused(string deletion)
+    {
+        await WithStore(async f =>
+        {
+            for (var i = 0; i < 3; i++) await f.Create();
+            await using (var owner = await OwnerDb.BeginAsync(f.ConnectionString, f.Parent.OwnerUserId, f.Token))
+            {
+                await using (var plan = new NpgsqlCommand("SET LOCAL enable_indexscan=off; SET LOCAL enable_indexonlyscan=off; SET LOCAL enable_bitmapscan=off;", owner.Connection, owner.Transaction))
+                    await plan.ExecuteNonQueryAsync(f.Token);
+                await using var delete = new NpgsqlCommand(deletion, owner.Connection, owner.Transaction);
+                delete.Parameters.AddWithValue("owner", f.Parent.OwnerUserId);
+                delete.Parameters.AddWithValue("agent", f.Parent.AgentId);
+                Assert.Equal(1 + (deletion.Contains("conversations", StringComparison.Ordinal) ? 3 : 0), await delete.ExecuteNonQueryAsync(f.Token));
+                await owner.CommitAsync(f.Token);
+            }
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM conversations WHERE owner_user_id=@owner"));
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE owner_user_id=@owner"));
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM runs WHERE owner_user_id=@owner"));
+        });
+    }
+
     private static async Task WithStore(Func<Fixture, Task> test)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;

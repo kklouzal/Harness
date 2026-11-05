@@ -87,7 +87,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 await connection.OpenAsync();
                 await using var indexes = new NpgsqlCommand("""
                     SELECT string_agg(indexname || ':' || substr(indexdef, strpos(indexdef, ' USING ')), E'\n' ORDER BY indexname)
-                    FROM pg_indexes WHERE indexname IN ('channel_inbound_events_account_attention_idx',
+                    FROM pg_indexes WHERE schemaname = current_schema() AND indexname IN ('channel_inbound_events_account_attention_idx',
                         'channel_outbox_account_attention_idx', 'channel_topology_events_account_failed_idx');
                     """, connection);
                 Assert.Equal(

@@ -240,15 +240,17 @@ internal sealed partial class SkillContextSession
         if (!native || string.IsNullOrWhiteSpace(thread)) return;
         if (threadId is not null && threadId != thread) throw new InvalidOperationException("Skill input crossed native thread identity.");
         threadId = thread;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            UPDATE skill_context_deliveries SET native_thread_id=@thread
-            WHERE scope_id=@scope AND window_key=@window AND run_id=@run AND native_thread_id IS NULL;
-            """, connection);
-        command.Parameters.AddWithValue("thread", thread); command.Parameters.AddWithValue("scope", scopeId);
-        command.Parameters.AddWithValue("window", windowKey); command.Parameters.AddWithValue("run", claim.Id);
-        await command.ExecuteNonQueryAsync(token);
+        // Closed before acceptance, whose own transaction updates these rows and would wait on this one's locks.
+        await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token))
+        {
+            await using var command = new NpgsqlCommand("""
+                UPDATE skill_context_deliveries SET native_thread_id=@thread
+                WHERE scope_id=@scope AND window_key=@window AND run_id=@run AND native_thread_id IS NULL;
+                """, ownerDb.Connection);
+            command.Parameters.AddWithValue("thread", thread); command.Parameters.AddWithValue("scope", scopeId);
+            command.Parameters.AddWithValue("window", windowKey); command.Parameters.AddWithValue("run", claim.Id);
+            await command.ExecuteNonQueryAsync(token);
+        }
         await AcceptAsync(token);
     }
 

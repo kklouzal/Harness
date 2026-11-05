@@ -22,7 +22,8 @@ internal static class TestDatabase
     private const string RawSetting = "HARNESS_TEST_POSTGRES";
     private static readonly Lazy<string?> Shared = new(ResolveConnectionString);
     private static readonly SemaphoreSlim MigrationGate = new(1, 1);
-    private static readonly HashSet<string> Migrated = new(StringComparer.Ordinal);
+    private static readonly HashSet<string> SharedAccounts = new(StringComparer.Ordinal);
+    private static bool _sharedMigrated;
 
     // Fixtures log in as the schema owner, which row-level security does not bind, while all application
     // code assumes the restricted serving role, as production logs in as it. So every PostgreSQL test
@@ -41,10 +42,36 @@ internal static class TestDatabase
         using (var connection = new NpgsqlConnection(raw))
         {
             connection.Open();
-            using var create = new NpgsqlCommand($"CREATE SCHEMA IF NOT EXISTS \"{schema}\"", connection);
+            // CONNECT is what the production serving role logs in with; a role assumed after login has none of
+            // its own, and pg_database_size (storage status) requires it.
+            using var create = new NpgsqlCommand($"""
+                CREATE SCHEMA IF NOT EXISTS "{schema}";
+                DO $grant$ BEGIN
+                    IF NOT has_database_privilege('{RuntimeRole}', current_database(), 'CONNECT') THEN
+                        EXECUTE format('GRANT CONNECT ON DATABASE %I TO {RuntimeRole}', current_database());
+                    END IF;
+                END $grant$;
+                """, connection);
             create.ExecuteNonQuery();
         }
         return new NpgsqlConnectionStringBuilder(raw) { SearchPath = $"{schema},public" }.ConnectionString;
+    }
+
+    /// <summary>
+    /// What <see cref="RowLevelSecurity.GrantsSql"/> gives the serving role, for a schema or tables a test
+    /// creates itself. Call it after the tables exist; a migration on the schema grants its own.
+    /// </summary>
+    internal static async Task GrantRuntimeAsync(string connectionString, string schema)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var grant = new NpgsqlCommand($"""
+            GRANT USAGE ON SCHEMA "{schema}" TO {RuntimeRole};
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "{schema}" TO {RuntimeRole};
+            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{schema}" TO {RuntimeRole};
+            GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "{schema}" TO {RuntimeRole};
+            """, connection);
+        await grant.ExecuteNonQueryAsync();
     }
 
     internal static async Task<CurrentUser> InitializeAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
@@ -52,20 +79,51 @@ internal static class TestDatabase
         var identityKey = configuration["TrustedLan:IdentityKey"] ?? "test-user";
         var displayName = configuration["TrustedLan:DisplayName"] ?? "Test User";
         var connectionString = configuration.GetConnectionString("Postgres")!;
-        // A repeated migration takes exclusive locks the suite's parallel classes would wait on, so one per schema.
+        // A repeated migration takes exclusive locks the suite's parallel classes would wait on, so an account's
+        // first call on the shared schema skips it once the schema has migrated. Calling again for the same account
+        // is a restart, and a schema a test made for itself is the test's to alter: both run the one schema path.
         await MigrationGate.WaitAsync(cancellationToken);
         try
         {
-            if (Migrated.Add(connectionString)) await DatabaseInitializer.MigrateAsync(configuration, cancellationToken);
+            var shared = new NpgsqlConnectionStringBuilder(connectionString).SearchPath
+                == new NpgsqlConnectionStringBuilder(ConnectionString).SearchPath;
+            var restarted = !SharedAccounts.Add(identityKey);
+            if (!shared || !_sharedMigrated || restarted)
+                await DatabaseInitializer.MigrateAsync(configuration, cancellationToken);
+            if (shared) _sharedMigrated = true;
         }
         finally { MigrationGate.Release(); }
         var user = await ProvisionAsync(connectionString, identityKey, displayName, cancellationToken);
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
+        await BootstrapProvidersAsync(connectionString, configuration, cancellationToken);
         return user;
+    }
+
+    // The import covers every account in the schema, and other classes' teardown deletes theirs meanwhile: a row
+    // it read can be gone by the foreign-key check, or locked in the opposite order. Neither concerns this account.
+    private static async Task BootstrapProvidersAsync(
+        string connectionString, IConfiguration configuration, CancellationToken cancellationToken)
+    {
+        await MigrationGate.WaitAsync(cancellationToken);
+        try
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    await using var connection = new NpgsqlConnection(connectionString);
+                    await connection.OpenAsync(cancellationToken);
+                    await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+                    await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+                    return;
+                }
+                catch (PostgresException error) when (attempt < 5
+                    && error.SqlState is PostgresErrorCodes.ForeignKeyViolation or PostgresErrorCodes.DeadlockDetected)
+                {
+                }
+            }
+        }
+        finally { MigrationGate.Release(); }
     }
 
     internal static async Task<CurrentUser> ProvisionAsync(

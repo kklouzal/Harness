@@ -20,7 +20,7 @@ public sealed class SkillLearningPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill learner','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Learning history');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','Original independently verified archive method');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','Original independently verified archive method');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
@@ -104,7 +104,7 @@ public sealed class SkillLearningPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill learner','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'History');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(gen_random_uuid(),@conversation,'user','Routine chatter without a useful procedure');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(gen_random_uuid(),@owner,@conversation,'user','Routine chatter without a useful procedure');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
@@ -147,8 +147,8 @@ public sealed class SkillLearningPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Partition test','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Large transcript');
-                INSERT INTO messages(id,conversation_id,role,content)
-                    SELECT gen_random_uuid(),@conversation,'assistant',i::text||repeat('x',7000) FROM generate_series(1,32) i;
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content)
+                    SELECT gen_random_uuid(),@owner,@conversation,'assistant',i::text||repeat('x',7000) FROM generate_series(1,32) i;
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
@@ -196,7 +196,7 @@ public sealed class SkillLearningPostgreSqlTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Exhaustion test','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Retry exhaustion');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(gen_random_uuid(),@conversation,'user','Verify the archive extraction');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(gen_random_uuid(),@owner,@conversation,'user','Verify the archive extraction');
                 """, connection))
             {
                 seed.Parameters.AddWithValue("agent", agent);

@@ -97,7 +97,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [PostgreSqlFact]
     public async Task ExactLegacyPathCheckUpgradesAndUnknownDefinitionsFailClosed()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(ownSchema: true);
         await fixture.RetireAsync();
         var receipt = await fixture.ScalarAsync<string>("SELECT row_to_json(receipt)::text FROM managed_attachment_retirements receipt WHERE attachment_id=@id");
         // Named legacy check, and the same expression under PostgreSQL's
@@ -154,7 +154,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [PostgreSqlFact]
     public async Task ExactLegacyProvenanceChecksUpgradeWithoutChangingImmutablePendingReceipts()
     {
-        await using var fixture = await Fixture.CreateAsync("channel");
+        await using var fixture = await Fixture.CreateAsync("channel", ownSchema: true);
         await fixture.RetireAsync();
         var before = await fixture.ScalarAsync<string>("SELECT row_to_json(receipt)::text FROM managed_attachment_retirements receipt WHERE attachment_id=@id");
         await fixture.InstallLegacyProvenanceChecksAsync();
@@ -170,7 +170,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [PostgreSqlFact]
     public async Task InvalidRetainedLegacyNativeIdFailsUpgradeAtomicallyWithoutCoercionOrDeletingHistory()
     {
-        await using var fixture = await Fixture.CreateAsync("channel");
+        await using var fixture = await Fixture.CreateAsync("channel", ownSchema: true);
         await fixture.RetireAsync();
         await fixture.InstallLegacyProvenanceChecksAsync();
         await fixture.ExecuteAsync("""
@@ -195,7 +195,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [InlineData("managed_attachment_retirements_source_kind_check")]
     public async Task UnknownNamedCanonicalConstraintFailsStartupWithoutChangingReceiptsOrSchema(string name)
     {
-        await using var fixture = await Fixture.CreateAsync("channel");
+        await using var fixture = await Fixture.CreateAsync("channel", ownSchema: true);
         await fixture.RetireAsync();
         var expression = name switch
         {
@@ -227,7 +227,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [InlineData("__harness_retirement_provenance_old")]
     public async Task ExistingReservedMigrationConstraintFailsStartupWithoutDeletingItOrChangingReceipts(string name)
     {
-        await using var fixture = await Fixture.CreateAsync("channel");
+        await using var fixture = await Fixture.CreateAsync("channel", ownSchema: true);
         await fixture.RetireAsync();
         if (name is not ("__harness_retirement_provenance_new" or "__harness_retirement_provenance_old"))
             throw new InvalidOperationException("Unsupported owned scratch constraint.");
@@ -248,7 +248,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [PostgreSqlFact]
     public async Task UnknownLegacyConstraintDefinitionIsPreservedWithoutChangingExistingReceipts()
     {
-        await using var fixture = await Fixture.CreateAsync("channel");
+        await using var fixture = await Fixture.CreateAsync("channel", ownSchema: true);
         await fixture.RetireAsync();
         await fixture.ExecuteAsync("""
             ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_check1
@@ -715,7 +715,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     [PostgreSqlFact]
     public async Task RepeatInitializationPreservesPendingReceiptAndRejectsInvalidJournalTuples()
     {
-        await using var fixture = await Fixture.CreateAsync();
+        await using var fixture = await Fixture.CreateAsync(ownSchema: true);
         await fixture.RetireAsync();
         await TestDatabase.InitializeAsync(fixture.Configuration);
         Assert.Equal(1L, await fixture.CountAsync("managed_attachment_retirements"));
@@ -727,7 +727,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
 
     private sealed class Fixture(string cs, IConfiguration configuration, DirectoryInfo root,
         ManagedAttachmentRetirement copy, Guid run, Guid tool, Guid channelEvent, Guid account,
-        Guid? project = null) : IAsyncDisposable
+        Guid? project = null, string? ownedSchema = null) : IAsyncDisposable
     {
         internal static readonly byte[] Bytes = Encoding.UTF8.GetBytes("Retirement fixture 🌄");
         internal string ConnectionString => cs;
@@ -755,9 +755,19 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         internal StorageGovernanceStore Store => new(cs, Settings.AgentRoots(), TimeProvider.System);
 
         internal static async Task<Fixture> CreateAsync(string source = "upload", bool oneConnectionPool = false,
-            Guid? project = null)
+            Guid? project = null, bool ownSchema = false)
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
+            // A test that rewrites this table's constraints does it where no other test inserts receipts.
+            var ownedSchema = ownSchema ? "harness_retirement_" + Guid.NewGuid().ToString("N") : null;
+            if (ownedSchema is not null)
+            {
+                await using var administrative = new NpgsqlConnection(cs);
+                await administrative.OpenAsync();
+                await using var create = new NpgsqlCommand($"CREATE SCHEMA \"{ownedSchema}\"", administrative);
+                await create.ExecuteNonQueryAsync();
+                cs = new NpgsqlConnectionStringBuilder(cs) { SearchPath = $"{ownedSchema},public" }.ConnectionString;
+            }
             if (oneConnectionPool)
                 cs = new NpgsqlConnectionStringBuilder(cs)
                 { Pooling = true, MaxPoolSize = 1, Timeout = 2, ApplicationName = "retirement-pool-" + Guid.NewGuid().ToString("N") }.ConnectionString;
@@ -771,7 +781,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
                 "fixture.txt", Bytes.LongLength,
                 SHA256.HashData(Bytes), source == "tool" ? tool : null, source == "channel" ? channelEvent : null,
                 source == "channel" ? "retirement-native-file" : null);
-            var fixture = new Fixture(cs, configuration, root, copy, run, tool, channelEvent, account, project);
+            var fixture = new Fixture(cs, configuration, root, copy, run, tool, channelEvent, account, project, ownedSchema);
             try
             {
                 await fixture.ExecuteAsync("""
@@ -893,7 +903,11 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
             try { await ExecuteAsync("DELETE FROM managed_attachment_retirements WHERE owner_user_id=@owner"); }
             finally
             {
-                try { await PostgresTestSupport.DeleteUsers(cs, copy.OwnerUserId); }
+                try
+                {
+                    if (ownedSchema is not null) await ExecuteAsync($"DROP SCHEMA \"{ownedSchema}\" CASCADE");
+                    else await PostgresTestSupport.DeleteUsers(cs, copy.OwnerUserId);
+                }
                 finally { root.Delete(recursive: true); }
             }
         }

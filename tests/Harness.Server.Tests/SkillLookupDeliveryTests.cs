@@ -22,7 +22,7 @@ public sealed class SkillLookupDeliveryTests
             await using (var seed = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'delivery','');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill lookup');
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@source,@conversation,'user','zebra evidence');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@source,@owner,@conversation,'user','zebra evidence');
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at)
                     VALUES(@run,@owner,@conversation,'running',clock_timestamp());
                 """, connection))

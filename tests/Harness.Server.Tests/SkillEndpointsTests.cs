@@ -36,7 +36,7 @@ public sealed class SkillEndpointsTests
             var message = Guid.NewGuid(); var run = Guid.NewGuid(); var tool = Guid.NewGuid();
             await using var connection = new NpgsqlConnection(cs); await connection.OpenAsync(ct);
             await using (var seed = new NpgsqlCommand("""
-                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','zebra evidence');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','zebra evidence');
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@run,@owner,@conversation,'running',clock_timestamp());
                 """, connection))
             {
@@ -51,7 +51,7 @@ public sealed class SkillEndpointsTests
                 evidenceMessage = Guid.NewGuid();
                 await using var source = new NpgsqlCommand("""
                     INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Independent skill evidence');
-                    INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','zebra evidence');
+                    INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'user','zebra evidence');
                     """, connection);
                 source.Parameters.AddWithValue("conversation", Guid.NewGuid()); source.Parameters.AddWithValue("owner", owner.Id);
                 source.Parameters.AddWithValue("agent", conversation.AgentId); source.Parameters.AddWithValue("message", evidenceMessage);

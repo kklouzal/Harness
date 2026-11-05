@@ -252,7 +252,7 @@ public sealed class SkillContextTests
             Assert.Equal(2L, await count.ExecuteScalarAsync(token));
             var constrained = new NpgsqlConnectionStringBuilder(cs)
             { MaxPoolSize = 1, Timeout = 1, ApplicationName = $"skill-selection-outage-{Guid.NewGuid():N}" }.ConnectionString;
-            await using (var occupied = new NpgsqlConnection(constrained))
+            await using (var occupied = new NpgsqlConnection(OwnerDb.Resolve(constrained)))
             {
                 await occupied.OpenAsync(token);
                 try
@@ -272,7 +272,7 @@ public sealed class SkillContextTests
 
             var stalledMode = new NpgsqlConnectionStringBuilder(cs)
             { MaxPoolSize = 1, Timeout = 30, ApplicationName = $"skill-mode-deadline-{Guid.NewGuid():N}" }.ConnectionString;
-            await using (var occupied = new NpgsqlConnection(stalledMode))
+            await using (var occupied = new NpgsqlConnection(OwnerDb.Resolve(stalledMode)))
             {
                 await occupied.OpenAsync(token);
                 try

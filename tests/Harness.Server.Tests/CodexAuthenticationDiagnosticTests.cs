@@ -590,6 +590,8 @@ public sealed partial class CodexAppServerClientTests
             services.RemoveAll<IHostedService>();
             services.RemoveAll<CodexAuthenticationDiagnosticService>();
             services.AddSingleton(service);
+            services.RemoveAll<CurrentIdentity>();
+            services.AddSingleton(new CurrentIdentity(TestApplicationFactory.User));
         });
     }
 

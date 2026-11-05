@@ -217,7 +217,7 @@ public sealed class AccountSessionPostgreSqlTests
     public async Task TenFailuresLockLoginWithoutEndingOtherAuthority()
     {
         await using var fixture = await StartAsync();
-        var (_, username) = await fixture.AccountAsync();
+        var (id, username) = await fixture.AccountAsync();
         using var existing = await fixture.LoggedInAsync(username);
         for (var attempt = 0; attempt < 10; attempt++)
         {
@@ -230,7 +230,19 @@ public sealed class AccountSessionPostgreSqlTests
         // Lockout refuses login only: an attacker guessing cannot end the owner's session.
         using (var still = await existing.SendAsync(HttpMethod.Get, "/api/me"))
             Assert.Equal(HttpStatusCode.OK, still.StatusCode);
-        fixture.Factory.Time.Advance(TimeSpan.FromMinutes(16));
+        // UserManager reads the wall clock rather than the injected TimeProvider, so the 15 minutes are read
+        // from the stored end, and expiry is that end having passed.
+        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var read = new NpgsqlCommand("SELECT lockout_end FROM user_credentials WHERE user_id=@id", connection);
+            read.Parameters.AddWithValue("id", id);
+            var end = Assert.IsType<DateTime>(await read.ExecuteScalarAsync());
+            Assert.InRange(end - DateTime.UtcNow, TimeSpan.FromMinutes(14), TimeSpan.FromMinutes(15));
+            await using var expire = new NpgsqlCommand("UPDATE user_credentials SET lockout_end=clock_timestamp()-interval '1 second' WHERE user_id=@id", connection);
+            expire.Parameters.AddWithValue("id", id);
+            await expire.ExecuteNonQueryAsync();
+        }
         using var after = fixture.Factory.NewBrowser();
         using var ok = await after.LoginAsync(username, Password);
         Assert.Equal(HttpStatusCode.OK, ok.StatusCode);

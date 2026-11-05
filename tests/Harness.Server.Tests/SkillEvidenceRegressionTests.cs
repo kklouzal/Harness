@@ -39,7 +39,7 @@ public sealed partial class SkillEvidenceRegressionTests
         var skill = await f.Publish(SkillContractTests.Example);
         var constrained = new NpgsqlConnectionStringBuilder(f.ConnectionString)
         { MaxPoolSize = 1, Timeout = 30, ApplicationName = $"skill-recovery-{Guid.NewGuid():N}" }.ConnectionString;
-        await using var occupied = new NpgsqlConnection(constrained);
+        await using var occupied = new NpgsqlConnection(OwnerDb.Resolve(constrained));
         await occupied.OpenAsync(f.Token);
         try
         {

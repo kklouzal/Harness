@@ -20,11 +20,11 @@ public sealed class OwnerRotationClaimTests
     }
 
     [Fact]
-    public void AnOwnerWhoLeftRestartsTheOrder()
+    public void AnOwnerWhoLeftDoesNotCostTheNextOwnerItsTurn()
     {
         var rotation = new OwnerRotation();
         rotation.Served(B);
-        Assert.Equal([A, C], rotation.Order([A, C]));
+        Assert.Equal([C, A], rotation.Order([A, C]));
         Assert.Empty(rotation.Order([]));
     }
 }

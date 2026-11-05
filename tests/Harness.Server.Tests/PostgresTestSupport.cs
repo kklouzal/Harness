@@ -86,18 +86,7 @@ public sealed class PrivatePostgresSchema : IAsyncLifetime
     internal string RuntimeConnectionString => $"{ConnectionString};Options=-c role={RuntimeRole}";
 
     /// <summary>What <see cref="RowLevelSecurity.GrantsSql"/> gives the serving role on public. Run after each migration.</summary>
-    internal async Task GrantRuntimeAsync()
-    {
-        await using var connection = new NpgsqlConnection(ConnectionString);
-        await connection.OpenAsync();
-        await using var grant = new NpgsqlCommand($"""
-            GRANT USAGE ON SCHEMA "{_name}" TO {RuntimeRole};
-            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "{_name}" TO {RuntimeRole};
-            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{_name}" TO {RuntimeRole};
-            GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA "{_name}" TO {RuntimeRole};
-            """, connection);
-        await grant.ExecuteNonQueryAsync();
-    }
+    internal Task GrantRuntimeAsync() => TestDatabase.GrantRuntimeAsync(ConnectionString, _name);
 
     public async ValueTask InitializeAsync()
     {

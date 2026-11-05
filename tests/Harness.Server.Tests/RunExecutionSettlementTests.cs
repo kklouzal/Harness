@@ -344,7 +344,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Timeout = 30,
             ApplicationName = "deletion-admission-" + Guid.NewGuid().ToString("N")
         }.ConnectionString;
-        await using var occupied = new NpgsqlConnection(limited);
+        await using var occupied = new NpgsqlConnection(OwnerDb.Resolve(limited));
         await occupied.OpenAsync();
         try
         {
@@ -460,7 +460,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Timeout = 30,
             ApplicationName = "deletion-alias-" + Guid.NewGuid().ToString("N")
         }.ConnectionString;
-        await using var occupied = new NpgsqlConnection(limited);
+        await using var occupied = new NpgsqlConnection(OwnerDb.Resolve(limited));
         try
         {
             await SeedRetirementConversationsAsync(fixture, 1);
@@ -562,7 +562,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Timeout = 30,
             ApplicationName = "cron-recovery-selection-" + Guid.NewGuid().ToString("N")
         }.ConnectionString;
-        await using var occupied = new NpgsqlConnection(limited);
+        await using var occupied = new NpgsqlConnection(OwnerDb.Resolve(limited));
         RunExecutionSettlement.DeletionLease? original = null;
         RunExecutionSettlement.DeletionLease? recovery = null;
         RunExecutionSettlement.DeletionLease.NativeCleanup? unknown = null;

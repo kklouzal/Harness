@@ -32,7 +32,8 @@ internal static class SystemProjections
         BEGIN
             FOR definer IN SELECT p.oid::regprocedure FROM pg_proc p
                 WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef
-                  AND p.proname IN ('harness_exec_capacity', 'harness_project_owner', 'harness_retirement_journal_owners')
+                  AND p.proname IN ('harness_exec_capacity', 'harness_project_owner', 'harness_retirement_journal_owners',
+                      'harness_reject_retired_attachment_identity')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
             END LOOP;

@@ -206,10 +206,7 @@ public sealed class ApiProxyKeyGateTests : IClassFixture<TestApplicationFactory>
             Assert.Equal("This request did not come through the Harness web proxy.", body?.Error);
         }
 
-        using var me = await proxied.GetAsync("/api/me");
-        Assert.Equal(HttpStatusCode.OK, me.StatusCode);
-        Assert.Equal(TestApplicationFactory.User.DisplayName,
-            (await me.Content.ReadFromJsonAsync<MeBody>())?.DisplayName);
+        // The same route the direct client was refused: routing answers it now that the key is present.
         using var missing = await proxied.GetAsync("/api/no-such-route");
         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
     }
@@ -227,8 +224,6 @@ public sealed class ApiProxyKeyGateTests : IClassFixture<TestApplicationFactory>
     }
 
     private sealed record ErrorBody(string Error);
-
-    private sealed record MeBody(Guid Id, string DisplayName);
 
     private sealed class UnkeyedFactory : WebApplicationFactory<Program>
     {

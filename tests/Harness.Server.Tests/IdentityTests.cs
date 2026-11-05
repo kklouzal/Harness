@@ -9,30 +9,35 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class IdentityEndpointTests : IClassFixture<TestApplicationFactory>
+public sealed class IdentityEndpointTests
 {
-    private readonly HttpClient _client;
-
-    public IdentityEndpointTests(TestApplicationFactory factory)
+    // Spec 18: own identity and role only. The credential table's stamp and hash never reach this projection.
+    [PostgreSqlFact]
+    public async Task Me_ReturnsOnlyTheCallersOwnAccountSummary()
     {
-        _client = factory.CreateClient();
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"me-{Guid.NewGuid():N}", "Me User"));
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"me-other-{Guid.NewGuid():N}", "Other User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            using var response = await client.GetAsync("/api/me");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.Equal(["displayName", "id", "recoveryEmailConfirmed", "role", "username"],
+                document.RootElement.EnumerateObject().Select(property => property.Name).Order());
+            Assert.Equal(user.Id, document.RootElement.GetProperty("id").GetGuid());
+            Assert.Equal("Me User", document.RootElement.GetProperty("displayName").GetString());
+            Assert.Equal(AccountRoles.Administrator, document.RootElement.GetProperty("role").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, user.Id, other.Id);
+        }
     }
-
-    [Fact]
-    public async Task Me_ReturnsOnlyStableInternalIdAndDisplayName()
-    {
-        using var response = await _client.GetAsync("/api/me");
-        var json = await response.Content.ReadAsStringAsync();
-        var body = JsonSerializer.Deserialize<CurrentUserResponse>(json, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        using var document = JsonDocument.Parse(json);
-
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(TestApplicationFactory.User.Id, body?.Id);
-        Assert.Equal(TestApplicationFactory.User.DisplayName, body?.DisplayName);
-        Assert.Equal(2, document.RootElement.EnumerateObject().Count());
-    }
-
-    private sealed record CurrentUserResponse(Guid Id, string DisplayName);
 }
 
 public sealed class DatabaseInitializerTests
@@ -79,86 +84,27 @@ public sealed class DatabaseInitializerTests
         Assert.Contains("ConnectionStrings:Postgres", exception.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public async Task Initialize_FailsClearlyWhenTrustedLanIdentityIsMissing()
-    {
-        var configuration = new ConfigurationBuilder()
-            .AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["ConnectionStrings:Postgres"] = "Host=unused"
-            })
-            .Build();
-
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
-            () => TestDatabase.InitializeAsync(configuration));
-
-        Assert.Contains("TrustedLan:IdentityKey", exception.Message, StringComparison.Ordinal);
-    }
-
-    [PostgreSqlFact]
-    public async Task Initialize_PreservesIdAndUpdatesDisplayName_WhenIntegrationDatabaseIsConfigured()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-
-        var identityKey = $"identity-test-{Guid.NewGuid():N}";
-        try
-        {
-            var first = await TestDatabase.InitializeAsync(Configuration(connectionString, identityKey, "First Name"));
-            var second = await TestDatabase.InitializeAsync(Configuration(connectionString, identityKey, "Updated Name"));
-
-            Assert.Equal(first.Id, second.Id);
-            Assert.Equal("Updated Name", second.DisplayName);
-        }
-        finally
-        {
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            await using var command = new NpgsqlCommand(
-                "DELETE FROM users WHERE trusted_lan_identity_key = @identity_key",
-                connection);
-            command.Parameters.AddWithValue("identity_key", identityKey);
-            await command.ExecuteNonQueryAsync();
-        }
-    }
-
     [PostgreSqlFact]
     public async Task Initialize_RuntimeSettingsUsesConfiguredReserveWithoutProviderMetadata()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var identityKey = $"runtime-settings-initialize-{Guid.NewGuid():N}";
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
         var configuration = new ConfigurationBuilder()
-            .AddConfiguration(Configuration(connectionString, identityKey, "Runtime Settings Initialize"))
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
+                ["ConnectionStrings:Postgres"] = schema.ConnectionString,
                 ["LlamaCpp:ReservedCompletionTokens"] = "2048"
             })
             .Build();
 
-        await using var connection = new NpgsqlConnection(connectionString);
+        await DatabaseInitializer.MigrateAsync(configuration);
+
+        await using var connection = new NpgsqlConnection(schema.ConnectionString);
         await connection.OpenAsync();
-        await using (var reset = new NpgsqlCommand("DROP TABLE IF EXISTS runtime_settings", connection))
-        {
-            await reset.ExecuteNonQueryAsync();
-        }
-
-        try
-        {
-            await TestDatabase.InitializeAsync(configuration);
-
-            await using var command = new NpgsqlCommand(
-                "SELECT reserved_completion_tokens FROM runtime_settings WHERE singleton = TRUE",
-                connection);
-            Assert.Equal(2048, (int?)await command.ExecuteScalarAsync());
-        }
-        finally
-        {
-            await using var cleanup = new NpgsqlCommand("""
-                DELETE FROM users WHERE trusted_lan_identity_key = @identity_key;
-                DELETE FROM runtime_settings;
-                """, connection);
-            cleanup.Parameters.AddWithValue("identity_key", identityKey);
-            await cleanup.ExecuteNonQueryAsync();
-        }
+        await using var command = new NpgsqlCommand(
+            "SELECT reserved_completion_tokens FROM runtime_settings WHERE singleton = TRUE",
+            connection);
+        Assert.Equal(2048, (int?)await command.ExecuteScalarAsync());
     }
 
     [PostgreSqlFact]
@@ -204,12 +150,21 @@ public sealed class DatabaseInitializerTests
                 await createVersion2.ExecuteNonQueryAsync();
             }
 
-            var user = await TestDatabase.InitializeAsync(
-                Configuration(schemaConnectionString, "upgrade-user", "Upgraded User"));
-            Assert.Equal(userId, user.Id);
+            var upgrade = Configuration(schemaConnectionString, "upgrade-user", "Upgraded User");
+            await DatabaseInitializer.MigrateAsync(upgrade);
 
             await using var upgradedConnection = new NpgsqlConnection(schemaConnectionString);
             await upgradedConnection.OpenAsync();
+            // The established account keeps its id and name, marked as awaiting operator bootstrap.
+            await using (var established = new NpgsqlCommand(
+                "SELECT display_name, origin FROM users WHERE id = @id", upgradedConnection))
+            {
+                established.Parameters.AddWithValue("id", userId);
+                await using var row = await established.ExecuteReaderAsync();
+                Assert.True(await row.ReadAsync());
+                Assert.Equal("Version 2 User", row.GetString(0));
+                Assert.Equal("bootstrap", row.GetString(1));
+            }
             await using (var promptUpdate = new NpgsqlCommand(
                 "UPDATE agents SET system_prompt = @prompt WHERE id = @id", upgradedConnection))
             {
@@ -234,8 +189,7 @@ public sealed class DatabaseInitializerTests
                 narrowed.Parameters.AddWithValue("id", agentId);
                 await narrowed.ExecuteNonQueryAsync();
             }
-            await TestDatabase.InitializeAsync(
-                Configuration(schemaConnectionString, "upgrade-user", "Upgraded User"));
+            await DatabaseInitializer.MigrateAsync(upgrade);
             await using (var widened = new NpgsqlCommand(
                 "UPDATE agents SET system_prompt = @prompt WHERE id = @id", upgradedConnection))
             {
@@ -504,7 +458,6 @@ public sealed class DatabaseInitializerTests
             SearchPath = schema
         }.ConnectionString;
         var configuration = Configuration(schemaConnectionString, "legacy-user", "Legacy User");
-        var userId = Guid.NewGuid();
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
 
@@ -515,7 +468,7 @@ public sealed class DatabaseInitializerTests
             await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
                 await createSchema.ExecuteNonQueryAsync();
 
-            await TestDatabase.InitializeAsync(configuration);
+            var userId = (await TestDatabase.InitializeAsync(configuration)).Id;
             await using var connection = new NpgsqlConnection(schemaConnectionString);
             await connection.OpenAsync();
             await using (var seedLegacyRow = new NpgsqlCommand("""
@@ -533,10 +486,6 @@ public sealed class DatabaseInitializerTests
                 seedLegacyRow.Parameters.AddWithValue("agent_id", agentId);
                 seedLegacyRow.Parameters.AddWithValue("user_id", userId);
                 seedLegacyRow.Parameters.AddWithValue("conversation_id", conversationId);
-                await using var lookupUser = new NpgsqlCommand(
-                    "SELECT id FROM users WHERE trusted_lan_identity_key = 'legacy-user'", connection);
-                userId = (Guid)(await lookupUser.ExecuteScalarAsync())!;
-                seedLegacyRow.Parameters["user_id"].Value = userId;
                 await seedLegacyRow.ExecuteNonQueryAsync();
             }
 
@@ -1499,7 +1448,10 @@ public sealed class DatabaseInitializerTests
             {
                 ["ConnectionStrings:Postgres"] = connectionString,
                 ["TrustedLan:IdentityKey"] = identityKey,
-                ["TrustedLan:DisplayName"] = displayName
+                ["TrustedLan:DisplayName"] = displayName,
+                ["LlamaCpp:BaseUrl"] = "http://provider.invalid/",
+                ["LlamaCpp:Model"] = "test-model",
+                ["LlamaCpp:RequestTimeoutSeconds"] = "120"
             })
             .Build();
 

@@ -58,6 +58,16 @@ internal static class AccountSchema
         ALTER TABLE users ALTER COLUMN updated_at SET DEFAULT clock_timestamp();
         ALTER TABLE users DROP COLUMN IF EXISTS trusted_lan_identity_key;
 
+        -- Never part of this schema path, but found installed by hand on a long-lived database: it filled a missing
+        -- message owner from the conversation. Every writer names the owner, and a schema must not depend on history.
+        DO $legacy_owner$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'harness_set_message_owner_user_id'
+                    AND pronamespace = current_schema()::regnamespace) THEN
+                DROP TRIGGER IF EXISTS messages_set_owner_user_id ON messages;
+                DROP FUNCTION harness_set_message_owner_user_id();
+            END IF;
+        END $legacy_owner$;
+
         DO $account$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'users_role_check' AND conrelid = 'users'::regclass) THEN
                 ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('User', 'Administrator'));

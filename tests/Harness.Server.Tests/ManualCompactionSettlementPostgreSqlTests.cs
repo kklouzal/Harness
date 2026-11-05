@@ -35,6 +35,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             // and independently prove that required settlement was attempted once.
             await using (var injection = new NpgsqlCommand($$"""
                 CREATE SEQUENCE {{artifact}};
+                GRANT USAGE, SELECT ON SEQUENCE {{artifact}} TO {{TestDatabase.RuntimeRole}};
                 CREATE FUNCTION {{artifact}}() RETURNS trigger LANGUAGE plpgsql AS $fixture$
                 BEGIN
                     IF OLD.owner_user_id='{{owner.Id:D}}'::uuid AND OLD.conversation_id='{{conversation:D}}'::uuid

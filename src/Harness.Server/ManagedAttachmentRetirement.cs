@@ -241,11 +241,13 @@ internal static class ManagedAttachmentRetirements
         CREATE TRIGGER managed_attachment_retirement_identity BEFORE UPDATE ON managed_attachment_retirements
             FOR EACH ROW EXECUTE FUNCTION harness_preserve_attachment_retirement_identity();
         CREATE OR REPLACE FUNCTION harness_reject_retired_attachment_identity()
-        RETURNS trigger LANGUAGE plpgsql AS $retirement$
+        RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $retirement$
         BEGIN
             -- AFTER the PK/FK waits, a volatile trigger takes a fresh READ
             -- COMMITTED observation. A BEFORE check could precede an uncommitted
             -- creator/deleter and then admit resurrection after waiting on the PK.
+            -- Attachment ids are global, so this reads past the writer's row-level
+            -- security: another owner's pending journal row also reserves the id.
             IF EXISTS(SELECT 1 FROM managed_attachment_retirements WHERE attachment_id=NEW.id) THEN
                 RAISE EXCEPTION 'attachment identity has pending physical retirement' USING ERRCODE='23514';
             END IF;

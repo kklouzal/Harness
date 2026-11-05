@@ -265,6 +265,7 @@ public sealed class ChannelNativeAvailabilitySchemaPostgreSqlTests
             await using var command = new NpgsqlCommand(ChannelNativeAvailabilitySchema.Sql, connection, transaction);
             await command.ExecuteNonQueryAsync();
             await transaction.CommitAsync();
+            await TestDatabase.GrantRuntimeAsync(cs, schema);
         }
 
         internal Task<string> SnapshotAsync() => ScalarAsync<string>("SELECT COALESCE(jsonb_agg(to_jsonb(binding) ORDER BY id)::text,'[]') FROM channel_bindings binding");

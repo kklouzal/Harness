@@ -215,8 +215,9 @@ public sealed class OwnerOriginGateTests
         using var cross = await client.SendAsync(crossSite);
         Assert.Equal(HttpStatusCode.Forbidden, cross.StatusCode);
         Assert.Contains("cross_origin_refused", await cross.Content.ReadAsStringAsync(), StringComparison.Ordinal);
-        using var ok = await client.GetAsync("/api/me");
-        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        // Past both gates: an unknown route is answered by routing, with no database on this host.
+        using var admitted = await client.GetAsync("/api/no-such-route");
+        Assert.Equal(HttpStatusCode.NotFound, admitted.StatusCode);
     }
 
     private static CompanionInstance InstanceWithHostname(string? hostname) => new(
