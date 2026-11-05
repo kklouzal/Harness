@@ -942,6 +942,7 @@ internal static class HttpsAutomationEndpoints
     private static async Task<IResult> ConfigureAsync(
         UpdateHttpsAutomationRequest request,
         IHttpsAutomation automation,
+        IConfiguration configuration,
         CancellationToken cancellationToken)
     {
         string hostname;
@@ -965,6 +966,12 @@ internal static class HttpsAutomationEndpoints
             return Results.BadRequest(new { error = exception.Message });
         }
 
+        // Sessions and account links live on the configured origin, which a certificate for another name would strand (spec 6.2).
+        if (OwnerOriginGate.ReadPublicOrigin(configuration) is { Scheme: "https" } origin
+            && !string.Equals(origin.Host, hostname, StringComparison.OrdinalIgnoreCase))
+            return Results.Json(new { error = $"Accounts:PublicOrigin names {origin.Host}. Change it to https://{hostname} first, then set this hostname.", code = "public_origin_mismatch" },
+                statusCode: StatusCodes.Status409Conflict);
+
         try
         {
             return Results.Ok(await automation.ConfigureAsync(hostname, companion, cancellationToken));
@@ -981,10 +988,17 @@ internal static class HttpsAutomationEndpoints
 
     private static async Task<IResult> DisableAsync(
         IHttpsAutomation automation,
+        IConfiguration configuration,
         CancellationToken cancellationToken)
     {
         try
         {
+            // The only way in must not go without a replacement already configured (spec 6.2, AC95): plain HTTP has no session.
+            var origin = OwnerOriginGate.ReadPublicOrigin(configuration);
+            if ((await automation.GetStatusAsync(cancellationToken)).Hostname is { } hostname
+                && (origin is null || origin.Scheme == Uri.UriSchemeHttps && string.Equals(origin.Host, hostname, StringComparison.OrdinalIgnoreCase)))
+                return Results.Json(new { error = "This hostname is the only browser HTTPS origin. Configure another in Accounts:PublicOrigin before disabling it.", code = "public_origin_required" },
+                    statusCode: StatusCodes.Status409Conflict);
             return Results.Ok(await automation.DisableAsync(cancellationToken));
         }
         catch (HttpsAutomationUnavailableException exception)

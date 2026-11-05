@@ -137,6 +137,8 @@ Attachment uploads send one file per HTTP request. The web proxy allows the depl
 (268,500,992 bytes), for model media; anything else stops at 25 MiB in the server. The separate per-turn allowance is six files / 512 MiB.
 Have the operator align any externally managed proxy in front of it with this body limit.
 
+`Accounts:PublicOrigin` and the managed browser hostname name one origin. `DELETE /api/https` refuses (`public_origin_required`) while that hostname is the only browser HTTPS origin, and `PUT /api/https` refuses a hostname the configured origin does not name (`public_origin_mismatch`): to rename, change the setting and restart, then set the hostname, and sign in again at the new origin.
+
 Managed HTTPS is opt-in and requires the documented Kubernetes permissions/controllers. Its public-CA download does not expose the CA private key. Trust the issuing CA through the operating system/browser policy rather than treating a certificate-warning bypass as a secure-context configuration. Browser push requires the appropriate trustworthy origin and separate permission.
 
 ## Implementation reference
