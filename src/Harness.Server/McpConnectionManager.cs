@@ -2,17 +2,21 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 
 /// <summary>
-/// Holds the Harness server process's MCP connections (docs/mcp.md#connections): at most one per
-/// owner and server, started lazily on first use, Test or Reconnect, and replaced when the server's
-/// configuration revision changes. Each connection lists the server's tools when it opens (the
-/// listing is reconciled into the pinned registry) and again on list-change notifications. A failed
-/// connect is retried after an exponential backoff (1, 2, 4, 8 s); five failures within ten minutes
-/// mark the server failed until the owner reconnects it (a configuration refusal before the server is
-/// contacted is not a failure). Calls never retry: a call whose connection
-/// breaks has an uncertain outcome. An <c>oauth</c> server connects only with stored tokens (its
-/// connection refreshes them through <see cref="McpOAuthTokenCache"/>); when the server needs a
-/// browser sign-in the connection stops and the server reports <c>sign_in_required</c> until
-/// <see cref="SignInAsync"/> installs a signed-in connection (docs/mcp.md#oauth).
+/// Holds the Harness server process's MCP connections (docs/mcp.md#connections), partitioned by consuming
+/// owner, server and configuration generation (spec 9.3). Each owner has at most one session per server,
+/// private to it: responses, progress, elicitations, resource listings and failures stay there, and
+/// nothing an owner's session sees reaches the registry or another owner. The credential is shared.
+/// A separate discovery session, under no owner, is the only source of registry facts: an Administrator's
+/// Test, Refresh or sign-in publish its listing, and it opens by itself when a consuming session first
+/// connects so a change upstream reaches review. What it finds by itself is quarantined.
+/// Sessions start lazily and are replaced when the server's revision or credential generation changes.
+/// A failed connect is retried after an exponential backoff (1, 2, 4, 8 s); five failures within ten minutes
+/// mark that session failed until it is reconnected (a configuration refusal before the server is
+/// contacted is not a failure). Calls never retry: a call whose connection breaks has an uncertain outcome.
+/// An <c>oauth</c> server connects only with stored tokens (its connections refresh them through
+/// <see cref="McpOAuthTokenCache"/>, one refresh per credential generation); when it needs a browser
+/// sign-in the session stops and reports <c>sign_in_required</c> until an Administrator's
+/// <see cref="SignInAsync"/> installs a new generation (docs/mcp.md#oauth).
 /// </summary>
 internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory factory, TimeProvider clock,
     ILogger<McpConnectionManager> logger, McpOAuthSettings oauthSettings, McpOAuthRefreshGates refreshGates) : IAsyncDisposable
@@ -21,67 +25,123 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     internal static readonly TimeSpan FailureWindow = TimeSpan.FromMinutes(10);
     internal const int MaxConcurrentCalls = 8;
     private static readonly TimeSpan ListChangeDebounce = TimeSpan.FromMilliseconds(250);
-    private readonly ConcurrentDictionary<(Guid Owner, Guid Server), Entry> entries = new();
+    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
+    // Consumer null is the discovery session.
+    private readonly ConcurrentDictionary<(Guid? Consumer, Guid Server), Entry> entries = new();
+    private int disposed;
 
-    private sealed class Entry
+    private sealed class Entry(Guid? consumer)
     {
+        internal readonly Guid? Consumer = consumer;
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal readonly SemaphoreSlim Calls = new(MaxConcurrentCalls, MaxConcurrentCalls);
         internal readonly List<DateTimeOffset> Failures = [];
         internal IMcpSession? Session;
+        // Cancelled when the session closes, so what is in flight settles instead of waiting on a server that is
+        // being left. Replaced, never disposed: a call may be reading it as it closes.
+        internal CancellationTokenSource Lifetime = new();
         internal long Revision;
+        internal long CredentialGeneration;
         internal string State = McpStatus.Unknown;
         internal string? Error;
         internal DateTimeOffset? RetryAt;
         internal int RefreshQueued;
+        internal int DiscoveryQueued;
         internal McpStaticCredential? Credential;
-        // Values redacted from this connection's diagnostics (static credential or OAuth secrets).
+        // Values redacted from this connection's diagnostics (static credential or OAuth secrets, and
+        // for a consuming owner the server's address, which only Administrators see).
         internal IReadOnlyList<string> Secrets = [];
         internal McpOAuthTokenCache? Tokens;
         // The scope an established OAuth connection was refused for (step-up); a sign-in adds it.
         internal string? StepUpScope;
+        // Removed from the table under its gate: a caller that was waiting for it starts over.
+        internal bool Abandoned;
+
+        internal bool IsFor(McpServerConfig server) => Revision == server.Revision && CredentialGeneration == server.CredentialGeneration;
+        internal bool IsNewerThan(McpServerConfig server) => server.Revision < Revision || server.CredentialGeneration < CredentialGeneration;
     }
 
-    /// <summary>The live state when this process has one, otherwise the last persisted state.</summary>
-    internal (string Status, string? Error) Status(McpServerRow row)
+    private Entry? Live(Guid? consumer, McpServerConfig server) =>
+        entries.TryGetValue((consumer, server.Id), out var entry) && entry.IsFor(server) ? entry : null;
+
+    /// <summary>
+    /// The Administrator's view: the discovery session when this process has one, otherwise the last persisted state.
+    /// A step-up the viewing Administrator's own session was refused for shows too; no other owner's outcome does.
+    /// </summary>
+    internal (string Status, string? Error) Status(McpServerRow row, Guid? viewer = null)
     {
         var server = row.Config;
-        var live = entries.TryGetValue((server.OwnerUserId, server.Id), out var entry) && entry.Revision == server.Revision
-            ? entry : null;
+        if (!server.Enabled) return (McpStatus.Disabled, Unavailable(row));
+        var live = Live(null, server);
         if (server.AuthKind == McpAuthKinds.OAuth)
         {
             if (!row.Credential.HasToken)
                 return (McpStatus.NeedsAuth, live is { State: McpStatus.NeedsAuth, Error: { } reason } ? reason : SignInPrompt(server));
-            if (live?.StepUpScope is { } scope) return (McpStatus.NeedsAuth, StepUpPrompt(server, scope));
+            if ((live?.StepUpScope ?? (viewer is { } own ? Live(own, server)?.StepUpScope : null)) is { } scope)
+                return (McpStatus.NeedsAuth, StepUpPrompt(server, scope));
         }
         return live is not null && live.State != McpStatus.Unknown ? (live.State, live.Error) : (row.LastStatus, row.LastError);
     }
 
+    /// <summary>
+    /// What one consuming owner sees: its own session when it has one. Otherwise the shared state in words,
+    /// without the administrative status text (it can name the server's address), and never another owner's.
+    /// </summary>
+    internal (string Status, string? Error) ConsumerStatus(McpServerRow row, Guid owner)
+    {
+        var server = row.Config;
+        if (!server.Enabled) return (McpStatus.Disabled, Unavailable(row));
+        var live = Live(owner, server);
+        if (server.AuthKind == McpAuthKinds.OAuth)
+        {
+            if (!row.Credential.HasToken) return (McpStatus.NeedsAuth, SignInPrompt(server));
+            if (live?.StepUpScope is { } scope) return (McpStatus.NeedsAuth, StepUpPrompt(server, scope));
+        }
+        if (live is not null && live.State != McpStatus.Unknown) return (live.State, live.Error);
+        return row.LastStatus == McpStatus.NeedsAuth ? (McpStatus.NeedsAuth, SignInPrompt(server)) : (row.LastStatus, null);
+    }
+
+    private static string Unavailable(McpServerRow row) => row.Retired
+        ? $"An Administrator removed MCP server '{row.Config.Name}'."
+        : $"An Administrator disabled MCP server '{row.Config.Name}'.";
+
     private static string SignInPrompt(McpServerConfig server) =>
-        $"Sign in to MCP server '{server.Name}' in Settings → MCP servers.";
+        $"MCP server '{server.Name}' needs an Administrator to sign in (Settings → MCP servers).";
 
     private static string StepUpPrompt(McpServerConfig server, string scope) =>
-        $"MCP server '{server.Name}' needs additional permission ({TextBounds.BoundDiagnostic(scope, 300)}). Sign in again in Settings → MCP servers to grant it.";
+        $"MCP server '{server.Name}' needs additional permission ({TextBounds.BoundDiagnostic(scope, 300)}). An Administrator can sign in again in Settings → MCP servers to grant it.";
 
-    /// <summary>The scope a step-up sign-in must add, when an established connection was refused for one.</summary>
-    internal string? StepUpScope(McpServerConfig server) =>
-        entries.TryGetValue((server.OwnerUserId, server.Id), out var entry) && entry.Revision == server.Revision ? entry.StepUpScope : null;
+    /// <summary>The scope a step-up sign-in must add: what discovery or this viewer's own session was refused for.</summary>
+    internal string? StepUpScope(McpServerConfig server, Guid viewer) =>
+        Live(null, server)?.StepUpScope ?? Live(viewer, server)?.StepUpScope;
 
     /// <summary>An open session for this configuration (with its entry), connecting when needed.</summary>
-    private async Task<(IMcpSession Session, Entry Entry)> AcquireAsync(McpServerConfig server, CancellationToken token, bool force = false)
+    /// <param name="consumer">The consuming owner, or null for the discovery session.</param>
+    /// <param name="approve">Discovery only: an Administrator asked, so what a new session lists is published.</param>
+    private async Task<(IMcpSession Session, Entry Entry)> AcquireAsync(McpServerConfig server, Guid? consumer, CancellationToken token,
+        bool force = false, bool approve = false)
     {
-        var entry = entries.GetOrAdd((server.OwnerUserId, server.Id), _ => new Entry());
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        // An Administrator may test a server before enabling it; no owner can use one that is off.
+        if (consumer is not null && !server.Enabled)
+            throw new McpException("server_disabled", $"An Administrator disabled MCP server '{server.Name}'.");
+        var entry = entries.GetOrAdd((consumer, server.Id), key => new Entry(key.Consumer));
         await entry.Gate.WaitAsync(token);
+        if (entry.Abandoned)
+        {
+            entry.Gate.Release();
+            return await AcquireAsync(server, consumer, token, force, approve);
+        }
         try
         {
-            if (entry.Session is { } open && entry.Revision == server.Revision && !open.Completion.IsCompleted && !force)
+            if (entry.Session is { } open && entry.IsFor(server) && !open.Completion.IsCompleted && !force)
                 return (open, entry);
             // A caller that read the configuration before a change must not replace the newer connection.
-            if (server.Revision < entry.Revision) throw RevisionConflict(server);
+            if (entry.IsNewerThan(server)) throw RevisionConflict(server);
             await CloseAsync(entry);
-            if (entry.Revision != server.Revision) Reset(entry, server.Revision);
+            if (!entry.IsFor(server)) Reset(entry, server);
             var now = clock.GetUtcNow();
-            // Until the owner signs in, an OAuth server is not contacted.
+            // Until an Administrator signs in, an OAuth server is not contacted.
             if (entry.State == McpStatus.NeedsAuth && !force)
                 throw new McpException("needs_auth", entry.Error ?? SignInPrompt(server));
             if (!force)
@@ -89,37 +149,38 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                 if (entry.State == McpStatus.Failed)
                     throw new McpException("server_failed",
                         $"MCP server '{server.Name}' failed {FailureLimit} times within ten minutes and is paused. " +
-                        $"Reconnect it in Settings → MCP servers or with /mcp reconnect {server.Name}. Last error: {entry.Error}");
+                        $"Reconnect it with /mcp reconnect {server.Name}. Last error: {entry.Error}");
                 if (entry.RetryAt is { } retry && retry > now)
                     throw new McpException("connect_failed",
                         $"MCP server '{server.Name}' is unavailable; the next connection attempt is in {Math.Ceiling((retry - now).TotalSeconds):0} s. Last error: {entry.Error}");
             }
-            else Reset(entry, server.Revision);
+            else Reset(entry, server);
             entry.State = McpStatus.Connecting;
             var contacted = false;
             try
             {
                 entry.Credential = server.AuthKind is McpAuthKinds.Headers or McpAuthKinds.Bearer
-                    ? await store.ReadCredentialAsync(server.OwnerUserId, server.Id, token) : null;
-                entry.Secrets = entry.Credential?.Secrets().ToArray() ?? [];
+                    ? await store.ReadCredentialAsync(server.Id, token) : null;
+                entry.Secrets = SecretsOf(entry, server, entry.Credential?.Secrets());
                 if (server.AuthKind is McpAuthKinds.Headers or McpAuthKinds.Bearer && entry.Credential is null)
                     throw new McpException("invalid_credential",
-                        $"MCP server '{server.Name}' uses {server.AuthKind} authentication but has no saved credential. Add it in Settings → MCP servers.");
+                        $"MCP server '{server.Name}' uses {server.AuthKind} authentication but has no saved credential. An Administrator can add it in Settings → MCP servers.");
                 McpOAuthOptions? oauth = null;
                 if (server.AuthKind == McpAuthKinds.OAuth)
                 {
-                    var stored = (await store.ReadOAuthAsync(server.OwnerUserId, server.Id, token))?.Credential;
+                    var stored = (await store.ReadOAuthAsync(server.Id, token))?.Credential;
                     if (stored?.Tokens is null) throw new McpSignInRequiredException(null, stepUp: false);
-                    entry.Secrets = stored.Secrets().ToArray();
+                    entry.Secrets = SecretsOf(entry, server, stored.Secrets());
                     oauth = await OAuthOptionsAsync(server, entry, stored.Client, token);
                 }
                 // The credential belongs to this revision only if the server did not change meanwhile
                 // (a change replaces both in one transaction): never send one revision's credential to another's URL.
-                if (await store.GetConfigAsync(server.OwnerUserId, server.Id, token) is not { } current || current.Revision != server.Revision)
+                if (await store.GetConfigAsync(server.Id, token) is not { } current || current.Revision != server.Revision
+                    || current.CredentialGeneration != server.CredentialGeneration)
                     throw RevisionConflict(server);
                 contacted = true;
                 var session = await ConnectAsync(server, entry, oauth, null, token);
-                try { await InstallAsync(server, entry, session, token); }
+                try { await InstallAsync(server, entry, session, approve, token); }
                 catch when (!ReferenceEquals(entry.Session, session))
                 {
                     await DisposeQuietlyAsync(session);
@@ -130,7 +191,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             catch (Exception failure) when (McpFailure.SignInRequired(failure) is not null
                 && (failure is not OperationCanceledException || !token.IsCancellationRequested))
             {
-                // Not a connection failure: no backoff, no attempts until the owner signs in.
+                // Not a connection failure: no backoff, no attempts until an Administrator signs in.
                 await CloseAsync(entry);
                 entry.State = McpStatus.NeedsAuth;
                 entry.Error = McpFailure.SignInRequired(failure)!.StepUp || entry.Secrets.Count > 0
@@ -172,26 +233,58 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         finally { entry.Gate.Release(); }
     }
 
+    // A consuming owner's diagnostics never name the address it was not given.
+    private static string[] SecretsOf(Entry entry, McpServerConfig server, IEnumerable<string>? credential) =>
+        [.. credential ?? [], .. entry.Consumer is null ? [] : new[] { server.Url.AbsoluteUri, server.Url.Authority, server.Url.Host }];
+
     private static McpException RevisionConflict(McpServerConfig server) =>
         new("revision_conflict", $"MCP server '{server.Name}' changed while it was being used; nothing was sent. Retry with its current settings.");
 
-    // Lists and reconciles the tools of a new connection and makes it the server's connection. The
-    // caller closes a connection that this does not install.
-    private async Task InstallAsync(McpServerConfig server, Entry entry, IMcpSession session, CancellationToken token)
+    // Makes a new connection the session of its partition; the caller closes one this does not install. Only the
+    // discovery session lists anything: a consuming owner's listing stays with that owner (spec 9.3). What discovery
+    // lists unasked only reaches review: tools it has not seen are held back, and the rest of the registry stays.
+    private async Task InstallAsync(McpServerConfig server, Entry entry, IMcpSession session, bool approve, CancellationToken token)
     {
-        using (var listing = ListingDeadline(server, token))
-        {
-            var tools = await session.ListToolsAsync(listing.Token);
-            await store.ReconcileToolsAsync(server.OwnerUserId, server.Id, server.Revision, tools, listing.Token, session.Features);
-            await DiscoverAsync(server, session, listing.Token);
-        }
+        if (entry.Consumer is null)
+            using (var listing = ListingDeadline(server, token))
+            {
+                var tools = await session.ListToolsAsync(listing.Token);
+                await store.ReconcileToolsAsync(server.Id, server.Revision, tools, listing.Token, approve ? session.Features : null, approve);
+                if (approve) await DiscoverAsync(server, session, listing.Token);
+            }
         entry.Session = session;
         entry.State = McpStatus.Connected;
         entry.Error = null;
         entry.RetryAt = null;
         entry.Failures.Clear();
-        await store.RecordConnectionAsync(server.OwnerUserId, server.Id, server.Revision, McpStatus.Connected, null,
-            session.ProtocolVersion, session.ServerInfo, session.Instructions, discovery: true, token, session.Features);
+        if (entry.Consumer is null)
+            await store.RecordConnectionAsync(server.Id, server.Revision, McpStatus.Connected, null,
+                session.ProtocolVersion, session.ServerInfo, session.Instructions, discovery: approve, token, session.Features);
+        else QueueDiscovery(server);
+    }
+
+    // A consuming session is what shows the server is in use: discovery opens beside it, once per configuration.
+    private void QueueDiscovery(McpServerConfig server)
+    {
+        if (Volatile.Read(ref disposed) != 0) return;
+        var entry = entries.GetOrAdd((null, server.Id), key => new Entry(key.Consumer));
+        if (entry.IsFor(server) && (entry.Session is not null || entry.State != McpStatus.Unknown)) return;
+        if (Interlocked.Exchange(ref entry.DiscoveryQueued, 1) == 1) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(server.ConnectTimeoutSeconds * 2));
+                await AcquireAsync(server, null, timeout.Token);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                // Its outcome is the discovery session's own status; consuming sessions do not depend on it.
+                if (logger.IsEnabled(LogLevel.Debug))
+                    logger.LogDebug("Automatic discovery of MCP server {ServerId} failed ({ErrorType})", server.Id, exception.GetType().Name);
+            }
+            finally { Interlocked.Exchange(ref entry.DiscoveryQueued, 0); }
+        });
     }
 
     internal const int MaxListPages = 20;
@@ -207,7 +300,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         if (await TryListAsync(server, "prompts", async () => features.Prompts
                 ? (await ListAllAsync(cursor => session.ListPromptsAsync(cursor, token), McpStore.MaxPromptsPerServer + 1)).Items
                 : null, token) is var (listed, prompts) && listed)
-            await store.ReconcilePromptsAsync(server.OwnerUserId, server.Id, server.Revision, prompts, token);
+            await store.ReconcilePromptsAsync(server.Id, server.Revision, prompts, token);
         // Without the capability the counts are cleared, so they never describe a capability the server lacks.
         if (await TryListAsync(server, "resources", async () =>
             {
@@ -216,7 +309,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                 var templates = await ListAllAsync(cursor => session.ListResourceTemplatesAsync(cursor, token), MaxCountedTemplates);
                 return new McpResourceCounts(resources.Items.Count, templates.Items.Count, resources.Complete && templates.Complete);
             }, token) is var (counted, counts) && counted)
-            await store.RecordResourceCountsAsync(server.OwnerUserId, server.Id, server.Revision, counts, token);
+            await store.RecordResourceCountsAsync(server.Id, server.Revision, counts, token);
     }
 
     private async Task<(bool Listed, T? Value)> TryListAsync<T>(McpServerConfig server, string what, Func<Task<T?>> list,
@@ -256,7 +349,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         TimeSpan? initializationTimeout, CancellationToken token)
     {
         var pinned = server.ProtocolEra is { } era && era != "2026-07-28" && entry.Failures.Count == 0 ? era : null;
-        var request = new McpConnectRequest(server, entry.Credential, pinned, () => QueueRefresh(server), oauth, initializationTimeout);
+        var request = new McpConnectRequest(server, entry.Credential, pinned, ChangeHandler(server, entry.Consumer), oauth, initializationTimeout);
         return await factory.ConnectAsync(request, token);
     }
 
@@ -268,7 +361,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     {
         var (redirect, unavailable) = await oauthSettings.RedirectAsync(token);
         if (redirect is null) throw new McpException("needs_auth", $"MCP server '{server.Name}': {unavailable}");
-        var tokens = new McpOAuthTokenCache(store, refreshGates, server.OwnerUserId, server.Id, forceAuthorization: false);
+        var tokens = new McpOAuthTokenCache(store, refreshGates, server.Id, server.CredentialGeneration);
         entry.Tokens?.Dispose();
         entry.Tokens = tokens;
         return new McpOAuthOptions(redirect, client, oauthSettings.ClientMetadataUrl, tokens, NoBrowser(entry, tokens), scopes => scopes);
@@ -288,16 +381,18 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
 
     /// <summary>
     /// Runs a browser sign-in on a new connection (the SDK's authorization code flow, through
-    /// <paramref name="authorize"/>) and, once it is connected, makes it the server's connection.
-    /// The previous connection keeps serving calls meanwhile. Scopes a step-up asked for are added.
+    /// <paramref name="authorize"/>) and, once it is connected, makes it the discovery session. Storing its
+    /// tokens advances the credential generation, so every owner's session of the old one closes here. Existing
+    /// sessions keep serving calls meanwhile. Scopes a step-up asked for are added.
     /// </summary>
-    internal async Task SignInAsync(McpServerConfig server, Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> authorize,
-        Uri redirect, CancellationToken token)
+    /// <param name="initiator">The Administrator whose sign-in this is; the tokens are stored only while they still are one.</param>
+    internal async Task SignInAsync(McpServerConfig server, Guid initiator,
+        Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> authorize, Uri redirect, CancellationToken token)
     {
-        var entry = entries.GetOrAdd((server.OwnerUserId, server.Id), _ => new Entry());
-        var stored = (await store.ReadOAuthAsync(server.OwnerUserId, server.Id, token))?.Credential;
-        var stepUp = entry.Revision == server.Revision ? entry.StepUpScope : null;
-        var tokens = new McpOAuthTokenCache(store, refreshGates, server.OwnerUserId, server.Id, forceAuthorization: true);
+        var entry = entries.GetOrAdd((null, server.Id), key => new Entry(key.Consumer));
+        var stored = (await store.ReadOAuthAsync(server.Id, token))?.Credential;
+        var stepUp = StepUpScope(server, initiator);
+        var tokens = new McpOAuthTokenCache(store, refreshGates, server.Id, server.CredentialGeneration, new(server.Revision, initiator));
         // The browser step belongs to the sign-in; once installed, the connection never opens one.
         Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>>? installed = null;
         var oauth = new McpOAuthOptions(redirect, stored?.Client, oauthSettings.ClientMetadataUrl, tokens,
@@ -309,7 +404,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         try
         {
             var pinned = server.ProtocolEra is { } era && era != "2026-07-28" ? era : null;
-            session = await factory.ConnectAsync(new(server, null, pinned, () => QueueRefresh(server), oauth,
+            session = await factory.ConnectAsync(new(server, null, pinned, ChangeHandler(server, null), oauth,
                 McpOAuthSettings.FlowLifetime + TimeSpan.FromSeconds(server.ConnectTimeoutSeconds)), token);
         }
         catch (Exception failure)
@@ -321,7 +416,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             await entry.Gate.WaitAsync(CancellationToken.None);
             try
             {
-                if (entry.Revision == server.Revision && entry.Session is null)
+                if (entry.IsFor(server) && entry.Session is null)
                 {
                     entry.State = McpStatus.NeedsAuth;
                     entry.Error = $"Sign-in to MCP server '{server.Name}' failed: {message}";
@@ -334,22 +429,24 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         await entry.Gate.WaitAsync(CancellationToken.None);
         try
         {
-            if (await store.GetConfigAsync(server.OwnerUserId, server.Id, token) is not { } current || current.Revision != server.Revision)
+            // The current configuration: the sign-in's own tokens advanced its generation.
+            if (entry.Abandoned || await store.GetConfigAsync(server.Id, token) is not { } current || current.Revision != server.Revision
+                || current.CredentialGeneration < server.CredentialGeneration)
                 throw new McpException("revision_conflict", $"MCP server '{server.Name}' changed during sign-in. Sign in again.");
             await CloseAsync(entry);
-            Reset(entry, server.Revision);
+            Reset(entry, current);
             entry.Credential = null;
-            entry.Secrets = (await store.ReadOAuthAsync(server.OwnerUserId, server.Id, token))?.Credential.Secrets().ToArray() ?? [];
+            entry.Secrets = (await store.ReadOAuthAsync(server.Id, token))?.Credential.Secrets().ToArray() ?? [];
             entry.Tokens = tokens;
             entry.StepUpScope = null;
             Volatile.Write(ref installed, NoBrowser(entry, tokens));
-            try { await InstallAsync(server, entry, session, token); }
+            try { await InstallAsync(current, entry, session, approve: true, token); }
             catch (Exception failure) when (failure is not OperationCanceledException || !token.IsCancellationRequested)
             {
-                entry.Error = Describe(server, failure, Redactions(entry));
+                entry.Error = Describe(current, failure, Redactions(entry));
                 await CloseAsync(entry);
                 entry.State = McpStatus.Error;
-                await RecordAsync(server, entry);
+                await RecordAsync(current, entry);
                 throw failure as McpException ?? new McpException("connect_failed", $"MCP server '{server.Name}': {entry.Error}");
             }
         }
@@ -361,26 +458,30 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             throw;
         }
         finally { entry.Gate.Release(); }
+        await InvalidateAsync(server.Id, consumersOnly: true);
     }
 
-    private static void Reset(Entry entry, long revision)
+    private static void Reset(Entry entry, McpServerConfig server)
     {
-        if (entry.Revision != revision) entry.StepUpScope = null;
-        entry.Revision = revision;
+        if (!entry.IsFor(server)) entry.StepUpScope = null;
+        entry.Revision = server.Revision;
+        entry.CredentialGeneration = server.CredentialGeneration;
         entry.State = McpStatus.Unknown;
         entry.Error = null;
         entry.RetryAt = null;
         entry.Failures.Clear();
     }
 
-    private Task RecordAsync(McpServerConfig server, Entry entry) => RecordStatusAsync(server, entry.State, entry.Error);
+    // A consuming owner's outcome stays in its entry: the shared row must not carry its errors (spec 9.3).
+    private Task RecordAsync(McpServerConfig server, Entry entry) =>
+        entry.Consumer is null ? RecordStatusAsync(server, entry.State, entry.Error) : Task.CompletedTask;
 
     private async Task RecordStatusAsync(McpServerConfig server, string status, string? error)
     {
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await store.RecordConnectionAsync(server.OwnerUserId, server.Id, server.Revision, status, error,
+            await store.RecordConnectionAsync(server.Id, server.Revision, status, error,
                 null, null, null, discovery: false, timeout.Token);
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -399,8 +500,8 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             GuardedConnectionException guarded => Guarded(server, guarded),
             _ when GuardedConnectionException.Find(failure) is { } guarded => Guarded(server, guarded),
             _ when McpFailure.IsUnauthorized(failure) => server.AuthKind == McpAuthKinds.OAuth
-                ? "the server refused the request as unauthorized (HTTP 401/403). Sign in again."
-                : "the server refused the request as unauthorized (HTTP 401/403). Check the saved credential.",
+                ? "the server refused the request as unauthorized (HTTP 401/403). An Administrator can sign in again."
+                : "the server refused the request as unauthorized (HTTP 401/403). An Administrator can check the saved credential.",
             McpHttp.RefusedException refused => refused.Message,
             _ when failure.InnerException is McpHttp.RefusedException refused => refused.Message,
             OperationCanceledException or TimeoutException => $"no response within {server.ConnectTimeoutSeconds} s.",
@@ -420,15 +521,18 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         _ => $"the connection failed ({failure.SocketError})."
     };
 
-    /// <summary>Re-lists the server's tools (and prompts and resource counts) on its connection and reconciles them.</summary>
+    /// <summary>
+    /// An Administrator's Refresh: re-lists the server's tools, prompts and resource counts on the discovery
+    /// session and publishes them. No consuming owner's session is involved.
+    /// </summary>
     internal async Task<McpStore.ReconcileOutcome> RefreshAsync(McpServerConfig server, CancellationToken token)
     {
-        var (session, entry) = await AcquireAsync(server, token);
+        var (session, entry) = await AcquireAsync(server, null, token, approve: true);
         try
         {
             using var listing = ListingDeadline(server, token);
             var tools = await session.ListToolsAsync(listing.Token);
-            var outcome = await store.ReconcileToolsAsync(server.OwnerUserId, server.Id, server.Revision, tools, listing.Token, session.Features);
+            var outcome = await store.ReconcileToolsAsync(server.Id, server.Revision, tools, listing.Token, session.Features);
             await DiscoverAsync(server, session, listing.Token);
             return outcome;
         }
@@ -438,9 +542,13 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         }
     }
 
+    // A list-change notification on an owner's session is that session's business; only the discovery session acts on one.
+    private Func<ValueTask> ChangeHandler(McpServerConfig server, Guid? consumer) =>
+        consumer is null ? () => QueueRefresh(server) : () => ValueTask.CompletedTask;
+
     private ValueTask QueueRefresh(McpServerConfig server)
     {
-        if (!entries.TryGetValue((server.OwnerUserId, server.Id), out var entry) || Interlocked.Exchange(ref entry.RefreshQueued, 1) == 1)
+        if (!entries.TryGetValue((null, server.Id), out var entry) || Interlocked.Exchange(ref entry.RefreshQueued, 1) == 1)
             return ValueTask.CompletedTask;
         _ = Task.Run(async () =>
         {
@@ -449,8 +557,13 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                 await Task.Delay(ListChangeDebounce, clock);
                 Interlocked.Exchange(ref entry.RefreshQueued, 0);
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(server.ConnectTimeoutSeconds));
-                if (await store.GetConfigAsync(server.OwnerUserId, server.Id, timeout.Token) is { } current && current.Revision == server.Revision)
-                    await RefreshAsync(current, timeout.Token);
+                if (await store.GetConfigAsync(server.Id, timeout.Token) is { } current && current.Revision == server.Revision)
+                {
+                    var (session, _) = await AcquireAsync(current, null, timeout.Token);
+                    // Unasked: changes wait for review and new tools are held back (spec 9.3).
+                    var tools = await session.ListToolsAsync(timeout.Token);
+                    await store.ReconcileToolsAsync(current.Id, current.Revision, tools, timeout.Token, approve: false);
+                }
             }
             catch (Exception exception) when (exception is not OutOfMemoryException)
             {
@@ -466,11 +579,11 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     /// Calls a tool with the server's call timeout. Progress notifications restart that timeout,
     /// but a call never runs longer than <see cref="HarnessProviderLimits.MaxRequestTimeoutSeconds"/>.
     /// </summary>
-    internal async Task<McpCallResult> CallAsync(McpServerConfig server, string toolName, JsonElement arguments,
+    internal async Task<McpCallResult> CallAsync(McpServerConfig server, Guid consumer, string toolName, JsonElement arguments,
         Action<McpProgress>? progress, IMcpElicitor? elicitor, CancellationToken token)
     {
         var idle = TimeSpan.FromSeconds(server.CallTimeoutSeconds);
-        return await RequestAsync(server, async (session, inactivity, linked) =>
+        return await RequestAsync(server, consumer, async (session, inactivity, linked) =>
         {
             // Waiting for the owner's answer to an elicitation is not server inactivity.
             var waiting = 0;
@@ -499,16 +612,16 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
 
     /// <summary>
     /// One request other than a tool call (prompts/get, resources/read and list, completion/complete)
-    /// on the server's connection, under the same in-flight limit, within <paramref name="timeout"/>
+    /// on the consuming owner's session, under the same in-flight limit, within <paramref name="timeout"/>
     /// (no progress), and with the same failure classes as <see cref="CallAsync"/>.
     /// </summary>
-    internal Task<T> RequestAsync<T>(McpServerConfig server, Func<IMcpSession, CancellationToken, Task<T>> operation, TimeSpan timeout,
-        CancellationToken token) => RequestAsync(server, (session, _, linked) => operation(session, linked), timeout, token);
+    internal Task<T> RequestAsync<T>(McpServerConfig server, Guid consumer, Func<IMcpSession, CancellationToken, Task<T>> operation, TimeSpan timeout,
+        CancellationToken token) => RequestAsync(server, consumer, (session, _, linked) => operation(session, linked), timeout, token);
 
-    private async Task<T> RequestAsync<T>(McpServerConfig server,
+    private async Task<T> RequestAsync<T>(McpServerConfig server, Guid consumer,
         Func<IMcpSession, CancellationTokenSource, CancellationToken, Task<T>> operation, TimeSpan idle, CancellationToken token)
     {
-        var (session, entry) = await AcquireAsync(server, token);
+        var (session, entry) = await AcquireAsync(server, consumer, token);
         if (!await entry.Calls.WaitAsync(idle, token))
             throw new McpException("server_busy",
                 $"MCP server '{server.Name}' already has {MaxConcurrentCalls} calls in flight; nothing was sent. Retry after they finish.");
@@ -517,7 +630,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds));
             using var inactivity = new CancellationTokenSource(idle, clock);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, inactivity.Token);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, inactivity.Token, Volatile.Read(ref entry.Lifetime).Token);
             try
             {
                 return await operation(session, inactivity, linked.Token);
@@ -540,13 +653,13 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             // The server refused the request and wants a browser sign-in. A step-up (403
             // insufficient_scope) remembers the scope it asked for and keeps the connection for other
             // tools; a sign-in it no longer accepts closes the connection, so nothing more is sent
-            // until the owner signs in again.
+            // until an Administrator signs in again. Either way it stays this owner's session state.
             string reason;
             if (required.StepUp)
             {
                 if (required.Scope is { Length: > 0 } scope) entry.StepUpScope = scope;
                 reason = required.Scope is { Length: > 0 } ? StepUpPrompt(server, required.Scope) : SignInPrompt(server);
-                await RecordStatusAsync(server, McpStatus.NeedsAuth, reason);
+                if (entry.Consumer is null) await RecordStatusAsync(server, McpStatus.NeedsAuth, reason);
             }
             else reason = await SignInRefusedAsync(server, entry, session);
             throw new McpCallRefusedException("needs_auth", $"{reason} The server refused the request, so nothing ran.");
@@ -581,23 +694,41 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     }
 
     /// <summary>
-    /// Clears backoff and the failed state and opens a fresh connection now (Test and Reconnect); the
-    /// new connection's listing is reconciled as it is installed.
+    /// An Administrator's Test: clears the discovery session's backoff and failed state and opens it now,
+    /// publishing its listing as it is installed.
     /// </summary>
-    internal async Task<IMcpSession> ReconnectAsync(McpServerConfig server, CancellationToken token) =>
-        (await AcquireAsync(server, token, force: true)).Session;
+    internal async Task TestAsync(McpServerConfig server, CancellationToken token) =>
+        await AcquireAsync(server, null, token, force: true, approve: true);
 
-    /// <summary>Closes a connection after its server was changed or deleted.</summary>
-    internal async Task InvalidateAsync(Guid owner, Guid serverId)
+    /// <summary>
+    /// A consuming owner's own recovery (<c>/mcp reconnect</c>): clears only its session's backoff and failed state
+    /// and opens a fresh connection under the current configuration. It reaches no other owner, no credential and
+    /// no registry fact (spec 9.3, AC98).
+    /// </summary>
+    internal async Task ReconnectAsync(McpServerConfig server, Guid consumer, CancellationToken token) =>
+        await AcquireAsync(server, consumer, token, force: true);
+
+    /// <summary>
+    /// Closes the sessions of a server's old configuration, for every owner, after it was changed, disabled, removed
+    /// or its credential replaced. A call in flight on one ends as interrupted, with its uncertain receipt.
+    /// </summary>
+    internal async Task InvalidateAsync(Guid serverId, bool consumersOnly = false)
     {
-        if (!entries.TryRemove((owner, serverId), out var entry)) return;
-        await entry.Gate.WaitAsync();
-        try { await CloseAsync(entry); }
-        finally { entry.Gate.Release(); }
+        foreach (var key in entries.Keys.Where(key => key.Server == serverId && !(consumersOnly && key.Consumer is null)).ToArray())
+        {
+            if (!entries.TryRemove(key, out var entry)) continue;
+            await entry.Gate.WaitAsync();
+            try
+            {
+                entry.Abandoned = true;
+                await CloseAsync(entry);
+            }
+            finally { entry.Gate.Release(); }
+        }
     }
 
-    // An established connection's saved sign-in was refused: the connection closes and the server
-    // needs a sign-in (AcquireAsync then refuses without contacting it).
+    // An established connection's saved sign-in was refused: the connection closes and it
+    // needs a sign-in (AcquireAsync then refuses without contacting the server).
     private async Task<string> SignInRefusedAsync(McpServerConfig server, Entry entry, IMcpSession session)
     {
         await entry.Gate.WaitAsync(CancellationToken.None);
@@ -614,7 +745,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     }
 
     private static string SignInNotAccepted(McpServerConfig server) =>
-        $"MCP server '{server.Name}' did not accept the saved sign-in. Sign in again in Settings → MCP servers.";
+        $"MCP server '{server.Name}' did not accept the saved sign-in. An Administrator can sign in again in Settings → MCP servers.";
 
     private async Task DropAsync(Entry entry, IMcpSession session)
     {
@@ -631,13 +762,16 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     private async Task CloseAsync(Entry entry)
     {
         var session = Interlocked.Exchange(ref entry.Session, null);
+        await Interlocked.Exchange(ref entry.Lifetime, new CancellationTokenSource()).CancelAsync();
         Interlocked.Exchange(ref entry.Tokens, null)?.Dispose();
         if (session is not null) await DisposeQuietlyAsync(session);
     }
 
     private async Task DisposeQuietlyAsync(IMcpSession session)
     {
-        try { await session.DisposeAsync(); }
+        // Bounded: ending a wire session asks the server, and closing one owner's or a whole configuration's
+        // sessions must not wait on it. A close past the bound finishes by itself.
+        try { await session.DisposeAsync().AsTask().WaitAsync(CloseTimeout); }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             if (logger.IsEnabled(LogLevel.Debug)) logger.LogDebug("Closing an MCP connection failed ({ErrorType})", exception.GetType().Name);
@@ -660,7 +794,8 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
 
     public async ValueTask DisposeAsync()
     {
-        foreach (var key in entries.Keys.ToArray()) await InvalidateAsync(key.Owner, key.Server);
+        Volatile.Write(ref disposed, 1);
+        foreach (var server in entries.Keys.Select(key => key.Server).Distinct().ToArray()) await InvalidateAsync(server);
     }
 }
 

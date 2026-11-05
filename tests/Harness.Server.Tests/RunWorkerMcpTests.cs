@@ -31,10 +31,12 @@ public sealed partial class RunWorkerPostgreSqlTests
         var store = new McpStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
             new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
         var connections = McpTestServices.Connections(store, new McpSdkClientFactory(McpHttp.AddressPolicy.Production));
+        // The registry outlives the fixture's accounts, and this class's servers share one name.
+        await McpTestServices.RemoveServerAsync(fixture.ConnectionString, name!);
         var row = await store.CreateServerAsync(fixture.UserId, new(name, reference.Url.AbsoluteUri, null, null, true, false, false,
             null, callTimeoutSeconds, null, null), TestContext.Current.CancellationToken);
-        await connections.ReconnectAsync(row.Config, TestContext.Current.CancellationToken);
-        return (store, connections, (await store.GetConfigAsync(fixture.UserId, row.Config.Id, TestContext.Current.CancellationToken))!);
+        await connections.TestAsync(row.Config, TestContext.Current.CancellationToken);
+        return (store, connections, (await store.GetConfigAsync(row.Config.Id, TestContext.Current.CancellationToken))!);
     }
 
     // Selection rows written directly: the fixture's run is already queued, which locks the API.
@@ -187,8 +189,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             reference.Tools = [McpReferenceServer.Tool("echo", description: "Changed description.")];
             var refreshed = await connections.RefreshAsync(server, token);
             Assert.Equal(1, refreshed.Changed);
-            var pendingSha = (await store.ListToolsAsync(fixture.UserId, server.Id, token))!.Single(tool => tool.Name == "echo").PendingSha256!;
-            await store.ApproveToolAsync(fixture.UserId, server.Id, "echo", pendingSha, token);
+            var pendingSha = (await store.ListToolsAsync(server.Id, token))!.Single(tool => tool.Name == "echo").PendingSha256!;
+            await store.ApproveToolAsync(server.Id, "echo", pendingSha, token);
             await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
             {
                 await connection.OpenAsync(token);

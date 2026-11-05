@@ -6133,6 +6133,7 @@ internal sealed class DatabaseInitializer(
         }
         await CommandTemplateStore.MigrateAsync(connection, transaction, cancellationToken);
         await ProviderScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
+        await McpScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
         await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (

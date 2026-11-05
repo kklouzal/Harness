@@ -97,6 +97,7 @@ internal static partial class McpWireContract
             && name.GetString()!.Length <= 256 && HeaderName().IsMatch(name.GetString()!)));
         if (names.GetArrayLength() > 0) Assert.True(configured && authKind == "headers", $"{path}.credential.headerNames");
         Assert.Equal(2, credential.EnumerateObject().Count());
+        Flag(server, "enabled", path);
         var instructions = Text(server, "instructions", path, 2048, nullable: true);
         if (instructions is not null) Assert.True(Encoding.UTF8.GetByteCount(instructions) <= 2048);
         Assert.InRange(Count(server, "callTimeoutSeconds", path, positive: true), 1, 900);
@@ -279,6 +280,7 @@ internal static partial class McpWireContract
         Definition(tool, path);
         Flag(tool, "defaultEnabled", path);
         Flag(tool, "readOnly", path);
+        Flag(tool, "awaitingApproval", path);
         Text(tool, "schemaError", path, 4000, nullable: true);
         Count(tool, "tokenEstimate", path);
         Timestamp(tool, "firstSeenAt", path);

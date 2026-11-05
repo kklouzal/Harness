@@ -352,7 +352,6 @@ internal static class ChannelVoiceCoalescing
                       SELECT 1 FROM jsonb_array_elements(COALESCE(r.mcp_tools, '[]'::jsonb)) snapshot
                       JOIN mcp_server_tools tool
                         ON tool.server_id=(snapshot->>'server_id')::uuid AND tool.tool_name=snapshot->>'tool_name'
-                       AND tool.owner_user_id=r.owner_user_id
                       WHERE snapshot->>'harness_name'=te.provider_tool_name
                         AND (tool.read_only OR tool.kind IN ('resource_read','resource_list'))));
             """, connection, transaction))

@@ -74,7 +74,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE event_key='message:first' AND owner_user_id=@id", owner.Id);
             await ExecuteAsync(cs, "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@id", run, owner.Id);
             var serverId = Guid.NewGuid();
-            await ExecuteAsync(cs, "INSERT INTO mcp_servers(id, owner_user_id, name, url) VALUES (@id, @owner, 'deploy', 'https://deploy.example/mcp')",
+            await McpTestServices.RemoveServerAsync(cs, "deploy");
+            await ExecuteAsync(cs, "INSERT INTO mcp_servers(id, created_by_user_id, name, url) VALUES (@id, @owner, 'deploy', 'https://deploy.example/mcp')",
                 serverId, owner.Id);
             await body(new(cs, owner.Id, conversation.Id, run, serverId, account, inbox, worker, service, presenter,
                 factory.Services.GetRequiredService<McpStore>(), factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),

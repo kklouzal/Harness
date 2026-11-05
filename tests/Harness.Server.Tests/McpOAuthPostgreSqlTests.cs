@@ -14,6 +14,7 @@ namespace Harness.Server.Tests;
 // OAuth sign-in through the real application (docs/mcp.md#oauth): durable single-use flows, the
 // browser callback, the paste-the-address fallback, expiry, state and issuer refusals, sign-out,
 // write-only pre-registered clients, step-up, and responses checked against the wire contract.
+[Collection(InstanceScope.Name)]
 public sealed class McpOAuthPostgreSqlTests
 {
     private const string Redirect = "https://harness.test/api/mcp/oauth/callback";
@@ -27,7 +28,7 @@ public sealed class McpOAuthPostgreSqlTests
 
     private static async Task<(CurrentUser Owner, string ConnectionString)> OwnerAsync(string name)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         return (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
             $"mcp-oauth-{name}-{Guid.NewGuid():N}", "MCP OAuth")), connectionString);
     }
@@ -216,14 +217,16 @@ public sealed class McpOAuthPostgreSqlTests
                     ADD COLUMN IF NOT EXISTS expected_issuer text CHECK (expected_issuer IS NULL OR char_length(expected_issuer) BETWEEN 1 AND 2048),
                     ADD COLUMN IF NOT EXISTS resource text CHECK (resource IS NULL OR char_length(resource) BETWEEN 1 AND 2048),
                     ADD COLUMN IF NOT EXISTS redirect_uri text NOT NULL CHECK (char_length(redirect_uri) BETWEEN 8 AND 2048);
-                INSERT INTO mcp_servers(id, owner_user_id, name, url, auth_kind) VALUES (@server, @owner, 'legacy', 'https://legacy.test/mcp', 'oauth');
-                INSERT INTO mcp_oauth_flows(id, owner_user_id, server_id, state_sha256, expected_issuer, resource, redirect_uri, created_at, expires_at)
-                    VALUES (@flow, @owner, @server, @state, 'https://as.legacy.test', 'https://legacy.test/mcp', @redirect,
+                INSERT INTO mcp_servers(id, created_by_user_id, name, url, auth_kind) VALUES (@server, @owner, 'legacy', 'https://legacy.test/mcp', 'oauth');
+                INSERT INTO mcp_oauth_flows(id, initiated_by_user_id, initiating_session_id, server_id, configuration_revision, credential_generation,
+                        state_sha256, expected_issuer, resource, redirect_uri, created_at, expires_at)
+                    VALUES (@flow, @owner, @session, @server, 1, 1, @state, 'https://as.legacy.test', 'https://legacy.test/mcp', @redirect,
                         clock_timestamp(), clock_timestamp() + interval '5 minutes');
                 """, connection))
             {
                 legacy.Parameters.AddWithValue("server", legacyServer);
                 legacy.Parameters.AddWithValue("owner", owner.Id);
+                legacy.Parameters.AddWithValue("session", TestAuthenticationHandler.SessionContext);
                 legacy.Parameters.AddWithValue("flow", legacyFlow);
                 legacy.Parameters.AddWithValue("state", Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(legacyState))));
                 legacy.Parameters.AddWithValue("redirect", Redirect);
@@ -238,7 +241,8 @@ public sealed class McpOAuthPostgreSqlTests
                 """, connection))
             {
                 columns.Parameters.AddWithValue("schema", schema);
-                Assert.Equal(["id", "owner_user_id", "server_id", "state_sha256", "created_at", "expires_at", "consumed_at"],
+                Assert.Equal(["id", "initiated_by_user_id", "initiating_session_id", "server_id", "configuration_revision", "credential_generation",
+                    "state_sha256", "created_at", "expires_at", "consumed_at"],
                     (string[])(await columns.ExecuteScalarAsync(token))!);
             }
             await using (var kept = new NpgsqlCommand("SELECT count(*) FROM mcp_oauth_flows WHERE id=@flow AND consumed_at IS NULL", connection))
@@ -458,21 +462,21 @@ public sealed class McpOAuthPostgreSqlTests
 
             var store = factory.Services.GetRequiredService<McpStore>();
             var connections = factory.Services.GetRequiredService<McpConnectionManager>();
-            var config = (await store.GetConfigAsync(owner.Id, id, token))!;
+            var config = (await store.GetConfigAsync(id, token))!;
             var arguments = JsonSerializer.SerializeToElement(new { text = "x" });
-            Assert.False((await connections.CallAsync(config, "read", arguments, null, null, token)).IsError);
-            var refused = await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.CallAsync(config, "write", arguments, null, null, token));
+            Assert.False((await connections.CallAsync(config, owner.Id, "read", arguments, null, null, token)).IsError);
+            var refused = await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.CallAsync(config, owner.Id, "write", arguments, null, null, token));
             Assert.Equal("needs_auth", refused.Code);
             var needs = await GetAsync(client, id);
             Assert.Equal("sign_in_required", needs.GetProperty("status").GetString());
             Assert.Contains("mcp:write", needs.GetProperty("oauth").GetProperty("stepUpScope").GetString()!.Split(' '));
             Assert.True(needs.GetProperty("oauth").GetProperty("signedIn").GetBoolean());
             // Other tools keep working on the same sign-in.
-            Assert.False((await connections.CallAsync(config, "read", arguments, null, null, token)).IsError);
+            Assert.False((await connections.CallAsync(config, owner.Id, "read", arguments, null, null, token)).IsError);
             // A repeated refusal (the SDK steps up once per connection) is still a refusal: the tool did not run.
             Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpCallRefusedException>(() =>
-                connections.CallAsync(config, "write", arguments, null, null, token))).Code);
-            Assert.False((await connections.CallAsync(config, "read", arguments, null, null, token)).IsError);
+                connections.CallAsync(config, owner.Id, "write", arguments, null, null, token))).Code);
+            Assert.False((await connections.CallAsync(config, owner.Id, "read", arguments, null, null, token)).IsError);
 
             var authorizationUrl = await StartAsync(client, id);
             Assert.Contains("mcp:write", McpOAuthAuthorizationServer.Query(authorizationUrl)["scope"]!.Split(' '));
@@ -481,7 +485,11 @@ public sealed class McpOAuthPostgreSqlTests
             var granted = await GetAsync(client, id);
             Assert.Equal("connected", granted.GetProperty("status").GetString());
             Assert.Equal(JsonValueKind.Null, granted.GetProperty("oauth").GetProperty("stepUpScope").ValueKind);
-            Assert.False((await connections.CallAsync(config, "write", arguments, null, null, token)).IsError);
+            // The sign-in started a new credential generation: the configuration read before it is refused, nothing sent.
+            Assert.Equal("revision_conflict", (await Assert.ThrowsAsync<McpException>(() =>
+                connections.CallAsync(config, owner.Id, "write", arguments, null, null, token))).Code);
+            config = (await store.GetConfigAsync(id, token))!;
+            Assert.False((await connections.CallAsync(config, owner.Id, "write", arguments, null, null, token)).IsError);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
@@ -504,23 +512,23 @@ public sealed class McpOAuthPostgreSqlTests
 
             var store = factory.Services.GetRequiredService<McpStore>();
             var connections = factory.Services.GetRequiredService<McpConnectionManager>();
-            var config = (await store.GetConfigAsync(owner.Id, id, token))!;
+            var config = (await store.GetConfigAsync(id, token))!;
             var none = new Dictionary<string, string>();
             var timeout = TimeSpan.FromSeconds(10);
-            Assert.NotEmpty((await connections.RequestAsync(config, (session, linked) => session.GetPromptAsync("review", none, linked),
+            Assert.NotEmpty((await connections.RequestAsync(config, owner.Id, (session, linked) => session.GetPromptAsync("review", none, linked),
                 timeout, token)).Messages);
             // Prompt, resource and completion callers handle McpCallRefusedException as a refusal, never a broken connection.
-            var refused = await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.RequestAsync(config,
+            var refused = await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.RequestAsync(config, owner.Id,
                 (session, linked) => session.GetPromptAsync("deploy", none, linked), timeout, token));
             Assert.Equal("needs_auth", refused.Code);
             var needs = await GetAsync(client, id);
             Assert.Equal("sign_in_required", needs.GetProperty("status").GetString());
             Assert.Contains("mcp:deploy", needs.GetProperty("oauth").GetProperty("stepUpScope").GetString()!.Split(' '));
-            Assert.NotEmpty((await connections.RequestAsync(config, (session, linked) => session.GetPromptAsync("review", none, linked),
+            Assert.NotEmpty((await connections.RequestAsync(config, owner.Id, (session, linked) => session.GetPromptAsync("review", none, linked),
                 timeout, token)).Messages);
 
             // The SDK steps up once per connection; asking again is still a sign-in refusal, not a broken connection.
-            Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.RequestAsync(config,
+            Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.RequestAsync(config, owner.Id,
                 (session, linked) => session.GetPromptAsync("deploy", none, linked), timeout, token))).Code);
 
             // The prompt command reports the refusal as an unavailable prompt naming the sign-in.
@@ -557,35 +565,38 @@ public sealed class McpOAuthPostgreSqlTests
             using (var page = await CallbackAsync(client, await McpOAuthAuthorizationServer.BrowseAsync(await StartAsync(client, id), token)))
                 Assert.Equal(HttpStatusCode.OK, page.StatusCode);
             Assert.Equal("connected", (await GetAsync(client, id)).GetProperty("status").GetString());
-            fixture.Authorization.RevokeRefreshTokens();
             var store = factory.Services.GetRequiredService<McpStore>();
             var connections = factory.Services.GetRequiredService<McpConnectionManager>();
-            var config = (await store.GetConfigAsync(owner.Id, id, token))!;
-            await TestWait.UntilAsync(async () => McpOAuthTokenCache.Expired((await store.ReadOAuthAsync(owner.Id, id, token))!.Credential.Tokens!,
+            var config = (await store.GetConfigAsync(id, token))!;
+            // This owner's session is established before its refresh fails.
+            Assert.False((await connections.CallAsync(config, owner.Id, "read", JsonSerializer.SerializeToElement(new { text = "x" }), null, null, token)).IsError);
+            fixture.Authorization.RevokeRefreshTokens();
+            await TestWait.UntilAsync(async () => McpOAuthTokenCache.Expired((await store.ReadOAuthAsync(id, token))!.Credential.Tokens!,
                 DateTimeOffset.UtcNow));
 
             // The established connection's refresh is refused: the call is refused as a sign-in, not a step-up.
             var arguments = JsonSerializer.SerializeToElement(new { text = "x" });
-            var refused = await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.CallAsync(config, "read", arguments, null, null, token));
+            var refused = await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.CallAsync(config, owner.Id, "read", arguments, null, null, token));
             Assert.Equal("needs_auth", refused.Code);
             Assert.Contains("did not accept the saved sign-in", refused.Message, StringComparison.Ordinal);
             Assert.DoesNotContain("additional permission", refused.Message, StringComparison.Ordinal);
             var needs = await GetAsync(client, id);
             Assert.Equal("sign_in_required", needs.GetProperty("status").GetString());
-            Assert.Contains("did not accept the saved sign-in", needs.GetProperty("lastError").GetString(), StringComparison.Ordinal);
+            Assert.Contains("needs an Administrator to sign in", needs.GetProperty("lastError").GetString(), StringComparison.Ordinal);
             Assert.False(needs.GetProperty("oauth").GetProperty("signedIn").GetBoolean());
             Assert.Equal(JsonValueKind.Null, needs.GetProperty("oauth").GetProperty("stepUpScope").ValueKind);
 
             // The connection closed: further calls do not reach the server until a sign-in succeeds.
             var methods = fixture.Server.Methods.Count;
             Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpException>(() =>
-                connections.CallAsync(config, "read", arguments, null, null, token))).Code);
+                connections.CallAsync(config, owner.Id, "read", arguments, null, null, token))).Code);
             Assert.Equal(methods, fixture.Server.Methods.Count);
 
             fixture.Authorization.AccessTokenLifetimeSeconds = 3600;
             using (var page = await CallbackAsync(client, await McpOAuthAuthorizationServer.BrowseAsync(await StartAsync(client, id), token)))
                 Assert.Equal(HttpStatusCode.OK, page.StatusCode);
-            Assert.False((await connections.CallAsync(config, "read", arguments, null, null, token)).IsError);
+            config = (await store.GetConfigAsync(id, token))!;
+            Assert.False((await connections.CallAsync(config, owner.Id, "read", arguments, null, null, token)).IsError);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
@@ -635,7 +646,7 @@ public sealed class McpOAuthPostgreSqlTests
             Assert.Equal("connected", tested.GetProperty("server").GetProperty("status").GetString());
             var store = factory.Services.GetRequiredService<McpStore>();
             var connections = factory.Services.GetRequiredService<McpConnectionManager>();
-            var called = await connections.CallAsync((await store.GetConfigAsync(owner.Id, plainId, token))!, "echo",
+            var called = await connections.CallAsync((await store.GetConfigAsync(plainId, token))!, owner.Id, "echo",
                 JsonSerializer.SerializeToElement(new { text = "hi" }), null, null, token);
             Assert.False(called.IsError);
             Assert.Contains("hi", called.Content.Single().Text, StringComparison.Ordinal);
@@ -674,26 +685,29 @@ public sealed class McpOAuthPostgreSqlTests
             McpOAuthTokens Tokens(string access) => new(access, "Bearer", "refresh-" + access, 3600, "mcp:read", DateTimeOffset.UtcNow,
                 "client-a", "secret-a", "client_secret_post", "https://as.example");
 
-            Assert.True(await store.ReplaceOAuthTokensAsync(owner.Id, id, null, Tokens("one"), token));
-            var first = (await store.ReadOAuthAsync(owner.Id, id, token))!;
+            Assert.True(await store.ReplaceOAuthTokensAsync(id, 1, null, Tokens("one"), token));
+            // A writer of an earlier or later credential generation stores nothing.
+            Assert.False(await store.ReplaceOAuthTokensAsync(id, 2, null, Tokens("other-generation"), token));
+            var first = (await store.ReadOAuthAsync(id, token))!;
             Assert.Equal(("one", "client-a"), (first.Credential.Tokens!.AccessToken, first.Credential.Client!.ClientId));
-            Assert.True(await store.ReplaceOAuthTokensAsync(owner.Id, id, first.Version, Tokens("two"), token));
+            Assert.True(await store.ReplaceOAuthTokensAsync(id, 1, first.Version, Tokens("two"), token));
             // A writer still holding the first version cannot replace or delete the second.
-            Assert.False(await store.ReplaceOAuthTokensAsync(owner.Id, id, first.Version, Tokens("stale"), token));
-            Assert.False(await store.ReplaceOAuthTokensAsync(owner.Id, id, first.Version, null, token));
-            var second = (await store.ReadOAuthAsync(owner.Id, id, token))!;
+            Assert.False(await store.ReplaceOAuthTokensAsync(id, 1, first.Version, Tokens("stale"), token));
+            Assert.False(await store.ReplaceOAuthTokensAsync(id, 1, first.Version, null, token));
+            var second = (await store.ReadOAuthAsync(id, token))!;
             Assert.Equal("two", second.Credential.Tokens!.AccessToken);
-            var row = (await store.GetServerAsync(owner.Id, id, token))!;
+            var row = (await store.GetServerAsync(id, token))!;
             Assert.Equal((true, true, "https://as.example", "mcp:read"), (row.Credential.Configured, row.Credential.HasToken,
                 row.Credential.OAuthIssuer, row.Credential.OAuthScope));
             // Deleting the tokens keeps the pre-registered client; a new URL signs out the same way.
-            Assert.True(await store.ReplaceOAuthTokensAsync(owner.Id, id, second.Version, null, token));
-            var cleared = (await store.ReadOAuthAsync(owner.Id, id, token))!;
+            Assert.True(await store.ReplaceOAuthTokensAsync(id, 1, second.Version, null, token));
+            var cleared = (await store.ReadOAuthAsync(id, token))!;
             Assert.Equal(("client-a", null), (cleared.Credential.Client!.ClientId, cleared.Credential.Tokens));
-            Assert.True(await store.ReplaceOAuthTokensAsync(owner.Id, id, null, Tokens("three"), token));
-            var moved = await store.UpdateServerAsync(owner.Id, id, 1, new(null, "https://mcp.example/other", null, null, null, null, null,
+            Assert.True(await store.ReplaceOAuthTokensAsync(id, 1, null, Tokens("three"), token));
+            var moved = await store.UpdateServerAsync(id, 1, new(null, "https://mcp.example/other", null, null, null, null, null,
                 null, null, null, new("keep", null, null)), token);
             Assert.Equal((true, false), (moved!.Credential.Configured, moved.Credential.HasToken));
+            Assert.Equal(2, moved.Config.CredentialGeneration);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }

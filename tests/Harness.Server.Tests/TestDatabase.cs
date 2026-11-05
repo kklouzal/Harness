@@ -234,7 +234,7 @@ public sealed class InstanceScope
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var reset = new NpgsqlCommand("""
             TRUNCATE users, providers, provider_defaults, provider_retirements, provider_maintenance_requests,
-                command_templates, deny_rules, deny_rule_seeds, managed_attachment_retirements CASCADE;
+                command_templates, deny_rules, deny_rule_seeds, managed_attachment_retirements, mcp_servers CASCADE;
             INSERT INTO provider_defaults (owner_user_id) VALUES (NULL);
             UPDATE provider_registry_imports SET chat_imported=FALSE, goal_ledger_imported=FALSE, compaction_imported=FALSE, embedding_imported=FALSE;
             """, connection, transaction))

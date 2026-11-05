@@ -13,11 +13,12 @@ namespace Harness.Server.Tests;
 // servers (docs/mcp.md#prompts, #resources): listing and collisions, availability by conversation
 // selection, registry precedence, expansion and its media, resource tools, the picker listing, attach
 // staging and completion, each response checked against the web's wire contract (McpWireContract).
+[Collection(InstanceScope.Name)]
 public sealed class McpPromptResourcePostgreSqlTests
 {
     private static async Task<(CurrentUser Owner, string ConnectionString, string Root)> OwnerAsync(string name)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         return (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
             $"mcp-m3-{name}-{Guid.NewGuid():N}", "MCP M3")), connectionString,
             Directory.CreateTempSubdirectory("harness-mcp-m3-").FullName);
@@ -139,7 +140,7 @@ public sealed class McpPromptResourcePostgreSqlTests
             await DeleteRefPlainTemplateAsync(connectionString);
             await JsonAsync(await client.PostAsJsonAsync("/api/command-templates", new { name = "ref-plain", content = "Global plain" }),
                 HttpStatusCode.Created);
-            var workspace = Path.Combine(root, conversation.AgentId.ToString("D"), ".harness/commands");
+            var workspace = Path.Combine(root, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), conversation.AgentId.ToString("D"), ".harness/commands");
             Directory.CreateDirectory(workspace);
             await File.WriteAllTextAsync(Path.Combine(workspace, "ref-pic.md"), "Workspace pic");
             var listing = await JsonAsync(await client.GetAsync($"/api/commands?conversation_id={conversation.Id}"), HttpStatusCode.OK);
@@ -342,7 +343,8 @@ public sealed class McpPromptResourcePostgreSqlTests
             var staged = (await JsonAsync(await client.GetAsync($"/api/conversations/{conversation.Id}/attachments"), HttpStatusCode.OK))
                 .EnumerateArray().Select(item => item.GetProperty("id").GetGuid()).ToArray();
             Assert.Equal([attached[0].GetProperty("id").GetGuid(), fromTemplate[0].GetProperty("id").GetGuid()], staged);
-            var stagedPath = Path.Combine(root, conversation.AgentId.ToString("D"), attached[0].GetProperty("workspacePath").GetString()!);
+            var stagedPath = Path.Combine(root, WorkspaceSettings.UsersDirectory, owner.Id.ToString("D"), conversation.AgentId.ToString("D"),
+                attached[0].GetProperty("workspacePath").GetString()!);
             Assert.Equal(png, await File.ReadAllBytesAsync(stagedPath));
             foreach (var (body, field) in new (object Body, string? Field)[]
             {
@@ -392,7 +394,7 @@ public sealed class McpPromptResourcePostgreSqlTests
                 command.Parameters.AddWithValue("id", id);
                 var revision = (long)(await command.ExecuteScalarAsync())!;
                 var store = factory.Services.GetRequiredService<McpStore>();
-                await store.ReconcileToolsAsync(owner.Id, id, revision, [], TestContext.Current.CancellationToken, McpServerFeatures.None);
+                await store.ReconcileToolsAsync(id, revision, [], TestContext.Current.CancellationToken, McpServerFeatures.None);
             }
             Assert.All(McpWireContract.ToolList(await JsonAsync(await client.GetAsync($"/api/mcp/servers/{id}/tools"), HttpStatusCode.OK))
                 .Where(tool => tool.GetProperty("kind").GetString() != "tool"),
