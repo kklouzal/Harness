@@ -461,10 +461,16 @@ internal interface IChannelVoiceControlCapability
         ChannelAccountContext account,
         ChannelVoiceTarget target,
         CancellationToken cancellationToken);
-    Task<ChannelVoiceSession> LeaveVoiceAsync(
+    // Leaves only while the session is in exactly this room (a binding's), checked and left as one step in the adapter, since
+    // the connection's one session may meanwhile be in a room another Administrator bound. Left is false when it was not.
+    Task<ChannelVoiceLeave> LeaveVoiceAsync(
         ChannelAccountContext account,
+        ChannelVoiceTarget room,
         CancellationToken cancellationToken);
 }
+
+/// <summary>A room-guarded leave: whether it left, and the session afterwards (unchanged when it did not).</summary>
+internal sealed record ChannelVoiceLeave(bool Left, ChannelVoiceSession Session);
 // The endpoint keeps this optional ownership lease through the canonical
 // authentication status write; adapter completion alone is not the commit.
 internal interface IChannelAuthenticationSuspensionCapability

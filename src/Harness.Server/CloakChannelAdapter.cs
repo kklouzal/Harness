@@ -654,10 +654,11 @@ internal sealed class CloakChannelAdapter(
         CancellationToken cancellationToken) =>
         runtime.JoinVoiceAsync(account.Id, target, cancellationToken);
 
-    public Task<ChannelVoiceSession> LeaveVoiceAsync(
+    public Task<ChannelVoiceLeave> LeaveVoiceAsync(
         ChannelAccountContext account,
+        ChannelVoiceTarget room,
         CancellationToken cancellationToken) =>
-        runtime.LeaveVoiceAsync(account.Id, cancellationToken);
+        runtime.LeaveVoiceAsync(account.Id, room, cancellationToken);
 
     public async Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(
         ChannelAccountContext account,
@@ -2125,9 +2126,13 @@ internal sealed partial class CloakBridgeProcess(
         CancellationToken cancellationToken) =>
         VoiceOperationAsync("voice_join", target, cancellationToken);
 
-    internal Task<ChannelVoiceSession> LeaveVoiceAsync(
-        CancellationToken cancellationToken) =>
-        VoiceOperationAsync("voice_leave", null, cancellationToken);
+    internal async Task<ChannelVoiceLeave> LeaveVoiceAsync(
+        ChannelVoiceTarget room,
+        CancellationToken cancellationToken)
+    {
+        var result = await VoiceOperationResultAsync("voice_leave", room, cancellationToken);
+        return new(result.Left ?? throw new ChannelProtocolException("Cloak returned no voice-leave outcome."), result.Session!);
+    }
 
     // Consumes this generated audio file, including failure before dispatch.
     internal async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(
@@ -2774,7 +2779,14 @@ internal sealed partial class CloakBridgeProcess(
         }
         if (!value.TryGetProperty("session", out var session)
             || !TryReadVoiceSession(session, out var parsedSession)) return false;
-        result = new(true, parsedSession, null, ReadPlaybackTiming(value));
+        // A room-guarded leave's outcome; absent on every other operation.
+        bool? left = null;
+        if (value.TryGetProperty("leave", out var leave))
+        {
+            if (leave.ValueKind != JsonValueKind.String || leave.GetString() is not ("left" or "not_in_room")) return false;
+            left = leave.GetString() == "left";
+        }
+        result = new(true, parsedSession, null, ReadPlaybackTiming(value), left);
         return true;
     }
 
@@ -3019,7 +3031,8 @@ internal sealed record VoiceOperationResult(
     bool Succeeded,
     ChannelVoiceSession? Session,
     string? Error,
-    VoicePlaybackTiming? Playback = null);
+    VoicePlaybackTiming? Playback = null,
+    bool? Left = null);
 
 /// <summary>When a played chunk really started and ended in the room, and how long it first waited for
 /// dead air (WaitOutcome: none, quiet, waited, timeout or interrupted).</summary>

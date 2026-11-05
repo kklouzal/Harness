@@ -287,6 +287,23 @@ public sealed partial class ChannelManagementPostgreSqlTests
         Assert.Equal(HttpStatusCode.OK, ownLeaveStatus);
         Assert.Equal("disconnected", JsonDocument.Parse(ownLeaveBody).RootElement.GetProperty("status").GetString());
         Assert.False(fixture.Plugin.IsVoiceConnected(fixture.Account));
+
+        // The adapter checks the room and leaves as one step: a move into the other Administrator's room just before it (a
+        // join or voice-follow at that moment) is left alone, by the binding's leave and by its deletion.
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(fixture.CreatorClient, mine, "join")).Status);
+        fixture.Plugin.DuringVoiceLeave = () =>
+        {
+            fixture.Plugin.PlaceVoice(fixture.Account, otherRoom);
+            return Task.CompletedTask;
+        };
+        var (racedStatus, racedBody) = await SendAsync(fixture.CreatorClient, mine, "leave");
+        Assert.Equal(HttpStatusCode.Conflict, racedStatus);
+        AssertRevealsNothing(racedBody);
+        Assert.Equal(otherRoom, fixture.Plugin.VoiceSession(fixture.Account));
+        Assert.Equal(HttpStatusCode.OK, (await SendAsync(fixture.CreatorClient, mine, "join")).Status);
+        Assert.Equal(HttpStatusCode.NoContent, (await fixture.CreatorClient.DeleteAsync($"/api/channel-bindings/{mine}")).StatusCode);
+        Assert.Equal(otherRoom, fixture.Plugin.VoiceSession(fixture.Account));
+        fixture.Plugin.DuringVoiceLeave = null;
     }
 
     [PostgreSqlFact]

@@ -1963,8 +1963,9 @@ export function validateVoiceCommand(command) {
   if (Object.hasOwn(command, 'awaitQuiet')
       && (command.type !== 'voice_play' || typeof command.awaitQuiet !== 'boolean'))
     throw new Error('Invalid Cloak voice playback wait setting.')
-  if (command.type === 'voice_join') {
-    if (!validString(command.scopeId) || !validString(command.conversationId))
+  if (command.type === 'voice_join' || command.type === 'voice_leave') {
+    // A leave names the room it is for (a binding's): the bot leaves only that room.
+    if (!validString(command.scopeId) || !validString(command.conversationId) || command.audioPath != null)
       throw new Error('Invalid Cloak voice target.')
   } else if (command.type === 'voice_play') {
     if (!validString(command.audioPath, 4_096)
@@ -4794,6 +4795,31 @@ export async function leaveVoiceSession(activeClient, detach = detachVoiceMedia)
   if (detachFailure !== null) throw detachFailure
 }
 
+// The bot's current voice channel is exactly this room (server and channel).
+export function voiceRoomIs(connection, target) {
+  return Boolean(connection) && connection.serverId === target.scopeId
+    && connection.channelId === target.conversationId
+}
+
+// The connection has one voice session, shared by every Administrator's bindings, so a binding's leave carries its room
+// and acts only while the bot is in exactly that room; otherwise nothing changes ('not_in_room'). The check and the leave
+// run in the serialized voice queue (joins, leaves and voice-follow moves all run there), so none of them can move the bot
+// in between. A move made natively (a moderator dragging the bot) during the leave's media detach is not excluded.
+export async function leaveExpectedVoiceRoom(activeClient, target,
+    { leave = () => leaveVoiceSession(activeClient), beforeLeave = () => {} } = {}) {
+  if (!voiceRoomIs(activeClient.voiceConnection(), target)) return 'not_in_room'
+  beforeLeave()
+  await leave()
+  return 'left'
+}
+
+// Whether a queued voice command will take the bot out of its current room, so live capture and playback there must end
+// first (they may otherwise hold the queue for minutes). A leave for another room changes nothing.
+export function voiceCommandChangesRoom(connection, command) {
+  if (command.type === 'voice_leave') return voiceRoomIs(connection, command)
+  return command.type === 'voice_join' && Boolean(connection) && !voiceRoomIs(connection, command)
+}
+
 async function repairVoiceMedia(activeClient, target) {
   const current = activeClient.voiceConnection()
   if (!current || current.serverId !== target.scopeId
@@ -5466,6 +5492,7 @@ export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, 
 
 async function handleVoice(command) {
   let playbackTiming = null
+  let leaveOutcome = null
   try {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     validateVoiceCommand(command)
@@ -5478,8 +5505,7 @@ async function handleVoice(command) {
         catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
       })
     } else if (command.type === 'voice_leave') {
-      voiceRuntime?.manualLeave()
-      await leaveVoiceSession(client)
+      leaveOutcome = await leaveExpectedVoiceRoom(client, command, { beforeLeave: () => voiceRuntime?.manualLeave() })
     } else if (command.type === 'voice_play') {
       if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
         throw new Error('Cloak voice media is unavailable, disconnected or its receive stream failed.')
@@ -5530,7 +5556,8 @@ async function handleVoice(command) {
     }
     emit({ type: 'voice_result', operationId: command.operationId,
       succeeded: true, session: voiceSessionEnvelope(client),
-      ...(command.type === 'voice_play' && playbackTiming ? { playback: playbackTiming } : {}) })
+      ...(command.type === 'voice_play' && playbackTiming ? { playback: playbackTiming } : {}),
+      ...(command.type === 'voice_leave' ? { leave: leaveOutcome } : {}) })
     voiceRuntime?.refreshContextRoster()
   } catch (reason) {
     emit({ type: 'voice_result', operationId: safeCorrelationId(command?.operationId),
@@ -6765,11 +6792,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       // Playback resolves only after the audio ends. Keep media operations ordered
       // with one another without holding text delivery, typing, or reactions behind
       // a potentially minutes-long track; Client still serializes its own cursor.
-      const connection = client?.voiceConnection?.()
-      if (value.type === 'voice_leave'
-          || value.type === 'voice_join' && connection
-            && (connection.serverId !== value.scopeId
-              || connection.channelId !== value.conversationId)) {
+      if (voiceCommandChangesRoom(client?.voiceConnection?.(), value)) {
         invalidateMediaCaptures('Cloak voice room is changing.')
         interruptVoicePlayback()
       }

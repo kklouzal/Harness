@@ -453,7 +453,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             CancellationToken cancellationToken) => Inner.ReadVoiceSessionAsync(account, cancellationToken);
         public Task<ChannelVoiceSession> JoinVoiceAsync(ChannelAccountContext account, ChannelVoiceTarget target,
             CancellationToken cancellationToken) => Inner.JoinVoiceAsync(account, target, cancellationToken);
-        public Task<ChannelVoiceSession> LeaveVoiceAsync(ChannelAccountContext account,
-            CancellationToken cancellationToken) => Inner.LeaveVoiceAsync(account, cancellationToken);
+        public Task<ChannelVoiceLeave> LeaveVoiceAsync(ChannelAccountContext account, ChannelVoiceTarget room,
+            CancellationToken cancellationToken) => Inner.LeaveVoiceAsync(account, room, cancellationToken);
     }
 }

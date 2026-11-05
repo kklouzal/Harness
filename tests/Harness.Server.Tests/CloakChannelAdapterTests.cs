@@ -1264,6 +1264,46 @@ public sealed class CloakChannelAdapterTests
         Assert.False(failure.Retryable);
     }
 
+    // A room-guarded leave says whether it left; elsewhere the session it reports is the unchanged one.
+    [Fact]
+    public void BridgeVoiceLeaveResultsCarryTheirOutcome()
+    {
+        object Result(object? leave) => new
+        {
+            type = "voice_result",
+            operationId = Guid.NewGuid(),
+            succeeded = true,
+            leave,
+            session = new
+            {
+                status = "connected",
+                scopeId = "server",
+                conversationId = "theirs",
+                joinedAt = "2026-09-01T00:00:00Z",
+                participants = Array.Empty<object>(),
+                mediaReady = false,
+                mediaState = "unavailable",
+                canListen = false,
+                canSpeak = false
+            }
+        };
+        Assert.True(CloakBridgeProcess.TryReadVoiceResult(JsonSerializer.SerializeToElement(Result("not_in_room")), out _, out var elsewhere));
+        Assert.False(elsewhere!.Left);
+        Assert.Equal("theirs", elsewhere.Session!.ConversationId);
+        Assert.True(CloakBridgeProcess.TryReadVoiceResult(JsonSerializer.SerializeToElement(Result("left")), out _, out var left));
+        Assert.True(left!.Left);
+        foreach (var invalid in new object?[] { "maybe", true, 1 })
+            Assert.False(CloakBridgeProcess.TryReadVoiceResult(JsonSerializer.SerializeToElement(Result(invalid)), out _, out _));
+        // Other operations carry none.
+        Assert.True(CloakBridgeProcess.TryReadVoiceResult(JsonSerializer.SerializeToElement(new
+        {
+            operationId = Guid.NewGuid(),
+            succeeded = true,
+            session = new { status = "disconnected" }
+        }), out _, out var status));
+        Assert.Null(status!.Left);
+    }
+
     [Fact]
     public void BridgeVoiceResultsExposeOnlyBoundedSanitizedSessionState()
     {

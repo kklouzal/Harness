@@ -253,11 +253,12 @@ internal sealed class CloakRuntimeControl(
         services.GetRequiredService<CloakRuntimeHost>()
             .JoinVoiceAsync(accountId, target, cancellationToken);
 
-    internal Task<ChannelVoiceSession> LeaveVoiceAsync(
+    internal Task<ChannelVoiceLeave> LeaveVoiceAsync(
         Guid accountId,
+        ChannelVoiceTarget room,
         CancellationToken cancellationToken) =>
         services.GetRequiredService<CloakRuntimeHost>()
-            .LeaveVoiceAsync(accountId, cancellationToken);
+            .LeaveVoiceAsync(accountId, room, cancellationToken);
 }
 
 internal static class CloakInboundMapper
@@ -891,14 +892,15 @@ internal sealed class CloakRuntimeHost(
         return await process.JoinVoiceAsync(target, cancellationToken);
     }
 
-    internal async Task<ChannelVoiceSession> LeaveVoiceAsync(
+    internal async Task<ChannelVoiceLeave> LeaveVoiceAsync(
         Guid accountId,
+        ChannelVoiceTarget room,
         CancellationToken cancellationToken)
     {
         var process = await ReadReadyProcessAsync(accountId, cancellationToken);
         return process is null
-            ? new("disconnected")
-            : await process.LeaveVoiceAsync(cancellationToken);
+            ? new(false, new("disconnected"))
+            : await process.LeaveVoiceAsync(room, cancellationToken);
     }
 
     // Ownership transfers at entry, including cancellation or an unavailable account.

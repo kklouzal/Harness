@@ -121,6 +121,8 @@ import {
   configureInboundAttachmentLimit,
   attachmentFailureEnvelope,
   leaveVoiceSession,
+  leaveExpectedVoiceRoom,
+  voiceCommandChangesRoom,
   withSkippedAttachmentNote,
 } from './bridge.mjs'
 
@@ -1872,8 +1874,15 @@ test('voice control validates exact targets and exposes no media credentials', (
   assert.throws(() => validateVoiceCommand({
     type: 'voice_join', operationId: 'operation', scopeId: 'server',
   }), /voice target/)
+  // A leave names its room.
+  assert.equal(validateVoiceCommand({
+    type: 'voice_leave', operationId: 'operation', scopeId: 'server', conversationId: 'voice-channel',
+  }).conversationId, 'voice-channel')
+  for (const target of [{}, { scopeId: 'server' }, { conversationId: 'voice-channel' },
+    { scopeId: 'server', conversationId: 'voice-channel', audioPath: '/tmp/media/a.wav' }])
+    assert.throws(() => validateVoiceCommand({ type: 'voice_leave', operationId: 'operation', ...target }), /voice target/)
   assert.throws(() => validateVoiceCommand({
-    type: 'voice_leave', operationId: 'operation', scopeId: 'server',
+    type: 'voice_status', operationId: 'operation', scopeId: 'server',
   }), /Unexpected/)
   assert.equal(validateVoiceCommand({
     type: 'voice_play', operationId: 'operation', audioPath: '/tmp/media/a.wav',
@@ -1940,7 +1949,7 @@ test('voice status accepts only an explicit boolean roster policy', () => {
       type: 'voice_status', operationId: 'operation', refreshRoster,
     }), /roster refresh setting/)
   assert.throws(() => validateVoiceCommand({
-    type: 'voice_leave', operationId: 'operation', refreshRoster: false,
+    type: 'voice_leave', operationId: 'operation', scopeId: 'server', conversationId: 'voice-channel', refreshRoster: false,
   }), /roster refresh setting/)
 })
 
@@ -2755,6 +2764,36 @@ test('a presence change during an in-flight repair reconciles right after it, no
   assert.equal(connection, null)
   assert.equal(calls.filter((call) => call === 'leave').length, 1)
   runtime.stop()
+})
+
+test('a binding\'s leave acts only while the bot is in exactly its room', async () => {
+  const target = { scopeId: 'server', conversationId: 'mine' }
+  for (const [connection, outcome] of [
+    [{ serverId: 'server', channelId: 'mine' }, 'left'],
+    // Another Administrator's room in the same server, the same channel id in another server, and no room.
+    [{ serverId: 'server', channelId: 'theirs' }, 'not_in_room'],
+    [{ serverId: 'other-server', channelId: 'mine' }, 'not_in_room'],
+    [null, 'not_in_room'],
+  ]) {
+    const calls = []
+    const client = { voiceConnection: () => connection }
+    assert.equal(await leaveExpectedVoiceRoom(client, target, {
+      beforeLeave: () => calls.push('manualLeave'), leave: async () => { calls.push('leave') } }), outcome)
+    // Elsewhere nothing happens: no leave, and voice-follow is not suppressed.
+    assert.deepEqual(calls, outcome === 'left' ? ['manualLeave', 'leave'] : [])
+  }
+})
+
+test('only a leave for the current room or a join elsewhere interrupts the room\'s capture and playback', () => {
+  const connection = { serverId: 'server', channelId: 'theirs' }
+  const command = (type, conversationId) => ({ type, operationId: 'o', scopeId: 'server', conversationId })
+  assert.equal(voiceCommandChangesRoom(connection, command('voice_leave', 'theirs')), true)
+  assert.equal(voiceCommandChangesRoom(connection, command('voice_leave', 'mine')), false)
+  assert.equal(voiceCommandChangesRoom(null, command('voice_leave', 'mine')), false)
+  assert.equal(voiceCommandChangesRoom(connection, command('voice_join', 'mine')), true)
+  assert.equal(voiceCommandChangesRoom(connection, command('voice_join', 'theirs')), false)
+  assert.equal(voiceCommandChangesRoom(null, command('voice_join', 'mine')), false)
+  assert.equal(voiceCommandChangesRoom(connection, command('voice_play', 'theirs')), false)
 })
 
 test('a failed media detach still leaves the voice room and keeps the detach failure', async () => {

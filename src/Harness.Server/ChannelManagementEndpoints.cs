@@ -829,17 +829,15 @@ internal static partial class ChannelManagementEndpoints
     private sealed record VoiceSessionToLeave(IChannelVoiceControlCapability Voice, ChannelAccountContext Account,
         string? ScopeId, string ConversationId);
 
-    // Waits on the channel bridge: callers hold no transaction. Null when the binding may go on.
+    // Waits on the channel bridge: callers hold no transaction. Null when the binding may go on. The adapter leaves only while
+    // the bot is in exactly this binding's room (a voice room always has a server); anywhere else it is left alone.
     private static async Task<IResult?> LeaveVoiceSessionIfCurrentAsync(VoiceSessionToLeave target, CancellationToken cancellationToken)
     {
+        if (target.ScopeId is null) return null;
         try
         {
-            var session = ChannelVoiceContract.Validate(
-                await target.Voice.ReadVoiceSessionAsync(target.Account, cancellationToken));
-            if (session.Status == "connected"
-                && session.ScopeId == target.ScopeId
-                && session.ConversationId == target.ConversationId)
-                await target.Voice.LeaveVoiceAsync(target.Account, cancellationToken);
+            ChannelVoiceContract.Validate((await target.Voice.LeaveVoiceAsync(
+                target.Account, new(target.ScopeId, target.ConversationId), cancellationToken)).Session);
             return null;
         }
         catch (Exception exception) when (
@@ -1249,8 +1247,19 @@ internal static partial class ChannelManagementEndpoints
         {
             // The connection has one bot and one voice session, shared by every Administrator's bindings. A binding acts on
             // and reports only its own room: another Administrator's room is reported as only that (no address, roster or
-            // count), and leave refuses it. Join is how a binding directs the bot, so it may move it from there. The adapter
-            // has no conditional leave, so a move between this read and the leave (a join or a follow) is not excluded.
+            // count), and leave refuses it. Join is how a binding directs the bot, so it may move it from there.
+            if (operation == "leave")
+            {
+                // The adapter checks the room and leaves as one step; when the bot was elsewhere nothing changed, and the
+                // session it reports says where, to answer as a read would.
+                var leave = await capability!.LeaveVoiceAsync(
+                    binding.Account, new(binding.ScopeId!, binding.ConversationId), cancellationToken);
+                var after = ChannelVoiceContract.Validate(leave.Session);
+                var afterRoom = await LocateVoiceRoomAsync(configuration, identity.User.Id, binding, after, cancellationToken);
+                return !leave.Left && afterRoom == VoiceRoom.OtherAdministrator
+                    ? Conflict(OtherAdministratorVoiceRoom)
+                    : Results.Ok(BindingVoiceSession.For(after, afterRoom));
+            }
             var current = ChannelVoiceContract.Validate(
                 await capability!.ReadVoiceSessionAsync(binding.Account, cancellationToken));
             var room = await LocateVoiceRoomAsync(configuration, identity.User.Id, binding, current, cancellationToken);
@@ -1266,13 +1275,6 @@ internal static partial class ChannelManagementEndpoints
                     {
                         MovedFromAnotherAdministrator = room == VoiceRoom.OtherAdministrator
                     });
-                case "leave":
-                    if (room == VoiceRoom.OtherAdministrator) return Conflict(OtherAdministratorVoiceRoom);
-                    if (room != VoiceRoom.Own) return Results.Ok(BindingVoiceSession.NotInThisRoom);
-                    var left = ChannelVoiceContract.Validate(
-                        await capability.LeaveVoiceAsync(binding.Account, cancellationToken));
-                    return Results.Ok(BindingVoiceSession.For(left,
-                        await LocateVoiceRoomAsync(configuration, identity.User.Id, binding, left, cancellationToken)));
                 default:
                     throw new ArgumentOutOfRangeException(nameof(operation));
             }
@@ -1330,7 +1332,7 @@ internal static partial class ChannelManagementEndpoints
         bool CanSpeak,
         bool MovedFromAnotherAdministrator = false)
     {
-        internal static readonly BindingVoiceSession NotInThisRoom = Absent("disconnected");
+        private static readonly BindingVoiceSession NotInThisRoom = Absent("disconnected");
 
         internal static BindingVoiceSession For(ChannelVoiceSession session, VoiceRoom room) => room switch
         {

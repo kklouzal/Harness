@@ -1047,13 +1047,18 @@ public sealed partial class ChannelManagementPostgreSqlTests
             return Task.FromResult(session);
         }
 
-        public async Task<ChannelVoiceSession> LeaveVoiceAsync(
+        // As the bridge does: the room check and the leave are one step, after whatever the hook did meanwhile.
+        public async Task<ChannelVoiceLeave> LeaveVoiceAsync(
             ChannelAccountContext account,
+            ChannelVoiceTarget room,
             CancellationToken cancellationToken)
         {
             if (DuringVoiceLeave is { } during) await during();
-            _voice.TryRemove(account.Id, out _);
-            return new ChannelVoiceSession("disconnected");
+            if (_voice.TryGetValue(account.Id, out var session)
+                && (session.ScopeId != room.ScopeId || session.ConversationId != room.ConversationId))
+                return new(false, session);
+            var left = _voice.TryRemove(account.Id, out _);
+            return new(left, new ChannelVoiceSession("disconnected"));
         }
     }
 }
