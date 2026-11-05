@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class ToolPairAccountingTests
 {
     [PostgreSqlFact]
@@ -39,7 +40,7 @@ public sealed class ToolPairAccountingTests
         int assistantBytes, int resultBytes, int expectedSummaries,
         bool native = false, bool ledger = false, bool malformed = false)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"pair-accounting-{Guid.NewGuid():N}", "Pair accounting owner");
         var owner = await TestDatabase.InitializeAsync(configuration);

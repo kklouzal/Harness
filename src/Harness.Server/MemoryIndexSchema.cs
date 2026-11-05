@@ -74,26 +74,26 @@ internal static class MemoryIndexSchema
                 UPDATE agent_memory_embedding_chunks chunk
                 SET provider_fingerprint=harness_embedding_profile_fingerprint(p)
                 FROM agent_memories memory JOIN providers p
-                    ON p.id::text=memory.embedding_provider AND p.owner_user_id=memory.owner_user_id
+                    ON p.id::text=memory.embedding_provider AND (p.owner_user_id IS NULL OR p.owner_user_id=memory.owner_user_id)
                 WHERE chunk.source_message_id=memory.source_message_id
                   AND chunk.provider_fingerprint=memory.embedding_provider_fingerprint
                   AND memory.embedding_provider_fingerprint=harness_embedding_attempt_fingerprint(p);
                 UPDATE agent_memories memory
                 SET embedding_provider_fingerprint=harness_embedding_profile_fingerprint(p)
                 FROM providers p
-                WHERE p.id::text=memory.embedding_provider AND p.owner_user_id=memory.owner_user_id
+                WHERE p.id::text=memory.embedding_provider AND (p.owner_user_id IS NULL OR p.owner_user_id=memory.owner_user_id)
                   AND memory.embedding_provider_fingerprint=harness_embedding_attempt_fingerprint(p);
                 UPDATE memory_consolidation_embedding_chunks chunk
                 SET provider_fingerprint=harness_embedding_profile_fingerprint(p)
                 FROM memory_consolidation_page_state page JOIN providers p
-                    ON p.id::text=page.embedding_provider AND p.owner_user_id=page.owner_user_id
+                    ON p.id::text=page.embedding_provider AND (p.owner_user_id IS NULL OR p.owner_user_id=page.owner_user_id)
                 WHERE chunk.page_id=page.page_id
                   AND chunk.provider_fingerprint=page.embedding_provider_fingerprint
                   AND page.embedding_provider_fingerprint=harness_embedding_attempt_fingerprint(p);
                 UPDATE memory_consolidation_page_state page
                 SET embedding_provider_fingerprint=harness_embedding_profile_fingerprint(p)
                 FROM providers p
-                WHERE p.id::text=page.embedding_provider AND p.owner_user_id=page.owner_user_id
+                WHERE p.id::text=page.embedding_provider AND (p.owner_user_id IS NULL OR p.owner_user_id=page.owner_user_id)
                   AND page.embedding_provider_fingerprint=harness_embedding_attempt_fingerprint(p);
             END IF;
         END $space_identity$;

@@ -12,7 +12,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task ContextEstimateEndsItsSnapshotBeforeTheProviderModelSupportLookup()
     {
         var application = $"harness-context-snapshot-{Guid.NewGuid():N}"[..40];
-        var connectionString = new NpgsqlConnectionStringBuilder(PostgreSqlFactAttribute.ConnectionString!)
+        var connectionString = new NpgsqlConnectionStringBuilder(InstanceScope.ConnectionString!)
         {
             ApplicationName = application
         }.ConnectionString;
@@ -29,7 +29,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             plugin.DuringModelSupport = async () =>
             {
                 // An observer outside the probed application name.
-                await using var observer = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+                await using var observer = new NpgsqlConnection(InstanceScope.ConnectionString);
                 await observer.OpenAsync(token);
                 await using var command = new NpgsqlCommand("""
                     SELECT count(*) FROM pg_stat_activity

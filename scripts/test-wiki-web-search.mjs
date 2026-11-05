@@ -64,6 +64,7 @@ try {
     if (pathname === '/api/health/live') return route.fulfill({ json: { status: 'live' } })
     if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })
     if (pathname === '/api/me') return route.fulfill({ json: { id: 'fixture-user', displayName: 'Fixture user' } })
+    if (pathname === '/api/admin/providers') return route.fulfill({ json: { providers: [], unavailableDefaultRoles: [] } })
     if (['/api/providers', '/api/provider-plugins', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(pathname)) return route.fulfill({ json: [] })
     if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
     if (pathname === '/api/notifications/state/v2') return route.fulfill({ json: attentionPage(url) })

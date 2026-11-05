@@ -214,8 +214,12 @@ try {
         : null // Capture a held read's response before fixture state changes.
       const participantRead = channels && /\/voice\/participants$/.test(p)
         ? structuredClone(channels.voice.status === 'connected' ? channels.roster : { context: null }) : null
-      const providersResponse = p === '/api/providers' && request.method() === 'GET'
-        ? { value: state.providersFail ? { error: 'Controlled registry refresh failure' } : JSON.parse(JSON.stringify(providers)),
+      // The fixture's registry answers both reads: what an account consumes, and the shared catalog Settings manages.
+      const providersResponse = (p === '/api/providers' || p === '/api/admin/providers') && request.method() === 'GET'
+        ? { value: state.providersFail ? { error: 'Controlled registry refresh failure' }
+          : p === '/api/providers'
+            ? JSON.parse(JSON.stringify(providers)).map((item) => ({ ...item, scope: 'instance' }))
+            : { providers: JSON.parse(JSON.stringify(providers)), unavailableDefaultRoles: [] },
           status: state.providersFail ? 503 : 200 }
         : null
       const authenticationMatch = /^\/api\/provider-plugins\/([^/]+)\/authentication(?:\/login(?:\/([^/]+)(?:\/(code))?)?)?$/.exec(p)

@@ -72,7 +72,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         var store = fixture.Store(handler);
         var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "split source");
         await IndexAsync(fixture, store, source);
-        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        await using (var connection = new NpgsqlConnection(InstanceScope.ConnectionString))
         {
             await connection.OpenAsync();
             await using var chunk = new NpgsqlCommand("""
@@ -105,7 +105,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         // The request timeout cannot change a vector: the index stays current.
         await QueryAsync("""
             UPDATE providers p SET request_timeout_seconds=p.request_timeout_seconds+7
-            FROM provider_defaults d WHERE d.owner_user_id=@owner AND p.id=d.default_embedding_provider_id
+            FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id
             """, fixture.OwnerA);
         await store.EnqueueBackfillAsync(CancellationToken.None);
         Assert.False(await fixture.JobExistsAsync(source));
@@ -116,9 +116,9 @@ public sealed partial class MemoryStorePostgreSqlTests
         await QueryAsync("""
             UPDATE agent_memories m SET embedding_provider_fingerprint=harness_embedding_attempt_fingerprint(p)
             FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
-            WHERE d.owner_user_id=@owner AND m.owner_user_id=@owner
+            WHERE d.owner_user_id IS NULL AND m.owner_user_id=@owner
             """, fixture.OwnerA);
-        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        await using (var connection = new NpgsqlConnection(InstanceScope.ConnectionString))
         {
             await connection.OpenAsync();
             await using var transaction = await connection.BeginTransactionAsync();
@@ -136,7 +136,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         }
         Assert.Equal(true, await QueryAsync("""
             SELECT bool_and(m.embedding_provider_fingerprint=harness_embedding_profile_fingerprint(p))
-            FROM agent_memories m JOIN provider_defaults d ON d.owner_user_id=m.owner_user_id
+            FROM agent_memories m JOIN provider_defaults d ON d.owner_user_id IS NULL
             JOIN providers p ON p.id=d.default_embedding_provider_id WHERE m.owner_user_id=@owner
             """, fixture.OwnerA));
         await store.EnqueueBackfillAsync(CancellationToken.None);
@@ -250,8 +250,72 @@ public sealed partial class MemoryStorePostgreSqlTests
 
         Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
         Assert.Equal("operator-edited-model", (string)(await QueryAsync(
-            "SELECT p.model FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id=@owner",
+            "SELECT p.model FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id IS NULL",
             fixture.OwnerA))!);
+    }
+
+    // AC100: one shared endpoint swaps its model at equal width while two owners index and search.
+    [PostgreSqlFact]
+    public async Task ASharedEndpointSwapIsOneSerializedTransitionWithStaleCommitsRejectedAndEveryOwnerRebuilt()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var space = 0;
+        var handler = new EmbeddingHandler(_ => space switch { 0 => [1, 0, 0], 1 => [0, 1, 0], _ => [0, 0, 1] });
+        var store = fixture.Store(handler);
+        var mine = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "owner a private source");
+        var theirs = await fixture.InsertMessageAsync(fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "owner b private source");
+        await IndexAsync(fixture, store, mine);
+        await IndexAsync(fixture, store, theirs);
+        var before = (byte[])(await QueryAsync(
+            "SELECT harness_embedding_profile_fingerprint(p) FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id IS NULL",
+            fixture.OwnerA))!;
+
+        space = 1;
+        var indexed = handler.Inputs.Count;
+        Assert.Equal(1, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+        // Sampled in that owner's transaction: nothing of the other owner's reached the endpoint.
+        Assert.DoesNotContain(handler.Inputs.Skip(indexed), input => input.Contains("owner b"));
+        Assert.Equal((1, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        // One shared generation: the other owner's check neither advances it again nor needs its own.
+        Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerB));
+        Assert.Equal((1, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerB));
+
+        // A commit still holding the old fingerprint is rejected for any owner.
+        foreach (var owner in new[] { fixture.OwnerA, fixture.OwnerB })
+        {
+            await using var scope = await OwnerDb.BeginAsync(InstanceScope.ConnectionString!, owner, CancellationToken.None);
+            Assert.False(await EmbeddingIndexProfile.LockCurrentAsync(scope.Connection, scope.Transaction, owner, before, CancellationToken.None));
+        }
+        // Neither owner's old vectors are compared with the new space.
+        Assert.Empty(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "private", 10, CancellationToken.None));
+        Assert.Empty(await store.SearchAsync(fixture.OwnerB, fixture.AgentOtherOwner, "private", 10, CancellationToken.None));
+
+        // Both owners are queued by the rotation and rebuilt, each still seeing only its own source.
+        await store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.True(await fixture.JobExistsAsync(mine));
+        Assert.True(await fixture.JobExistsAsync(theirs));
+        await IndexAsync(fixture, store, mine);
+        await IndexAsync(fixture, store, theirs);
+        Assert.Equal(await fixture.ReadMemoryIdAsync(mine),
+            Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "private", 10, CancellationToken.None)).Id);
+        Assert.Equal(await fixture.ReadMemoryIdAsync(theirs),
+            Assert.Single(await store.SearchAsync(fixture.OwnerB, fixture.AgentOtherOwner, "private", 10, CancellationToken.None)).Id);
+
+        // The transition waits for a configuration edit holding the instance lock, then applies.
+        space = 2;
+        await using (var edit = new NpgsqlConnection(InstanceScope.ConnectionString))
+        {
+            await edit.OpenAsync();
+            await using var transaction = await edit.BeginTransactionAsync();
+            await using (var hold = new NpgsqlCommand("SELECT 1 FROM harness_instance WHERE singleton FOR UPDATE", edit, transaction))
+                await hold.ExecuteScalarAsync();
+            var transition = SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA);
+            await Task.Delay(750);
+            Assert.False(transition.IsCompleted);
+            await transaction.RollbackAsync();
+            Assert.Equal(1, await transition);
+        }
+        Assert.Equal((2, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerB));
     }
 
     // The global pass is bounded per pass but pages with an owner cursor, so owners beyond the first
@@ -272,7 +336,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         {
             var page = await guard.NextOwnerPageAsync(CancellationToken.None);
             Assert.InRange(page.Count, 1, 1);
-            if (!visited.Add(page[0].Provider.OwnerUserId)) break;
+            if (!visited.Add(page[0].Owner)) break;
         }
         Assert.Contains(fixture.OwnerA, visited);
         Assert.Contains(fixture.OwnerB, visited);
@@ -294,19 +358,19 @@ public sealed partial class MemoryStorePostgreSqlTests
         var catalog = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(context, status, transport, embeddings),
             new VllmProviderAdapter(context, status, transport, embeddings)]);
-        return new EmbeddingSpaceGuard(PostgreSqlFactAttribute.ConnectionString!, catalog,
+        return new EmbeddingSpaceGuard(InstanceScope.ConnectionString!, catalog,
             NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System)
         { OwnersPerPass = ownersPerPass };
     }
 
     private static async Task<(int Generation, int Dimensions, string? ConfiguredDimensions)> ReadEmbeddingSpaceAsync(Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
             SELECT p.embedding_space_generation, p.embedding_dimensions, p.configuration->>'embeddingDimensions'
             FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
-            WHERE d.owner_user_id=@owner
+            WHERE d.owner_user_id IS NULL
             """, connection);
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync();
@@ -316,7 +380,7 @@ public sealed partial class MemoryStorePostgreSqlTests
 
     private static async Task<(string? Kind, string? Code, bool Quarantined)> ReadIndexFailureAsync(Guid sourceId)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(
             "SELECT failure_kind, failure_code, quarantined_at IS NOT NULL FROM memory_index_jobs WHERE source_message_id=@id",
@@ -329,18 +393,18 @@ public sealed partial class MemoryStorePostgreSqlTests
 
     private static async Task AssertFingerprintFormulasAgreeAsync(Guid owner)
     {
-        var configuration = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!, "ignored", "Ignored");
+        var configuration = PostgresTestSupport.Configuration(InstanceScope.ConnectionString!, "ignored", "Ignored");
         var provider = Assert.IsType<ProviderConfig>(
             await new ProviderRegistryStore(configuration).GetDefaultEmbeddingAsync(owner, CancellationToken.None));
         Assert.True(provider.EmbeddingSpaceGeneration > 0);
         Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await QueryAsync(
-            "SELECT harness_embedding_profile_fingerprint(p) FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id=@owner",
+            "SELECT harness_embedding_profile_fingerprint(p) FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id IS NULL",
             owner))!);
     }
 
     private static async Task<object?> QueryAsync(string sql, Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, owner);

@@ -77,34 +77,33 @@ internal static class PersistentGoalStore
             FOR EACH ROW WHEN(NEW.completed_at IS NOT NULL) EXECUTE FUNCTION harness_mark_goal_evidence_dirty();
         CREATE OR REPLACE FUNCTION harness_retry_goal_configuration() RETURNS trigger LANGUAGE plpgsql AS $retry$
         BEGIN
-            IF TG_TABLE_NAME='providers' THEN
-                UPDATE goal_ledgers ledger SET dirty_generation=dirty_generation+1
-                FROM execution_scopes scope WHERE ledger.scope_id=scope.id
-                    AND scope.owner_user_id=NEW.owner_user_id
-                    AND (ledger.dirty_generation>ledger.observed_generation
-                        OR ledger.failed_generation>=ledger.observed_generation)
-                    AND (EXISTS (SELECT 1 FROM provider_defaults defaults
-                            WHERE defaults.owner_user_id=NEW.owner_user_id
-                              AND (defaults.default_goal_ledger_provider_id=NEW.id
-                                OR defaults.default_compaction_provider_id=NEW.id))
-                        OR EXISTS (SELECT 1 FROM conversations conversation
-                            WHERE conversation.id=scope.conversation_id
-                              AND conversation.owner_user_id=NEW.owner_user_id
-                              AND conversation.provider_id=NEW.id));
+            -- A global change has no single owner: it records one durable request and
+            -- ProviderMaintenanceWorker visits each owner in that owner's transaction (spec 8.3).
+            IF TG_TABLE_NAME='providers' AND NEW.owner_user_id IS NULL THEN
+                PERFORM harness_request_provider_maintenance(NEW.id);
                 RETURN NEW;
             END IF;
+            IF TG_TABLE_NAME='provider_defaults' THEN
+                IF NEW.owner_user_id IS NULL THEN PERFORM harness_request_provider_maintenance(NULL); END IF;
+                RETURN NEW;
+            END IF;
+            -- A native provider is only ever selected by its own owner's conversations.
             UPDATE goal_ledgers ledger SET dirty_generation=dirty_generation+1
             FROM execution_scopes scope WHERE ledger.scope_id=scope.id
                 AND scope.owner_user_id=NEW.owner_user_id
                 AND (ledger.dirty_generation>ledger.observed_generation
-                    OR ledger.failed_generation>=ledger.observed_generation);
+                    OR ledger.failed_generation>=ledger.observed_generation)
+                AND EXISTS (SELECT 1 FROM conversations conversation
+                    WHERE conversation.id=scope.conversation_id
+                      AND conversation.owner_user_id=NEW.owner_user_id
+                      AND conversation.provider_id=NEW.id);
             RETURN NEW;
         END $retry$;
         DROP TRIGGER IF EXISTS harness_goal_default_retry ON provider_defaults;
         CREATE TRIGGER harness_goal_default_retry AFTER UPDATE OF default_goal_ledger_provider_id,
-            default_compaction_provider_id ON provider_defaults
-            FOR EACH ROW WHEN((OLD.default_goal_ledger_provider_id,OLD.default_compaction_provider_id)
-                IS DISTINCT FROM (NEW.default_goal_ledger_provider_id,NEW.default_compaction_provider_id))
+            default_compaction_provider_id, default_chat_provider_id ON provider_defaults
+            FOR EACH ROW WHEN((OLD.default_goal_ledger_provider_id,OLD.default_compaction_provider_id,OLD.default_chat_provider_id)
+                IS DISTINCT FROM (NEW.default_goal_ledger_provider_id,NEW.default_compaction_provider_id,NEW.default_chat_provider_id))
             EXECUTE FUNCTION harness_retry_goal_configuration();
         DROP TRIGGER IF EXISTS harness_goal_provider_retry ON providers;
         CREATE TRIGGER harness_goal_provider_retry AFTER UPDATE OF type,base_url,model,request_timeout_seconds,enabled,configuration ON providers

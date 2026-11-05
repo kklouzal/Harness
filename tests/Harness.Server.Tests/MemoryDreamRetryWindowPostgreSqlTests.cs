@@ -48,7 +48,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var state = await RetryWindowStateAsync(source.Owner);
             Assert.Equal((2, 0, 0, (int?)null, (int?)null, (int?)null), state);
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlFact]
@@ -87,7 +87,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(contents.Where(content => content != PoisonContent).Order(StringComparer.Ordinal),
                 (await DreamCandidatesAsync(source.Owner)).Select(candidate => candidate.Content).Order(StringComparer.Ordinal));
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlFact]
@@ -115,7 +115,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 TestContext.Current.CancellationToken));
             Assert.Equal((1, 1, 0, 2, 1, 8), await RetryWindowStateAsync(source.Owner));
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlTheory]
@@ -140,7 +140,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal((1, nextCursor, 0, expectedLimit, expectedStage, expectedUntil),
                 await RetryWindowStateAsync(source.Owner));
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlFact]
@@ -156,7 +156,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.True(await store.NarrowDreamChunkAsync(run, page, 3, "new range", TestContext.Current.CancellationToken));
             Assert.Equal((1, 0, 0, 1, 1, 3), await RetryWindowStateAsync(source.Owner));
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlTheory]
@@ -172,7 +172,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.False(await store.NarrowDreamChunkAsync(run, page, failedCount, "invalid", TestContext.Current.CancellationToken));
             Assert.Equal((1, 0, 0, (int?)null, (int?)null, (int?)null), await RetryWindowStateAsync(source.Owner));
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlTheory]
@@ -187,7 +187,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.False(await store.NarrowDreamChunkAsync(run with { LeaseId = Guid.NewGuid() }, page,
                 2, "stale", TestContext.Current.CancellationToken));
             Assert.Equal((1, 0, 0, (int?)null, (int?)null, (int?)null), await RetryWindowStateAsync(source.Owner));
-            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
             await connection.OpenAsync(TestContext.Current.CancellationToken);
             await using (var correction = new NpgsqlCommand(hidden
                 ? "UPDATE messages SET transcript_hidden_by=gen_random_uuid() WHERE id=@id;"
@@ -207,13 +207,13 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(0L, await count.ExecuteScalarAsync(TestContext.Current.CancellationToken));
             }
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlFact]
     public async Task RetryWindowUpgradeIsIdempotentAndItsBoundsPermitOlderStageWriters()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var schema = $"dream_retry_{Guid.NewGuid():N}";
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
@@ -241,7 +241,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 legacy.Parameters.AddWithValue("page", pageId);
                 await legacy.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
             }
-            await TestDatabase.InitializeAsync(config);
+            await DatabaseInitializer.MigrateAsync(config);
             await using (var initial = new NpgsqlCommand("SELECT stage_retry_stage IS NULL AND stage_retry_until_item IS NULL FROM memory_dream_pages WHERE id=@page;", scopedConnection))
             {
                 initial.Parameters.AddWithValue("page", pageId);
@@ -254,7 +254,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 rollback.Parameters.AddWithValue("page", pageId);
                 Assert.Equal(1, await rollback.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
             }
-            await TestDatabase.InitializeAsync(config);
+            await DatabaseInitializer.MigrateAsync(config);
             await using (var preserved = new NpgsqlCommand("SELECT stage_retry_stage=3 AND stage_retry_until_item=1 FROM memory_dream_pages WHERE id=@page;", scopedConnection))
             {
                 preserved.Parameters.AddWithValue("page", pageId);
@@ -279,7 +279,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     private static async Task<(MemoryMaintenanceStore.MaintenanceRun Run, MemoryMaintenanceStore Store,
         MemoryMaintenanceStore.DreamPage Page)> CreateRetryWindowPageAsync(Guid conversation)
     {
-        var (run, _, store) = await ClaimConversationDreamAsync(PostgreSqlFactAttribute.ConnectionString!, conversation);
+        var (run, _, store) = await ClaimConversationDreamAsync(InstanceScope.ConnectionString!, conversation);
         var messages = (await store.LoadDreamMessageBatchAsync(run, MemoryMaintenanceCoordinator.MaxDreamPageMessages,
             cancellationToken: TestContext.Current.CancellationToken)).Messages;
         Assert.NotEmpty(messages);
@@ -290,7 +290,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
     private static async Task SetRetryWindowStateAsync(Guid page, int limit, int stage, int until, int cursor)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
             UPDATE memory_dream_pages SET stage_chunk_limit=@limit,stage_retry_stage=@stage,
@@ -307,7 +307,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     private static async Task<(int Stage, int Cursor, int Offset, int? Limit, int? RetryStage, int? RetryUntil)>
         RetryWindowStateAsync(Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT current_stage,stage_item_cursor,stage_character_offset,stage_chunk_limit,

@@ -9,7 +9,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     [PostgreSqlFact]
     public async Task IsolatedFollowupCompactsOnlyItsOccurrenceAndContextEstimateUsesItsPointer()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"scope-compaction-{Guid.NewGuid():N}", "Scope owner");
         var owner = await TestDatabase.InitializeAsync(configuration);

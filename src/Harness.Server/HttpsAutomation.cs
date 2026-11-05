@@ -919,9 +919,9 @@ internal static class HttpsAutomationEndpoints
 {
     internal static void MapHttpsAutomation(this WebApplication app)
     {
-        app.MapGet("/api/https", GetStatusAsync);
-        app.MapPut("/api/https", ConfigureAsync);
-        app.MapDelete("/api/https", DisableAsync);
+        app.MapGet("/api/https", GetStatusAsync).RequireAdministrator();
+        app.MapPut("/api/https", ConfigureAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
+        app.MapDelete("/api/https", DisableAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapGet("/api/https/ca-certificate", GetCaCertificateAsync).AllowAnonymous();
     }
 

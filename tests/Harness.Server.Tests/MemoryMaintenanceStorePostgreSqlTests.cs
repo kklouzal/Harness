@@ -10,6 +10,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 {
     // While the curator's TensorFold reports load, a claimed quantum returns its run
@@ -17,7 +18,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task TensorFoldLoadDefersAMaintenanceRunWithoutAnAttempt()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-load-{Guid.NewGuid():N}", "Maintenance Load"));
         try
@@ -71,7 +72,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task CoordinatorDreamsThroughExactProviderContractAndPersistsEvidence()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-dream-{Guid.NewGuid():N}", "Maintenance Dream"));
         try
@@ -160,7 +161,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ValidCompletionInvalidatedInFlightResetsTheFailureStreak()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-inflight-race-{Guid.NewGuid():N}",
             "Maintenance Inflight Race"));
@@ -240,7 +241,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task FailedDreamCompletionStillConsumesItsProviderCallBudget()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-failure-{Guid.NewGuid():N}",
             "Maintenance Failure"));
@@ -302,7 +303,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ProviderCallRegistrationClosesAnExhaustedConsolidationWindowSafely()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-budget-{Guid.NewGuid():N}",
             "Maintenance Budget"));
@@ -349,7 +350,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DreamProviderCallRegistrationHasNoSuccessfulDrainCeiling()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-unbounded-{Guid.NewGuid():N}",
             "Maintenance Unbounded"));
@@ -396,9 +397,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DatabaseInitializationPreservesConcurrentConversationScopedDreamRuns()
     {
-        await using var schema = new PrivatePostgresSchema();
-        await schema.InitializeAsync();
-        var connectionString = schema.ConnectionString;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"maintenance-restart-{Guid.NewGuid():N}",
             "Maintenance Restart");
@@ -449,7 +448,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task MessageEligibilityUsesAnExactTurnAgeBoundary()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-age-{Guid.NewGuid():N}", "Maintenance Age"));
         try
@@ -489,7 +488,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task OlderMessagesStayEligibleWhileTheConversationKeepsReceivingMessages()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-active-{Guid.NewGuid():N}",
             "Maintenance Active"));
@@ -557,7 +556,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task PageCreationRejectsAProjectionChangedAfterSizing()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-page-race-{Guid.NewGuid():N}",
             "Maintenance Page Race"));
@@ -629,7 +628,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ARewindHidingAMemberOfAnUnfinishedDreamPageRetractsItBeforeTheModelSeesIt()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-page-rewind-{Guid.NewGuid():N}",
             "Maintenance Page Rewind"));
@@ -716,7 +715,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ALegacyStageOneReceiptOfARewoundMessageSchedulesNoDream()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-legacy-rewind-{Guid.NewGuid():N}",
             "Maintenance Legacy Rewind"));
@@ -790,7 +789,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task PersistedEmptyPageIsAnExplicitFailureRatherThanAnInvalidationRetry()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-empty-page-{Guid.NewGuid():N}",
             "Maintenance Empty Page"));
@@ -840,7 +839,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task TranscriptProjectionChangesDoNotDeferAgedMessages()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-projection-activity-{Guid.NewGuid():N}",
             "Maintenance Projection Activity"));
@@ -961,7 +960,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task TerminalDreamFailureObservesADailyCooldownWithoutProviderCalls()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-failure-cooldown-{Guid.NewGuid():N}",
             "Maintenance Failure Cooldown"));
@@ -1034,7 +1033,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task LaterReviewStageBecomesClaimableAtTheExact24HourBoundary()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-boundary-{Guid.NewGuid():N}",
             "Maintenance Boundary"));
@@ -1111,7 +1110,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DreamPagesAdvanceThroughThreeDurableAgeGatedReviewStages()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-stages-{Guid.NewGuid():N}",
             "Maintenance Stages"));
@@ -1198,7 +1197,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task LegacyReceiptsBecomeStageOneEvidenceAtTheirOriginalCompletionTime()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-legacy-{Guid.NewGuid():N}",
             "Maintenance Legacy"));
@@ -1287,7 +1286,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DreamRunFreezesItsTranscriptCutoffAndExcludesNonterminalAssistantOutput()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-cutoff-{Guid.NewGuid():N}",
             "Maintenance Cutoff"));
@@ -1373,7 +1372,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DreamRunSegmentsActiveFullMessagesAndDrainsEveryFrozenPage()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-pages-{Guid.NewGuid():N}", "Maintenance Pages"));
         try
@@ -1498,7 +1497,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task CoordinatorConsolidationDeletesOnlyVersionMatchedSuppliedPage()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-consolidate-{Guid.NewGuid():N}", "Maintenance Consolidate"));
         var agent = Guid.NewGuid();
@@ -1588,7 +1587,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DreamChunkAtomicallyQueuesProvenanceAndReceiptsWithoutPrematureRecall()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-{Guid.NewGuid():N}", "Maintenance"));
         try
@@ -1719,7 +1718,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task MaintenanceStatusEndpointIsOwnerScopedAndReportsDurableBacklog()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-owner-{Guid.NewGuid():N}", "Maintenance Owner"));
         var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -1778,7 +1777,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ConsolidationSnapshotCarriesAcrossBudgetedCyclesAndCompletesExplicitly()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-cursor-{Guid.NewGuid():N}", "Maintenance Cursor"));
         var agent = Guid.NewGuid();
@@ -1866,7 +1865,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ClaimPrioritizesSixHourOverdueConsolidationThenDreamWork()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-fair-{Guid.NewGuid():N}", "Maintenance Fair"));
         var firstAgent = Guid.NewGuid();
@@ -1914,7 +1913,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task WikiRevisionsAndAdaptiveDailyConsolidationSnapshotAreMonotonic()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-revisions-{Guid.NewGuid():N}",
             "Maintenance Revisions"));
@@ -2011,9 +2010,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task InitializationRepairsInterruptedWikiRevisionMigrationConservatively()
     {
-        await using var schema = new PrivatePostgresSchema();
-        await schema.InitializeAsync();
-        var connectionString = schema.ConnectionString;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"maintenance-revision-repair-{Guid.NewGuid():N}",
             "Maintenance Revision Repair");
@@ -2048,7 +2045,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await interrupt.ExecuteNonQueryAsync();
             }
 
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
 
             await using var verifyConnection = new NpgsqlConnection(connectionString);
             await verifyConnection.OpenAsync();
@@ -2083,7 +2080,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ConsolidationWaitsForPendingWikiCurationForTheSameAgent()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-curation-order-{Guid.NewGuid():N}",
             "Maintenance Curation Order"));
@@ -2126,7 +2123,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ConsolidationIndexWaitsForLockedFrozenPageInsteadOfSkippingIt()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-index-lock-{Guid.NewGuid():N}",
             "Maintenance Index Lock"));
@@ -2170,7 +2167,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ConsolidationIndexesEmbeddingsInBatchesAndFindsFarExactNeighbors()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-neighbors-{Guid.NewGuid():N}",
             "Maintenance Neighbors"));
@@ -2206,7 +2203,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await configure.OpenAsync();
                 await using var update = new NpgsqlCommand("""
                     UPDATE providers p SET model='embedding-model',embedding_dimensions=2
-                    FROM provider_defaults d WHERE d.owner_user_id=@owner AND p.id=d.default_embedding_provider_id;
+                    FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id;
                     """, configure);
                 update.Parameters.AddWithValue("owner", owner.Id); await update.ExecuteNonQueryAsync();
             }
@@ -2286,7 +2283,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task EmbeddingProfileChangeImmediatelySchedulesWikiVectorRebuild()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-embedding-profile-{Guid.NewGuid():N}",
             "Maintenance Embedding Profile"));
@@ -2320,18 +2317,15 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     FROM provider_defaults defaults
                     JOIN providers provider
                       ON provider.id=defaults.default_embedding_provider_id
-                     AND provider.owner_user_id=defaults.owner_user_id
                     WHERE state.page_id=@page_id
-                      AND defaults.owner_user_id=@owner;
+                      AND defaults.owner_user_id IS NULL;
                     UPDATE providers provider
                     SET embedding_dimensions=4,
                         configuration=provider.configuration || jsonb_build_object('embeddingDimensions', 4)
                     FROM provider_defaults defaults
                     WHERE provider.id=defaults.default_embedding_provider_id
-                      AND provider.owner_user_id=defaults.owner_user_id
-                      AND defaults.owner_user_id=@owner;
+                      AND defaults.owner_user_id IS NULL;
                     """, connection);
-                seed.Parameters.AddWithValue("owner", owner.Id);
                 seed.Parameters.AddWithValue("page_id", page.Id);
                 seed.Parameters.AddWithValue("revision", page.Revision);
                 Assert.Equal(2, await seed.ExecuteNonQueryAsync());
@@ -2359,7 +2353,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ConsolidationSchedulesExactlyOneBoundedDailyWindowPerAgent()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-per-agent-{Guid.NewGuid():N}",
             "Maintenance Per Agent"));
@@ -2421,9 +2415,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task InitializationMigratesOnlyLegacyCompletedConsolidationRows()
     {
-        await using var schema = new PrivatePostgresSchema();
-        await schema.InitializeAsync();
-        var connectionString = schema.ConnectionString;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"maintenance-consolidation-migration-{Guid.NewGuid():N}",
             "Maintenance Consolidation Migration");
@@ -2461,7 +2453,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(2, await seed.ExecuteNonQueryAsync());
             }
 
-            await TestDatabase.InitializeAsync(configuration);
+            await DatabaseInitializer.MigrateAsync(configuration);
 
             await using var verifyConnection = new NpgsqlConnection(connectionString);
             await verifyConnection.OpenAsync();
@@ -2487,7 +2479,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ConsolidationDatabaseWorkStopsAtItsDailyBoundAndResumesTheSnapshot()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-database-bound-{Guid.NewGuid():N}",
             "Maintenance Database Bound"));
@@ -2605,7 +2597,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DeterministicConsolidationReviewCannotOvershootDatabaseDailyBound()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-review-bound-{Guid.NewGuid():N}",
             "Maintenance Review Bound"));
@@ -2668,7 +2660,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ConsolidationMutationDuringInferenceRetainsTheChangedPage()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-consolidation-race-{Guid.NewGuid():N}",
             "Maintenance Consolidation Race"));
@@ -2739,7 +2731,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [InlineData(true)]
     public async Task OptionalEmbeddingFailureFallsBackToLexicalConsolidationForTheWindow(bool protocolFailure)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-embedding-fallback-{Guid.NewGuid():N}",
             "Maintenance Embedding Fallback"));
@@ -2839,7 +2831,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task OversizedConsolidationUsesDurableChunksBeforeDeletingTarget()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-chunks-{Guid.NewGuid():N}",
             "Maintenance Chunks"));
@@ -2969,7 +2961,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()))
         ]);
         return new MemoryMaintenanceCoordinator(
-            new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!),
+            new MemoryMaintenanceStore(InstanceScope.ConnectionString!),
             new TestProviderRegistry(provider, useEmbeddingProvider, embeddingSnapshot), adapters,
             logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate);
     }

@@ -572,9 +572,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         var policy = DenyRulePolicy(rig.Fixture);
         await rig.SqlAsync("""
             INSERT INTO deny_rules(id,owner_user_id,scope,agent_id,kind,effect,pattern,access,note,position)
-            VALUES (gen_random_uuid(),@owner,'global',NULL,'shell','deny','rm *',NULL,'',100),
-                   (gen_random_uuid(),@owner,'global',NULL,'path','deny','secrets/**','read','',101),
-                   (gen_random_uuid(),@owner,'global',NULL,'tool','deny','file_search',NULL,'',102);
+            VALUES (gen_random_uuid(),@owner,'agent',@agent,'shell','deny','rm *',NULL,'',100),
+                   (gen_random_uuid(),@owner,'agent',@agent,'path','deny','secrets/**','read','',101),
+                   (gen_random_uuid(),@owner,'agent',@agent,'tool','deny','file_search',NULL,'',102);
             """);
         rig.Router.OnCall = (call, _) => call.Method switch
         {

@@ -41,8 +41,8 @@ internal static partial class CodingSchema
             UNIQUE (id, owner_user_id),
             FOREIGN KEY (default_agent_id, owner_user_id) REFERENCES agents(id, owner_user_id)
                 ON DELETE SET NULL (default_agent_id),
-            FOREIGN KEY (default_provider_id, owner_user_id) REFERENCES providers(id, owner_user_id)
-                ON DELETE SET NULL (default_provider_id),
+            CONSTRAINT projects_default_provider_fkey FOREIGN KEY (default_provider_id) REFERENCES providers(id)
+                ON DELETE SET NULL,
             CHECK (default_model IS NULL OR default_provider_id IS NOT NULL),
             CHECK ((state = 'ready') = (main_commit IS NOT NULL))
         );
@@ -550,7 +550,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                 default_model, state, storage_kind, storage_settings)
             SELECT @id, @owner, @name, @branch, @agent, @provider, @model, 'creating', @storage_kind, @storage_settings::jsonb
             WHERE (@agent IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner))
-              AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND owner_user_id = @owner))
+              AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND (owner_user_id IS NULL OR owner_user_id = @owner)))
             ON CONFLICT DO NOTHING
             RETURNING {ProjectColumns};
             """, connection, transaction))
@@ -728,7 +728,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                 revision = p.revision + 1, updated_at = clock_timestamp()
             WHERE p.id = @id AND p.owner_user_id = @owner AND p.revision = @revision
               AND (@agent IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner))
-              AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND owner_user_id = @owner))
+              AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND (owner_user_id IS NULL OR owner_user_id = @owner)))
             RETURNING {ProjectColumns};
             """, connection);
         command.Parameters.AddWithValue("id", projectId);

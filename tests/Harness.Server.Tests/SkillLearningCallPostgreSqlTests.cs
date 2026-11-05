@@ -3,6 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed class SkillLearningCallPostgreSqlTests
 {
     [PostgreSqlTheory]
@@ -55,10 +56,9 @@ public sealed class SkillLearningCallPostgreSqlTests
                 if (await waiting.ExecuteScalarAsync(deadline.Token) is true) break;
                 await Task.Delay(TimeSpan.FromMilliseconds(10), deadline.Token);
             }
-            await using (var deletion = new NpgsqlCommand("DELETE FROM providers WHERE id=@id AND owner_user_id=@owner", ownerConnection, transaction))
+            await using (var deletion = new NpgsqlCommand("DELETE FROM providers WHERE id=@id AND owner_user_id IS NULL", ownerConnection, transaction))
             {
                 deletion.Parameters.AddWithValue("id", fixture.Provider);
-                deletion.Parameters.AddWithValue("owner", fixture.Owner.Id);
                 Assert.Equal(1, await deletion.ExecuteNonQueryAsync(deadline.Token));
             }
             await transaction.CommitAsync(deadline.Token);
@@ -86,7 +86,7 @@ public sealed class SkillLearningCallPostgreSqlTests
 
         internal static async Task<Fixture> Create()
         {
-            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var cs = InstanceScope.ConnectionString!;
             var name = "skill-registration-" + Guid.NewGuid().ToString("N");
             var scoped = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = name }.ConnectionString;
             var configuration = PostgresTestSupport.Configuration(scoped, name, "Skill registration owner");
@@ -104,10 +104,10 @@ public sealed class SkillLearningCallPostgreSqlTests
                         INSERT INTO messages(id,owner_user_id,conversation_id,role,content)
                             VALUES(gen_random_uuid(),@owner,@conversation,'user','Owned original evidence for registration.');
                         INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,configuration,display_order)
-                        SELECT @provider,@owner,'Old independent snapshot',p.type,p.base_url,p.model,
+                        SELECT @provider,NULL,'Old independent snapshot',p.type,p.base_url,p.model,
                             p.request_timeout_seconds,TRUE,p.configuration,0
                         FROM provider_defaults defaults JOIN providers p ON p.id=defaults.default_chat_provider_id
-                        WHERE defaults.owner_user_id=@owner;
+                        WHERE defaults.owner_user_id IS NULL;
                         """, connection);
                     seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("conversation", conversation);
                     seed.Parameters.AddWithValue("owner", owner.Id); seed.Parameters.AddWithValue("provider", provider);

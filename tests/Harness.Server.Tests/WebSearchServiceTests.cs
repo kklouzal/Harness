@@ -18,13 +18,16 @@ public sealed class WebSearchServiceTests
         Assert.Equal(0, f.Calls);
         var saved = await f.Configure();
         Assert.DoesNotContain(Fixture.Key, JsonSerializer.Serialize(saved));
-        Assert.Contains(Fixture.Key, await File.ReadAllTextAsync(Path.Combine(f.Root, f.Owner.ToString("N") + ".json"), f.Token));
-        var reloaded = await new WebSearchSettingsStore(f.Root).ReadAsync(f.Owner, f.Token);
+        Assert.Contains(Fixture.Key, await File.ReadAllTextAsync(Path.Combine(f.Root, "instance.json"), f.Token));
+        var reloaded = await new WebSearchSettingsStore(f.Root).ReadAsync(f.Token);
         Assert.Equal(saved.Settings.Revision, reloaded.Revision);
         Assert.Equal(Fixture.Key, reloaded.Key); Assert.DoesNotContain(Fixture.Key, reloaded.ToString());
         if (!OperatingSystem.IsWindows()) Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite,
-            File.GetUnixFileMode(Path.Combine(f.Root, f.Owner.ToString("N") + ".json")));
-        Assert.False((await f.Service.SettingsAsync(Guid.NewGuid(), f.Token)).Settings.KeyConfigured);
+            File.GetUnixFileMode(Path.Combine(f.Root, "instance.json")));
+        // One instance configuration: another account sees that a key is configured, and only the same safe view.
+        var seenByOther = await f.Service.SettingsAsync(Guid.NewGuid(), f.Token);
+        Assert.True(seenByOther.Settings.KeyConfigured);
+        Assert.DoesNotContain(Fixture.Key, JsonSerializer.Serialize(seenByOther));
     }
 
     [Fact]
@@ -34,10 +37,10 @@ public sealed class WebSearchServiceTests
         var old = new WebSearchSettingsUpdate(Guid.Empty, true, "moderate", "US", "en", "replace", "other-key");
         Assert.Equal("settings_conflict", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner, old, f.Token))).Code);
         await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner, old with { ExpectedRevision = saved.Settings.Revision, ApiKey = "" }, f.Token));
-        Assert.Equal(Fixture.Key, (await f.Store.ReadAsync(f.Owner, f.Token)).Key);
+        Assert.Equal(Fixture.Key, (await f.Store.ReadAsync(f.Token)).Key);
         var removed = await f.Service.UpdateAsync(f.Owner, new(saved.Settings.Revision, false, "moderate", "US", "en", "remove"), f.Token);
         Assert.False(removed.Settings.Enabled); Assert.False(removed.Settings.KeyConfigured);
-        Assert.Null((await f.Store.ReadAsync(f.Owner, f.Token)).Key);
+        Assert.Null((await f.Store.ReadAsync(f.Token)).Key);
     }
 
     [Fact]
@@ -75,7 +78,6 @@ public sealed class WebSearchServiceTests
     {
         using var f = new Fixture(); await f.Configure();
         var other = Guid.NewGuid();
-        await f.Service.UpdateAsync(other, new(Guid.Empty, true, "moderate", "US", "en", "replace", Fixture.Key), f.Token);
         await f.Service.ExecuteAsync(f.Owner, new("q"), f.Token); f.Clock.Advance(TimeSpan.FromSeconds(2));
         using var json = JsonDocument.Parse(await f.Service.ExecuteAsync(other, new("q"), f.Token));
         Assert.False(json.RootElement.GetProperty("cached").GetBoolean()); Assert.Equal(2, f.Calls);
@@ -272,7 +274,7 @@ public sealed class WebSearchServiceTests
     public async Task CacheIdentityIncludesEveryEffectiveSearchInputButNotRefresh()
     {
         using var f = new Fixture(); await f.Configure();
-        var config = await f.Store.ReadAsync(f.Owner, f.Token);
+        var config = await f.Store.ReadAsync(f.Token);
         var original = new WebSearchTool.Arguments("Quoted exact text");
         var key = WebSearchService.CacheKey(f.Owner, config, original);
         foreach (var variant in new[] { original with { Query = "quoted exact text" }, original with { Count = 4 },

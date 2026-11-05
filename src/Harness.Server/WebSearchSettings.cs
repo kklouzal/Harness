@@ -21,9 +21,12 @@ internal sealed class WebSearchConfiguration(Guid revision, WebSearchPreferences
     public override string ToString() => "WebSearchConfiguration [credential redacted]";
 }
 
-// Single-server atomic file storage: key and settings replace together, avoiding
-// a file/DB partial commit. All owners share a short store lock, not a network
-// lock. No copies are put in canonical history, browser storage or workspaces.
+// Instance configuration (spec 9.1) in single-server atomic file storage: key and
+// settings replace together, avoiding a file/DB partial commit. One short store lock,
+// not a network lock. No copies are put in canonical history, browser storage or
+// workspaces. Searches run for one owner; their results stay private (WebSearchService).
+// Earlier versions kept one file per account: a single one becomes the instance's file,
+// and more than one is an operator decision, reported without reading either key.
 internal sealed class WebSearchSettingsStore
 {
     private const int MaximumFileBytes = 16 * 1024;
@@ -53,21 +56,20 @@ internal sealed class WebSearchSettingsStore
                 throw new InvalidOperationException("Web Search state must be outside agent workspaces and shared execution-control mounts.");
     }
 
-    internal Task<WebSearchConfiguration> ReadAsync(Guid owner, CancellationToken token) =>
-        ReadAndUseAsync(owner, static configuration => configuration, token);
+    internal Task<WebSearchConfiguration> ReadAsync(CancellationToken token) =>
+        ReadAndUseAsync(static configuration => configuration, token);
 
     // The short synchronous consumer and an acknowledged settings replacement
     // are ordered by the same gate. Never hold it across network work or await
     // another store operation from inside the consumer.
-    internal async Task<T> ReadAndUseAsync<T>(Guid owner, Func<WebSearchConfiguration, T> consume, CancellationToken token)
+    internal async Task<T> ReadAndUseAsync<T>(Func<WebSearchConfiguration, T> consume, CancellationToken token)
     {
-        if (owner == Guid.Empty) throw new ArgumentException("An owner is required.", nameof(owner));
         ArgumentNullException.ThrowIfNull(consume);
         await gate.WaitAsync(token);
         try
         {
             WebSearchConfiguration configuration;
-            try { configuration = await ReadCoreAsync(owner, token); }
+            try { configuration = await ReadCoreAsync(token); }
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or KeyNotFoundException or FormatException or AggregateException)
             { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be read safely. Check the server-only storage and reload Settings.", persistenceFailure: PrivatePersistenceCause(failure)); }
             token.ThrowIfCancellationRequested();
@@ -76,9 +78,8 @@ internal sealed class WebSearchSettingsStore
         finally { gate.Release(); }
     }
 
-    internal async Task<WebSearchSettingsView> UpdateAsync(Guid owner, WebSearchSettingsUpdate update, CancellationToken token, Action? committed = null)
+    internal async Task<WebSearchSettingsView> UpdateAsync(WebSearchSettingsUpdate update, CancellationToken token, Action? committed = null)
     {
-        if (owner == Guid.Empty) throw new ArgumentException("An owner is required.", nameof(owner));
         var country = update.Country?.ToUpperInvariant();
         var language = update.Language?.ToLowerInvariant();
         if (update.SafeSearch is not ("off" or "moderate" or "strict")
@@ -91,7 +92,7 @@ internal sealed class WebSearchSettingsStore
         await gate.WaitAsync(token);
         try
         {
-            var previous = await ReadCoreAsync(owner, token);
+            var previous = await ReadCoreAsync(token);
             if (update.ExpectedRevision != previous.Revision)
                 throw new WebSearchException("settings_conflict", "Web Search settings changed. Reload before saving; the existing key was not changed.");
             var key = update.KeyAction switch { "replace" => update.ApiKey, "remove" => null, _ => previous.Key };
@@ -102,8 +103,8 @@ internal sealed class WebSearchSettingsStore
             { version = 1, revision = configuration.Revision, enabled = update.Enabled, safeSearch = update.SafeSearch, country, language, apiKey = key });
             if (bytes.Length > MaximumFileBytes) throw new WebSearchException("invalid_settings", "Web Search settings exceed their storage limit.");
             EnsureRoot();
-            var path = FilePath(owner); CheckRegular(path);
-            var temporary = Path.Combine(root, $".{owner:N}.{Guid.NewGuid():N}.tmp");
+            var path = FilePath(); CheckRegular(path);
+            var temporary = Path.Combine(root, $".instance.{Guid.NewGuid():N}.tmp");
             var created = false;
             var published = false;
             Exception? primary = null;
@@ -164,11 +165,12 @@ internal sealed class WebSearchSettingsStore
         finally { gate.Release(); }
     }
 
-    private async Task<WebSearchConfiguration> ReadCoreAsync(Guid owner, CancellationToken token)
+    private async Task<WebSearchConfiguration> ReadCoreAsync(CancellationToken token)
     {
         CheckRoot();
-        var path = FilePath(owner);
+        var path = FilePath();
         CheckRegular(path);
+        AdoptLegacyFile(path);
         FileStream stream;
         try { stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous); }
         catch (FileNotFoundException) { return Defaults(); }
@@ -204,7 +206,21 @@ internal sealed class WebSearchSettingsStore
 
     private static WebSearchConfiguration Defaults() => new(Guid.Empty, new(false, "moderate", "US", "en"), null);
     internal static bool ValidKey(string? key) => key is { Length: > 0 and <= 4096 } && key.All(c => c is >= '!' and <= '~');
-    private string FilePath(Guid owner) => Path.Combine(root, owner.ToString("N") + ".json");
+    private string FilePath() => Path.Combine(root, "instance.json");
+
+    private void AdoptLegacyFile(string path)
+    {
+        if (File.Exists(path) || !Directory.Exists(root)) return;
+        var legacy = Directory.EnumerateFiles(root, "*.json")
+            .Where(file => Guid.TryParseExact(Path.GetFileNameWithoutExtension(file), "N", out _))
+            .ToArray();
+        if (legacy.Length == 0) return;
+        if (legacy.Length > 1)
+            throw new WebSearchException("configuration_unavailable", "Web Search has settings saved by more than one account. An operator must keep one of them in the Web Search state directory.");
+        CheckRegular(legacy[0]);
+        publishFile(legacy[0], path);
+        ConfirmRootAndAncestors();
+    }
     private void CheckRoot()
     {
         // Ancestors are administrator-controlled mounts; never accept an actual
@@ -234,7 +250,7 @@ internal sealed class WebSearchSettingsStore
     }
 
     // Parser/transport failures retain their existing secret-erasing policy.
-    // Only this owner's I/O and compound cleanup failures keep private causes.
+    // Only this store's I/O and compound cleanup failures keep private causes.
     private static Exception? PrivatePersistenceCause(Exception failure) =>
         failure is IOException or UnauthorizedAccessException or AggregateException ? failure : null;
     private static void CheckRegular(string path)

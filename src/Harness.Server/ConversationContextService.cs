@@ -161,7 +161,7 @@ internal sealed class ConversationContextService(
                AND scope.owner_user_id=c.owner_user_id AND scope.conversation_id=c.id
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
-            INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+            INNER JOIN providers p ON p.id = c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN conversation_compactions cc
                 ON cc.id = scope.active_compaction_id
                AND cc.owner_user_id = c.owner_user_id

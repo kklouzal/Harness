@@ -4,12 +4,13 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+[Collection(InstanceScope.Name)]
 public sealed partial class GoalLedgerStorePostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task LedgerBudgetUsesRunSnapshotOrCurrentConversationModelWithinOwnerScope()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-budget-{Guid.NewGuid():N}", "Ledger budget test");
         var owner = await TestDatabase.InitializeAsync(configuration);
         try
@@ -53,7 +54,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task TokenFittingShrinksEvidenceWithoutDroppingItOrRepeatingGenerations()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-fit-{Guid.NewGuid():N}", "Ledger fit test");
         var owner = await TestDatabase.InitializeAsync(configuration);
         try
@@ -115,7 +116,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     private static async Task RejectedCompletionPersistsUsageAndRetryResumesEvidence(bool invalidFunction,
         HarnessFinishReason finishReason = HarnessFinishReason.OutputLimit)
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-output-{Guid.NewGuid():N}", "Ledger output test");
         var owner = await TestDatabase.InitializeAsync(configuration);
         try
@@ -125,7 +126,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             await using (var configurationConnection = new NpgsqlConnection(cs))
             {
                 await configurationConnection.OpenAsync();
-                await using var select = new NpgsqlCommand("UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id=@owner", configurationConnection);
+                await using var select = new NpgsqlCommand("UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id IS NULL", configurationConnection);
                 select.Parameters.AddWithValue("provider", provider.Id);
                 select.Parameters.AddWithValue("owner", owner.Id);
                 await select.ExecuteNonQueryAsync();
@@ -223,7 +224,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
 
     private static async Task WaitingObserversRecheckFailureHold(bool admissionFailure)
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-held-race-{Guid.NewGuid():N}", "Ledger held race");
         var owner = await TestDatabase.InitializeAsync(configuration);
         var token = TestContext.Current.CancellationToken;
@@ -237,7 +238,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             await using (var configured = new NpgsqlConnection(cs))
             {
                 await configured.OpenAsync(token);
-                await using var select = new NpgsqlCommand("UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id=@owner", configured);
+                await using var select = new NpgsqlCommand("UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id IS NULL", configured);
                 select.Parameters.AddWithValue("provider", provider.Id);
                 select.Parameters.AddWithValue("owner", owner.Id);
                 await select.ExecuteNonQueryAsync(token);
@@ -337,7 +338,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task BoundedCatchUpPreservesProgressAndResumesTheRemainingLongEvent()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"ledger-catchup-{Guid.NewGuid():N}", "Ledger catch-up test");
         var owner = await TestDatabase.InitializeAsync(configuration);
         try
@@ -401,7 +402,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task EvidenceAdmissionBoundsAggregateFetchedTextAcrossLargePendingEvents()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             cs, $"ledger-fetch-window-{Guid.NewGuid():N}", "Ledger fetch window test");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -439,7 +440,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task FailureOfStaleProviderSnapshotCannotHoldANewerBatchGeneration()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = InstanceScope.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"ledger-provider-fence-{Guid.NewGuid():N}", "Provider snapshot owner");
         var owner = await TestDatabase.InitializeAsync(config);
         var token = TestContext.Current.CancellationToken;
@@ -450,14 +451,14 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             var store = new GoalLedgerStore(config);
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync(token);
-            await Change("UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id=@owner");
+            await Change("UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id IS NULL");
             foreach (var change in new[]
             {
-                "UPDATE providers SET model=model||'-changed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)",
-                "UPDATE providers SET enabled=NOT enabled WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)",
-                "UPDATE providers SET request_timeout_seconds=request_timeout_seconds+1 WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)",
-                "UPDATE provider_defaults SET default_goal_ledger_provider_id=NULL WHERE owner_user_id=@owner",
-                "UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id=@owner"
+                "UPDATE providers SET model=model||'-changed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)",
+                "UPDATE providers SET enabled=NOT enabled WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)",
+                "UPDATE providers SET request_timeout_seconds=request_timeout_seconds+1 WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)",
+                "UPDATE provider_defaults SET default_goal_ledger_provider_id=NULL WHERE owner_user_id IS NULL",
+                "UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id IS NULL"
             })
             {
                 var oldProvider = await registry.GetDefaultGoalLedgerAsync(owner.Id, token);
@@ -487,10 +488,10 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
                 Assert.Equal("failed", reader.GetString(1));
                 Assert.Equal(12, reader.GetInt32(2));
             }
-            await Change("UPDATE providers SET enabled=TRUE WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
+            await Change("UPDATE providers SET enabled=TRUE WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)");
             var current = await registry.GetDefaultGoalLedgerAsync(owner.Id, token);
             var matched = await store.BeginAsync(owner.Id, conversation, run, false, current, token);
-            await Change("UPDATE providers SET name=name||' renamed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
+            await Change("UPDATE providers SET name=name||' renamed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)");
             await store.FailAsync(matched, owner.Id, conversation, "current provider failed", token);
             await using var held = new NpgsqlCommand("SELECT failed_generation=dirty_generation FROM goal_ledgers WHERE scope_id=@scope", connection);
             held.Parameters.AddWithValue("scope", matched.ScopeId);
@@ -509,7 +510,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task SourceEditsPreventStaleReuseAndInFlightCompletion()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"goal-edit-{Guid.NewGuid():N}", "Goal edit owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -563,7 +564,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ObserverRequestTimeoutCoversMetadataDiscovery()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"goal-timeout-{Guid.NewGuid():N}", "Goal timeout owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -618,7 +619,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ObserverUsesOneCallForValidProposalsAndTwoCorrectionsForRejectionsInBothModes()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"goal-observer-{Guid.NewGuid():N}", "Goal observer owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -632,7 +633,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             {
                 await configured.OpenAsync(TestContext.Current.CancellationToken);
                 await using var select = new NpgsqlCommand(
-                    "UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id=@owner", configured);
+                    "UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id IS NULL", configured);
                 select.Parameters.AddWithValue("provider", provider.Id);
                 select.Parameters.AddWithValue("owner", owner.Id);
                 await select.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
@@ -762,7 +763,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task StorePersistsIncrementalRevisionsUsesOnlyTheUnprocessedSuffixAndIsolatesCron()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"goal-ledger-{Guid.NewGuid():N}", "Goal ledger owner");
         var owner = await TestDatabase.InitializeAsync(configuration);

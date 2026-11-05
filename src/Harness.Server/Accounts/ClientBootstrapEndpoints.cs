@@ -10,6 +10,10 @@ internal static class ClientBootstrapEndpoints
 {
     private static readonly TimeSpan HttpsStatusBound = TimeSpan.FromSeconds(3);
 
+    // Cookies stay: this entry is not a sign-out, and the session cookie never held another account's data.
+    internal const string UpgradeClearSiteData = "\"cache\", \"storage\"";
+    internal const int UpgradeGeneration = 1;
+
     internal sealed record ContextSettingsView(long Revision, string GoalLedgerMode);
     internal sealed record LanguagePackView(string Id, string Language);
     internal sealed record RootView(int Generation, string Sha256);
@@ -18,10 +22,20 @@ internal static class ClientBootstrapEndpoints
         IReadOnlyList<int> DownloadableGenerations, string? Failure);
     internal sealed record HttpsView(string? Hostname, string? HttpsUrl, TrustView? Trust, IReadOnlyList<RootView> Roots);
     internal sealed record DevicesView(int Registered, int OnTransitionRoot);
+    /// <summary>Whether Chat can start: a usable default the caller may use, and whether a shared service offers one. Never a credential or endpoint.</summary>
+    internal sealed record ProvidersView(Guid? DefaultChatProviderId, string? DefaultChatProviderScope, bool DefaultChatEnabled, bool SharedChatAvailable);
 
     internal static IEndpointRouteBuilder MapClientBootstrap(this IEndpointRouteBuilder app)
     {
         app.MapGet("/api/client/bootstrap", GetAsync);
+        // Spec 17.3: the network-fetched entry that retires what a single-owner client cached, before any account is
+        // admitted. It reads no session, and a browser that ignores the header (no secure context) loses nothing else.
+        app.MapGet("/api/client/upgrade", (HttpResponse response) =>
+        {
+            response.Headers.CacheControl = "no-store";
+            response.Headers["Clear-Site-Data"] = UpgradeClearSiteData;
+            return Results.Ok(new { retired = UpgradeGeneration });
+        }).AllowAnonymous().WithMetadata(new NoSessionContextAttribute());
         return app;
     }
 
@@ -62,7 +76,8 @@ internal static class ClientBootstrapEndpoints
                 .OrderBy(pack => pack.Id, StringComparer.Ordinal)
                 .ToArray(),
             https = httpsView,
-            devices = await ReadOwnDevicesAsync(connectionString, identity.User.Id, httpsView?.Trust?.TransitionGeneration, cancellationToken)
+            devices = await ReadOwnDevicesAsync(connectionString, identity.User.Id, httpsView?.Trust?.TransitionGeneration, cancellationToken),
+            providers = await ReadProvidersAsync(connectionString, identity.User.Id, cancellationToken)
         });
     }
 
@@ -82,6 +97,25 @@ internal static class ClientBootstrapEndpoints
         await using var command = new NpgsqlCommand("SELECT instance_id FROM harness_instance", connection);
         return (Guid)(await command.ExecuteScalarAsync(cancellationToken)
             ?? throw new InvalidOperationException("The Harness instance record is missing."));
+    }
+
+    private static async Task<ProvidersView> ReadProvidersAsync(string connectionString, Guid owner, CancellationToken cancellationToken)
+    {
+        await using var scope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT p.id, p.owner_user_id IS NULL, p.enabled,
+                   EXISTS (SELECT 1 FROM provider_defaults d JOIN providers shared ON shared.id=d.default_chat_provider_id
+                       WHERE d.owner_user_id IS NULL AND shared.enabled)
+            FROM (SELECT 1) one
+            LEFT JOIN providers p ON p.id=harness_effective_chat_provider(@owner) AND (p.owner_user_id IS NULL OR p.owner_user_id=@owner)
+            """, scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return reader.IsDBNull(0)
+            ? new(null, null, false, reader.GetBoolean(3))
+            : new(reader.GetGuid(0), reader.GetBoolean(1) ? ProviderScope.Instance : ProviderScope.Personal, reader.GetBoolean(2), reader.GetBoolean(3));
     }
 
     private static async Task<DevicesView> ReadOwnDevicesAsync(

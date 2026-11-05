@@ -27,16 +27,17 @@ internal sealed class WebSearchService
     { this.store = store; this.client = client; this.clock = clock; }
 
     internal Task<WebSearchSettingsResponse> SettingsAsync(Guid owner, CancellationToken token) =>
-        store.ReadAndUseAsync(owner, config => Public(owner, config), token);
+        store.ReadAndUseAsync(config => Public(owner, config), token);
 
     internal async Task<WebSearchSettingsResponse> UpdateAsync(Guid owner, WebSearchSettingsUpdate update, CancellationToken token)
     {
-        var saved = await store.UpdateAsync(owner, update, token, () =>
+        var saved = await store.UpdateAsync(update, token, () =>
         {
+            // The configuration is the instance's, so a change invalidates every owner's results and observations.
             lock (sync)
             {
-                foreach (var key in cache.Where(item => item.Value.Owner == owner).Select(item => item.Key).ToArray()) RemoveCache(key);
-                observations.Remove(owner);
+                foreach (var key in cache.Keys.ToArray()) RemoveCache(key);
+                observations.Clear();
             }
         });
         return new(saved, new(saved.KeyConfigured ? saved.Enabled ? "configured" : "disabled" : "unconfigured", null, null, null));
@@ -84,7 +85,7 @@ internal sealed class WebSearchService
         }
         try
         {
-            config = await store.ReadAsync(owner, ct);
+            config = await store.ReadAsync(ct);
             ValidateEnabled(config, testRevision);
             var cacheKey = CacheKey(owner, config, args);
             if (testRevision is null && !args.Refresh && CachedResult(cacheKey) is { } immediate)
@@ -208,7 +209,7 @@ internal sealed class WebSearchService
         WithCurrentAsync(owner, revision, static _ => true, token);
 
     private Task<T> WithCurrentAsync<T>(Guid owner, Guid revision, Func<WebSearchConfiguration, T> consume, CancellationToken token) =>
-        store.ReadAndUseAsync(owner, config =>
+        store.ReadAndUseAsync(config =>
         {
             if (config.Revision != revision) throw Changed();
             return consume(config);
@@ -216,8 +217,8 @@ internal sealed class WebSearchService
     private static void ValidateEnabled(WebSearchConfiguration config, Guid? testRevision)
     {
         if (testRevision is { } revision && revision != config.Revision) throw Changed();
-        if (config.Key is null) throw new WebSearchException("not_configured", "Configure a Brave API key in Settings → Web Search. Agents cannot provide or discover this credential.");
-        if (!config.Preferences.Enabled && testRevision is null) throw new WebSearchException("disabled", "Web Search is disabled. The owner can enable it in Settings → Web Search; do not repeat this call while disabled.");
+        if (config.Key is null) throw new WebSearchException("not_configured", "An Administrator must configure a Brave API key in Settings → Web Search. Agents cannot provide or discover this credential.");
+        if (!config.Preferences.Enabled && testRevision is null) throw new WebSearchException("disabled", "Web Search is disabled. An Administrator can enable it in Settings → Web Search; do not repeat this call while disabled.");
     }
     private static WebSearchException Changed() => new("settings_changed", "Web Search configuration changed during this operation. Its result was not published or cached. Reload current settings before deliberately trying again.");
     internal static string CacheKey(Guid owner, WebSearchConfiguration config, WebSearchTool.Arguments args) =>

@@ -6,6 +6,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
 
@@ -48,6 +49,12 @@ internal static class PostgresTestSupport
             $"/api/agents/{agent.Id}/conversations", new { title = "Run conversation" });
         return (await conversationResponse.Content.ReadFromJsonAsync<ConversationResponse>())!;
     }
+
+    /// <summary>What ProviderMaintenanceWorker does on its next tick: a global provider change reaches each owner's goal ledgers.</summary>
+    internal static Task RunProviderMaintenanceAsync(IConfiguration configuration, CancellationToken cancellationToken) =>
+        new ProviderMaintenanceWorker(configuration,
+            new ProviderRetirementProcessor(configuration, new AssistantDeltaBroadcaster(), NullLogger<ProviderRetirementProcessor>.Instance),
+            new DatabaseInitializationReadiness(), NullLogger<ProviderMaintenanceWorker>.Instance).RetryGoalsAsync(cancellationToken);
 
     internal static async Task DeleteUsers(string connectionString, params Guid[] userIds)
     {

@@ -9,10 +9,10 @@ internal static class CommandEndpoints
     {
         app.MapGet("/api/commands", ListCommandsAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/commands", ExecuteCommandAsync);
-        app.MapGet("/api/command-templates", ListTemplatesAsync);
-        app.MapPost("/api/command-templates", CreateTemplateAsync);
-        app.MapPut("/api/command-templates/{templateId:guid}", UpdateTemplateAsync);
-        app.MapDelete("/api/command-templates/{templateId:guid}", DeleteTemplateAsync);
+        app.MapGet("/api/command-templates", ListTemplatesAsync).RequireAdministrator();
+        app.MapPost("/api/command-templates", CreateTemplateAsync).RequireAdministrator();
+        app.MapPut("/api/command-templates/{templateId:guid}", UpdateTemplateAsync).RequireAdministrator();
+        app.MapDelete("/api/command-templates/{templateId:guid}", DeleteTemplateAsync).RequireAdministrator();
     }
 
     private static async Task<IResult> ListCommandsAsync(
@@ -193,7 +193,7 @@ internal static class CommandEndpoints
                        CASE WHEN @model IS NULL THEN source.reasoning_effort END
                 FROM conversations source
                 INNER JOIN agents agent ON agent.id=@agent AND agent.owner_user_id=source.owner_user_id
-                INNER JOIN providers p ON p.id=source.provider_id AND p.owner_user_id=source.owner_user_id AND p.enabled
+                INNER JOIN providers p ON p.id=source.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=source.owner_user_id) AND p.enabled
                 WHERE source.id=@source AND source.owner_user_id=@owner
                 ON CONFLICT (id) DO NOTHING
                 RETURNING id;
@@ -272,7 +272,7 @@ internal static class CommandEndpoints
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name, c.selected_model, c.reasoning_effort, cc.project_id,
                 t.parent_conversation_id
             FROM conversations c
-            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
             LEFT JOIN subagent_tasks t ON t.child_conversation_id = c.id
             WHERE c.id=@id AND c.owner_user_id=@owner;
@@ -285,9 +285,8 @@ internal static class CommandEndpoints
             : null;
     }
 
-    private static async Task<IResult> ListTemplatesAsync(
-        CurrentIdentity currentIdentity, CommandTemplateStore store, CancellationToken cancellationToken) =>
-        Results.Ok((await store.ListAsync(currentIdentity.User.Id, cancellationToken)).Select(Template).ToArray());
+    private static async Task<IResult> ListTemplatesAsync(CommandTemplateStore store, CancellationToken cancellationToken) =>
+        Results.Ok((await store.ListAsync(cancellationToken)).Select(Template).ToArray());
 
     private static async Task<IResult> CreateTemplateAsync(
         TemplateRequest request,
@@ -304,7 +303,7 @@ internal static class CommandEndpoints
             CommandTemplateStore.WriteStatus.Written => Results.Json(Template(created!), statusCode: StatusCodes.Status201Created),
             CommandTemplateStore.WriteStatus.Limit => Results.Conflict(new
             {
-                error = $"At most {CommandTemplateStore.MaximumPerOwner} global command templates can be saved.",
+                error = $"At most {CommandTemplateStore.MaximumTemplates} global command templates can be saved.",
                 code = "command_template_limit"
             }),
             _ => NameConflict(request.Name!)
@@ -314,7 +313,6 @@ internal static class CommandEndpoints
     private static async Task<IResult> UpdateTemplateAsync(
         Guid templateId,
         TemplateRequest request,
-        CurrentIdentity currentIdentity,
         CommandTemplateStore store,
         CommandRegistry registry,
         CancellationToken cancellationToken)
@@ -323,7 +321,7 @@ internal static class CommandEndpoints
             return Invalid("expectedRevision is required.");
         if (ValidateTemplate(request, registry) is { } invalid) return invalid;
         var (status, updated) = await store.UpdateAsync(
-            currentIdentity.User.Id, templateId, request.Name!, request.Content!, expected, cancellationToken);
+            templateId, request.Name!, request.Content!, expected, cancellationToken);
         return status switch
         {
             CommandTemplateStore.WriteStatus.Written => Results.Ok(Template(updated!)),
@@ -336,14 +334,13 @@ internal static class CommandEndpoints
     private static async Task<IResult> DeleteTemplateAsync(
         Guid templateId,
         string? expectedRevision,
-        CurrentIdentity currentIdentity,
         CommandTemplateStore store,
         CancellationToken cancellationToken)
     {
         if (!int.TryParse(expectedRevision, System.Globalization.NumberStyles.None,
                 System.Globalization.CultureInfo.InvariantCulture, out var expected) || expected < 1)
             return Invalid("expectedRevision must be the template's current revision.");
-        return await store.DeleteAsync(currentIdentity.User.Id, templateId, expected, cancellationToken) switch
+        return await store.DeleteAsync(templateId, expected, cancellationToken) switch
         {
             CommandTemplateStore.WriteStatus.Written => Results.NoContent(),
             CommandTemplateStore.WriteStatus.NotFound => Results.NotFound(),
@@ -435,7 +432,7 @@ internal sealed class WebRouteAuthority(Guid ownerUserId, Guid conversationId) :
                    EXISTS(SELECT 1 FROM subagent_tasks t WHERE t.child_conversation_id=c.id)
             FROM conversations c
             INNER JOIN agents ag ON ag.id=c.agent_id AND ag.owner_user_id=c.owner_user_id
-            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE c.id=@conversation AND c.owner_user_id=@owner
             """ + (lockRows ? " FOR UPDATE OF c, p" : string.Empty), connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);

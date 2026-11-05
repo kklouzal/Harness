@@ -35,7 +35,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.True((await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken)).Claimed);
             Assert.Equal([4], firstCallSizes);
             Assert.Equal(("pending", 2, 0, "dream_chunk_narrowed"), await DreamRunStateAsync(
-                PostgreSqlFactAttribute.ConnectionString!, source.Owner, source.Conversation));
+                InstanceScope.ConnectionString!, source.Owner, source.Conversation));
             var narrowed = await DreamPageStateAsync(source.Owner);
             Assert.Equal((1, 0, 2), (narrowed.Stage, narrowed.Cursor, narrowed.ChunkLimit));
             Assert.Equal(0L, await ReceiptCountAsync(source.Owner));
@@ -59,11 +59,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(["Durable: First durable fact.", "Durable: Fourth durable fact.", "Durable: Third durable fact."],
                 candidates.Select(candidate => candidate.Content).Order(StringComparer.Ordinal));
             Assert.DoesNotContain(candidates, candidate => candidate.Evidence.Contains(source.Messages[1]));
-            var status = await new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!)
+            var status = await new MemoryMaintenanceStore(InstanceScope.ConnectionString!)
                 .GetStatusAsync(source.Owner, source.Agent, TestContext.Current.CancellationToken);
             Assert.Equal(1L, status.UnprocessableDreamMessages);
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlFact]
@@ -92,7 +92,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             // fails the run instead of skipping again, leaving it unreviewed.
             Assert.Equal(2 * (2 + 5), calls);
             Assert.Equal(("failed", 14, MemoryMaintenanceStore.MaxAttempts, "provider_protocol"),
-                await DreamRunStateAsync(PostgreSqlFactAttribute.ConnectionString!, source.Owner, source.Conversation));
+                await DreamRunStateAsync(InstanceScope.ConnectionString!, source.Owner, source.Conversation));
             var page = await DreamPageStateAsync(source.Owner);
             Assert.Equal((1, 4, 1), (page.Stage, page.Cursor, page.ChunkLimit));
             Assert.Equal(
@@ -101,20 +101,20 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(4, (await DreamRunCountersAsync(source.Owner)).Skipped);
             Assert.Empty(await DreamCandidatesAsync(source.Owner));
 
-            var store = new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!);
+            var store = new MemoryMaintenanceStore(InstanceScope.ConnectionString!);
             Assert.Equal(4L, (await store.GetStatusAsync(source.Owner, source.Agent,
                 TestContext.Current.CancellationToken)).UnprocessableDreamMessages);
             await store.EnsureDueRunsAsync(TestContext.Current.CancellationToken);
-            Assert.Equal(1L, await DreamRunCountAsync(PostgreSqlFactAttribute.ConnectionString!, source.Conversation));
+            Assert.Equal(1L, await DreamRunCountAsync(InstanceScope.ConnectionString!, source.Conversation));
         }
-        finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
+        finally { await PostgresTestSupport.DeleteUsers(InstanceScope.ConnectionString!, source.Owner); }
     }
 
     [PostgreSqlFact]
     public async Task CompletedStageIsDueExactlyOneStageDelayAfterTheRunCutoffForTheNextDailyRun()
     {
         var source = await CreateAgedDreamConversationAsync("A durable preference for UTC.");
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         try
         {
             var coordinator = Coordinator(source.Owner, request => Task.FromResult(
@@ -176,7 +176,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task IncompleteConsolidationWindowDoesNotReopenForARevisionBeyondItsFrozenTarget()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-reopen-{Guid.NewGuid():N}", "Maintenance Reopen"));
         var agent = Guid.NewGuid();
@@ -245,7 +245,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task InvalidCorrectedConsolidationPlanKeepsTheTargetAndTheWindowProceeds()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-keep-{Guid.NewGuid():N}", "Maintenance Keep"));
         var agent = Guid.NewGuid();
@@ -303,7 +303,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task ConsolidationCorrectionThatCannotFitKeepsTheTargetWithoutAnotherGeneration()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"maintenance-keep-fit-{Guid.NewGuid():N}", "Maintenance Keep Fit"));
         var agent = Guid.NewGuid();
@@ -368,7 +368,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     private static async Task<(Guid Owner, Guid Agent, Guid Conversation, Guid[] Messages)>
         CreateAgedDreamConversationAsync(params string[] contents)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"dream-resilience-{Guid.NewGuid():N}", "Dream Resilience"));
         try
@@ -411,7 +411,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
     private static async Task<(int Stage, int Cursor, int? ChunkLimit)> DreamPageStateAsync(Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT current_stage, stage_item_cursor, stage_chunk_limit
@@ -428,7 +428,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     private static async Task<IReadOnlyList<(Guid Message, string Outcome)>> StageReceiptsAsync(
         Guid owner, int stage, IReadOnlyList<Guid> order)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT source_message_id, outcome FROM memory_dream_receipts
@@ -445,7 +445,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
     private static async Task<long> ReceiptCountAsync(Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand(
             "SELECT count(*) FROM memory_dream_receipts WHERE owner_user_id=@owner;", connection);
@@ -455,7 +455,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
     private static async Task<string?> DreamRunStatusAsync(Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT status FROM memory_maintenance_runs
@@ -467,7 +467,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
     private static async Task<(int Skipped, int Processed, int Attempts)> DreamRunCountersAsync(Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT skipped_count, processed_count, attempts FROM memory_maintenance_runs
@@ -481,7 +481,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
     private static async Task<IReadOnlyList<(string Content, Guid[] Evidence)>> DreamCandidatesAsync(Guid owner)
     {
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT content, evidence_message_ids FROM memory_write_candidates

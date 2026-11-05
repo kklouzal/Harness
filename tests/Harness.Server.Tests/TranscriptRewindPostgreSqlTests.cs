@@ -592,7 +592,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
 
         internal static async Task<RewindHistory> CreateAsync(string name)
         {
-            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var cs = InstanceScope.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(cs, $"{name}-{Guid.NewGuid():N}", "Rewind owner");
             var owner = await TestDatabase.InitializeAsync(configuration);
             var f = new RewindHistory(cs, configuration, owner.Id, Guid.NewGuid(), Guid.NewGuid(), Guid.Empty,
@@ -605,7 +605,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     VALUES (@agent, @owner, 'Rewind agent', 'Follow the visible transcript.');
                     INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model)
                     SELECT @conversation, @owner, @agent, 'Rewind history', id, model FROM providers
-                    WHERE owner_user_id=@owner AND type='llama.cpp' ORDER BY display_order, id LIMIT 1;
+                    WHERE owner_user_id IS NULL AND type='llama.cpp' ORDER BY display_order, id LIMIT 1;
                     UPDATE execution_scopes SET provider_continuation_id='native-thread',
                         provider_continuation_fingerprint=repeat('a',64)
                     WHERE conversation_id=@conversation AND kind='ordinary';

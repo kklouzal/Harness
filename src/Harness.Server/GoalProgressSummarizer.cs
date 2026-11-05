@@ -7,7 +7,7 @@ internal sealed class GoalProgressSummarizer(
     internal async Task<ProviderConfig?> ResolveAsync(Guid owner, CancellationToken token)
     {
         var provider = await providerRegistry.GetDefaultCompactionAsync(owner, token);
-        return provider is not null && provider.OwnerUserId == owner && provider.Enabled
+        return provider is not null && provider.VisibleTo(owner) && provider.Enabled
             && adapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out _)
             && adapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out _)
             ? provider : null;

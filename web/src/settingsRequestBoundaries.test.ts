@@ -50,6 +50,7 @@ function fixture(editing: string | null = idA) {
   }
   const state: Record<string, any> = {
     providers: [provider(idA), provider(idB, 1)], providerPlugins: plugins, providerMutation: null,
+    providerListPath: '/api/admin/providers', decodeProviderList: decodeProviders,
     providerFormMode: editing ? 'edit' : 'add', editingProviderId: editing,
     providerForm: providerDraft(editing ? provider(editing) : undefined, plugins),
     providersLoading: false, providerError: null, selectedSettingsProviderId: editing, settingsRegistry: 'providers',

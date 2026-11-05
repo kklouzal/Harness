@@ -69,6 +69,15 @@ public sealed class McpPromptResourcePostgreSqlTests
         await command.ExecuteNonQueryAsync();
     }
 
+    // Templates belong to the instance and outlive the account that made one, so the test removes what it adds.
+    private static async Task DeleteRefPlainTemplateAsync(string connectionString)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("DELETE FROM command_templates WHERE name='ref-plain'", connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
     [PostgreSqlFact]
     public async Task PromptsAreCommandsWhereTheirServerIsOnWithPrecedenceCollisionsAndMedia()
     {
@@ -127,6 +136,7 @@ public sealed class McpPromptResourcePostgreSqlTests
             await SelectAsync(client, conversation.Id, id, true);
             await SelectAsync(client, conversation.Id, rivalId, true);
             // A global template outranks a prompt; a prompt outranks a workspace file.
+            await DeleteRefPlainTemplateAsync(connectionString);
             await JsonAsync(await client.PostAsJsonAsync("/api/command-templates", new { name = "ref-plain", content = "Global plain" }),
                 HttpStatusCode.Created);
             var workspace = Path.Combine(root, conversation.AgentId.ToString("D"), ".harness/commands");
@@ -222,6 +232,7 @@ public sealed class McpPromptResourcePostgreSqlTests
         }
         finally
         {
+            await DeleteRefPlainTemplateAsync(connectionString);
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
             Directory.Delete(root, recursive: true);
         }

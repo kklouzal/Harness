@@ -14,7 +14,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     [InlineData("call")]
     public async Task ToolSummarySourceCompareAndSetRejectsChangedRawEvidence(string field)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(connectionString,
             $"pair-source-fence-{Guid.NewGuid():N}", "Pair source owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -60,7 +60,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     [PostgreSqlFact]
     public async Task PreparationFailureIsDurableBeforeCompactionCandidateAndSuccessResolvesIt()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(connectionString,
             $"maintenance-failure-{Guid.NewGuid():N}", "Maintenance owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -115,7 +115,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     [PostgreSqlFact]
     public async Task FailureEpisodesAreBoundedOwnerScopedAndStaleResolutionCannotClearNewFailure()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = InstanceScope.ConnectionString!;
         var configuration = CompactionConfiguration(connectionString,
             $"maintenance-versions-{Guid.NewGuid():N}", "Maintenance owner");
         var owner = await TestDatabase.InitializeAsync(configuration);

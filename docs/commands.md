@@ -59,7 +59,7 @@ Current branch: !`git branch --show-current`
 **Sources and precedence** (highest first; a shadowed or invalid entry is listed as a diagnostic, never dropped silently):
 
 1. Built-ins.
-2. **Global** templates the owner saves in Settings → Commands (`command_templates`, revisioned; see the [API](api.md#commands-and-templates)).
+2. **Global** templates Administrators save in Settings → Commands, available to every account and run under the requesting account's permissions (`command_templates`, revisioned; see the [API](api.md#commands-and-templates)).
 3. **MCP prompts** (`mcp`) of the servers that are on in the conversation, as `/<server>-<prompt>` ([MCP prompts](mcp.md#prompts)).
 4. **Workspace** templates: `.harness/commands/*.md` in the conversation's execution root (today the agent workspace).
 5. Read-only imports from the same root: `.opencode/command/*.md`, then `.claude/commands/*.md`.

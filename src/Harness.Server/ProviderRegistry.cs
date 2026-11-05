@@ -15,7 +15,8 @@ internal static class ProviderTypes
 
 internal sealed record ProviderConfig(
     Guid Id,
-    Guid OwnerUserId,
+    // Null for a shared instance service; only codex and claude-code have an owner (ProviderScope).
+    Guid? OwnerUserId,
     string Name,
     string Type,
     Uri? BaseUrl,
@@ -29,6 +30,9 @@ internal sealed record ProviderConfig(
 {
     internal const int MaxBaseUrlLength = 2_000;
     internal const int MaxModelLength = 500;
+
+    /// <summary>The fixed union a consumer may resolve: a shared service, or its own native provider (spec 9.2.1).</summary>
+    internal bool VisibleTo(Guid ownerUserId) => OwnerUserId is null || OwnerUserId == ownerUserId;
 
     internal static bool TryNormalize(
         string? name,
@@ -135,7 +139,7 @@ internal sealed record ProviderConfig(
     internal JsonElement Configuration => ProviderConfiguration.Parse(ConfigurationJson);
 
     internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
-        reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetString(offset + 2),
+        reader.GetGuid(offset), reader.IsDBNull(offset + 1) ? null : reader.GetGuid(offset + 1), reader.GetString(offset + 2),
         reader.GetString(offset + 3), reader.IsDBNull(offset + 4) ? null : new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
         TimeSpan.FromSeconds(reader.GetInt32(offset + 6)), reader.GetBoolean(offset + 7), reader.GetInt32(offset + 8),
         reader.IsDBNull(offset + 9) ? null : reader.GetInt32(offset + 9),
@@ -156,6 +160,7 @@ internal interface IProviderRegistryReader
 {
     Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken);
+    Task<ProviderConfig?> GetInstanceDefaultChatAsync(CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
     Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
@@ -178,15 +183,11 @@ internal interface IProviderRegistryReader
 
 internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
 {
-    private const string DefaultChatSelector = "d.default_chat_provider_id";
-    private const string DefaultCompactionSelector =
-        "COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)";
+    private const string DefaultCompactionSelector = "d.effective_compaction_provider_id";
     private const string DefaultSkillLearningSelector = "d.default_skill_learning_provider_id";
     private const string DefaultGoalLedgerSelector = "d.default_goal_ledger_provider_id";
     private const string DefaultEmbeddingSelector = "d.default_embedding_provider_id";
-    private const string DefaultMemoryCuratorSelector =
-        "COALESCE(d.default_memory_curator_provider_id, "
-        + "d.default_compaction_provider_id, d.default_chat_provider_id)";
+    private const string DefaultMemoryCuratorSelector = "d.effective_memory_curator_provider_id";
     private const string DefaultSpeechToTextSelector = "d.default_speech_to_text_provider_id";
     private const string DefaultTextToSpeechSelector = "d.default_text_to_speech_provider_id";
     private const string DefaultImageGenerationSelector = "d.default_image_generation_provider_id";
@@ -199,7 +200,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         const string sql = """
             SELECT id, owner_user_id, name, type, base_url, model, request_timeout_seconds,
                    enabled, display_order, embedding_dimensions, configuration::text, embedding_space_generation
-            FROM providers WHERE id = @id AND owner_user_id = @owner_user_id;
+            FROM providers WHERE id = @id AND (owner_user_id IS NULL OR owner_user_id = @owner_user_id);
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -210,8 +211,42 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
     }
 
-    internal Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken)
-        => GetDefaultAsync(DefaultChatSelector, ownerUserId, cancellationToken);
+    /// <summary>The owner's private preference if it has one, otherwise the instance default. A disabled choice is returned as it is: its consumers report it unavailable.</summary>
+    internal async Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   p.configuration::text, p.embedding_space_generation
+            FROM providers p
+            WHERE p.id = harness_effective_chat_provider(@owner_user_id)
+              AND (p.owner_user_id IS NULL OR p.owner_user_id = @owner_user_id);
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
+    }
+
+    internal async Task<ProviderConfig?> GetInstanceDefaultChatAsync(CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
+                   p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
+                   p.configuration::text, p.embedding_space_generation
+            FROM provider_defaults d
+            INNER JOIN providers p ON p.id = d.default_chat_provider_id AND p.owner_user_id IS NULL
+            WHERE d.owner_user_id IS NULL;
+            """;
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
+    }
+
+    Task<ProviderConfig?> IProviderRegistryReader.GetInstanceDefaultChatAsync(CancellationToken cancellationToken) =>
+        GetInstanceDefaultChatAsync(cancellationToken);
 
     internal Task<ProviderConfig?> GetDefaultCompactionAsync(
         Guid ownerUserId,
@@ -263,13 +298,12 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             FROM provider_defaults d
             INNER JOIN providers p
                 ON p.id = {{providerIdSelector}}
-               AND p.owner_user_id = d.owner_user_id
-            WHERE d.owner_user_id = @owner_user_id;
+               AND p.owner_user_id IS NULL
+            WHERE d.owner_user_id IS NULL;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
     }
@@ -314,55 +348,52 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         Guid ownerUserId,
         CancellationToken cancellationToken) => GetDefaultEmbeddingAsync(ownerUserId, cancellationToken);
 
-    internal static async Task BootstrapAsync(
+    /// <summary>
+    /// The one import of the deployment's provider configuration, into shared instance rows, from the migration job
+    /// (spec 8.3). A section's flag stays set however often the migration runs, so an operator's later edit or removal
+    /// survives; new accounts are never involved.
+    /// </summary>
+    internal static async Task ImportInstanceConfigurationAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         IConfiguration configuration,
         CancellationToken cancellationToken)
     {
-        const string initializeImportsSql = """
-            INSERT INTO provider_registry_imports (
-                owner_user_id, chat_imported, goal_ledger_imported,
-                compaction_imported, embedding_imported)
-            SELECT id, FALSE, FALSE, FALSE, FALSE FROM users
-            ON CONFLICT (owner_user_id) DO NOTHING;
-            """;
-        await using (var initializeImports = new NpgsqlCommand(
-                         initializeImportsSql, connection, transaction))
-        {
-            await initializeImports.ExecuteNonQueryAsync(cancellationToken);
-        }
+        await ImportConfiguredServicesAsync(connection, transaction, configuration, cancellationToken);
+        await BackfillLegacySnapshotsAsync(connection, transaction, cancellationToken);
+    }
 
+    internal static async Task ImportConfiguredServicesAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        IConfiguration configuration,
+        CancellationToken cancellationToken)
+    {
         LlamaCppSettings? chat = null;
         if (HasCompleteConfiguration(configuration, "LlamaCpp"))
         {
             chat = LlamaCppSettings.FromConfiguration(configuration);
             const string chatSql = """
-                WITH owners AS (
-                    SELECT u.id
-                    FROM users u
-                    INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
-                    WHERE NOT i.chat_imported
+                WITH pending AS (
+                    SELECT 1 FROM provider_registry_imports WHERE NOT chat_imported
                 ), inserted AS (
                     INSERT INTO providers (
                         id, owner_user_id, name, type, base_url, model,
                         request_timeout_seconds, enabled, display_order, embedding_dimensions,
                         configuration)
-                    SELECT gen_random_uuid(), o.id, 'Default llama.cpp', 'llama.cpp',
+                    SELECT gen_random_uuid(), NULL, 'Default llama.cpp', 'llama.cpp',
                            @base_url, @model, @timeout, TRUE,
-                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id = o.id),
+                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id IS NULL),
                            NULL, jsonb_build_object('baseUrl', @base_url)
-                    FROM owners o
-                    RETURNING id, owner_user_id
+                    FROM pending
+                    RETURNING id
                 ), defaults AS (
-                    INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id)
-                    SELECT owner_user_id, id FROM inserted
-                    ON CONFLICT (owner_user_id) DO NOTHING
+                    UPDATE provider_defaults d SET default_chat_provider_id=COALESCE(d.default_chat_provider_id, p.id)
+                    FROM inserted p WHERE d.owner_user_id IS NULL
                 )
-                UPDATE provider_registry_imports i
+                UPDATE provider_registry_imports
                 SET chat_imported=TRUE, imported_at=clock_timestamp()
-                FROM inserted p
-                WHERE i.owner_user_id=p.owner_user_id;
+                WHERE EXISTS (SELECT 1 FROM inserted);
                 """;
             await using var chatCommand = new NpgsqlCommand(chatSql, connection, transaction);
             chatCommand.Parameters.AddWithValue("base_url", chat.BaseUrl.AbsoluteUri);
@@ -377,149 +408,38 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         else if (chat is not null)
             compaction = new CompactionSettings(chat.BaseUrl, chat.Model, chat.RequestTimeout);
         if (compaction is not null)
-        {
-            const string compactionSql = """
-                WITH owners AS (
-                    SELECT u.id
-                    FROM users u
-                    INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
-                    INNER JOIN provider_defaults d ON d.owner_user_id = u.id
-                    WHERE NOT i.compaction_imported
-                ), reusable AS (
-                    SELECT o.id AS owner_user_id, candidate.id
-                    FROM owners o
-                    JOIN LATERAL (
-                        SELECT p.id
-                        FROM providers p
-                        WHERE p.owner_user_id=o.id AND p.enabled AND p.type='llama.cpp'
-                          AND p.base_url=@base_url AND p.model=@model
-                          AND p.request_timeout_seconds=@timeout
-                        ORDER BY p.display_order, p.id
-                        LIMIT 1
-                    ) candidate ON TRUE
-                ), inserted AS (
-                    INSERT INTO providers (
-                        id, owner_user_id, name, type, base_url, model,
-                        request_timeout_seconds, enabled, display_order, embedding_dimensions,
-                        configuration)
-                    SELECT gen_random_uuid(), o.id, 'Compaction llama.cpp', 'llama.cpp',
-                           @base_url, @model, @timeout, TRUE,
-                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id=o.id),
-                           NULL, jsonb_build_object('baseUrl', @base_url)
-                    FROM owners o
-                    WHERE NOT EXISTS (SELECT 1 FROM reusable r WHERE r.owner_user_id=o.id)
-                    RETURNING id, owner_user_id
-                ), selected AS (
-                    SELECT id, owner_user_id FROM reusable
-                    UNION ALL
-                    SELECT id, owner_user_id FROM inserted
-                ), defaults AS (
-                    UPDATE provider_defaults d
-                    SET default_compaction_provider_id=COALESCE(d.default_compaction_provider_id, p.id)
-                    FROM selected p
-                    WHERE d.owner_user_id=p.owner_user_id
-                )
-                UPDATE provider_registry_imports i
-                SET compaction_imported=TRUE, imported_at=clock_timestamp()
-                FROM selected p
-                WHERE i.owner_user_id=p.owner_user_id;
-                """;
-            await using var compactionCommand = new NpgsqlCommand(
-                compactionSql, connection, transaction);
-            compactionCommand.Parameters.AddWithValue("base_url", compaction.BaseUrl.AbsoluteUri);
-            compactionCommand.Parameters.AddWithValue("model", compaction.Model);
-            compactionCommand.Parameters.AddWithValue(
-                "timeout", (int)compaction.RequestTimeout.TotalSeconds);
-            await compactionCommand.ExecuteNonQueryAsync(cancellationToken);
-        }
+            await ImportTextServiceAsync(connection, transaction, "compaction_imported", "default_compaction_provider_id",
+                "Compaction llama.cpp", "llama.cpp", compaction.BaseUrl, compaction.Model, compaction.RequestTimeout, cancellationToken);
 
         var goalLedger = GoalLedgerProviderBootstrapSettings.TryFromConfiguration(configuration);
         if (goalLedger is not null)
-        {
-            const string goalLedgerSql = """
-                WITH owners AS (
-                    SELECT u.id
-                    FROM users u
-                    INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
-                    INNER JOIN provider_defaults d ON d.owner_user_id = u.id
-                    WHERE NOT i.goal_ledger_imported
-                ), reusable AS (
-                    SELECT o.id AS owner_user_id, candidate.id
-                    FROM owners o
-                    JOIN LATERAL (
-                        SELECT p.id
-                        FROM providers p
-                        WHERE p.owner_user_id=o.id AND p.enabled AND p.type=@type
-                          AND p.base_url=@base_url AND p.model=@model
-                          AND p.request_timeout_seconds=@timeout
-                        ORDER BY p.display_order, p.id
-                        LIMIT 1
-                    ) candidate ON TRUE
-                ), inserted AS (
-                    INSERT INTO providers (
-                        id, owner_user_id, name, type, base_url, model,
-                        request_timeout_seconds, enabled, display_order,
-                        embedding_dimensions, configuration)
-                    SELECT gen_random_uuid(), o.id, 'Goal ledger observer', @type,
-                           @base_url, @model, @timeout, TRUE,
-                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id=o.id),
-                           NULL, jsonb_build_object('baseUrl', @base_url)
-                    FROM owners o
-                    WHERE NOT EXISTS (SELECT 1 FROM reusable r WHERE r.owner_user_id=o.id)
-                    RETURNING id, owner_user_id
-                ), selected AS (
-                    SELECT id, owner_user_id FROM reusable
-                    UNION ALL
-                    SELECT id, owner_user_id FROM inserted
-                ), defaults AS (
-                    UPDATE provider_defaults d
-                    SET default_goal_ledger_provider_id=
-                        COALESCE(d.default_goal_ledger_provider_id, p.id)
-                    FROM selected p
-                    WHERE d.owner_user_id=p.owner_user_id
-                )
-                UPDATE provider_registry_imports i
-                SET goal_ledger_imported=TRUE, imported_at=clock_timestamp()
-                FROM selected p
-                WHERE i.owner_user_id=p.owner_user_id;
-                """;
-            await using var goalLedgerCommand = new NpgsqlCommand(
-                goalLedgerSql, connection, transaction);
-            goalLedgerCommand.Parameters.AddWithValue("type", goalLedger.ProviderType);
-            goalLedgerCommand.Parameters.AddWithValue("base_url", goalLedger.BaseUrl.AbsoluteUri);
-            goalLedgerCommand.Parameters.AddWithValue("model", goalLedger.Model);
-            goalLedgerCommand.Parameters.AddWithValue(
-                "timeout", (int)goalLedger.RequestTimeout.TotalSeconds);
-            await goalLedgerCommand.ExecuteNonQueryAsync(cancellationToken);
-        }
+            await ImportTextServiceAsync(connection, transaction, "goal_ledger_imported", "default_goal_ledger_provider_id",
+                "Goal ledger observer", goalLedger.ProviderType, goalLedger.BaseUrl, goalLedger.Model, goalLedger.RequestTimeout, cancellationToken);
 
         if (HasCompleteEmbeddingConfiguration(configuration))
         {
             var embedding = EmbeddingSettings.FromConfiguration(configuration);
             const string embeddingSql = """
-                WITH owners AS (
-                    SELECT u.id
-                    FROM users u
-                    INNER JOIN provider_registry_imports i ON i.owner_user_id = u.id
-                    INNER JOIN provider_defaults d ON d.owner_user_id = u.id
-                    WHERE NOT i.embedding_imported
-                      AND d.default_embedding_provider_id IS NULL
+                WITH pending AS (
+                    SELECT d.default_chat_provider_id, d.default_compaction_provider_id
+                    FROM provider_registry_imports i
+                    JOIN provider_defaults d ON d.owner_user_id IS NULL
+                    WHERE NOT i.embedding_imported AND d.default_embedding_provider_id IS NULL
                 ), reusable AS (
-                    SELECT o.id AS owner_user_id, candidate.id
-                    FROM owners o
-                    JOIN provider_defaults d ON d.owner_user_id = o.id
+                    SELECT candidate.id
+                    FROM pending o
                     JOIN LATERAL (
                         SELECT p.id
                         FROM providers p
-                        WHERE p.owner_user_id = o.id
-                          AND p.id IN (d.default_chat_provider_id, d.default_compaction_provider_id)
+                        WHERE p.owner_user_id IS NULL
+                          AND p.id IN (o.default_chat_provider_id, o.default_compaction_provider_id)
                           AND p.enabled
                           AND p.type IN ('llama.cpp', 'vllm')
                           AND p.base_url = @base_url
                           AND p.model = @model
                           AND p.request_timeout_seconds = @timeout
                           AND (p.embedding_dimensions IS NULL OR p.embedding_dimensions = @dimensions)
-                        ORDER BY CASE WHEN p.id = d.default_chat_provider_id THEN 0 ELSE 1 END, p.id
+                        ORDER BY CASE WHEN p.id = o.default_chat_provider_id THEN 0 ELSE 1 END, p.id
                         LIMIT 1
                     ) candidate ON TRUE
                 ), reusable_update AS (
@@ -528,38 +448,35 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                         configuration = p.configuration ||
                             jsonb_build_object('embeddingDimensions', @dimensions)
                     FROM reusable r
-                    WHERE p.id = r.id
-                      AND p.owner_user_id = r.owner_user_id
-                      AND p.embedding_dimensions IS NULL
+                    WHERE p.id = r.id AND p.embedding_dimensions IS NULL
                     RETURNING p.id
                 ), embedding_insert AS (
                     INSERT INTO providers (
                         id, owner_user_id, name, type, base_url, model,
                         request_timeout_seconds, enabled, display_order, embedding_dimensions,
                         configuration)
-                    SELECT gen_random_uuid(), o.id, 'Default embeddings', 'llama.cpp', @base_url, @model,
+                    SELECT gen_random_uuid(), NULL, 'Default embeddings', 'llama.cpp', @base_url, @model,
                            @timeout, TRUE,
-                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id = o.id),
+                           (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id IS NULL),
                            @dimensions, jsonb_build_object(
                                'baseUrl', @base_url,
                                'embeddingDimensions', @dimensions)
-                    FROM owners o
-                    WHERE NOT EXISTS (SELECT 1 FROM reusable r WHERE r.owner_user_id = o.id)
-                    RETURNING id, owner_user_id
+                    FROM pending
+                    WHERE NOT EXISTS (SELECT 1 FROM reusable)
+                    RETURNING id
                 ), selected AS (
-                    SELECT id, owner_user_id FROM reusable
+                    SELECT id FROM reusable
                     UNION ALL
-                    SELECT id, owner_user_id FROM embedding_insert
+                    SELECT id FROM embedding_insert
                 ), defaults AS (
                     UPDATE provider_defaults d
                     SET default_embedding_provider_id = e.id
                     FROM selected e
-                    WHERE d.owner_user_id = e.owner_user_id
+                    WHERE d.owner_user_id IS NULL
                 )
-                UPDATE provider_registry_imports i
+                UPDATE provider_registry_imports
                 SET embedding_imported=TRUE, imported_at=clock_timestamp()
-                FROM selected e
-                WHERE i.owner_user_id=e.owner_user_id;
+                WHERE EXISTS (SELECT 1 FROM selected);
                 """;
             await using var embeddingCommand = new NpgsqlCommand(embeddingSql, connection, transaction);
             embeddingCommand.Parameters.AddWithValue("base_url", embedding.BaseUrl.AbsoluteUri);
@@ -568,22 +485,70 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             embeddingCommand.Parameters.AddWithValue("dimensions", embedding.Dimensions);
             await embeddingCommand.ExecuteNonQueryAsync(cancellationToken);
         }
+    }
 
+    // A section configured on one endpoint reuses a shared row with the same settings instead of adding a copy.
+    private static async Task ImportTextServiceAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, string flag, string column, string name, string type,
+        Uri baseUrl, string model, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var sql = $"""
+            WITH pending AS (
+                SELECT 1 FROM provider_registry_imports WHERE NOT {flag}
+            ), reusable AS (
+                SELECT p.id FROM providers p, pending
+                WHERE p.owner_user_id IS NULL AND p.enabled AND p.type=@type
+                  AND p.base_url=@base_url AND p.model=@model AND p.request_timeout_seconds=@timeout
+                ORDER BY p.display_order, p.id
+                LIMIT 1
+            ), inserted AS (
+                INSERT INTO providers (
+                    id, owner_user_id, name, type, base_url, model,
+                    request_timeout_seconds, enabled, display_order, embedding_dimensions,
+                    configuration)
+                SELECT gen_random_uuid(), NULL, @name, @type,
+                       @base_url, @model, @timeout, TRUE,
+                       (SELECT count(*)::integer FROM providers p WHERE p.owner_user_id IS NULL),
+                       NULL, jsonb_build_object('baseUrl', @base_url)
+                FROM pending
+                WHERE NOT EXISTS (SELECT 1 FROM reusable)
+                RETURNING id
+            ), selected AS (
+                SELECT id FROM reusable
+                UNION ALL
+                SELECT id FROM inserted
+            ), defaults AS (
+                UPDATE provider_defaults d SET {column}=COALESCE(d.{column}, p.id)
+                FROM selected p WHERE d.owner_user_id IS NULL
+            )
+            UPDATE provider_registry_imports
+            SET {flag}=TRUE, imported_at=clock_timestamp()
+            WHERE EXISTS (SELECT 1 FROM selected);
+            """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("name", name);
+        command.Parameters.AddWithValue("type", type);
+        command.Parameters.AddWithValue("base_url", baseUrl.AbsoluteUri);
+        command.Parameters.AddWithValue("model", model);
+        command.Parameters.AddWithValue("timeout", (int)timeout.TotalSeconds);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static async Task BackfillLegacySnapshotsAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
         const string backfillSql = """
             DROP TRIGGER IF EXISTS conversation_compactions_success_immutable
                 ON conversation_compactions;
 
             UPDATE conversations c
-            SET provider_id = d.default_chat_provider_id
-            FROM provider_defaults d
-            WHERE c.owner_user_id = d.owner_user_id
-              AND c.provider_id IS NULL;
+            SET provider_id = harness_effective_chat_provider(c.owner_user_id)
+            WHERE c.provider_id IS NULL;
 
             UPDATE conversations c
             SET selected_model = p.model
             FROM providers p
             WHERE p.id = c.provider_id
-              AND p.owner_user_id = c.owner_user_id
               AND c.selected_model IS NULL;
 
             UPDATE runs r
@@ -596,7 +561,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                 provider_request_timeout_seconds = p.request_timeout_seconds
             FROM conversations c
             INNER JOIN providers p
-                ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+                ON p.id = c.provider_id
             WHERE r.conversation_id = c.id
               AND r.owner_user_id = c.owner_user_id
               AND (r.provider_id IS NULL
@@ -615,9 +580,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                 provider_request_timeout_seconds = p.request_timeout_seconds
             FROM provider_defaults d
             INNER JOIN providers p
-                ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
-               AND p.owner_user_id = d.owner_user_id
-            WHERE cc.owner_user_id = d.owner_user_id
+                ON p.id = d.effective_compaction_provider_id
+            WHERE d.owner_user_id IS NULL
               AND (cc.provider_id IS NULL
                    OR cc.provider_name IS NULL
                    OR cc.provider_type IS NULL
@@ -660,17 +624,11 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
             ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url DROP NOT NULL;
 
-            -- A providerless owner is a valid pre-authentication state for an
-            -- interactive plugin. Harden legacy nullable columns only when every
-            -- owner has a chat default and every existing row was backfilled.
+            -- An account with no usable default is a valid state, so accounts play no part:
+            -- harden legacy nullable columns once every existing row was backfilled.
             DO $migration$
             BEGIN
                 IF NOT EXISTS (
-                    SELECT 1
-                    FROM users u
-                    LEFT JOIN provider_defaults d ON d.owner_user_id = u.id
-                    WHERE d.default_chat_provider_id IS NULL
-                ) AND NOT EXISTS (
                     SELECT 1 FROM conversations
                     WHERE provider_id IS NULL OR selected_model IS NULL
                 ) AND NOT EXISTS (

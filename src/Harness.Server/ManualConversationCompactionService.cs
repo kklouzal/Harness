@@ -34,7 +34,7 @@ internal sealed class ManualConversationCompactionService : BackgroundService
 
     internal ManualCompactionAdmission TrySchedule(Guid owner, Guid conversation, ProviderConfig provider)
     {
-        if (owner == Guid.Empty || conversation == Guid.Empty || provider.OwnerUserId != owner)
+        if (owner == Guid.Empty || conversation == Guid.Empty || !provider.VisibleTo(owner))
             throw new ArgumentException("Manual compaction requires an owned conversation/provider identity.");
         lock (gate)
         {
@@ -154,7 +154,7 @@ internal static class ManualCompactionStart
                    EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
                        AND owner_user_id=c.owner_user_id AND trigger_run_id IS NULL AND status='pending')
             FROM conversations c
-            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             WHERE c.id=@conversation AND c.owner_user_id=@owner;
             """;
         ProviderConfig provider;

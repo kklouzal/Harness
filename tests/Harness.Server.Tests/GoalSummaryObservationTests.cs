@@ -11,6 +11,7 @@ namespace Harness.Server.Tests;
 // These exercise the real observation/store boundary and require the existing
 // isolated PostgreSQL test target. The provider is deterministic test transport,
 // not a claim about the quality of a particular deployed language model.
+[Collection(InstanceScope.Name)]
 public sealed class GoalSummaryObservationTests
 {
     [PostgreSqlFact]
@@ -192,7 +193,7 @@ public sealed class GoalSummaryObservationTests
             {
                 // The provider need not remain a default once a request is
                 // registered. Its running receipt is the deletion guard.
-                await fixture.Sql("UPDATE provider_defaults SET default_compaction_provider_id=@main WHERE owner_user_id=@owner");
+                await fixture.Sql("UPDATE provider_defaults SET default_compaction_provider_id=@main WHERE owner_user_id IS NULL");
                 Assert.True((await fixture.Preview()).ActiveWork);
             }
             if (scenario == "state_change")
@@ -321,7 +322,7 @@ public sealed class GoalSummaryObservationTests
 
         internal static async Task<Fixture> Create(string scenario)
         {
-            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var cs = InstanceScope.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(cs, $"goal-summary-{Guid.NewGuid():N}", "Goal summary tests");
             var owner = await TestDatabase.InitializeAsync(configuration);
             try
@@ -344,7 +345,7 @@ public sealed class GoalSummaryObservationTests
                     INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,display_order,configuration)
                     SELECT @summary,owner_user_id,'Summary fixture',type,base_url,'summary-model',request_timeout_seconds,TRUE,display_order,'{}'::jsonb
                     FROM providers WHERE id=@main;
-                    UPDATE provider_defaults SET default_goal_ledger_provider_id=@main,default_compaction_provider_id=@summary WHERE owner_user_id=@owner;
+                    UPDATE provider_defaults SET default_goal_ledger_provider_id=@main,default_compaction_provider_id=@summary WHERE owner_user_id IS NULL;
                     INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Goal summary','Do authorized work only.');
                     INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id) VALUES(@conversation,@owner,@agent,'Summary',@main);
                     INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@run,@owner,@conversation,'running',clock_timestamp());

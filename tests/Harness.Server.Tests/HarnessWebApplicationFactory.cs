@@ -17,6 +17,8 @@ public abstract class HarnessWebApplicationFactory : WebApplicationFactory<Progr
 {
     internal const string ProxyKey = "test-proxy-key-0123456789abcdefghijklmnopqrstuvwxyz";
     internal const string CompanionProxyKey = "test-companion-key-0123456789abcdefghijklmnopqrstuvwxyz";
+    /// <summary>For hosts whose fixtures replace every store they reach: resolving the others stays possible, and using one fails at once.</summary>
+    internal const string NoDatabase = "Host=127.0.0.1;Port=1;Database=unused;Username=unused;Timeout=1";
 
     protected override IHost CreateHost(IHostBuilder builder)
     {

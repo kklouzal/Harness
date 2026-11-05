@@ -15,9 +15,6 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='provider_defaults'::regclass
                 AND attname='default_skill_learning_provider_id' AND NOT attisdropped) THEN
                 ALTER TABLE provider_defaults ADD COLUMN default_skill_learning_provider_id uuid;
-                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_skill_learning_fkey
-                    FOREIGN KEY (default_skill_learning_provider_id, owner_user_id)
-                    REFERENCES providers (id, owner_user_id);
                 UPDATE provider_defaults SET default_skill_learning_provider_id=default_goal_ledger_provider_id;
             END IF;
         END
@@ -161,7 +158,8 @@ internal sealed class DatabaseInitializer(
 
         CREATE TABLE IF NOT EXISTS providers (
             id uuid PRIMARY KEY,
-            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            -- Fixed by kind (ProviderScope): codex and claude-code have an owner, every other kind none.
+            owner_user_id uuid REFERENCES users (id) ON DELETE CASCADE,
             name text NOT NULL CHECK (name = btrim(name) AND char_length(name) BETWEEN 1 AND 100),
             type text NOT NULL CHECK (
                 type = btrim(type) AND char_length(type) BETWEEN 1 AND 100),
@@ -172,8 +170,7 @@ internal sealed class DatabaseInitializer(
             enabled boolean NOT NULL DEFAULT TRUE,
             display_order integer NOT NULL CHECK (display_order >= 0),
             embedding_dimensions integer CHECK (embedding_dimensions BETWEEN 1 AND 4096),
-            configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
-            UNIQUE (id, owner_user_id)
+            configuration jsonb NOT NULL DEFAULT '{}'::jsonb
         );
 
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_dimensions integer;
@@ -363,9 +360,11 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS providers_owner_order_idx
             ON providers (owner_user_id, display_order, id);
 
+        -- One instance row (no owner) with the capability-qualified defaults, and at most one private row per
+        -- owner holding only a Chat preference. ProviderScopeMigration adds the rules for both.
         CREATE TABLE IF NOT EXISTS provider_defaults (
-            owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
-            default_chat_provider_id uuid NOT NULL,
+            owner_user_id uuid REFERENCES users (id) ON DELETE CASCADE,
+            default_chat_provider_id uuid,
             default_goal_ledger_provider_id uuid,
             default_compaction_provider_id uuid,
             default_memory_curator_provider_id uuid,
@@ -373,28 +372,7 @@ internal sealed class DatabaseInitializer(
             default_speech_to_text_provider_id uuid,
             default_text_to_speech_provider_id uuid,
             default_image_generation_provider_id uuid,
-            FOREIGN KEY (default_chat_provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id),
-            CONSTRAINT provider_defaults_goal_ledger_fkey
-                FOREIGN KEY (default_goal_ledger_provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id),
-            FOREIGN KEY (default_compaction_provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id),
-            CONSTRAINT provider_defaults_memory_curator_fkey
-                FOREIGN KEY (default_memory_curator_provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id),
-            CONSTRAINT provider_defaults_embedding_fkey
-                FOREIGN KEY (default_embedding_provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id),
-            CONSTRAINT provider_defaults_speech_to_text_fkey
-                FOREIGN KEY (default_speech_to_text_provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id),
-            CONSTRAINT provider_defaults_text_to_speech_fkey
-                FOREIGN KEY (default_text_to_speech_provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id),
-            CONSTRAINT provider_defaults_image_generation_fkey
-                FOREIGN KEY (default_image_generation_provider_id, owner_user_id)
-                REFERENCES providers (id, owner_user_id)
+            CONSTRAINT provider_defaults_scope_key UNIQUE NULLS NOT DISTINCT (owner_user_id)
         );
 
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_goal_ledger_provider_id uuid;
@@ -403,43 +381,10 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_speech_to_text_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_text_to_speech_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_image_generation_provider_id uuid;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_goal_ledger_fkey') THEN
-                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_goal_ledger_fkey
-                    FOREIGN KEY (default_goal_ledger_provider_id, owner_user_id)
-                    REFERENCES providers (id, owner_user_id);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_memory_curator_fkey') THEN
-                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_memory_curator_fkey
-                    FOREIGN KEY (default_memory_curator_provider_id, owner_user_id)
-                    REFERENCES providers (id, owner_user_id);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_embedding_fkey') THEN
-                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_embedding_fkey
-                    FOREIGN KEY (default_embedding_provider_id, owner_user_id)
-                    REFERENCES providers (id, owner_user_id);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_speech_to_text_fkey') THEN
-                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_speech_to_text_fkey
-                    FOREIGN KEY (default_speech_to_text_provider_id, owner_user_id)
-                    REFERENCES providers (id, owner_user_id);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_text_to_speech_fkey') THEN
-                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_text_to_speech_fkey
-                    FOREIGN KEY (default_text_to_speech_provider_id, owner_user_id)
-                    REFERENCES providers (id, owner_user_id);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_image_generation_fkey') THEN
-                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_image_generation_fkey
-                    FOREIGN KEY (default_image_generation_provider_id, owner_user_id)
-                    REFERENCES providers (id, owner_user_id);
-            END IF;
-        END
-        $migration$;
 
+        -- One row for the instance: the deployment's provider configuration is imported once, whatever accounts come later.
         CREATE TABLE IF NOT EXISTS provider_registry_imports (
-            owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+            singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
             chat_imported boolean NOT NULL DEFAULT FALSE,
             goal_ledger_imported boolean NOT NULL DEFAULT FALSE,
             compaction_imported boolean NOT NULL DEFAULT FALSE,
@@ -950,8 +895,7 @@ internal sealed class DatabaseInitializer(
                   AND conname = 'conversations_provider_fkey'
             ) THEN
                 ALTER TABLE conversations ADD CONSTRAINT conversations_provider_fkey
-                    FOREIGN KEY (provider_id, owner_user_id)
-                    REFERENCES providers (id, owner_user_id);
+                    FOREIGN KEY (provider_id) REFERENCES providers (id);
             END IF;
         END
         $migration$;
@@ -3335,13 +3279,12 @@ internal sealed class DatabaseInitializer(
         CREATE OR REPLACE FUNCTION snapshot_conversation_provider() RETURNS trigger AS $function$
         BEGIN
             IF NEW.provider_id IS NULL THEN
-                SELECT default_chat_provider_id INTO NEW.provider_id
-                FROM provider_defaults WHERE owner_user_id = NEW.owner_user_id;
+                NEW.provider_id := harness_effective_chat_provider(NEW.owner_user_id);
             END IF;
             IF NEW.selected_model IS NULL THEN
                 SELECT model INTO NEW.selected_model
                 FROM providers
-                WHERE id = NEW.provider_id AND owner_user_id = NEW.owner_user_id;
+                WHERE id = NEW.provider_id AND (owner_user_id IS NULL OR owner_user_id = NEW.owner_user_id);
             END IF;
             RETURN NEW;
         END
@@ -3359,7 +3302,7 @@ internal sealed class DatabaseInitializer(
                      NEW.provider_model, NEW.provider_reasoning_effort,
                      NEW.provider_request_timeout_seconds, NEW.provider_configuration
                 FROM conversations c
-                INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+                INNER JOIN providers p ON p.id = c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id = c.owner_user_id)
                 WHERE c.id = NEW.conversation_id AND c.owner_user_id = NEW.owner_user_id;
             END IF;
             RETURN NEW;
@@ -3378,9 +3321,8 @@ internal sealed class DatabaseInitializer(
                      NEW.provider_model, NEW.provider_request_timeout_seconds,
                      NEW.provider_configuration
                 FROM provider_defaults d
-                INNER JOIN providers p ON p.id = COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)
-                                      AND p.owner_user_id = d.owner_user_id
-                WHERE d.owner_user_id = NEW.owner_user_id;
+                INNER JOIN providers p ON p.id = d.effective_compaction_provider_id AND p.owner_user_id IS NULL
+                WHERE d.owner_user_id IS NULL;
             END IF;
             RETURN NEW;
         END
@@ -6184,12 +6126,14 @@ internal sealed class DatabaseInitializer(
             await visibility.ExecuteNonQueryAsync(cancellationToken);
         await PersistentGoalStore.MigrateAsync(connection, transaction, cancellationToken);
         await DenyRuleStore.MigrateAsync(connection, transaction, cancellationToken);
-        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, NodeFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CommandTemplateStore.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql })
+        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, NodeFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql })
         {
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);
         }
-        await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
+        await CommandTemplateStore.MigrateAsync(connection, transaction, cancellationToken);
+        await ProviderScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
+        await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (
                 singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),

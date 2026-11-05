@@ -18,7 +18,7 @@ internal static class LanguagePackEndpoints
                 toolsVolume = new { available = manager.VolumeError is null, error = manager.VolumeError },
                 packs = manager.Catalog.Packs.Select(pack => Describe(manager, rows, pack.Manifest)).ToArray()
             });
-        });
+        }).RequireAdministrator();
         app.MapPost("/api/language-packs/{id}/install", async (string id, HttpContext context, LanguagePackManager manager,
             LanguagePackStore store, CurrentIdentity identity, CancellationToken token) =>
         {
@@ -26,10 +26,10 @@ internal static class LanguagePackEndpoints
                 return Results.BadRequest(new { error = "Send an empty JSON object.", code = "invalid_request" });
             var outcome = await manager.RequestInstallAsync(id, identity.User.Id, token);
             return await ReplyAsync(outcome, id, manager, store, token);
-        });
+        }).RequireAdministrator();
         app.MapDelete("/api/language-packs/{id}", async (string id, LanguagePackManager manager, LanguagePackStore store,
             CurrentIdentity identity, CancellationToken token) =>
-            await ReplyAsync(await manager.RequestUninstallAsync(id, identity.User.Id, token), id, manager, store, token));
+            await ReplyAsync(await manager.RequestUninstallAsync(id, identity.User.Id, token), id, manager, store, token)).RequireAdministrator();
         app.MapGet("/api/language-packs/runtime", async (IOwnerRuntimes owners, CurrentIdentity identity, CancellationToken token) =>
         {
             // Passive: the caller's own environment, reported as stopped rather than started to ask.
@@ -54,8 +54,8 @@ internal static class LanguagePackEndpoints
                     {
                         session.PackId,
                         session.PackVersion,
-                        // Keys are agent:<agent> or worktree:<agent>:<project>:<conversation>:<mode>.
-                        agentId = session.RootKey.Split(':')[1],
+                        // Keys are agent:<agent> or worktree:<agent>:<project>:<conversation>:<mode>. The kind is instance
+                        // health; which account's agent holds the session is private (spec 7.1).
                         root = session.RootKey.Split(':')[0],
                         session.State,
                         session.RssBytes,
@@ -79,7 +79,7 @@ internal static class LanguagePackEndpoints
                     sessions = Array.Empty<object>()
                 });
             }
-        });
+        }).RequireAdministrator();
         return app;
     }
 

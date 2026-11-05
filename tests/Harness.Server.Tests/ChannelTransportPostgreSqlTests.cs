@@ -557,12 +557,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
+            // A provider that can be steered is the account's own native one.
             await ExecuteAsync(connectionString, """
-                UPDATE providers p
-                SET type='codex', base_url=NULL, configuration='{}'::jsonb
-                FROM conversations c
-                WHERE c.id=@id AND c.owner_user_id=@owner
-                  AND p.id=c.provider_id AND p.owner_user_id=c.owner_user_id;
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
+                VALUES (gen_random_uuid(), @owner, 'Steerable', 'codex', NULL, 'test-model', 120, TRUE, 0, '{}'::jsonb);
+                UPDATE conversations SET provider_id=(SELECT id FROM providers WHERE owner_user_id=@owner AND name='Steerable')
+                WHERE id=@id AND owner_user_id=@owner;
                 """, conversation.Id, owner.Id);
             var accountId = Guid.NewGuid();
             await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),

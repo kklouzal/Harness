@@ -171,14 +171,14 @@ public sealed partial class RunWorkerPostgreSqlTests
     [PostgreSqlFact]
     public async Task WithoutShellOrPathRulesNothingIsParsed()
     {
-        var fixture = await CreateFixture();
+        await using var schema = new PrivatePostgresSchema();
+        var fixture = await CreatePrivateInstanceFixture(schema);
         try
         {
             await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
             {
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
-                await using var clear = new NpgsqlCommand("DELETE FROM deny_rules WHERE owner_user_id=@owner", connection);
-                clear.Parameters.AddWithValue("owner", fixture.UserId);
+                await using var clear = new NpgsqlCommand("DELETE FROM deny_rules", connection);
                 await clear.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
             }
             using var missing = new BashParserLibrary(Path.Combine(Path.GetTempPath(), $"absent-{Guid.NewGuid():N}", BashParserLibrary.FileName));

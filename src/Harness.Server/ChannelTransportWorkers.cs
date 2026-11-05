@@ -1217,7 +1217,7 @@ internal sealed class ChannelInboxWorker(
             SELECT r.id, COALESCE(r.provider_type, p.type)
             FROM runs r
             INNER JOIN conversations c ON c.id=r.conversation_id AND c.owner_user_id=r.owner_user_id
-            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             INNER JOIN channel_inbound_events origin ON origin.id=r.channel_origin_event_id
                 AND origin.owner_user_id=r.owner_user_id
             WHERE r.owner_user_id=@owner AND r.conversation_id=@conversation

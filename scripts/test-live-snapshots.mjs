@@ -150,8 +150,9 @@ try {
     if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return route.fulfill({ json: { selectionRequired: false, scopes: [] } })
     if (pathname === `/api/conversations/${conversationId}/context-estimate`) return route.fulfill({ json: {
       contextMaximum: 8192, currentPromptTokens: 100, promptTokens: 100, candidateMessageTokens: 0, availableTokens: 8092 } })
-    if (pathname === '/api/providers') return route.fulfill({ json: [provider,
-      { ...provider, id: 'provider-b', name: 'Second provider', displayOrder: 1, isDefaultChat: false }] })
+    const fixtureProviders = [provider, { ...provider, id: 'provider-b', name: 'Second provider', displayOrder: 1, isDefaultChat: false }]
+    if (pathname === '/api/providers') return route.fulfill({ json: fixtureProviders.map((item) => ({ ...item, scope: 'instance' })) })
+    if (pathname === '/api/admin/providers') return route.fulfill({ json: { providers: fixtureProviders, unavailableDefaultRoles: [] } })
     if (pathname === '/api/provider-plugins') return route.fulfill({ json: [{ type: 'tensorfold', displayName: 'TensorFold', capabilities: 1,
       capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [
         { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null,

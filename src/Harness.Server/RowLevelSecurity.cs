@@ -27,6 +27,7 @@ internal static class RowLevelSecurity
         "side_question_calls", "skill_revision_tombstones", "skill_source_tombstones", "skills", "subagent_tasks",
         "tool_executions", "user_notification_events", "user_skill_settings", "web_push_deliveries", "web_push_subscriptions",
         "managed_attachment_retirements", "channel_inbound_events", "channel_message_mutations",
+        "native_provider_status",
     ];
 
     // Table, its foreign key column, parent table, parent key column.
@@ -75,7 +76,7 @@ internal static class RowLevelSecurity
         "harness_schema_version", "harness_schema_migrations", "runtime_settings", "channel_account_runtime", "channel_accounts",
         "channel_native_scope_permissions", "command_templates", "companion_instances", "language_pack_installations",
         "mcp_credentials", "mcp_oauth_flows", "mcp_server_prompts", "mcp_server_tools", "mcp_servers", "mcp_tool_definitions",
-        "provider_registry_imports", "channel_projection_checkpoints", "user_execution_runtimes", "web_push_endpoint_claims",
+        "provider_registry_imports", "provider_maintenance_requests", "provider_retirements", "channel_projection_checkpoints", "user_execution_runtimes", "web_push_endpoint_claims",
         // Reached before an owner is known (spec 10.2): opaque native addresses and IDs, no private content.
         "channel_routes", "channel_route_tombstones", "channel_event_receipts", "channel_topology_events",
         "channel_connection_maintenance",

@@ -121,7 +121,7 @@ internal sealed class ConversationCompactionMaintenance(
         ArgumentNullException.ThrowIfNull(contextProvider);
         ProviderCompactionService.ValidateCompactionHint(hint);
         cancellationToken.ThrowIfCancellationRequested();
-        if (contextProvider.OwnerUserId != ownerUserId)
+        if (!contextProvider.VisibleTo(ownerUserId))
             throw new ArgumentException(
                 "The context provider snapshot must belong to the conversation owner.",
                 nameof(contextProvider));

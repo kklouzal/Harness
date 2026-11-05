@@ -514,14 +514,11 @@ public sealed class RunSteeringPostgreSqlTests
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
-            UPDATE providers p
-            SET type=CASE WHEN @type='codex' THEN 'codex' ELSE p.type END,
-                base_url=CASE WHEN @type='codex' THEN NULL ELSE p.base_url END,
-                configuration=CASE WHEN @type='codex' THEN '{}'::jsonb
-                                   ELSE p.configuration END
-            FROM conversations c
-            WHERE c.id=@conversation AND c.owner_user_id=@owner
-              AND p.id=c.provider_id AND p.owner_user_id=c.owner_user_id;
+            INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
+            SELECT gen_random_uuid(), @owner, 'Steerable', 'codex', NULL, 'test-model', 120, TRUE, 0, '{}'::jsonb
+            WHERE @type='codex' AND NOT EXISTS (SELECT 1 FROM providers WHERE owner_user_id=@owner AND name='Steerable');
+            UPDATE conversations SET provider_id=(SELECT id FROM providers WHERE owner_user_id=@owner AND name='Steerable')
+            WHERE id=@conversation AND owner_user_id=@owner AND @type='codex';
 
             UPDATE runs
             SET status='running', started_at=clock_timestamp(), provider_type=@type
@@ -531,7 +528,7 @@ public sealed class RunSteeringPostgreSqlTests
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("run", runId);
         command.Parameters.AddWithValue("type", providerType);
-        Assert.True(await command.ExecuteNonQueryAsync() >= 2);
+        Assert.True(await command.ExecuteNonQueryAsync() >= (providerType == "codex" ? 2 : 1));
     }
 
     private static async Task<Guid> InsertPendingQuestionAsync(
