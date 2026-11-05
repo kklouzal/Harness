@@ -12,6 +12,11 @@ internal sealed class InteractiveSessionManager(
     private readonly Dictionary<(Guid AgentId, Guid RunId), PendingStart> _startingRuns = [];
     private bool _stopping;
 
+    internal int LiveSessionCount
+    {
+        get { lock (_gate) return _sessions.Count + _startingRuns.Count; }
+    }
+
     internal async Task<InteractiveResult> ExecuteAsync(
         Guid agentId,
         Guid runId,

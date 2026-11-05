@@ -144,6 +144,23 @@ internal static class AccountDirectory
     internal static Task<IReadOnlyList<Guid>> AllOwnersAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM users ORDER BY id", cancellationToken);
 
+    internal static async Task<bool> IsActiveAsync(string connectionString, Guid owner, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT state = 'active' FROM users WHERE id = @owner", connection);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    internal static async Task<IReadOnlyList<string>> NetworkAllowlistAsync(string connectionString, Guid owner, CancellationToken cancellationToken)
+    {
+        await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT ARRAY(SELECT host(c) || '/' || masklen(c) FROM unnest(network_allowlist) AS c) FROM users WHERE id = @owner", connection);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken) as string[] ?? [];
+    }
+
     private static async Task<IReadOnlyList<Guid>> ReadAsync(string connectionString, string sql, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);

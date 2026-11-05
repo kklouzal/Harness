@@ -1,0 +1,145 @@
+/// <summary>
+/// The fixed owner Pod (spec 12-14): an execution container and a native-provider worker, separate process
+/// namespaces, disjoint mounts, no API token, and one narrow initializer. No field comes from a request;
+/// the admission policy checks the same shape, so a change here needs one there.
+/// </summary>
+internal static class OwnerPodTemplate
+{
+    internal const string ManagedByLabel = "app.kubernetes.io/managed-by";
+    internal const string ManagedByValue = "harness-server";
+    internal const string OwnerLabel = "harness.kklouzal.com/owner";
+    internal const string GenerationLabel = "harness.kklouzal.com/generation";
+    private const long WorkspaceUid = 1654;
+
+    internal static object Build(OwnerRuntimeSettings settings, Guid owner, Guid generation)
+    {
+        var name = OwnerRuntimeSettings.PodName(owner, generation);
+        var hardened = new
+        {
+            runAsUser = WorkspaceUid,
+            runAsGroup = WorkspaceUid,
+            runAsNonRoot = true,
+            allowPrivilegeEscalation = false,
+            readOnlyRootFilesystem = true,
+            capabilities = new { drop = new[] { "ALL" } },
+            seccompProfile = new { type = "RuntimeDefault" }
+        };
+        object[] identityEnv =
+        [
+            new { name = "HARNESS_RUNTIME_OWNER", value = owner.ToString("D") },
+            new { name = "HARNESS_RUNTIME_GENERATION", value = generation.ToString("D") },
+            new { name = "HARNESS_RUNTIME_POD_UID", valueFrom = new { fieldRef = new { fieldPath = "metadata.uid" } } }
+        ];
+        return new Dictionary<string, object?>
+        {
+            ["apiVersion"] = "v1",
+            ["kind"] = "Pod",
+            ["metadata"] = new
+            {
+                name,
+                @namespace = settings.Namespace,
+                labels = new Dictionary<string, string>
+                {
+                    [ManagedByLabel] = ManagedByValue,
+                    [OwnerLabel] = owner.ToString("D"),
+                    [GenerationLabel] = generation.ToString("D")
+                }
+            },
+            ["spec"] = new
+            {
+                restartPolicy = "Never",
+                automountServiceAccountToken = false,
+                enableServiceLinks = false,
+                shareProcessNamespace = false,
+                hostNetwork = false,
+                hostPID = false,
+                hostIPC = false,
+                nodeSelector = new Dictionary<string, string> { ["kubernetes.io/hostname"] = settings.Node },
+                terminationGracePeriodSeconds = (long)settings.TerminationGrace.TotalSeconds,
+                initContainers = new object[]
+                {
+                    new
+                    {
+                        name = "prepare-owner-root",
+                        image = settings.ExecutionImage,
+                        command = new[] { "/bin/sh", "-ceu", "chown root:1654 /workspaces && chmod 1770 /workspaces" },
+                        securityContext = new
+                        {
+                            runAsUser = 0L,
+                            runAsNonRoot = false,
+                            allowPrivilegeEscalation = false,
+                            readOnlyRootFilesystem = true,
+                            capabilities = new { drop = new[] { "ALL" }, add = new[] { "CHOWN", "FOWNER" } },
+                            seccompProfile = new { type = "RuntimeDefault" }
+                        },
+                        volumeMounts = new object[] { new { name = "workspaces", mountPath = "/workspaces" } }
+                    }
+                },
+                containers = new object[]
+                {
+                    new
+                    {
+                        name = "exec",
+                        image = settings.ExecutionImage,
+                        env = identityEnv,
+                        securityContext = hardened,
+                        resources = new
+                        {
+                            requests = new { cpu = "50m", memory = "128Mi" },
+                            limits = new { cpu = "2", memory = "3Gi" }
+                        },
+                        startupProbe = new { exec = new { command = HealthCommand(OwnerRuntimeSettings.ExecutionControlInPod) }, periodSeconds = 1, failureThreshold = 110 },
+                        volumeMounts = new object[]
+                        {
+                            new { name = "workspaces", mountPath = "/workspaces", mountPropagation = "HostToContainer" },
+                            new { name = "tools", mountPath = "/opt/harness-tools", readOnly = true },
+                            new { name = "exec-control", mountPath = OwnerRuntimeSettings.ExecutionControlInPod },
+                            new { name = "exec-tmp", mountPath = "/tmp" },
+                            new { name = "exec-shm", mountPath = "/dev/shm" }
+                        }
+                    },
+                    new
+                    {
+                        name = "native",
+                        image = settings.NativeImage,
+                        env = identityEnv,
+                        securityContext = hardened,
+                        resources = new
+                        {
+                            requests = new { cpu = "50m", memory = "128Mi" },
+                            limits = new { cpu = "1", memory = "1Gi" }
+                        },
+                        startupProbe = new { exec = new { command = HealthCommand(OwnerRuntimeSettings.NativeControlInPod) }, periodSeconds = 1, failureThreshold = 110 },
+                        volumeMounts = new object[]
+                        {
+                            new { name = "native-home", mountPath = "/var/lib/harness/native" },
+                            new { name = "native-control", mountPath = OwnerRuntimeSettings.NativeControlInPod },
+                            new { name = "native-tmp", mountPath = "/tmp" },
+                            new { name = "native-shm", mountPath = "/dev/shm" }
+                        }
+                    }
+                },
+                volumes = new object[]
+                {
+                    HostDirectory("workspaces", settings.HostOwnerRoot(owner)),
+                    HostDirectory("tools", settings.HostToolsRoot),
+                    HostDirectory("exec-control", settings.HostControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentExecution)),
+                    Memory("exec-tmp", "1Gi"),
+                    Memory("exec-shm", "1Gi"),
+                    HostDirectory("native-home", settings.HostNativeHome(owner)),
+                    HostDirectory("native-control", settings.HostControlLeaf(owner, generation, OwnerRuntimeSettings.ComponentNative)),
+                    Memory("native-tmp", "256Mi"),
+                    Memory("native-shm", "64Mi")
+                }
+            }
+        };
+    }
+
+    // Tokenless and content-free. Anything bearing a secret stays off argv, where sandboxed commands could read /proc.
+    private static string[] HealthCommand(string controlDirectory) =>
+        ["/usr/bin/curl", "--fail", "--silent", "--max-time", "2", "--unix-socket", $"{controlDirectory}/{OwnerRuntimeSettings.SocketFileName}", "http://runtime/healthz"];
+
+    private static object HostDirectory(string name, string path) => new { name, hostPath = new { path, type = "Directory" } };
+
+    private static object Memory(string name, string size) => new { name, emptyDir = new { medium = "Memory", sizeLimit = size } };
+}

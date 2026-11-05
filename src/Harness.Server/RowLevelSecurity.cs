@@ -75,7 +75,7 @@ internal static class RowLevelSecurity
         "harness_schema_version", "harness_schema_migrations", "runtime_settings", "channel_account_runtime", "channel_accounts",
         "channel_native_scope_permissions", "command_templates", "companion_instances", "language_pack_installations",
         "mcp_credentials", "mcp_oauth_flows", "mcp_server_prompts", "mcp_server_tools", "mcp_servers", "mcp_tool_definitions",
-        "provider_registry_imports", "channel_projection_checkpoints",
+        "provider_registry_imports", "channel_projection_checkpoints", "user_execution_runtimes",
     ];
 
     private static string Policy(string table, string predicate) => $"""

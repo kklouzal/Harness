@@ -82,6 +82,21 @@ internal sealed class KubernetesApiClient : IDisposable
         if (!response.IsSuccessStatusCode) await ThrowApiFailureAsync(response, cancellationToken);
     }
 
+    // Deletes only that exact incarnation: a recycled name with another UID answers 409, which this reports.
+    internal async Task DeleteWithUidAsync(string path, string uid, CancellationToken cancellationToken)
+    {
+        using var request = await CreateRequestAsync(HttpMethod.Delete, path, cancellationToken);
+        request.Content = JsonContent(new
+        {
+            apiVersion = "v1",
+            kind = "DeleteOptions",
+            preconditions = new { uid }
+        }, "application/json");
+        using var response = await SendAsync(request, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound) return;
+        if (!response.IsSuccessStatusCode) await ThrowApiFailureAsync(response, cancellationToken);
+    }
+
     private static ByteArrayContent JsonContent(object resource, string mediaType)
     {
         var content = new ByteArrayContent(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(resource, JsonOptions)));

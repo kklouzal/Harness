@@ -1,0 +1,82 @@
+/// <summary>
+/// Deployment configuration of owner Pods. Nothing here is a user input. Paths are as the server sees
+/// them unless named Host: the Pod template mounts host paths, the server its own aliases.
+/// </summary>
+internal sealed record OwnerRuntimeSettings(
+    string Namespace,
+    string Node,
+    string ExecutionImage,
+    string NativeImage,
+    string HostWorkspaceRoot,
+    string HostNativeRoot,
+    string HostControlRoot,
+    string HostToolsRoot,
+    string ServerWorkspaceRoot,
+    string ServerNativeRoot,
+    string ServerControlRoot,
+    int MaximumActivePods,
+    TimeSpan IdleTimeout,
+    TimeSpan StartupDeadline,
+    TimeSpan TerminationGrace)
+{
+    internal const int MaximumSocketPathBytes = 107;
+    internal const string ExecutionControlInPod = "/run/harness-exec";
+    internal const string NativeControlInPod = "/run/harness-native";
+    internal const string ComponentExecution = "exec";
+    internal const string ComponentNative = "native";
+    internal const string SocketFileName = "runtime.sock";
+    internal const string TokenFileName = "token";
+    internal const string BackingMarkerName = ".harness-backing";
+
+    internal static OwnerRuntimeSettings? FromConfiguration(IConfiguration configuration)
+    {
+        var section = configuration.GetSection("Execution");
+        var ns = section["Namespace"];
+        if (string.IsNullOrWhiteSpace(ns)) return null;
+        var settings = new OwnerRuntimeSettings(
+            ns,
+            Required(section, "Node"),
+            Required(section, "ExecutionImage"),
+            Required(section, "NativeImage"),
+            Required(section, "HostWorkspaceRoot"),
+            Required(section, "HostNativeRoot"),
+            Required(section, "HostControlRoot"),
+            Required(section, "HostToolsRoot"),
+            Required(section, "ServerWorkspaceRoot"),
+            Required(section, "ServerNativeRoot"),
+            Required(section, "ServerControlRoot"),
+            section.GetValue("MaximumActivePods", 6),
+            TimeSpan.FromSeconds(section.GetValue("IdleTimeoutSeconds", 600)),
+            TimeSpan.FromSeconds(section.GetValue("StartupDeadlineSeconds", 120)),
+            TimeSpan.FromSeconds(section.GetValue("TerminationGraceSeconds", 60)));
+        settings.Validate();
+        return settings;
+    }
+
+    private static string Required(IConfigurationSection section, string key) =>
+        ConfigurationValue.Required(section[key], $"Execution:{key}");
+
+    internal void Validate()
+    {
+        if (MaximumActivePods < 1) throw new InvalidOperationException("Execution:MaximumActivePods must be at least 1.");
+        // Validated at the longest possible value, before any Pod exists: no transport fallback.
+        var longest = ControlSocketPath(Guid.Empty, Guid.Empty, ComponentNative);
+        if (System.Text.Encoding.UTF8.GetByteCount(longest) > MaximumSocketPathBytes)
+            throw new InvalidOperationException(
+                $"Execution:ServerControlRoot makes a control socket path longer than {MaximumSocketPathBytes} bytes.");
+    }
+
+    internal string ServerOwnerRoot(Guid owner) => Path.Combine(ServerWorkspaceRoot, "users", owner.ToString("D"));
+    internal string HostOwnerRoot(Guid owner) => $"{HostWorkspaceRoot}/users/{owner:D}";
+    internal string ServerNativeHome(Guid owner) => Path.Combine(ServerNativeRoot, owner.ToString("D"));
+    internal string HostNativeHome(Guid owner) => $"{HostNativeRoot}/{owner:D}";
+    internal string ServerControlLeaf(Guid owner, Guid generation, string component) =>
+        Path.Combine(ServerControlRoot, owner.ToString("D"), generation.ToString("D"), component);
+    internal string HostControlLeaf(Guid owner, Guid generation, string component) =>
+        $"{HostControlRoot}/{owner:D}/{generation:D}/{component}";
+    internal string ControlSocketPath(Guid owner, Guid generation, string component) =>
+        Path.Combine(ServerControlLeaf(owner, generation, component), SocketFileName);
+    internal string ControlTokenPath(Guid owner, Guid generation, string component) =>
+        Path.Combine(ServerControlLeaf(owner, generation, component), TokenFileName);
+    internal static string PodName(Guid owner, Guid generation) => $"harness-owner-{owner:N}-{generation.ToString("N")[..12]}";
+}

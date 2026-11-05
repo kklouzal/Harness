@@ -28,6 +28,9 @@ internal interface IExecRuntime
     // Optional metadata; older/test runtimes must not substitute host resources.
     Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
         Task.FromResult(ExecutionResourceBudget.Unknown);
+    /// <summary>What pins the Pod: tracked executions, terminals, browsers and compressions still alive.</summary>
+    Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(new ExecLiveWork(0, 0, 0, false));
 
     Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
         Task.FromResult<RuntimeLifecycleSnapshot?>(null);
@@ -102,6 +105,14 @@ internal interface IExecRuntime
     Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
         throw new NotSupportedException("Runtime does not implement language-server control; nothing was sent.");
 }
+
+internal sealed record ExecLiveWork(int TrackedExecutions, int InteractiveSessions, int BrowserSessions, bool MediaCompression)
+{
+    internal bool HasLiveWork => TrackedExecutions > 0 || InteractiveSessions > 0 || BrowserSessions > 0 || MediaCompression;
+}
+
+/// <summary>The exact identity a generation's component proves after authenticating.</summary>
+internal sealed record ExecRuntimeIdentity(Guid Owner, Guid Generation, string PodUid, int Protocol, RuntimeIdentity Runtime);
 
 internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
 {
@@ -294,11 +305,41 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         };
     }
 
+    /// <summary>One generation's runtime: its exact socket and token, for that generation's lifetime.</summary>
+    internal ExecRuntimeClient(string socketPath, string tokenPath)
+    {
+        _tokenPath = tokenPath;
+        _client = new HttpClient(UnixSocketHttp.Handler(socketPath))
+        {
+            BaseAddress = new Uri("http://harness-exec-runtime/"),
+            Timeout = System.Threading.Timeout.InfiniteTimeSpan,
+            MaxResponseContentBufferSize = MaximumRuntimeResponseBytes
+        };
+    }
+
     internal ExecRuntimeClient(HttpClient client, string tokenPath, TimeProvider? timeProvider = null)
     {
         _client = client;
         _tokenPath = tokenPath;
         _timeProvider = timeProvider ?? TimeProvider.System;
+    }
+
+    public async Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken)
+    {
+        await EnsureTokenAsync(cancellationToken);
+        using var response = await _client.GetAsync("v1/live-work", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<ExecLiveWork>(RuntimeJson, cancellationToken)
+            ?? throw new InvalidOperationException("The execution runtime returned no live-work state.");
+    }
+
+    internal async Task<ExecRuntimeIdentity> GetIdentityAsync(CancellationToken cancellationToken)
+    {
+        await EnsureTokenAsync(cancellationToken);
+        using var response = await _client.GetAsync("v1/identity", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadFromJsonAsync<ExecRuntimeIdentity>(RuntimeJson, cancellationToken)
+            ?? throw new InvalidOperationException("The execution runtime returned no identity.");
     }
 
     public async Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken)
@@ -779,6 +820,15 @@ internal static class ExecRuntimeHost
         await using var playwrightSessions = new PlaywrightSessionManager(
             workspaces, logger: app.Logger, sessionClosed: lifecycle.Add,
             admissionFence: fileExecutions.State().Fence, executionScopes: fileExecutions);
+        // Tokenless and content-free, for the kubelet's probes: a token on probe argv would be readable through /proc.
+        app.Use(async (context, next) =>
+        {
+            if (context.Request.Path.Equals("/healthz", StringComparison.Ordinal)) context.Response.StatusCode = StatusCodes.Status204NoContent;
+            else await next(context);
+        });
+        var runtimeOwner = Guid.Parse(Environment.GetEnvironmentVariable("HARNESS_RUNTIME_OWNER") ?? Guid.Empty.ToString());
+        var runtimeGeneration = Guid.Parse(Environment.GetEnvironmentVariable("HARNESS_RUNTIME_GENERATION") ?? Guid.Empty.ToString());
+        var runtimePodUid = Environment.GetEnvironmentVariable("HARNESS_RUNTIME_POD_UID") ?? "";
         app.Use(async (context, next) =>
         {
             if (!context.Request.Headers.TryGetValue("Authorization", out var authorization))
@@ -797,6 +847,11 @@ internal static class ExecRuntimeHost
             await next(context);
         });
         app.MapGet("/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));
+        app.MapGet("/v1/identity", () => Results.Ok(new ExecRuntimeIdentity(
+            runtimeOwner, runtimeGeneration, runtimePodUid, ExecRuntimeClient.ControlProtocolVersion, RuntimeIdentity.Current)));
+        app.MapGet("/v1/live-work", () => Results.Ok(new ExecLiveWork(
+            fileExecutions.State().Occupied, interactiveSessions.LiveSessionCount, playwrightSessions.LiveSessionCount,
+            MediaCompressionRunner.IsRunning)));
         app.MapGet("/v1/resources", () => Results.Ok(ExecutionResourceBudget.Read() with { Runtime = RuntimeIdentity.Current }));
         app.MapGet("/v1/lifecycle", () => Results.Ok(lifecycle.Read()));
         app.MapPost("/v1/lifecycle/ack", (RuntimeLifecycleAcknowledgement acknowledgement) =>

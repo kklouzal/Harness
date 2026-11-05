@@ -489,6 +489,12 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private readonly Action<PlaywrightSessionClosed>? _sessionClosed;
     private readonly object _sync = new();
     private readonly Dictionary<SessionKey, SessionEntry> _sessions = [];
+
+    internal int LiveSessionCount
+    {
+        get { lock (_sync) return _sessions.Count; }
+    }
+
     private ulong _lastSlotId;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _sweeper;

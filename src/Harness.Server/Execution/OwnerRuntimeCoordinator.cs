@@ -1,0 +1,426 @@
+using System.Collections.Concurrent;
+
+/// <summary>A held claim on a Ready generation: while any exists, the Pod is not idle-stopped.</summary>
+internal sealed class OwnerRuntimeLease : IAsyncDisposable
+{
+    private readonly Action _release;
+    private int _released;
+
+    internal OwnerRuntimeLease(Guid owner, Guid generation, IExecRuntime runtime, INativeWorkerClient native, Action release)
+    {
+        OwnerUserId = owner;
+        Generation = generation;
+        Runtime = runtime;
+        Native = native;
+        _release = release;
+    }
+
+    internal Guid OwnerUserId { get; }
+    internal Guid Generation { get; }
+    internal IExecRuntime Runtime { get; }
+    internal INativeWorkerClient Native { get; }
+
+    public ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _released, 1) == 0) _release();
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>Per-owner access to execution. Acquire starts the Pod when needed; TryRunning never does.</summary>
+internal interface IOwnerRuntimes
+{
+    Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken);
+    IExecRuntime? TryRunning(Guid owner);
+    INativeWorkerClient? TryRunningNative(Guid owner);
+    Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken);
+    void MarkActivity(Guid owner);
+}
+
+/// <summary>Connects to a generation's two components and proves each is the exact Pod the server expects.</summary>
+internal interface IOwnerRuntimeConnector
+{
+    Task<OwnerRuntimeConnection> ConnectAsync(Guid owner, Guid generation, string podUid, CancellationToken cancellationToken);
+    /// <summary>True when neither component accepts a connection: each is its container's PID 1, so its container's processes ended.</summary>
+    Task<bool> BothComponentsGoneAsync(Guid owner, Guid generation, CancellationToken cancellationToken);
+}
+
+internal sealed record OwnerRuntimeConnection(IExecRuntime Execution, INativeWorkerClient Native) : IAsyncDisposable
+{
+    public ValueTask DisposeAsync()
+    {
+        (Execution as IDisposable)?.Dispose();
+        (Native as IDisposable)?.Dispose();
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>Runs once a generation is connected, before any work is admitted to it.</summary>
+internal interface IOwnerRuntimeRecovery
+{
+    Task OnGenerationReadyAsync(Guid owner, IExecRuntime runtime, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// One owner, one Pod (spec 13). Concurrent requesters join one start. Admission, drain and capacity go
+/// through PostgreSQL conditional transitions, so a restarted server reconciles rather than overlaps. An
+/// identity that cannot be proved terminated stays reserved and blocks replacement: there is no
+/// force-delete-and-replace path and no fallback to another runtime.
+/// </summary>
+internal sealed class OwnerRuntimeCoordinator(
+    OwnerRuntimeSettings settings,
+    OwnerRuntimeStore store,
+    OwnerRuntimeFiles files,
+    IOwnerPodApi pods,
+    IOwnerRuntimeConnector connector,
+    IEnumerable<IOwnerRuntimeRecovery> recoveries,
+    IConfiguration configuration,
+    TimeProvider timeProvider,
+    ILogger<OwnerRuntimeCoordinator> logger) : BackgroundService, IOwnerRuntimes
+{
+    internal static readonly TimeSpan ReconcileInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(500);
+    internal const int MaximumWaitersPerOwner = 32;
+
+    private sealed class Entry(Guid owner)
+    {
+        internal Guid Owner { get; } = owner;
+        internal SemaphoreSlim Gate { get; } = new(1, 1);
+        internal volatile OwnerRuntimeConnection? Connection;
+        internal Guid Generation;
+        internal int Leases;
+        internal int Waiters;
+        internal long LastActivityTicks;
+        internal string? PodUid;
+    }
+
+    private readonly ConcurrentDictionary<Guid, Entry> _entries = new();
+    private readonly TaskCompletionSource _reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private Entry EntryFor(Guid owner) => _entries.GetOrAdd(owner, static key => new Entry(key));
+
+    public IExecRuntime? TryRunning(Guid owner) =>
+        _entries.TryGetValue(owner, out var entry) ? entry.Connection?.Execution : null;
+
+    public INativeWorkerClient? TryRunningNative(Guid owner) =>
+        _entries.TryGetValue(owner, out var entry) ? entry.Connection?.Native : null;
+
+    public void MarkActivity(Guid owner)
+    {
+        if (_entries.TryGetValue(owner, out var entry))
+            Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
+    }
+
+    public async Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken)
+    {
+        var row = await store.GetAsync(owner, cancellationToken);
+        return row is null
+            ? new OwnerRuntimeStatus(OwnerRuntimeStates.Stopped, null, null, null, false)
+            : new OwnerRuntimeStatus(row.State, row.Generation, row.LastActivityAt, row.ReasonCode, row.State == OwnerRuntimeStates.Quarantined);
+    }
+
+    public async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
+    {
+        await _reconciled.Task.WaitAsync(cancellationToken);
+        if (purpose != OwnerRuntimePurpose.Settlement)
+        {
+            var active = await AccountDirectory.IsActiveAsync(ConnectionString, owner, cancellationToken);
+            if (!active)
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.AccountInactive, "This account cannot start work.");
+        }
+        var entry = EntryFor(owner);
+        if (Interlocked.Increment(ref entry.Waiters) > MaximumWaitersPerOwner)
+        {
+            Interlocked.Decrement(ref entry.Waiters);
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity, "Too much work is waiting for this execution environment.");
+        }
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(settings.StartupDeadline + settings.TerminationGrace);
+            await entry.Gate.WaitAsync(deadline.Token);
+            try
+            {
+                var connection = entry.Connection ?? await StartAsync(entry, deadline.Token);
+                Interlocked.Increment(ref entry.Leases);
+                Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
+                return new OwnerRuntimeLease(owner, entry.Generation, connection.Execution, connection.Native, () =>
+                {
+                    Interlocked.Decrement(ref entry.Leases);
+                    Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
+                });
+            }
+            finally { entry.Gate.Release(); }
+        }
+        finally { Interlocked.Decrement(ref entry.Waiters); }
+    }
+
+    private string ConnectionString => ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
+
+    private async Task<OwnerRuntimeConnection> StartAsync(Entry entry, CancellationToken cancellationToken)
+    {
+        var owner = entry.Owner;
+        var existing = await store.GetAsync(owner, cancellationToken);
+        if (existing is not null && existing.State != OwnerRuntimeStates.Stopped)
+        {
+            // Draining finishes first; a request during drain waits for the next generation, never the closing one.
+            if (existing.State == OwnerRuntimeStates.Draining)
+            {
+                await WaitForSettledAsync(entry, existing, cancellationToken);
+                existing = await store.GetAsync(owner, cancellationToken);
+            }
+            if (existing is not null && existing.State is OwnerRuntimeStates.Unavailable or OwnerRuntimeStates.Starting or OwnerRuntimeStates.Ready)
+                existing = await RetireUnusableAsync(existing, cancellationToken);
+            if (existing is not null && existing.State != OwnerRuntimeStates.Stopped)
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Quarantined,
+                    "This execution environment is waiting for its previous processes to be confirmed stopped.");
+        }
+
+        files.PrepareOwner(owner);
+        var allowlist = await AccountDirectory.NetworkAllowlistAsync(ConnectionString, owner, cancellationToken);
+        var generation = Guid.NewGuid();
+        var podName = OwnerRuntimeSettings.PodName(owner, generation);
+        var deadline = timeProvider.GetUtcNow() + settings.StartupDeadline;
+        var row = await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods, deadline, cancellationToken)
+            ?? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity,
+                "Every execution slot is in use. Try again when another environment has stopped.");
+        try
+        {
+            await pods.ApplyNetworkAllowlistAsync(owner, allowlist, cancellationToken);
+            files.PrepareGeneration(owner, generation);
+            var uid = await pods.CreatePodAsync(owner, generation, cancellationToken);
+            entry.PodUid = uid;
+            await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Starting, uid, null, deadline, cancellationToken);
+            await WaitForRunningAsync(podName, deadline, cancellationToken);
+            var connection = await connector.ConnectAsync(owner, generation, uid, cancellationToken);
+            foreach (var recovery in recoveries)
+                await recovery.OnGenerationReadyAsync(owner, connection.Execution, cancellationToken);
+            await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Ready, uid, null, null, cancellationToken);
+            entry.Generation = generation;
+            entry.Connection = connection;
+            return connection;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Owner runtime start failed for generation {Generation}", generation);
+            // The Pod may exist. Its identity stays reserved until termination is established.
+            await store.TransitionAsync(owner, generation, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "start_failed", null, CancellationToken.None);
+            throw exception as OwnerRuntimeUnavailableException ?? new OwnerRuntimeUnavailableException(
+                OwnerRuntimeUnavailableException.StartFailed, "The execution environment did not start.");
+        }
+    }
+
+    private async Task WaitForRunningAsync(string podName, DateTimeOffset deadline, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var pod = await pods.GetPodAsync(podName, cancellationToken);
+            if (pod is { AllRunning: true }) return;
+            if (pod is { Terminated: true } || pod?.Phase is "Failed" or "Succeeded")
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "The execution environment exited during startup.");
+            if (timeProvider.GetUtcNow() >= deadline)
+                throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed,
+                    pod?.WaitingReason is { } reason ? $"The execution environment did not start in time ({reason})." : "The execution environment did not start in time.");
+            await Task.Delay(PollInterval, timeProvider, cancellationToken);
+        }
+    }
+
+    private async Task WaitForSettledAsync(Entry entry, OwnerRuntimeRow row, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            var current = await store.GetAsync(entry.Owner, cancellationToken);
+            if (current is null || current.State != OwnerRuntimeStates.Draining || current.Generation != row.Generation) return;
+            await Task.Delay(PollInterval, timeProvider, cancellationToken);
+        }
+    }
+
+    /// <summary>A generation this process cannot use: settle it if its end can be proved, else it stays and blocks.</summary>
+    private async Task<OwnerRuntimeRow?> RetireUnusableAsync(OwnerRuntimeRow row, CancellationToken cancellationToken)
+    {
+        if (row.Generation is not { } generation || row.PodName is null) return row;
+        var pod = await pods.GetPodAsync(row.PodName, cancellationToken);
+        if (pod is null)
+        {
+            // API absence alone is not proof. A generation that recorded no Pod UID never reached a create that returned;
+            // the sockets give direct evidence for one that did.
+            if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
+            {
+                await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+                return await store.GetAsync(row.OwnerUserId, cancellationToken);
+            }
+            await store.TransitionAsync(row.OwnerUserId, generation, row.State, OwnerRuntimeStates.Quarantined, null, "termination_unproved", null, cancellationToken);
+            return await store.GetAsync(row.OwnerUserId, cancellationToken);
+        }
+        if (!pod.Terminated)
+            await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+        return await store.GetAsync(row.OwnerUserId, cancellationToken);
+    }
+
+    private async Task SettleStoppedAsync(Guid owner, Guid generation, CancellationToken cancellationToken)
+    {
+        if (!await store.MarkStoppedAsync(owner, generation, cancellationToken)) return;
+        files.RetireGeneration(owner, generation);
+        if (_entries.TryGetValue(owner, out var entry) && entry.Generation == generation)
+        {
+            var connection = entry.Connection;
+            entry.Connection = null;
+            if (connection is not null) await connection.DisposeAsync();
+        }
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await ReconcileAtStartupAsync(stoppingToken);
+        _reconciled.TrySetResult();
+        using var timer = new PeriodicTimer(ReconcileInterval, timeProvider);
+        while (await timer.WaitForNextTickAsync(stoppingToken))
+        {
+            try { await ReconcileOnceAsync(stoppingToken); }
+            catch (Exception exception) when (exception is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Owner runtime reconciliation failed; retrying.");
+            }
+        }
+    }
+
+    // Rebuilds reservations from durable rows and every actual Pod, including generations no row knows about,
+    // before admitting anything. Live Pods are connected, not replaced.
+    internal async Task ReconcileAtStartupAsync(CancellationToken cancellationToken)
+    {
+        var actual = await pods.ListPodsAsync(cancellationToken);
+        var rows = await store.ListLiveAsync(cancellationToken);
+        var known = rows.Where(row => row.PodName is not null).ToDictionary(row => row.PodName!, StringComparer.Ordinal);
+        foreach (var pod in actual)
+        {
+            if (known.ContainsKey(pod.Name)) continue;
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Deleting owner Pod {Pod}: no durable generation claims it.", pod.Name);
+            await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+        }
+        foreach (var row in rows)
+        {
+            if (row.State is OwnerRuntimeStates.Ready && row.Generation is { } generation && row.PodUid is { } uid)
+            {
+                var pod = actual.FirstOrDefault(candidate => candidate.Name == row.PodName && candidate.Uid == uid);
+                if (pod is { AllRunning: true })
+                {
+                    try
+                    {
+                        var entry = EntryFor(row.OwnerUserId);
+                        var connection = await connector.ConnectAsync(row.OwnerUserId, generation, uid, cancellationToken);
+                        foreach (var recovery in recoveries)
+                            await recovery.OnGenerationReadyAsync(row.OwnerUserId, connection.Execution, cancellationToken);
+                        entry.Generation = generation;
+                        entry.PodUid = uid;
+                        entry.Connection = connection;
+                        Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
+                        continue;
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    {
+                        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not reconnect to generation {Generation}", generation);
+                    }
+                }
+                await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "reconnect_failed", null, cancellationToken);
+            }
+            else if (row.State == OwnerRuntimeStates.Starting && row.Generation is { } starting)
+            {
+                await store.TransitionAsync(row.OwnerUserId, starting, OwnerRuntimeStates.Starting, OwnerRuntimeStates.Unavailable, null, "server_restarted", null, cancellationToken);
+            }
+        }
+        await ReconcileOnceAsync(cancellationToken);
+    }
+
+    internal async Task ReconcileOnceAsync(CancellationToken cancellationToken)
+    {
+        foreach (var row in await store.ListLiveAsync(cancellationToken))
+        {
+            if (row.Generation is not { } generation || row.PodName is null) continue;
+            switch (row.State)
+            {
+                case OwnerRuntimeStates.Ready:
+                    await ReviewReadyAsync(row, generation, cancellationToken);
+                    break;
+                case OwnerRuntimeStates.Draining:
+                    await FinishDrainAsync(row, generation, cancellationToken);
+                    break;
+                case OwnerRuntimeStates.Unavailable:
+                case OwnerRuntimeStates.Quarantined:
+                    await TrySettleAsync(row, generation, cancellationToken);
+                    break;
+            }
+        }
+    }
+
+    private async Task ReviewReadyAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
+    {
+        var entry = EntryFor(row.OwnerUserId);
+        var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
+        if (pod is null || pod.Uid != row.PodUid || !pod.AllRunning)
+        {
+            // Failure of one container does not prove its sibling or external effects ended.
+            await DropConnectionAsync(entry, generation);
+            await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "component_failed", null, cancellationToken);
+            return;
+        }
+        if (Volatile.Read(ref entry.Leases) > 0 || entry.Connection is null) return;
+        var last = new DateTimeOffset(Volatile.Read(ref entry.LastActivityTicks), TimeSpan.Zero);
+        if (timeProvider.GetUtcNow() - last < settings.IdleTimeout) return;
+        if (!await entry.Gate.WaitAsync(0, cancellationToken)) return;
+        try
+        {
+            if (Volatile.Read(ref entry.Leases) > 0) return;
+            if (!await IsSettledForDrainAsync(entry.Connection!, cancellationToken)) return;
+            var drainDeadline = timeProvider.GetUtcNow() + settings.TerminationGrace;
+            if (!await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Draining, null, null, drainDeadline, cancellationToken)) return;
+            await DropConnectionAsync(entry, generation);
+            await pods.DeletePodAsync(row.PodName!, row.PodUid!, cancellationToken);
+        }
+        finally { entry.Gate.Release(); }
+    }
+
+    // A background service, terminal or browser is live work even with no output. Native settlement is checked the same way.
+    private static async Task<bool> IsSettledForDrainAsync(OwnerRuntimeConnection connection, CancellationToken cancellationToken)
+    {
+        var state = await connection.Execution.GetLiveWorkAsync(cancellationToken);
+        if (state.HasLiveWork) return false;
+        var native = await connection.Native.GetStateAsync(cancellationToken);
+        return !native.HasLiveWork;
+    }
+
+    private async Task FinishDrainAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
+    {
+        var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
+        // Our own graceful, UID-qualified delete was never forced, so the object leaves only after the kubelet ended the containers.
+        if (pod is null || pod.Uid != row.PodUid)
+        {
+            await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+            return;
+        }
+        if (row.TransitionDeadline is { } deadline && timeProvider.GetUtcNow() > deadline + settings.TerminationGrace)
+            await store.TransitionAsync(row.OwnerUserId, generation, OwnerRuntimeStates.Draining, OwnerRuntimeStates.Quarantined, null, "termination_overdue", null, cancellationToken);
+    }
+
+    private async Task TrySettleAsync(OwnerRuntimeRow row, Guid generation, CancellationToken cancellationToken)
+    {
+        var pod = await pods.GetPodAsync(row.PodName!, cancellationToken);
+        if (pod is not null)
+        {
+            if (pod.Terminated || pod.Phase is "Failed" or "Succeeded") await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+            else if (row.State == OwnerRuntimeStates.Unavailable) await pods.DeletePodAsync(pod.Name, pod.Uid, cancellationToken);
+            return;
+        }
+        if (await connector.BothComponentsGoneAsync(row.OwnerUserId, generation, cancellationToken))
+            await SettleStoppedAsync(row.OwnerUserId, generation, cancellationToken);
+    }
+
+    private async Task DropConnectionAsync(Entry entry, Guid generation)
+    {
+        if (entry.Generation != generation) return;
+        var connection = entry.Connection;
+        entry.Connection = null;
+        if (connection is not null) await connection.DisposeAsync();
+    }
+}
