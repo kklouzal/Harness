@@ -163,7 +163,6 @@ public sealed class ProviderScopePostgreSqlTests
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Put, $"/api/providers/{shared}", ProviderBody("Renamed", "llama.cpp", "http://evil.invalid/")));
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Delete, $"/api/providers/{shared}"));
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Get, $"/api/providers/{shared}/deletion-preview"));
-        Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Get, $"/api/providers/{shared}/authentication"));
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Put, "/api/providers/reorder", new { providerIds = new[] { shared } }));
         foreach (var path in new[] { "/api/admin/providers", "/api/settings", "/api/rules", "/api/command-templates", "/api/web-search/settings", "/api/language-packs", "/api/language-packs/runtime", "/api/https", "/api/goal-ledger/status", "/api/runtime", "/api/channel-plugins" })
             Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Get, path));

@@ -14,7 +14,7 @@ const DEFAULT_NATIVE_TIMEOUT_SECONDS = 120
 
 const stateLabel = (kind: NativeProviderKind): string => kind.status.state === 'signed_in'
   ? 'Signed in when last checked'
-  : kind.status.state === 'signed_out' ? 'Sign-in required when last checked' : 'Not checked yet'
+  : kind.status.state === 'sign_in_required' ? 'Sign-in required when last checked' : 'Not checked yet'
 
 export function ProvidersPanel({ active }: { active: boolean }) {
   const [providers, setProviders] = useState<AccountProviders | null>(null)

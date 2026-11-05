@@ -37,7 +37,7 @@ only in that owner's native-worker container ([Native worker](../../docs/executi
 When the native runtime reports its generic permanent refresh failure, that owner's Codex account needs a fresh sign-in:
 open Harness provider authentication and use Codex **Connect/Reconnect**. Removing a saved provider does not reset the
 owner's native account. The runtime does not report whether the refresh token expired, was reused or was revoked; do not
-infer it. The explicit read-only `/api/provider-plugins/codex/authentication/diagnostics` operation runs in the caller's own
+infer it. The explicit read-only `POST /api/provider-plugins/codex/authentication/diagnostics` operation runs in the caller's own
 worker, uses the real idle/exclusive native fence and completes only after qualified retirement, or reports
 unavailable/quarantine. Never run a competing app-server against a native home for diagnosis.
 

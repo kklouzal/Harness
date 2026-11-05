@@ -368,7 +368,8 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
 
     public static TheoryData<string> Violations => new()
     {
-        "unadvertised", "repeated", "out-of-order", "unknown-field", "after-terminal", "unadmitted", "oversized-frame", "negative-usage"
+        "unadvertised", "repeated", "out-of-order", "unknown-field", "after-terminal", "unadmitted", "oversized-frame", "negative-usage",
+        "padded-heartbeat", "padded-tool"
     };
 
     [Theory]
@@ -413,6 +414,14 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
                     await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Terminal,
                         Result: Done with { Usage = new(-1, 1, 0) }));
                     break;
+                // Heartbeats and tool calls are outside the stream bound, so anything riding along would be stream nothing counts.
+                case "padded-heartbeat":
+                    await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Heartbeat, Text: new string('x', 1024)));
+                    break;
+                case "padded-tool":
+                    await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Tool, Text: new string('x', 1024),
+                        Call: new("call-1", "exec", "{}"), Output: []));
+                    break;
             }
             await turn.HoldOpenAsync();
         });
@@ -443,18 +452,62 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, request, Token).WaitAsync(TimeSpan.FromSeconds(60), Token));
     }
 
+    // A normal tool frame, with the output that preceded its call, still dispatches; that output counts toward the stream's bound.
+    [Fact]
+    public async Task AToolFramesPrecedingOutputDispatchesWithItAndCountsAgainstTheStream()
+    {
+        var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
+        var output = new HarnessOutputItem[] { new(false, new string('a', 1024 * 1024)), new(true, new string('r', 1024 * 1024)) };
+        await using (var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Tool, Call: new("call-1", "exec", "{}"), Output: output));
+            await turn.ReadReplyAsync();
+            await turn.TerminalAsync(Done);
+        }))
+        {
+            IReadOnlyList<HarnessOutputItem>? seen = null;
+            var result = await worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, ToolRequest(provider, (invocation, _) =>
+            {
+                seen = invocation.PrecedingOutput;
+                return Task.FromResult(new HarnessToolResult("receipt", true));
+            }, "exec"), Token).WaitAsync(TimeSpan.FromSeconds(60), Token);
+            Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
+            Assert.Equal(output.Select(item => (item.Reasoning, item.Content)), seen!.Select(item => (item.Reasoning, item.Content)));
+        }
+
+        // Unanswered calls each holding 2 MiB of output: the stream's 64 MiB bound ends the turn before the callback limit could.
+        var dispatched = 0;
+        await using var flooding = await ScriptedWorker.StartAsync(async turn =>
+        {
+            for (var call = 0; call < NativeBridgeLimits.MaxOutstandingCallbacks; call++)
+                await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Tool, Call: new($"call-{call}", "exec", "{}"), Output: output));
+            await turn.HoldOpenAsync();
+        });
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => flooding.Client.ExecuteTurnAsync(TurnCall(provider), provider, ToolRequest(provider, async (_, token) =>
+        {
+            Interlocked.Increment(ref dispatched);
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new HarnessToolResult("unreachable", true);
+        }, "exec"), Token).WaitAsync(TimeSpan.FromSeconds(60), Token));
+        Assert.InRange(Volatile.Read(ref dispatched), 1, (int)(NativeBridgeLimits.MaxStreamBytes / (2 * 1024 * 1024)));
+    }
+
     [Fact]
     public async Task LossAfterADispatchedToolIsAnUnknownOutcomeAndTheToolIsNeverReplayed()
     {
         var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
         var dispatched = 0;
         var toolDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var moreRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var worker = await ScriptedWorker.StartAsync(async turn =>
         {
             await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Content, Text: "Partial."));
             await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Tool, Call: new("call-1", "exec", "{}"), Output: []));
             await toolDone.Task;
             await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Content, Text: "More."));
+            // An abort resets the connection, and a reset discards what the reader has not taken yet. A worker that vanishes
+            // mid-frame loses that frame, which is not what this test is about: it vanishes after the server read it.
+            await moreRead.Task;
             turn.Abort();
         });
         var request = new HarnessTurnRequest([HarnessMessage.User("Hello")], provider.Model, Tools: [Tool("exec")],
@@ -464,7 +517,11 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
                 toolDone.TrySetResult();
                 return Task.FromResult(new HarnessToolResult("effect happened", true));
             },
-            ContentDeltaCallback: _ => ValueTask.CompletedTask);
+            ContentDeltaCallback: delta =>
+            {
+                if (delta == "More.") moreRead.TrySetResult();
+                return ValueTask.CompletedTask;
+            });
 
         var failure = await Assert.ThrowsAsync<NativeBridgeLostException>(() =>
             worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, request, Token).WaitAsync(TimeSpan.FromSeconds(30), Token));
@@ -992,6 +1049,45 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         var refused = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ExecuteTurnAsync(provider,
             new([HarnessMessage.User("Hello")], provider.Model), Token));
         Assert.Contains("Sign in again", refused.Message, StringComparison.Ordinal);
+    }
+
+    // A settled Codex sign-in is verified once, by the worker that settled it. Every later poll, cancel or code answers from the
+    // record and last-known, as the endpoints' status read and the reconciler's catalog do: none of them acquires or asks the worker.
+    [Fact]
+    public async Task ASettledCodexSignInIsVerifiedOnceAndLaterFollowUpsWakeNothing()
+    {
+        var worker = await WorkerAsync();
+        var counting = new CountingWorker(worker.Client);
+        var runtimes = new TwoOwners((worker.Owner, counting));
+        var metadata = new InMemoryNativeMetadata();
+        var adapter = NativeAdapters.Codex(runtimes, metadata);
+        var actor = new ProviderAuthenticationActor(worker.Owner, null);
+
+        var challenge = await adapter.StartAuthenticationAsync(actor, Token);
+        Assert.Equal(1, runtimes.Acquisitions);
+        worker.FinishCodexLogin();
+        Assert.Equal(ProviderAuthenticationCompletionState.Succeeded,
+            (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+        // The first settled poll saved the account and its catalog, through the worker it already had.
+        var known = await metadata.ReadAsync(worker.Owner, ProviderTypes.Codex, Token);
+        Assert.True(known!.Authenticated);
+        Assert.NotNull(known.AccountVerifiedAt);
+        Assert.NotEmpty(known.Models!);
+        Assert.Equal(1, runtimes.Acquisitions);
+        var calls = counting.Calls;
+
+        for (var index = 0; index < 3; index++)
+        {
+            Assert.Equal(ProviderAuthenticationCompletionState.Succeeded,
+                (await adapter.PollAuthenticationAsync(actor, challenge.LoginId, TimeSpan.FromSeconds(10), Token)).State);
+            Assert.Equal(ProviderAuthenticationCompletionState.Succeeded, (await adapter.CancelAuthenticationAsync(actor, challenge.LoginId, Token)).State);
+            Assert.Equal(ProviderAuthenticationCompletionState.Succeeded,
+                (await adapter.SubmitAuthenticationCodeAsync(actor, challenge.LoginId, "late-code", Token)).State);
+            Assert.True((await adapter.RefreshAuthenticationStatusAsync(actor, Token)).Authenticated);
+            Assert.NotEmpty(await adapter.ReadVerifiedModelsAsync(worker.Owner, Token));
+        }
+        Assert.Equal(1, runtimes.Acquisitions);
+        Assert.Equal(calls, counting.Calls);
     }
 
     [Fact]
@@ -1633,6 +1729,28 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             Task.FromResult(new OwnerRuntimeStatus(OwnerRuntimeStates.Ready, Guid.NewGuid(), null, null, false));
         public void MarkActivity(Guid owner) { }
         public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) => GetStatusAsync(owner, cancellationToken);
+    }
+
+    /// <summary>A real worker whose sign-in and account calls are counted; anything else a test did not expect is refused.</summary>
+    private sealed class CountingWorker(INativeWorkerClient inner) : UnusedNativeWorker
+    {
+        private int _calls;
+        internal int Calls => Volatile.Read(ref _calls);
+        private T Counted<T>(T call)
+        {
+            Interlocked.Increment(ref _calls);
+            return call;
+        }
+        public override Task<NativeLoginStart> StartLoginAsync(NativeCall call, CancellationToken cancellationToken) => Counted(inner.StartLoginAsync(call, cancellationToken));
+        public override Task<NativeLoginCompletion> PollLoginAsync(NativeCall call, string loginId, TimeSpan wait, CancellationToken cancellationToken) =>
+            Counted(inner.PollLoginAsync(call, loginId, wait, cancellationToken));
+        public override Task<NativeLoginCompletion> CancelLoginAsync(NativeCall call, string loginId, CancellationToken cancellationToken) =>
+            Counted(inner.CancelLoginAsync(call, loginId, cancellationToken));
+        public override Task<NativeLoginCompletion> SubmitLoginCodeAsync(NativeCall call, string loginId, string authorizationCode, CancellationToken cancellationToken) =>
+            Counted(inner.SubmitLoginCodeAsync(call, loginId, authorizationCode, cancellationToken));
+        public override Task<NativeAuthStatusReply> ReadAuthenticationAsync(NativeCall call, CancellationToken cancellationToken) => Counted(inner.ReadAuthenticationAsync(call, cancellationToken));
+        public override Task<NativeCatalogReply> ListModelsAsync(NativeCall call, NativeProviderSnapshot provider, CancellationToken cancellationToken) =>
+            Counted(inner.ListModelsAsync(call, provider, cancellationToken));
     }
 
     /// <summary>A hostile or broken worker: real HTTP over a real socket, with whatever frames its script writes.</summary>

@@ -238,7 +238,7 @@ try {
             return { kind: plugin.type, displayName: plugin.displayName, models: [],
               configurations: providers.filter((provider) => provider.type === plugin.type).map((provider) => ({ id: provider.id, name: provider.name, model: provider.model,
                 requestTimeoutSeconds: provider.requestTimeoutSeconds, enabled: provider.enabled, displayOrder: provider.displayOrder, configuration: {}, isPersonalDefaultChat: false })),
-              status: { state: signedIn ? 'signed_in' : 'signed_out', accountType: null, displayIdentifier: signedIn ? account.displayIdentifier ?? `${plugin.type}@example.invalid` : null,
+              status: { state: signedIn ? 'signed_in' : 'sign_in_required', accountType: null, displayIdentifier: signedIn ? account.displayIdentifier ?? `${plugin.type}@example.invalid` : null,
                 planType: null, refreshFailed: false, verifiedAt: null } }
           }), defaultChat: { personalProviderId: null, instanceDefault: null, options: [] } } }
         : null

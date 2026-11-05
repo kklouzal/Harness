@@ -180,6 +180,20 @@ internal sealed class SkillLearningWorker(
         var selection = await store.SelectAsync(token);
         var job = selection.Job;
         if (job is null) return selection.MadeProgress;
+        // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
+        OwnerWorkFence.Scope? fenced = null;
+        if (ownerWork is not null)
+        {
+            try { fenced = await ownerWork.EnterActiveAsync(job.Owner, token); }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                // It lost that authority after it was chosen, and nothing has run: it waits, as for a busy provider.
+                await store.DeferAsync(job, token);
+                return true;
+            }
+        }
+        using var authorityScope = fenced;
+        var authority = fenced?.Token ?? token;
         try
         {
             if (job.Stage == "publish")
@@ -187,7 +201,7 @@ internal sealed class SkillLearningWorker(
                 await store.PublishAsync(job, token);
                 return true;
             }
-            var provider = await providers.GetDefaultSkillLearningAsync(job.Owner, token);
+            var provider = await providers.GetDefaultSkillLearningAsync(job.Owner, authority);
             if (provider is null || !provider.Enabled
                 || !adapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out _)
                 || !adapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out _)
@@ -201,12 +215,12 @@ internal sealed class SkillLearningWorker(
             // The in-process gate sees Harness's own foreground runs; the server's
             // reported load also covers other clients and queued work.
             if (loadGate is not null
-                && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.SkillLearning, token))
+                && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.SkillLearning, authority))
             {
                 await store.DeferAsync(job, token);
                 return true;
             }
-            var evidence = await store.LoadEvidenceAsync(job, token);
+            var evidence = await store.LoadEvidenceAsync(job, authority);
             if (evidence is null)
             {
                 await store.SaveAsync(job, "stale", job.State with { Candidate = null, Routines = [], Unresolved = [] }, token);
@@ -219,7 +233,7 @@ internal sealed class SkillLearningWorker(
                 case "discovery":
                     {
                         var submission = await CompleteAsync(job, provider, references, DiscoveryInput(job.State, references), SkillLearningContract.DiscoveryFunction,
-                            (output, corrections) => SkillLearningContract.Discovery(output, references, corrections), token);
+                            (output, corrections) => SkillLearningContract.Discovery(output, references, corrections), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         var discovery = submission.Value!;
                         var state = job.State with { Routines = discovery.Routines, Unresolved = discovery.Unresolved };
@@ -229,7 +243,7 @@ internal sealed class SkillLearningWorker(
                 case "distill":
                     {
                         var routine = job.State.Routines[job.State.RoutineIndex];
-                        var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, routine.Operation, token);
+                        var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, routine.Operation, authority);
                         var source = ModelInputJson.Serialize(new
                         {
                             instruction = "Distill exactly this one routine into a complete reusable procedure. Return candidates:[] if unsupported, already covered, redundant, unsafe, or dependent on missing evidence. Related skills come from the shared library across agents; they are comparison only, never evidence. Do not reintroduce a retired method or make a cosmetic variant. For a genuine supported refinement, supply one refinement item with existingSkillId and expectedRevision copied from related skills; for a new method use refinement:[]. Include all essential operations and verification within an 8 KiB rendered body.",
@@ -252,7 +266,7 @@ internal sealed class SkillLearningWorker(
                             if (candidate.ExistingSkillId is { } existing && !related.Any(s => s.Id == existing && s.Revision == candidate.ExpectedRevision))
                                 throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement did not match a supplied current revision.");
                             return candidate;
-                        }, token);
+                        }, authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         var parsed = submission.Value;
                         if (parsed.Candidate is null)
@@ -266,7 +280,7 @@ internal sealed class SkillLearningWorker(
                     }
                 case "review":
                     {
-                        var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, job.State.Candidate!.Title, token);
+                        var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, job.State.Candidate!.Title, authority);
                         // A refined title can stop matching its predecessor; review still needs the exact comparison revision.
                         if (job.State.ExistingSkillId is { } target && !related.Any(item => item.Id == target && item.Revision == job.State.ExpectedRevision))
                         {
@@ -296,7 +310,7 @@ internal sealed class SkillLearningWorker(
                             })
                         });
                         var submission = await CompleteAsync(job, provider, references, source, SkillLearningContract.ReviewFunction,
-                            (output, corrections) => SkillLearningContract.Review(output, reviewToken, references, corrections), token);
+                            (output, corrections) => SkillLearningContract.Review(output, reviewToken, references, corrections), authority);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         if (submission.Value.Approved)
                         {
@@ -406,9 +420,8 @@ internal sealed class SkillLearningWorker(
         // feedback result. Exact token admission still gates every call against the context window.
         var correctionLimit = HarnessTranscript.MeasureUtf8(messages) + (SkillLearningContract.MaxAttempts - 1L)
             * (SkillLearningContract.MaxResponseBytes + SkillLearningContract.MaxCorrectionFeedbackBytes);
-        // Ends with the account's authority as well as its own time (spec 16.3).
-        using var fenced = ownerWork?.Enter(job.Owner, token);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(fenced?.Token ?? token);
+        // The caller's token already ends with the account's authority (ProcessOneAsync).
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(provider.RequestTimeout);
         for (var attempt = job.Attempts; ; attempt++)
         {

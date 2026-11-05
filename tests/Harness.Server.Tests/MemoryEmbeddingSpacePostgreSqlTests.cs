@@ -342,6 +342,26 @@ public sealed partial class MemoryStorePostgreSqlTests
         Assert.Contains(fixture.OwnerB, visited);
     }
 
+    // One provider serves every owner: once one owner's vectors give a conclusive verdict, the pass does not ask the provider
+    // again with the next owner's samples (up to a hundred owners every ten minutes).
+    [PostgreSqlFact]
+    public async Task AGlobalPassStopsAskingOnceAVerdictIsConclusive()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+        var store = fixture.Store(handler);
+        await IndexAsync(fixture, store, await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "conclusive owner alpha"));
+        await IndexAsync(fixture, store, await fixture.InsertMessageAsync(fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "conclusive owner beta"));
+        var indexed = handler.Inputs.Count;
+
+        Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None));
+
+        var asked = handler.Inputs.Skip(indexed).ToArray();
+        Assert.NotEmpty(asked);
+        Assert.False(asked.Any(input => input.Contains("conclusive owner alpha", StringComparison.Ordinal))
+            && asked.Any(input => input.Contains("conclusive owner beta", StringComparison.Ordinal)));
+    }
+
     private static async Task IndexAsync(Fixture fixture, MemoryStore store, Guid sourceId)
     {
         await fixture.PrioritizeJobsAsync(sourceId);

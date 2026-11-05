@@ -302,14 +302,21 @@ internal static class AttachmentEndpoints
         }
     }
 
-    // The content leaves as one array, kept until the response has been written.
-    private static async Task<IResult?> ReserveForResponseAsync(NpgsqlConnection connection, string sizeSql, Guid id, Guid owner,
+    // The content leaves as one array, kept until the response has been written. The size is read in a scope of its own, closed
+    // before the wait: up to 32 waiters for up to 15 s each must not hold as many pooled connections idle in a transaction.
+    // The read that follows opens a new scope, whose owner predicate decides again.
+    private static async Task<IResult?> ReserveForResponseAsync(string connectionString, string sizeSql, Guid id, Guid owner,
         HttpResponse response, MediaMemoryGate memory, CancellationToken cancellationToken)
     {
-        await using var measure = new NpgsqlCommand(sizeSql, connection);
-        measure.Parameters.AddWithValue("id", id);
-        measure.Parameters.AddWithValue("owner", owner);
-        if (await measure.ExecuteScalarAsync(cancellationToken) is not int size) return Results.NotFound();
+        int size;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken))
+        await using (var measure = new NpgsqlCommand(sizeSql, ownerDb.Connection))
+        {
+            measure.Parameters.AddWithValue("id", id);
+            measure.Parameters.AddWithValue("owner", owner);
+            if (await measure.ExecuteScalarAsync(cancellationToken) is not int measured) return Results.NotFound();
+            size = measured;
+        }
         var lease = await memory.AcquireAsync(size, MediaMemoryGate.RequestWait, cancellationToken);
         if (lease is null) return MediaBusy(response, memory, size);
         response.RegisterForDispose(lease);
@@ -332,13 +339,13 @@ internal static class AttachmentEndpoints
             FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner AND message_id IS NOT NULL;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        if (await ReserveForResponseAsync(connection, """
+        var connectionString = configuration.GetConnectionString("Postgres")!;
+        if (await ReserveForResponseAsync(connectionString, """
             SELECT octet_length(content) FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner AND message_id IS NOT NULL;
             """, attachmentId, identity.User.Id, response, memory, cancellationToken) is { } refused) return refused;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", attachmentId);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -373,9 +380,8 @@ internal static class AttachmentEndpoints
             FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        if (await ReserveForResponseAsync(connection, generatedImage ? """
+        var connectionString = configuration.GetConnectionString("Postgres")!;
+        if (await ReserveForResponseAsync(connectionString, generatedImage ? """
             SELECT octet_length(a.content)
             FROM message_attachments a
             INNER JOIN tool_executions t ON t.id=a.source_tool_execution_id
@@ -384,7 +390,8 @@ internal static class AttachmentEndpoints
               AND t.provider_tool_name='image_generate' AND t.status='succeeded' AND a.kind='image';
             """ : "SELECT octet_length(content) FROM message_attachments WHERE id=@id AND owner_user_id=@owner;",
             id, identity.User.Id, response, memory, cancellationToken) is { } refused) return refused;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

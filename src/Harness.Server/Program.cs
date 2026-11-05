@@ -383,6 +383,8 @@ builder.Services.AddSingleton<ICommandModule, McpCommands>();
 builder.Services.AddHostedService<UpstreamWorker>();
 
 var app = builder.Build();
+// Settings an earlier version kept per account become the instance's once, here, before anything reads them.
+app.Services.GetRequiredService<WebSearchSettingsStore>().AdoptLegacyState();
 // Channel descriptors are a startup contract. Force the otherwise-lazy singleton
 // graph to snapshot and validate every installed plugin before serving requests.
 _ = app.Services.GetRequiredService<ChannelPluginDescriptorCatalog>().All;
@@ -506,7 +508,7 @@ app.MapGet("/api/provider/status", async (
         {
             provider = provider.Type,
             model = provider.Model,
-            status = FeatureEndpoints.LastKnownNativeStatus(known),
+            status = NativeAccountMetadata.StatusOf(known),
             verifiedAt = known?.AccountVerifiedAt,
             contextMaximum = (int?)null,
             contextCapabilityStatus = "unavailable",

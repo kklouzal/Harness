@@ -126,7 +126,7 @@ async function handle(server, route, labels) {
   if (pathname === '/api/account/providers') return reply({
     kinds: [
       { kind: 'codex', displayName: 'Codex', status: { state: 'unknown', accountType: null, displayIdentifier: null, planType: null, refreshFailed: false, verifiedAt: null }, models: [], configurations: [] },
-      { kind: 'claude-code', displayName: 'Claude Code', status: { state: 'signed_out', accountType: null, displayIdentifier: null, planType: null, refreshFailed: false, verifiedAt: stamp }, models: [], configurations: [] },
+      { kind: 'claude-code', displayName: 'Claude Code', status: { state: 'sign_in_required', accountType: null, displayIdentifier: null, planType: null, refreshFailed: false, verifiedAt: stamp }, models: [], configurations: [] },
     ],
     defaultChat: { personalProviderId: null, instanceDefault: null, options: [] },
   })
@@ -183,7 +183,7 @@ async function handle(server, route, labels) {
   if (pathname === '/api/devices/support') return reply({ available: false, code: 'hostname_missing', reason: 'Save a hostname in Settings > HTTPS first.', https: true, httpsUrl: null, companionUrl: null, payloadProblem: null, version: null, unsigned: true, targets: [], roots: [{ generation: 1, sha256: 'a'.repeat(64) }] })
   if (pathname === '/api/devices') return reply({ devices: [], pending: [] })
   // Administrator routes below.
-  if (pathname === '/api/admin/accounts' && method === 'GET') return reply([{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed])
+  if (pathname === '/api/admin/accounts' && method === 'GET') return reply([{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed, ...(server.removed ?? [])])
   if (pathname === '/api/admin/accounts' && method === 'POST') {
     if (server.freshRequired && !server.fresh) return reply({ error: 'Confirm your password to continue.', code: 'fresh_authentication_required' }, 403)
     const { username } = request.postDataJSON()
@@ -558,6 +558,17 @@ try {
     await mail.getByRole('button', { name: 'Save mail settings' }).click()
     await mail.getByText('Mail settings saved.').waitFor()
     assert.deepEqual(JSON.parse(sent('/api/admin/mail-settings').at(-1).body), { host: 'mail.example', port: 587, username: null, password: null, fromAddress: 'harness@example.test' })
+  })
+
+  await check('a deletion whose account row is gone stays listed by its ID with what it waits for, and offers no action', async () => {
+    server.removed = [{ id: 'removed-account-id', removed: true, state: 'deleting',
+      settlement: { kind: 'delete', phase: 'files', requestedAt: stamp, settledAt: stamp, attempts: 2, blocker: 'share_still_mounted', unresolvedRetirements: 0 } }]
+    await first.reload()
+    await first.getByRole('button', { name: /^Accounts/ }).click()
+    const row = first.locator('.accounts-row', { hasText: 'removed-account-id' })
+    await row.getByText('Removing its files: waiting (share_still_mounted)').waitFor()
+    assert.equal(await row.getByRole('button').count(), 0)
+    server.removed = []
   })
 
   await check('an antiforgery refusal refreshes the token, tells the person, and retries nothing', async () => {

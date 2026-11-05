@@ -645,6 +645,8 @@ internal sealed class ConversationWakeStore(
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
+        // Before anything else, as a run claim: the account row first, and a run is queued only for an active account.
+        if (!await AccountDirectory.HoldActiveAsync(connection, transaction, ownerUserId, cancellationToken)) return null;
         // Cron scheduling locks its job before its private conversation. Match
         // that order before this method later records cron_job_runs, otherwise a
         // due wake and scheduler tick could each hold the row the other needs.

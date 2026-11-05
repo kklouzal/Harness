@@ -10,9 +10,11 @@ import {
   decodeMailSettings,
   decodeManagedAccounts,
   type AuditEntry,
+  type AccountListEntry,
   type IssuedInvitation,
   type MailSettings,
   type ManagedAccount,
+  type RemovedAccount,
 } from './accountApi.ts'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { decodeRemoteRoots, parseRemoteRootLines, remoteRootLine, remoteRootPaths } from './remoteRoots.ts'
@@ -24,7 +26,7 @@ const stateLabels: Record<ManagedAccount['state'], string> = { pending: 'Invited
 const stateTones: Record<ManagedAccount['state'], string> = { pending: 'checking', active: 'reachable', disabled: 'unavailable', deleting: 'unavailable' }
 
 export function AccountsSettings({ request = api }: { request?: typeof api }) {
-  const [accounts, setAccounts] = useState<ManagedAccount[] | null>(null)
+  const [accounts, setAccounts] = useState<AccountListEntry[] | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [invitation, setInvitation] = useState<(IssuedInvitation & { username: string }) | null>(null)
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -50,7 +52,9 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
       {accounts?.length === 0 && <p className="muted">No accounts exist yet.</p>}
       {accounts && accounts.length > 0 && <ul className="accounts-list">
         {accounts.map((account) => <li key={account.id}>
-          <AccountRow account={account} onChanged={() => void load()} onInvitation={(issued) => setInvitation({ ...issued, username: account.username })} request={request} />
+          {'removed' in account
+            ? <RemovedAccountRow account={account} />
+            : <AccountRow account={account} onChanged={() => void load()} onInvitation={(issued) => setInvitation({ ...issued, username: account.username })} request={request} />}
         </li>)}
       </ul>}
     </section>
@@ -118,6 +122,15 @@ function CreateAccountForm({ onCreated, request }: { onCreated: (issued: IssuedI
       <div className="form-actions"><button disabled={busy || username.length === 0} type="submit">{busy ? 'Creating…' : 'Create account'}</button></div>
     </form>
   </section>
+}
+
+/** Its account row is gone, so there is nothing to act on: what is left to remove, and what it waits for. */
+function RemovedAccountRow({ account }: { account: RemovedAccount }) {
+  return <div className="accounts-row">
+    <strong>Deleted account <code className="accounts-row-id">{account.id}</code></strong>
+    <span className={`status-chip ${stateTones.deleting}`}>{stateLabels.deleting}</span>
+    <p className="muted" role="status">Removing its files{account.settlement.blocker ? `: waiting (${account.settlement.blocker})` : '…'}</p>
+  </div>
 }
 
 function AccountRow({ account, onChanged, onInvitation, request }: {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { allowlistRanges, decodeIssuedInvitation, decodeManagedAccounts, decodeOwnSessions } from './accountApi.ts'
+import { allowlistRanges, decodeIssuedInvitation, decodeManagedAccounts, decodeOwnSessions, type ManagedAccount } from './accountApi.ts'
 import { decodeClientBootstrap } from './clientBootstrap.ts'
 
 const valid = {
@@ -32,7 +32,7 @@ test('anything else in the projection is refused rather than guessed', () => {
 
 test('account rows decode to metadata only', () => {
   const row = { id: 'u1', username: 'alice', displayName: 'Alice', role: 'User', state: 'pending', createdAt: '2026-11-05T00:00:00Z', activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: ['10.0.0.0/8'], unexpected: 'dropped' }
-  const [account] = decodeManagedAccounts([row])
+  const [account] = decodeManagedAccounts([row]) as ManagedAccount[]
   assert.equal(account!.networkAllowlist[0], '10.0.0.0/8')
   assert.equal('unexpected' in account!, false)
   assert.equal(account!.settlement, null)
@@ -41,6 +41,11 @@ test('account rows decode to metadata only', () => {
   assert.deepEqual(decodeManagedAccounts([{ ...row, settlement: { phase: 'settled', blocker: null } }])[0]!.settlement, { phase: 'settled', blocker: null })
   for (const change of [{ role: 'Owner' }, { state: 'locked' }, { networkAllowlist: [1] }])
     assert.throws(() => decodeManagedAccounts([{ ...row, ...change }]), /invalid/, JSON.stringify(change))
+  // A deletion whose account row is gone carries no name, and decodes to no more than what it still owes.
+  const removed = { id: 'u2', removed: true, state: 'deleting', settlement: { kind: 'delete', phase: 'files', blocker: 'share_still_mounted', attempts: 2 } }
+  assert.deepEqual(decodeManagedAccounts([removed]), [{ id: 'u2', removed: true, settlement: { phase: 'files', blocker: 'share_still_mounted' } }])
+  for (const change of [{ state: 'active' }, { settlement: null }, { id: 1 }])
+    assert.throws(() => decodeManagedAccounts([{ ...removed, ...change }]), /invalid/, JSON.stringify(change))
   assert.equal(decodeOwnSessions([{ id: 's', createdAt: '2026-11-05T00:00:00Z', lastInteractiveAt: '2026-11-05T00:00:00Z', absoluteExpiresAt: '2026-11-12T00:00:00Z', clientLabel: null, current: true }])[0]!.current, true)
   assert.throws(() => decodeIssuedInvitation({ accountId: 'u1', expiresAt: '2026-11-05T00:00:00Z' }), /invalid/)
 })

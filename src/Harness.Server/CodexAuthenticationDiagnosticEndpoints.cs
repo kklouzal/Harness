@@ -1,7 +1,7 @@
 internal static class CodexAuthenticationDiagnosticEndpoints
 {
     internal static void MapCodexAuthenticationDiagnostics(this IEndpointRouteBuilder endpoints) =>
-        endpoints.MapGet("/api/provider-plugins/codex/authentication/diagnostics", ReadAsync);
+        endpoints.MapPost("/api/provider-plugins/codex/authentication/diagnostics", ReadAsync);
 
     private static async Task<IResult> ReadAsync(
         HttpContext context, CodexWorkerProviderAdapter adapter, CurrentIdentity identity, CancellationToken cancellationToken)

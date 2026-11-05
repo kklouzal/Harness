@@ -221,7 +221,6 @@ public sealed class EndpointClassificationTests
     private static readonly string[] SharedOrOwnNative =
     [
         "DELETE /api/providers/{providerId}",
-        "GET /api/providers/{providerId}/authentication",
         "GET /api/providers/{providerId}/deletion-preview",
         "POST /api/providers",
         "POST /api/providers/model-catalog",
@@ -233,7 +232,7 @@ public sealed class EndpointClassificationTests
     private static readonly string[] OwnNative =
     [
         "DELETE /api/provider-plugins/{providerType}/authentication/login/{loginId}",
-        "GET /api/provider-plugins/codex/authentication/diagnostics",
+        "POST /api/provider-plugins/codex/authentication/diagnostics",
         "GET /api/provider-plugins/{providerType}/authentication",
         "GET /api/provider-plugins/{providerType}/authentication/login/{loginId}",
         "POST /api/provider-plugins/{providerType}/authentication/login/{loginId}/code",

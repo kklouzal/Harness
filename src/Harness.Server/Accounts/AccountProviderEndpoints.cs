@@ -70,8 +70,8 @@ internal static class AccountProviderEndpoints
         {
             var kind = native.ProviderType;
             var (known, models) = await native.ReadLastKnownAsync(owner, cancellationToken);
-            // An unresolved sign-in reads as signed out: only a new sign-in continues from it.
-            var state = known?.NeedsSignIn == true ? "signed_out" : known?.Authenticated == true ? "signed_in" : "unknown";
+            // An unresolved sign-in needs a sign-in too: only a new one continues from it.
+            var state = NativeAccountMetadata.StatusOf(known);
             kinds.Add(new(kind, plugins.TryGet(kind, out var descriptor) ? descriptor.DisplayName : kind,
                 new(state, known?.AccountType, known?.DisplayIdentifier, known?.PlanType, known?.RefreshFailed == true, known?.AccountVerifiedAt),
                 models,

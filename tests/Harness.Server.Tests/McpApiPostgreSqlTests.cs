@@ -220,6 +220,12 @@ public sealed class McpApiPostgreSqlTests
                 defaultEnabled = true
             }), HttpStatusCode.Created);
             var id = server.GetProperty("id").GetGuid();
+            // Nothing is listed before an Administrator's Test or Refresh, and a consuming reconnect lists nothing (ledger MM3),
+            // so /mcp names what does.
+            var unlisted = (await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{existing.Id}/commands",
+                new { name = "mcp", arguments = "tools ref", requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK)).GetProperty("message").GetString();
+            Assert.Contains("An Administrator lists them with Test or Refresh", unlisted, StringComparison.Ordinal);
+            Assert.DoesNotContain("/mcp reconnect", unlisted, StringComparison.Ordinal);
             await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test", new { expectedRevision = 1 }), HttpStatusCode.OK);
             await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}/tools/echo", new { defaultEnabled = true }), HttpStatusCode.OK);
 

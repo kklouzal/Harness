@@ -17,6 +17,9 @@ export type ManagedAccount = {
   recoveryEmailConfirmed: boolean
   networkAllowlist: string[]
 }
+/** A deletion still finishing after its account row went (the purge removes it before the files): no name, only what it owes. */
+export type RemovedAccount = { id: string; removed: true; settlement: { phase: string, blocker: string | null } }
+export type AccountListEntry = ManagedAccount | RemovedAccount
 export type IssuedInvitation = { accountId: string; activationUrl: string; expiresAt: string }
 export type AuditEntry = { id: number; at: string; actorUserId: string | null; action: string; targetUserId: string | null; resourceClass: string | null; outcome: string }
 export type MailSettings = { configured: boolean; host: string | null; port: number | null; username: string | null; hasPassword: boolean; fromAddress: string | null }
@@ -45,7 +48,16 @@ export const decodeOwnSessions = (value: unknown): OwnSession[] => decodeRows(va
   return { id: row.id, createdAt: row.createdAt, lastInteractiveAt: row.lastInteractiveAt, absoluteExpiresAt: row.absoluteExpiresAt, clientLabel: row.clientLabel, current: row.current }
 }, 'Your sessions')
 
-export const decodeManagedAccounts = (value: unknown): ManagedAccount[] => decodeRows(value, (row) => {
+const decodeSettlement = (value: unknown): ManagedAccount['settlement'] => isRecord(value) && text(value.phase)
+  ? { phase: value.phase, blocker: text(value.blocker) ? value.blocker : null }
+  : null
+
+export const decodeManagedAccounts = (value: unknown): AccountListEntry[] => decodeRows(value, (row): AccountListEntry => {
+  if (isRecord(row) && row.removed === true) {
+    const settlement = decodeSettlement(row.settlement)
+    if (!text(row.id) || row.state !== 'deleting' || settlement === null) throw new Error('The account list returned an invalid response.')
+    return { id: row.id, removed: true, settlement }
+  }
   if (!isRecord(row) || !text(row.id) || !text(row.username) || !text(row.displayName)
       || (row.role !== 'User' && row.role !== 'Administrator')
       || !['pending', 'active', 'disabled', 'deleting'].includes(row.state as string)
@@ -54,9 +66,7 @@ export const decodeManagedAccounts = (value: unknown): ManagedAccount[] => decod
     throw new Error('The account list returned an invalid response.')
   return {
     id: row.id, username: row.username, displayName: row.displayName, role: row.role, state: row.state as ManagedAccount['state'],
-    settlement: isRecord(row.settlement) && text(row.settlement.phase)
-      ? { phase: row.settlement.phase, blocker: text(row.settlement.blocker) ? row.settlement.blocker : null }
-      : null,
+    settlement: decodeSettlement(row.settlement),
     createdAt: row.createdAt, activatedAt: row.activatedAt, recoveryEmailConfirmed: row.recoveryEmailConfirmed, networkAllowlist: row.networkAllowlist as string[],
   }
 }, 'The account list')
@@ -100,7 +110,7 @@ export const accountPaths = {
 export const allowlistRanges = (text: string): string[] => text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0)
 
 // Account → Providers (AccountProviderEndpoints.cs): Codex and Claude Code only, from last-known metadata.
-export type NativeProviderState = 'unknown' | 'signed_in' | 'signed_out'
+export type NativeProviderState = 'unknown' | 'signed_in' | 'sign_in_required'
 export type NativeProviderModel = { id: string; displayName: string | null }
 export type NativeProviderConfiguration = { id: string; name: string; model: string; requestTimeoutSeconds: number; enabled: boolean; displayOrder: number; isPersonalDefaultChat: boolean }
 export type NativeProviderKind = {
@@ -131,7 +141,7 @@ export function decodeAccountProviders(value: unknown): AccountProviders {
     if (!isRecord(item) || (item.kind !== 'codex' && item.kind !== 'claude-code') || !text(item.displayName) || !isRecord(item.status)
         || !Array.isArray(item.models) || !Array.isArray(item.configurations)) throw new Error(invalidProviders)
     const status = item.status
-    if ((status.state !== 'unknown' && status.state !== 'signed_in' && status.state !== 'signed_out') || !nullableText(status.accountType)
+    if ((status.state !== 'unknown' && status.state !== 'signed_in' && status.state !== 'sign_in_required') || !nullableText(status.accountType)
         || !nullableText(status.displayIdentifier) || !nullableText(status.planType) || typeof status.refreshFailed !== 'boolean'
         || !nullableDate(status.verifiedAt)) throw new Error(invalidProviders)
     return {

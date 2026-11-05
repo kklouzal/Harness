@@ -204,6 +204,18 @@ internal static class AccountDirectory
         return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
+    /// <summary>
+    /// Whether the account is active, holding its row FOR KEY SHARE until the caller's transaction ends, as run and job claims do
+    /// (ledger ML2). Work chosen from <see cref="ActiveOwnersAsync"/> creates nothing on that snapshot alone: a disablement either
+    /// waits for this transaction and then finds what it made, or committed first and this answers false.
+    /// </summary>
+    internal static async Task<bool> HoldActiveAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("SELECT 1 FROM users WHERE id = @owner AND state = 'active' FOR KEY SHARE", connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
     internal static async Task<IReadOnlyList<string>> NetworkAllowlistAsync(string connectionString, Guid owner, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);

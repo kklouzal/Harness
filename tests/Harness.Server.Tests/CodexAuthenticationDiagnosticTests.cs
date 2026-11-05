@@ -463,7 +463,7 @@ public sealed partial class CodexAppServerClientTests
             new("/unused", "/unused", CodexSettings.DefaultRequiredVersion), new ManualLoginClock());
         await using var app = new DiagnosticEndpointFactory(service);
         using var client = app.CreateClient();
-        using var response = await client.GetAsync("/api/provider-plugins/codex/authentication/diagnostics");
+        using var response = await client.PostAsync("/api/provider-plugins/codex/authentication/diagnostics", null);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
         var json = await response.Content.ReadAsStringAsync();
@@ -495,7 +495,7 @@ public sealed partial class CodexAppServerClientTests
             new("/unused", "/unused", CodexSettings.DefaultRequiredVersion), new ManualLoginClock());
         await using var app = new DiagnosticEndpointFactory(service);
         using var client = app.CreateClient();
-        using var response = await client.GetAsync("/api/provider-plugins/codex/authentication/diagnostics");
+        using var response = await client.PostAsync("/api/provider-plugins/codex/authentication/diagnostics", null);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         var json = await response.Content.ReadAsStringAsync();
         using var body = JsonDocument.Parse(json);
@@ -560,9 +560,9 @@ public sealed partial class CodexAppServerClientTests
             new("/unused", "/unused", CodexSettings.DefaultRequiredVersion), clock);
         await using var app = new DiagnosticEndpointFactory(service);
         using var client = app.CreateClient();
-        var request = client.GetAsync("/api/provider-plugins/codex/authentication/diagnostics");
+        var request = client.PostAsync("/api/provider-plugins/codex/authentication/diagnostics", null);
         await clock.Created.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        using (var busy = await client.GetAsync("/api/provider-plugins/codex/authentication/diagnostics"))
+        using (var busy = await client.PostAsync("/api/provider-plugins/codex/authentication/diagnostics", null))
         {
             Assert.Equal(HttpStatusCode.TooManyRequests, busy.StatusCode);
             Assert.Equal("no-store", busy.Headers.CacheControl?.ToString());
