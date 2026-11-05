@@ -227,8 +227,8 @@ public sealed class CodexProviderReconciliationTests
             new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Postgres"] = connectionString,
-                ["TrustedLan:IdentityKey"] = $"{prefix}-{Guid.NewGuid():N}",
-                ["TrustedLan:DisplayName"] = prefix,
+                ["TestDatabase:IdentityKey"] = $"{prefix}-{Guid.NewGuid():N}",
+                ["TestDatabase:DisplayName"] = prefix,
                 ["LlamaCpp:BaseUrl"] = $"https://{prefix}.invalid/root",
                 ["LlamaCpp:Model"] = $"{prefix}-model",
                 ["LlamaCpp:RequestTimeoutSeconds"] = "30"

@@ -49,7 +49,8 @@ roleRef:
 ---
 # Pins what can run here to the fixed template. Kubernetes RBAC cannot filter Pod creation by content, so
 # this is what stops a compromised server from mounting another owner's tree or a wider host path. Any
-# change to OwnerPodTemplate.cs needs one here; AC46's tests run allowed and rejected specifications.
+# change to OwnerPodTemplate.cs needs one here. OwnerRuntimeBoundaryTests compares the two; only staging runs allowed and
+# rejected specifications through a real API server (AC46).
 # The two image tags below are the release tag, rewritten with every other harness-*:<tag> by the release
 # procedure, and must equal Execution__ExecutionImage and Execution__NativeImage in server.yaml. The node
 # must equal Execution__Node there and the storage PVs' affinity.
@@ -95,6 +96,25 @@ spec:
         }
     - name: memoryVolumes
       expression: "['exec-tmp', 'exec-shm', 'native-tmp', 'native-shm']"
+    - name: execMounts
+      expression: >-
+        {
+          'workspaces': '/workspaces',
+          'tools': '/opt/harness-tools',
+          'exec-control': '/run/harness-exec',
+          'exec-tmp': '/tmp',
+          'exec-shm': '/dev/shm'
+        }
+    - name: nativeMounts
+      expression: >-
+        {
+          'native-home': '/var/lib/harness/native',
+          'native-control': '/run/harness-native',
+          'native-tmp': '/tmp',
+          'native-shm': '/dev/shm'
+        }
+    - name: identityEnv
+      expression: "['HARNESS_RUNTIME_OWNER', 'HARNESS_RUNTIME_GENERATION', 'HARNESS_RUNTIME_POD_UID', 'TMPDIR']"
     - name: execContainer
       expression: "object.spec.containers.filter(c, c.name == 'exec')"
     - name: nativeContainer
@@ -110,8 +130,14 @@ spec:
       message: Owner Pods do not restart and have no API token.
     - expression: "object.spec.shareProcessNamespace == false && object.spec.hostNetwork == false && object.spec.hostPID == false && object.spec.hostIPC == false"
       message: Owner Pods use separate process namespaces and no host namespaces.
-    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'k8s-cp-03'"
+    - expression: "has(object.spec.nodeSelector) && object.spec.nodeSelector['kubernetes.io/hostname'] == 'k8s-cp-03' && !has(object.spec.nodeName)"
       message: Owner Pods run on the storage node.
+    - expression: >-
+        !has(object.spec.hostAliases) && !has(object.spec.runtimeClassName) && !has(object.spec.dnsConfig)
+        && (!has(object.spec.serviceAccountName) || object.spec.serviceAccountName == 'default')
+        && (!has(object.spec.securityContext) || (!has(object.spec.securityContext.sysctls)
+          && !has(object.spec.securityContext.supplementalGroups) && !has(object.spec.securityContext.fsGroup)))
+      message: Owner Pods take no other identity, host mapping, runtime or kernel settings.
     - expression: "object.spec.containers.size() == 2 && variables.execContainer.size() == 1 && variables.nativeContainer.size() == 1"
       message: An owner Pod has exactly the execution and native-worker containers.
     - expression: "variables.execContainer[0].image == variables.execImage && variables.nativeContainer[0].image == variables.nativeImage"
@@ -119,16 +145,24 @@ spec:
     - expression: "!has(object.spec.ephemeralContainers)"
       message: Ephemeral containers are not allowed.
     - expression: >-
+        object.spec.containers.all(c, !has(c.command) && !has(c.args) && !has(c.envFrom) && !has(c.volumeDevices)
+          && has(c.env) && c.env.all(e, e.name in variables.identityEnv)
+          && has(c.resources.limits) && 'cpu' in c.resources.limits && 'memory' in c.resources.limits)
+      message: Each container runs its image's own entry mode, with only its identity in its environment, under finite limits.
+    - expression: >-
         object.spec.initContainers.size() == 1
         && object.spec.initContainers[0].name == 'prepare-owner-root'
         && object.spec.initContainers[0].image == variables.execImage
         && !has(object.spec.initContainers[0].restartPolicy)
         && object.spec.initContainers[0].command == ['/bin/sh', '-ceu', 'chown root:1654 /workspaces && chmod 1770 /workspaces && test ! -L /workspaces/projects && mkdir -p /workspaces/projects && chown root:1654 /workspaces/projects && chmod 1770 /workspaces/projects']
         && object.spec.initContainers[0].securityContext.capabilities.add.all(c, c in ['CHOWN', 'FOWNER'])
+        && object.spec.initContainers[0].securityContext.capabilities.drop == ['ALL']
+        && object.spec.initContainers[0].securityContext.readOnlyRootFilesystem == true
         && object.spec.initContainers[0].securityContext.allowPrivilegeEscalation == false
         && !has(object.spec.initContainers[0].securityContext.privileged)
         && object.spec.initContainers[0].volumeMounts.size() == 1
         && object.spec.initContainers[0].volumeMounts[0].name == 'workspaces'
+        && object.spec.initContainers[0].volumeMounts[0].mountPath == '/workspaces'
       message: Only the fixed initializer may run as root.
     - expression: >-
         object.spec.containers.all(c,
@@ -146,9 +180,9 @@ spec:
         object.spec.volumes.all(v, has(v.hostPath) || (v.name in variables.memoryVolumes && has(v.emptyDir) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit)))
       message: The only other volumes are bounded memory scratch.
     - expression: >-
-        variables.execContainer[0].volumeMounts.all(m, m.name in ['workspaces', 'tools', 'exec-control', 'exec-tmp', 'exec-shm'])
-        && variables.nativeContainer[0].volumeMounts.all(m, m.name in ['native-home', 'native-control', 'native-tmp', 'native-shm'])
-      message: Each component mounts only its own state.
+        variables.execContainer[0].volumeMounts.all(m, m.name in variables.execMounts && m.mountPath == variables.execMounts[m.name] && !has(m.subPath))
+        && variables.nativeContainer[0].volumeMounts.all(m, m.name in variables.nativeMounts && m.mountPath == variables.nativeMounts[m.name] && !has(m.subPath))
+      message: Each component mounts only its own state, where the template puts it.
     - expression: "variables.execContainer[0].volumeMounts.exists(m, m.name == 'tools' && m.readOnly == true)"
       message: Shared tools are read-only.
 ---

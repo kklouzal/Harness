@@ -86,11 +86,11 @@ Two new Secrets in `harness`, each with keys `host`, `port`, `database`, `userna
 
 Image selection is the same as for every other image: `execution.yaml`'s admission policy and `Execution__ExecutionImage`/`Execution__NativeImage` in `server.yaml` name `harness-exec-runtime:<tag>` and `harness-native-worker:<tag>` literally, and the release step rewrites every `harness-*:<tag>` across `*.yaml`, so build `--target native-worker` with the others and import both on `k8s-cp-03`. The node name appears in `Execution__Node`, the admission policy, the storage PVs and the helper; `DeploymentConfigurationTests` fails if they disagree.
 
-Before admitting a second user, prove what these manifests cannot: mounts and propagation, network matrix, admission rejections and quotas on the real node (spec 14.4). Cutover of existing data is a separate procedure (spec 19).
+Before admitting a second user, prove what these manifests cannot: mounts and propagation, network matrix, admission rejections and quotas on the real node (spec 14.4). Cutover of existing data is a separate procedure (spec 19). The first Administrator comes from the operator's `--bootstrap-admin` ([Setup](../../docs/setup.md#the-first-administrator)). A `harness-identity` Secret from before accounts existed is no longer read, and can be deleted after cutover.
 
 ## Agent execution runtime and package lifetime
 
-Foreground and durable background commands are sent over a per-generation Unix socket to that owner's execution container. The server writes a random control token per component into the generation's control leaf; it is neither inherited by commands nor mounted beneath a Landlock-allowed path. The sidecar has no Codex state, database credentials, identity secret, Kubernetes service-account token, or access to the server's separate `/tmp`. It and its commands run as UID/GID `1654`, with every Linux capability dropped and a read-only container root outside its workspace, `/tmp`, and `/dev/shm` mounts. The image includes Node.js 24.22.1, `build-essential` (`gcc`, `g++`, and `make`), CMake, GDB with gdbserver, Valgrind, strace, ccache, `pkg-config`, Bash, Git with LFS, GitHub CLI, curl, wget, jq, ripgrep, fd, fzf, Python 3 with venv support, SQLite, FFmpeg, tmux, rsync, patch, file/process/socket tools, DNS/TCP diagnostics, less, tree, `xxd`, `unzip`, `zip`, `xz`, `zstd`, the OpenSSH client, and exact-version Playwright CLI with bundled headless Chromium, and esbuild 0.28.2. The native `playwright_page` tool and the advanced `playwright-cli` escape hatch both execute inside this same sidecar; see [Browser automation](../../docs/browser.md) for their bounded contract and Chromium sandbox tradeoff.
+Foreground and durable background commands are sent over a per-generation Unix socket to that owner's execution container. The server writes a random control token per component into the generation's control leaf; it is neither inherited by commands nor mounted beneath a Landlock-allowed path. The sidecar has no native state, database credentials, Kubernetes service-account token, or access to the server's separate `/tmp`. It and its commands run as UID/GID `1654`, with every Linux capability dropped and a read-only container root outside its workspace, `/tmp`, and `/dev/shm` mounts. The image includes Node.js 24.22.1, `build-essential` (`gcc`, `g++`, and `make`), CMake, GDB with gdbserver, Valgrind, strace, ccache, `pkg-config`, Bash, Git with LFS, GitHub CLI, curl, wget, jq, ripgrep, fd, fzf, Python 3 with venv support, SQLite, FFmpeg, tmux, rsync, patch, file/process/socket tools, DNS/TCP diagnostics, less, tree, `xxd`, `unzip`, `zip`, `xz`, `zstd`, the OpenSSH client, and exact-version Playwright CLI with bundled headless Chromium, and esbuild 0.28.2. The native `playwright_page` tool and the advanced `playwright-cli` escape hatch both execute inside this same sidecar; see [Browser automation](../../docs/browser.md) for their bounded contract and Chromium sandbox tradeoff.
 
 Commands receive deployment-selected `LANG`/`LC_ALL` and `TZ` values through `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, defaulting to `en_US.UTF-8` and `America/Phoenix`. The locale must exist in the image and the time zone must resolve beneath the installed IANA zoneinfo database; malformed values or an unavailable time zone fail sidecar startup. Containers share the node's kernel clock, so node NTP synchronizes absolute time but cannot supply either locale or time-zone policy.
 
@@ -147,25 +147,6 @@ kubectl apply -f deploy/kubernetes/namespace.yaml
 kubectl -n data-services get secret harness-postgres-client -o json \
   | jq 'del(.metadata.namespace,.metadata.resourceVersion,.metadata.uid,.metadata.creationTimestamp,.metadata.managedFields,.metadata.ownerReferences) | .metadata.namespace="harness"' \
   | kubectl apply -f -
-```
-
-Generate an opaque stable identity key and choose a display name. Save the key in an approved secret store before running this command; changing it later creates a different Harness user identity. Keep the key on standard input, not a `--from-literal` process argument:
-
-```bash
-read -rsp 'Harness identity key: ' HARNESS_IDENTITY_KEY && printf '\n'
-read -rp 'Harness display name: ' HARNESS_DISPLAY_NAME
-(
-  set -o pipefail
-  printf '%s\0%s' "$HARNESS_IDENTITY_KEY" "$HARNESS_DISPLAY_NAME" \
-    | jq -Rs 'split("\u0000") | {
-        apiVersion: "v1", kind: "Secret",
-        metadata: { name: "harness-identity", namespace: "harness" },
-        type: "Opaque",
-        stringData: { "identity-key": .[0], "display-name": .[1] }
-      }' \
-    | kubectl apply -f -
-)
-unset HARNESS_IDENTITY_KEY HARNESS_DISPLAY_NAME
 ```
 
 Create the web proxy key. The server and the web container both read it from the `harness-proxy-key` Secret (key `proxy-key`); neither starts without it, and only those two containers receive it ([Trust boundaries](../../docs/architecture.md#trust-boundaries)). The key stays on standard input; `kubectl create` refuses to replace an existing Secret, so rerunning this cannot silently rotate the key:

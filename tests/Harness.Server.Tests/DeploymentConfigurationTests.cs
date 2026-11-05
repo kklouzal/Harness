@@ -478,6 +478,19 @@ public sealed class DeploymentConfigurationTests
     }
 
     // Milestone 4: one on-demand Pod per owner replaces the sidecar. Server, admission and storage must agree.
+    // Spec 19.2, 24.1: no configured identity is left to deploy, and Compose sets the origin that sessions require.
+    [Fact]
+    public void NoDeploymentConfiguresATrustedLanIdentity()
+    {
+        foreach (var file in new[] { "deploy/kubernetes/server.yaml", "compose.yaml" })
+        {
+            var text = File.ReadAllText(Path.Combine(RepositoryRoot, file));
+            Assert.DoesNotContain("TrustedLan", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("harness-identity", text, StringComparison.Ordinal);
+            Assert.Contains("Accounts__PublicOrigin", text, StringComparison.Ordinal);
+        }
+    }
+
     [Fact]
     public void OwnerPodsReplaceTheSidecarAndEveryManifestAgrees()
     {

@@ -6525,8 +6525,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Postgres"] = connectionString,
-                ["TrustedLan:IdentityKey"] = $"constraints-{Guid.NewGuid():N}",
-                ["TrustedLan:DisplayName"] = "Constraint User"
+                ["TestDatabase:IdentityKey"] = $"constraints-{Guid.NewGuid():N}",
+                ["TestDatabase:DisplayName"] = "Constraint User"
             }).Build());
         try
         {

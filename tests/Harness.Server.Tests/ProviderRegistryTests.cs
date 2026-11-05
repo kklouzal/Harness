@@ -2039,8 +2039,8 @@ public sealed class ProviderRegistryTests
         var settings = new Dictionary<string, string?>
         {
             ["ConnectionStrings:Postgres"] = connectionString,
-            ["TrustedLan:IdentityKey"] = identityKey,
-            ["TrustedLan:DisplayName"] = displayName
+            ["TestDatabase:IdentityKey"] = identityKey,
+            ["TestDatabase:DisplayName"] = displayName
         };
         foreach (var (key, value) in values) settings[key] = value;
         return new ConfigurationBuilder().AddInMemoryCollection(settings).Build();

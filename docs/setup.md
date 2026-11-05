@@ -2,11 +2,11 @@
 
 ## Deployment boundary
 
-Use a trusted LAN and a Linux container host with functioning Landlock support. In Kubernetes, Harness runs each owner's commands in that owner's own on-demand Pod, non-root, with dropped capabilities, a read-only system tree and authenticated local control sockets ([Owner Pods](execution.md#owner-pods)). Failure to establish confinement is an error, not permission to run unconstrained.
+Use a LAN you control and a Linux container host with functioning Landlock support. In Kubernetes, Harness runs each owner's commands in that owner's own on-demand Pod, non-root, with dropped capabilities, a read-only system tree and authenticated local control sockets ([Owner Pods](execution.md#owner-pods)). Failure to establish confinement is an error, not permission to run unconstrained.
 
 **Compose has no execution.** Commands, terminals, the browser, git and language servers need the Kubernetes deployment; under Compose those tools and coding projects report `execution_unsupported`, and nothing runs on the server instead. Compose remains for the web interface, chat with HTTP providers and development.
 
-The configured identity key maps requests to one stable local user; it is not a browser login system. Protect the web service and ingress. The Compose database credentials and `local-user` fallback are development defaults, not an Internet deployment policy. Compose publishes the web port on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` names another address; arrange host firewall or trusted ingress restrictions before publishing it on a reachable interface.
+Every API route but the probes and the sign-in routes needs a signed-in session ([Accounts](accounts.md)). Sessions exist only on `Accounts:PublicOrigin`, which is `https` except on a loopback address. Compose defaults to `http://localhost:<port>` and terminates no TLS, so to reach it from another machine put a TLS proxy in front and set `HARNESS_PUBLIC_ORIGIN`. The Compose database credentials are development defaults, and Compose's server logs in as the schema owner, so row-level security does not bind it there: use Kubernetes for more than one person. Compose publishes the web port on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` names another address.
 
 The server requires the web proxy key `HARNESS_PROXY_KEY` (Compose) or the `harness-proxy-key` Secret (Kubernetes); without it neither the server nor the web container starts. Generate it once with `openssl rand -hex 32` and keep it with your other deployment secrets; replacing it needs only a restart of both containers. See [Trust boundaries](architecture.md#trust-boundaries).
 
@@ -16,13 +16,24 @@ The owner API refuses any `Host` it does not know ([Trust boundaries](architectu
 
 In Kubernetes, commands reach only DNS and the public Internet unless an Administrator allows more for an account. A model, repository, page, or document can contain untrusted instructions. Provider credentials and runtime-control state are not mounted into the command workspace, but credentials deliberately stored inside an agent’s workspace are accessible to that agent’s tools and browser.
 
+## The first Administrator
+
+There is no first-visitor election: the operator creates the first Administrator with the server image, under its ordinary runtime database login, and gets a one-time link valid for an hour.
+
+- **A new, empty instance:** `--bootstrap-admin --username <name> [--display-name <name>]`. Refused once any account exists.
+- **An upgrade from single-owner data:** the existing owner keeps its UUID and data. Find it with `SELECT id FROM users` as the migration role, then `--bootstrap-admin --target <uuid> --username <name>`. With more than one historical owner, map them first (spec 19.1); each stays `pending` until bootstrapped.
+
+Under Compose: `docker compose run --rm server --bootstrap-admin --username admin`. In Kubernetes, run the same arguments as a one-off Pod with the server's image and environment. Trust the public root first on any browser that will use HTTPS.
+
+Administrators invite everyone else from Settings → Accounts. If every recovery method is lost, `--recover-account --target <uuid>` ends that account's sessions and old password and prints a new link. Neither command is reachable from the API or an agent tool.
+
 ## Compose startup
 
 Follow the [root quick start](../README.md#start-with-docker-compose) and set the actual loaded model identifier and reachable base URL. Compose supplies `host.docker.internal:host-gateway`; the model service must listen where containers can reach it, not only on an unrelated loopback interface.
 
 Set chat and compaction import values together when they should use the same service. The Compose overrides are independent; changing only `HARNESS_LLAMACPP_BASE_URL` does not rewrite `HARNESS_COMPACTION_BASE_URL`. Goal observation can remain disabled during initial setup. Configure a real embedding provider before expecting semantic message indexing. Exact prompt metrics and proper tools are required for the corresponding provider paths; an arbitrary API-compatible text endpoint is not sufficient.
 
-The service dependency chain initializes workspace/control-volume ownership, starts the credential-separated execution runtime and PostgreSQL, then starts the server and web. PostgreSQL uses `pgvector/pgvector:pg18`; a privileged first-volume initialization script creates `vector`. Ordinary application startup does not install extensions.
+The service dependency chain initializes workspace-volume ownership, starts PostgreSQL, applies the schema (`migrate-schema`), then starts the server and web. PostgreSQL uses `pgvector/pgvector:pg18`; a privileged first-volume initialization script creates `vector`. Ordinary application startup does not install extensions.
 
 For an older existing Compose volume that lacks the extension, back up the database, stop application writes and run the idempotent extension command through the already-privileged bootstrap role:
 
@@ -65,10 +76,9 @@ dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status
 |---|---|
 | `postgres-data` | Canonical conversations, configuration, attachments, queues, goals, skills and memory. Use PostgreSQL-aware backup/restore. |
 | `workspace-data` | Per-owner trees under `users/`, with a `.harness-backing` marker the server requires before creating one. Agent files, source, build output, private home/temp/tool directories and artifacts. May contain user-provisioned credentials. |
-| `codex-data` | Native provider authentication/state. Back up privately; do not mount it in exec. |
 | `channel-data` | Channel identity, credentials and encryption keys. Preserve account identity and key state together. |
 
-Keep the trusted-LAN identity key stable when restoring the database. Changing it selects a different user, not a rename. Changing display name alone updates that user. Preserve the persistent volumes and credential-bearing state according to the deployment’s backup policy; a copied transcript summary is not a backup of original files or keys.
+Preserve the persistent volumes and credential-bearing state according to the deployment’s backup policy; a copied transcript summary is not a backup of original files or keys.
 
 ```bash
 docker compose down             # stops services; retains named volumes

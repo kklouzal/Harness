@@ -25,8 +25,8 @@ internal static class PostgresTestSupport
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Postgres"] = connectionString,
-                ["TrustedLan:IdentityKey"] = identityKey,
-                ["TrustedLan:DisplayName"] = displayName,
+                ["TestDatabase:IdentityKey"] = identityKey,
+                ["TestDatabase:DisplayName"] = displayName,
                 ["LlamaCpp:BaseUrl"] = providerBaseUrl,
                 ["LlamaCpp:Model"] = providerModel,
                 ["LlamaCpp:RequestTimeoutSeconds"] = providerRequestTimeoutSeconds,

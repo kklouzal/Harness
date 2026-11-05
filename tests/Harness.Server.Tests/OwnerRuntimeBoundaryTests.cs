@@ -231,6 +231,19 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         Assert.Contains(OwnerPodTemplate.InitializerCommand, policy, StringComparison.Ordinal);
         Assert.Equal(OwnerPodTemplate.InitializerCommand,
             spec.GetProperty("initContainers")[0].GetProperty("command")[2].GetString());
+        // Nothing the template sets may be missing from what the policy pins, or the policy refuses every real Pod.
+        foreach (var (name, map) in new[] { ("exec", "execMounts"), ("native", "nativeMounts") })
+        {
+            var pinned = System.Text.RegularExpressions.Regex.Match(policy, $@"- name: {map}\s+expression: >-\s+\{{(?<body>[^}}]+)\}}").Groups["body"].Value;
+            Assert.All(Container(name).GetProperty("volumeMounts").EnumerateArray(), mount =>
+                Assert.Contains($"'{mount.GetProperty("name").GetString()}': '{mount.GetProperty("mountPath").GetString()}'", pinned, StringComparison.Ordinal));
+            Assert.Equal(Container(name).GetProperty("volumeMounts").GetArrayLength(), System.Text.RegularExpressions.Regex.Matches(pinned, "':").Count);
+            Assert.False(Container(name).TryGetProperty("command", out _));
+            Assert.False(Container(name).TryGetProperty("args", out _));
+            Assert.All(Container(name).GetProperty("env").EnumerateArray(), item => Assert.Contains($"'{item.GetProperty("name").GetString()}'", policy, StringComparison.Ordinal));
+            Assert.True(Container(name).GetProperty("resources").GetProperty("limits").TryGetProperty("memory", out _));
+        }
+        Assert.Equal("/workspaces", spec.GetProperty("initContainers")[0].GetProperty("volumeMounts")[0].GetProperty("mountPath").GetString());
     }
 
     // AC80: the longest component path is exactly the platform's bound, and real connections work at it.

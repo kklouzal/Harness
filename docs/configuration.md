@@ -20,8 +20,8 @@
 | `HttpsAutomation:PublicDeviceCaCertificatePath` | direct backend key only | projected public device-CA certificate, default `/var/run/harness-device-ca/ca.crt`; read once, to create the trust bundle |
 | `HttpsAutomation:ManageIngress` | direct backend key only | default `true`: Harness manages the `harness` Ingress and the managed hostname in `Host` satisfies the HTTPS rule. `false` after [moving browser HTTPS off the Ingress](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress): only NGINX's `$scheme` does |
 | `Companion:PayloadRoot` | direct backend key only | where companion payloads are baked, default `/opt/harness/companion` |
-| `TrustedLan:IdentityKey` | `HARNESS_TRUSTED_LAN_IDENTITY_KEY` | stable trusted-LAN identity key |
-| `TrustedLan:DisplayName` | `HARNESS_TRUSTED_LAN_DISPLAY_NAME` | current display name for that identity |
+| `Accounts:PublicOrigin` | `HARNESS_PUBLIC_ORIGIN` (default `http://localhost:<HARNESS_PORT>`) | the one browser origin: its scheme and port are required of every session, and account links are built from it. `https`, or `http` on a loopback address only |
+| `Database:RuntimeRole` | not set in Compose | the serving login's role, granted table rights without ownership by the schema path so row-level security binds it ([Private data](architecture.md#private-data)) |
 | `RunWorker:MaxConcurrency` | `HARNESS_RUN_WORKER_MAX_CONCURRENCY` | concurrent conversation-run workers, integer 1–64 (default 4); the database still enforces one active run per conversation |
 | `ExecJobs:FiniteConcurrency` | direct backend key only | finite background slots, integer 1–32, default 2 |
 | `ExecJobs:ServiceConcurrency` | direct backend key only | indefinite-service slots, integer 1–32, default 2; combined concurrency must not exceed 32 |
