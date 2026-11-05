@@ -52,7 +52,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await bind.ExecuteNonQueryAsync(token);
         }
         var hooks = new CodingRunHooks(service, NullLogger<CodingRunHooks>.Instance);
-        var worktree = Path.Combine(root, "projects", project.Id.ToString("D"), "worktrees", fixture.ConversationId.ToString("D"));
+        var worktree = Path.Combine(root, WorkspaceSettings.UsersDirectory, fixture.UserId.ToString("D"), "projects", project.Id.ToString("D"), "worktrees", fixture.ConversationId.ToString("D"));
         return new(workspaces, store, service, hooks, new ExecutionRootResolver(workspaces, store), runtime, project.Id, worktree);
     }
 

@@ -2398,6 +2398,51 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // AC40, spec 18: no execution environment is an ordinary tool failure the model reads, and nothing runs anywhere.
+    [PostgreSqlFact]
+    public async Task AnUnavailableExecutionEnvironmentIsAToolErrorAndRunsNothing()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonDocument>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream("call_1", "exec", "{\"command\":\"printf ran > must-not-exist\",\"background\":false}", 7, 3, 3))
+                    : Sse(HttpStatusCode.OK, TextStream("It is unavailable", 7, 3, 3));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var workspaceSettings = Workspace(fixture);
+            await using var runtime = new RetainedExecRuntime(new UnsupportedOwnerRuntimes(), claim.OwnerUserId, OwnerRuntimePurpose.Run);
+
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                workspaceSettings,
+                client,
+                claim,
+                providerContextService: CreateProviderContextService(),
+                execRuntime: runtime,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096, interactiveSessionLimit: 5));
+
+            Assert.Equal(2, requests.Count);
+            var toolResult = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray()[^1];
+            using var payload = JsonDocument.Parse(toolResult.GetProperty("content").GetString()!);
+            Assert.Equal("execution_failed", payload.RootElement.GetProperty("status").GetString());
+            Assert.Equal(OwnerRuntimeUnavailableException.NoRuntime, payload.RootElement.GetProperty("code").GetString());
+            Assert.False(payload.RootElement.GetProperty("executed").GetBoolean());
+            Assert.False(File.Exists(Path.Combine(workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "must-not-exist")));
+            var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("execution_failed", execution.Status);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task ExecToolLoopUsesExactFollowupShapeWorkspacePersistenceAndDurableRecord()
     {
@@ -6787,7 +6832,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             cancellationToken, memoryStore, memoryWikiStore, memoryEditQueue,
             toolPairCompactionMaintenance, maintenanceAsOf, execJobStore, logger,
             runtimeSettingsAccessor, providerDisplayName, nativeContinuation,
-            execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage,
+            execRuntime ?? new InProcessExecRuntime(root => root.Kind == ExecRootDescriptor.AgentKind ? workspaceSettings.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId) : throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.NoRuntime, "This test has no worktree runtime.")), null, runtimeContextStatusService, providerRuntimeSystemMessage,
             cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider,
             conversationWakeStore: conversationWakeStore,
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
