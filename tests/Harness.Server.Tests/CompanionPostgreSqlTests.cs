@@ -1392,6 +1392,9 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
         using var unregistered = await fixture.Devices.SendAsync(unregister, Token);
         Assert.Equal(HttpStatusCode.NoContent, unregistered.StatusCode);
         Assert.Equal("revoked", (await store.GetDeviceAsync(fixture.Owner.Id, deviceId, Token))!.State);
+
+        // AC56: a device's whole maintenance life, renewal included, happens with the owner's Pod asleep: none of it asked for one.
+        Assert.Equal(0, Assert.IsType<TestOwnerRuntimes>(machine.Services.GetRequiredService<IOwnerRuntimes>()).AcquireAttempts);
     }
 
     // AC52's journal half: a call ID is global, its record is not. The same ID under another owner is a

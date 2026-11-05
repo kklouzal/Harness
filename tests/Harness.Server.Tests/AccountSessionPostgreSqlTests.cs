@@ -9,6 +9,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using Xunit;
 
@@ -962,5 +963,417 @@ public sealed class AccountSessionPostgreSqlTests
             rig.Coordinator.AcquireAsync(Guid.NewGuid(), OwnerRuntimePurpose.Run, TestContext.Current.CancellationToken));
         Assert.Equal(0, rig.Pods.Creates);
         Assert.Empty(rig.Pods.Pods);
+    }
+
+    private sealed class CountingHasher : IPasswordHasher<HarnessAccount>
+    {
+        private readonly PasswordHasher<HarnessAccount> _real = new();
+        internal int Verifications;
+        public string HashPassword(HarnessAccount user, string password) => _real.HashPassword(user, password);
+        public PasswordVerificationResult VerifyHashedPassword(HarnessAccount user, string hashedPassword, string providedPassword)
+        {
+            Interlocked.Increment(ref Verifications);
+            return _real.VerifyHashedPassword(user, hashedPassword, providedPassword);
+        }
+    }
+
+    // AC03: the failure looks the same in message, status and shape, and costs one full hash, which is what keeps coarse timing
+    // from separating them. Recovery answers alike, and with no sender draining the queue it plainly waits on no delivery.
+    [PostgreSqlFact]
+    public async Task AC03_EveryLoginRefusalCostsOneHashAndRecoveryAnswersAlikeWithoutWaitingOnMail()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "unused"));
+        await schema.GrantRuntimeAsync();
+        var hasher = new CountingHasher();
+        await using var fixture = new Fixture
+        {
+            ConnectionString = schema.ConnectionString,
+            Factory = new RealSessionFactory(schema.ConnectionString, services =>
+            {
+                services.RemoveAll<IPasswordHasher<HarnessAccount>>();
+                services.AddSingleton<IPasswordHasher<HarnessAccount>>(hasher);
+            })
+        };
+        var (activeId, active) = await fixture.AccountAsync();
+        var (_, pending) = await fixture.AccountAsync(state: AccountStates.Pending);
+        var (_, disabled) = await fixture.AccountAsync(state: AccountStates.Disabled);
+        var (lockedId, locked) = await fixture.AccountAsync();
+        await using (var connection = new NpgsqlConnection(schema.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var seed = new NpgsqlCommand("""
+                UPDATE user_credentials SET lockout_end = clock_timestamp() + interval '1 hour' WHERE user_id = @locked;
+                UPDATE users SET recovery_email = 'a@example.test', normalized_recovery_email = 'a@example.test', recovery_email_confirmed = TRUE WHERE id = @active;
+                """, connection);
+            seed.Parameters.AddWithValue("locked", lockedId);
+            seed.Parameters.AddWithValue("active", activeId);
+            await seed.ExecuteNonQueryAsync();
+        }
+        string? expected = null;
+        foreach (var (username, password) in new[] { ("nobody-here", Password), (pending, Password), (disabled, Password), (locked, Password), (active, "the wrong horse battery"), ("!!", Password) })
+        {
+            using var browser = fixture.Factory.NewBrowser();
+            var before = Volatile.Read(ref hasher.Verifications);
+            using var response = await browser.LoginAsync(username, password);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Equal(expected ??= body, body);
+            Assert.Equal(before + 1, Volatile.Read(ref hasher.Verifications));
+        }
+
+        var mail = fixture.Factory.Services.GetRequiredService<AccountMailService>();
+        await mail.SaveSettingsAsync(activeId, "mail.invalid", 25, null, null, "from@example.test", CancellationToken.None);
+        using var anonymous = fixture.Factory.NewBrowser();
+        Assert.True((await anonymous.StateAsync()).GetProperty("emailRecovery").GetBoolean());
+        foreach (var username in new[] { active, "nobody-here", disabled, "!!" })
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            using var response = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/password-reset/request", new { username });
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+            Assert.Equal("", await response.Content.ReadAsStringAsync());
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5), "A recovery request must not wait on delivery.");
+        }
+    }
+
+    // AC05: no mail, so no self-service: the state says so, the route gives nothing away and starts nothing, and only the operator's
+    // command reestablishes access, ending what the old credentials could do. The login screen's half is in account-session-ui.mjs.
+    [PostgreSqlFact]
+    public async Task AC05_WithoutMailOnlyTheOperatorCanRecoverAnAccount()
+    {
+        await using var fixture = await StartAsync();
+        var (id, username) = await fixture.AccountAsync();
+        using var session = await fixture.LoggedInAsync(username);
+        using var anonymous = fixture.Factory.NewBrowser();
+        Assert.False((await anonymous.StateAsync()).GetProperty("emailRecovery").GetBoolean());
+        using (var request = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/password-reset/request", new { username }))
+            Assert.Equal(HttpStatusCode.NoContent, request.StatusCode);
+
+        var issued = await fixture.Factory.Services.GetRequiredService<AccountStore>().OperatorRecoverAsync(id, CancellationToken.None);
+        using (var ended = await session.SendAsync(HttpMethod.Get, "/api/me")) Assert.Equal(HttpStatusCode.Unauthorized, ended.StatusCode);
+        using (var old = await fixture.Factory.NewBrowser().LoginAsync(username, Password)) Assert.Equal(HttpStatusCode.Unauthorized, old.StatusCode);
+        const string next = "a recovered horse battery staple";
+        using (var activated = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued!.Capability, password = next }))
+            Assert.Equal(HttpStatusCode.NoContent, activated.StatusCode);
+        using (var replay = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued.Capability, password = next }))
+            Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);
+        using var signedIn = await fixture.Factory.NewBrowser().LoginAsync(username, next);
+        Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
+    }
+
+    // AC06's expiry: the shipped lifetime, and a token past whatever the lifetime is goes nowhere.
+    [PostgreSqlFact]
+    public async Task AC06_AnExpiredResetCapabilityIsRefusedAndTheShippedLifetimeIsThirtyMinutes()
+    {
+        await using var shipped = await StartAsync();
+        Assert.Equal(TimeSpan.FromMinutes(30), shipped.Factory.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<DataProtectionTokenProviderOptions>>().Value.TokenLifespan);
+        await using var fixture = new Fixture
+        {
+            ConnectionString = shipped.ConnectionString,
+            Factory = new RealSessionFactory(shipped.ConnectionString, services =>
+                services.Configure<DataProtectionTokenProviderOptions>(options => options.TokenLifespan = TimeSpan.FromMilliseconds(1)))
+        };
+        var (id, _) = await fixture.AccountAsync();
+        using var scope = fixture.Factory.Services.CreateScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<HarnessAccount>>();
+        var token = await users.GeneratePasswordResetTokenAsync((await users.FindByIdAsync(id.ToString("D")))!);
+        await Task.Delay(50);
+        using var browser = fixture.Factory.NewBrowser();
+        await browser.StateAsync();
+        var capability = $"{id:D}.{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(token)).TrimEnd('=').Replace('+', '-').Replace('/', '_')}";
+        using var refused = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = "a different horse battery staple" });
+        Assert.Equal("capability_invalid", (await refused.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString());
+    }
+
+    private static string SessionCookie(HttpResponseMessage login) =>
+        Assert.Single(login.Headers.GetValues("Set-Cookie"), cookie => cookie.StartsWith(AccountAuthentication.CookieName + "=", StringComparison.Ordinal)).Split(';')[0];
+
+    private static async Task<HttpResponseMessage> WithCookieAsync(RealSessionFactory factory, string path, string cookie, string? context = null)
+    {
+        var client = factory.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri("https://harness.example.test"), HandleCookies = false });
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Add(ApiProxyKeyGate.HeaderName, HarnessWebApplicationFactory.ProxyKey);
+        request.Headers.Add(OwnerOriginGate.ForwardedProtoHeader, "https");
+        request.Headers.Add("Cookie", cookie);
+        if (context is not null) request.Headers.Add(AccountAuthentication.SessionContextHeaderName, context);
+        return await client.SendAsync(request);
+    }
+
+    // AC07, AC75: a replaced server process keeps valid sessions, because their keys live with the database. Another installation's
+    // keys are its own: the same cookie there is no session, and it opens no device route on either.
+    [PostgreSqlFact]
+    public async Task AC07_AC75_AReplacedServerKeepsASessionAndAnotherInstanceRefusesIt()
+    {
+        await using var fixture = await StartAsync();
+        var (id, username) = await fixture.AccountAsync();
+        using var browser = fixture.Factory.NewBrowser();
+        using var login = await browser.LoginAsync(username, Password);
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        var cookie = SessionCookie(login);
+
+        await using (var replaced = new RealSessionFactory(fixture.ConnectionString))
+        using (var me = await WithCookieAsync(replaced, "/api/me", cookie, browser.Context))
+        {
+            Assert.Equal(HttpStatusCode.OK, me.StatusCode);
+            Assert.Equal(id, (await me.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid());
+        }
+
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(schema.ConnectionString, "unused", "unused"));
+        await schema.GrantRuntimeAsync();
+        await using var other = new RealSessionFactory(schema.ConnectionString);
+        using (var foreign = await WithCookieAsync(other, "/api/me", cookie, browser.Context))
+            Assert.Equal(HttpStatusCode.Unauthorized, foreign.StatusCode);
+        using (var device = await WithCookieAsync(fixture.Factory, "/api/companion/updates/manifest", cookie, browser.Context))
+            Assert.Equal(HttpStatusCode.Forbidden, device.StatusCode);
+    }
+
+    // AC13 over every route, not a sample: for each private route naming a resource, a foreign id must get exactly what an absent id
+    // gets, as a User and as another Administrator, and the owner's rows stay as they were. New routes join this by being registered.
+    [PostgreSqlFact]
+    public async Task AC13_EveryPrivateRouteAnswersAForeignIdExactlyLikeAnAbsentOne()
+    {
+        await using var fixture = await StartAsync();
+        var (alice, aliceName) = await fixture.AccountAsync();
+        var (_, bobName) = await fixture.AccountAsync();
+        var (_, carolName) = await fixture.AccountAsync(AccountRoles.Administrator);
+        var (agent, conversation, run, tool, job, skillless) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        async Task<string> SnapshotAsync()
+        {
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var read = new NpgsqlCommand("""
+                SELECT (SELECT name FROM agents WHERE id=@agent) || '|' || (SELECT title FROM conversations WHERE id=@conversation)
+                    || '|' || (SELECT status FROM runs WHERE id=@run) || '|' || (SELECT status FROM exec_jobs WHERE id=@job) || '|' || (SELECT status FROM tool_executions WHERE id=@tool)
+                """, connection);
+            foreach (var (name, value) in new[] { ("agent", agent), ("conversation", conversation), ("run", run), ("job", job), ("tool", tool) }) read.Parameters.AddWithValue(name, value);
+            return (string)(await read.ExecuteScalarAsync())!;
+        }
+        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var seed = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Alice private agent', 'x');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id) VALUES (@conversation, @owner, @agent, 'Alice private title', (SELECT id FROM providers WHERE owner_user_id IS NULL ORDER BY id LIMIT 1));
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at) VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp(), clock_timestamp());
+                INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id, command, status, stdout, stderr, exit_code, requested_at, completed_at)
+                    VALUES (@tool, @owner, @agent, @conversation, @run, 1, 1, 'call', 'exec', 'succeeded', '{}', '', 0, clock_timestamp(), clock_timestamp());
+                INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command, timeout_policy, timeout_seconds, status)
+                    VALUES (@job, @owner, @agent, @conversation, @run, @tool, 'sleep 1', 'default', 60, 'queued');
+                """, connection);
+            foreach (var (name, value) in new[] { ("agent", agent), ("owner", alice), ("conversation", conversation), ("run", run), ("tool", tool), ("job", job) }) seed.Parameters.AddWithValue(name, value);
+            await seed.ExecuteNonQueryAsync();
+        }
+        var before = await SnapshotAsync();
+        var foreign = new Dictionary<string, Guid> { ["agentId"] = agent, ["conversationId"] = conversation, ["runId"] = run, ["toolExecutionId"] = tool, ["jobId"] = job };
+        var routes = fixture.Factory.Services.GetServices<Microsoft.AspNetCore.Routing.EndpointDataSource>().SelectMany(source => source.Endpoints)
+            .OfType<Microsoft.AspNetCore.Routing.RouteEndpoint>()
+            .Where(endpoint => endpoint.Metadata.GetMetadata<Microsoft.AspNetCore.Authorization.IAllowAnonymous>() is null)
+            .Where(endpoint => endpoint.RoutePattern.RawText!.StartsWith("/api/", StringComparison.Ordinal) && !endpoint.RoutePattern.RawText.StartsWith("/api/admin/", StringComparison.Ordinal))
+            .Where(endpoint => endpoint.RoutePattern.Parameters.Any(parameter => foreign.ContainsKey(parameter.Name) || parameter.Name == "id" && endpoint.RoutePattern.RawText!.StartsWith("/api/conversations/", StringComparison.Ordinal)))
+            .ToArray();
+        Assert.True(routes.Length > 50, $"Only {routes.Length} routes were swept.");
+
+        foreach (var name in new[] { bobName, carolName })
+        {
+            using var caller = await fixture.LoggedInAsync(name);
+            var compared = 0;
+            foreach (var route in routes)
+                foreach (var method in route.Metadata.GetMetadata<Microsoft.AspNetCore.Routing.IHttpMethodMetadata>()?.HttpMethods ?? ["GET"])
+                {
+                    string Path(bool absent) => Microsoft.AspNetCore.Routing.Template.TemplateParser.Parse(route.RoutePattern.RawText!).Segments
+                        .Aggregate("", (path, segment) => path + "/" + string.Concat(segment.Parts.Select(part => part.IsParameter
+                            ? (part.Name is { } parameter && !absent && (foreign.TryGetValue(parameter, out var known) || parameter == "id" && foreign.TryGetValue("conversationId", out known)) ? known : Stable(part.Name!)).ToString("D")
+                            : part.Text)));
+                    async Task<(HttpStatusCode Status, string Body)> AskAsync(bool absent)
+                    {
+                        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+                        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+                        using var request = new HttpRequestMessage(new HttpMethod(method), Path(absent));
+                        if (method != "GET") request.Content = JsonContent.Create(new { });
+                        if (caller.Token is not null) request.Headers.Add(AccountAuthentication.AntiforgeryHeaderName, caller.Token);
+                        request.Headers.Add(AccountAuthentication.SessionContextHeaderName, caller.Context);
+                        using var response = await caller.Client.SendAsync(request, timeout.Token);
+                        var body = await response.Content.ReadAsStringAsync(timeout.Token);
+                        foreach (var id in foreign.Values) body = body.Replace(id.ToString("D"), "ID", StringComparison.OrdinalIgnoreCase);
+                        foreach (var parameter in route.RoutePattern.Parameters) body = body.Replace(Stable(parameter.Name).ToString("D"), "ID", StringComparison.OrdinalIgnoreCase);
+                        return (response.StatusCode, body);
+                    }
+                    var theirs = await AskAsync(absent: false);
+                    var absentOne = await AskAsync(absent: true);
+                    Assert.True(theirs == absentOne, $"{method} {route.RoutePattern.RawText} as {name}: foreign {theirs.Status} {theirs.Body[..Math.Min(200, theirs.Body.Length)]}, absent {absentOne.Status} {absentOne.Body[..Math.Min(200, absentOne.Body.Length)]}");
+                    Assert.DoesNotContain("Alice private", theirs.Body, StringComparison.Ordinal);
+                    compared++;
+                }
+            Assert.True(compared > 50);
+        }
+        Assert.Equal(before, await SnapshotAsync());
+        _ = skillless;
+        _ = aliceName;
+
+        static Guid Stable(string parameter) => new(System.Security.Cryptography.MD5.HashData(System.Text.Encoding.UTF8.GetBytes(parameter)));
+    }
+
+    // AC62: an exact allowlist for a listing, and nothing private reaches any administrative view of another account.
+    [PostgreSqlFact]
+    public async Task AC62_AdministrativeViewsHoldOnlyApprovedMetadataAndNoPrivateContent()
+    {
+        await using var fixture = await StartAsync();
+        var (_, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+        var (target, _) = await fixture.AccountAsync();
+        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var seed = new NpgsqlCommand("""
+                WITH agent AS (INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (gen_random_uuid(), @owner, 'PRIVATE-AGENT-NAME', 'PRIVATE-PROMPT') RETURNING id)
+                INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id) SELECT gen_random_uuid(), @owner, id, 'PRIVATE-TITLE', (SELECT id FROM providers WHERE owner_user_id IS NULL ORDER BY id LIMIT 1) FROM agent
+                """, connection);
+            seed.Parameters.AddWithValue("owner", target);
+            await seed.ExecuteNonQueryAsync();
+        }
+        using var admin = await fixture.LoggedInAsync(adminName);
+        using (var list = await admin.SendAsync(HttpMethod.Get, "/api/admin/accounts"))
+        {
+            var row = (await list.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().Single(item => item.GetProperty("id").GetGuid() == target);
+            Assert.Equal(new[] { "activatedAt", "createdAt", "displayName", "id", "networkAllowlist", "recoveryEmailConfirmed", "role", "settlement", "state", "username" },
+                row.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+        }
+        foreach (var path in new[] { "/api/admin/accounts", "/api/admin/audit", "/api/runtime", "/api/settings", "/api/storage", "/api/admin/providers", "/api/goal-ledger/status" })
+        {
+            using var view = await admin.SendAsync(HttpMethod.Get, path);
+            Assert.True(view.IsSuccessStatusCode, path);
+            var body = await view.Content.ReadAsStringAsync();
+            foreach (var secret in new[] { "PRIVATE-", "password_hash", "passwordHash", "securityStamp", "security_stamp", "ticket" })
+                Assert.DoesNotContain(secret, body, StringComparison.Ordinal);
+        }
+    }
+
+    private sealed class CapturedLogs : ILoggerProvider, ILogger
+    {
+        internal System.Collections.Concurrent.ConcurrentQueue<string> Lines { get; } = new();
+        public ILogger CreateLogger(string categoryName) => this;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Lines.Enqueue($"{formatter(state, exception)} {exception}");
+        public void Dispose() { }
+    }
+
+    // AC63: every credential the account routes handle, at every log level, on success and refusal, and through a real failure.
+    [PostgreSqlFact]
+    public async Task AC63_NoCredentialReachesALogOrAnAdministrativeView()
+    {
+        var shared = PostgreSqlFactAttribute.ConnectionString!;
+        await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(shared, "unused", "unused"));
+        var logs = new CapturedLogs();
+        await using var fixture = new Fixture
+        {
+            ConnectionString = shared,
+            Factory = new RealSessionFactory(shared, services => services.AddLogging(logging =>
+            {
+                logging.SetMinimumLevel(LogLevel.Trace);
+                logging.AddProvider(logs);
+            }))
+        };
+        var (_, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+        using var admin = await fixture.LoggedInAsync(adminName);
+        const string wrong = "wrong-password-canary-value";
+        using (var refused = await fixture.Factory.NewBrowser().LoginAsync(adminName, wrong)) Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
+        var newName = "n-" + Guid.NewGuid().ToString("N")[..16];
+        using var created = await admin.SendAsync(HttpMethod.Post, "/api/admin/accounts", new { username = newName, role = AccountRoles.User });
+        var view = await created.Content.ReadFromJsonAsync<JsonElement>();
+        fixture.Users.Add(view.GetProperty("accountId").GetGuid());
+        var link = view.GetProperty("activationUrl").GetString()!;
+        var capability = link[(link.LastIndexOf('/') + 1)..];
+        const string chosen = "chosen-password-canary-value";
+        using var anonymous = fixture.Factory.NewBrowser();
+        await anonymous.StateAsync();
+        using (var bad = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = capability[..^4] + "AAAA", password = chosen })) Assert.False(bad.IsSuccessStatusCode);
+        using (var activated = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability, password = chosen })) Assert.Equal(HttpStatusCode.NoContent, activated.StatusCode);
+        using (var signedIn = await fixture.Factory.NewBrowser().LoginAsync(newName, chosen)) Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
+
+        var cookie = admin.Token!;
+        Assert.NotEmpty(logs.Lines);
+        foreach (var line in logs.Lines)
+            foreach (var secret in new[] { wrong, chosen, Password, capability, capability[..^4], cookie })
+                Assert.DoesNotContain(secret, line, StringComparison.Ordinal);
+        using var audit = await admin.SendAsync(HttpMethod.Get, "/api/admin/audit");
+        var body = await audit.Content.ReadAsStringAsync();
+        foreach (var secret in new[] { wrong, chosen, Password, capability }) Assert.DoesNotContain(secret, body, StringComparison.Ordinal);
+    }
+
+    // AC73: a rename is a label. Ownership stays with the UUID, and no directory or federation runtime came along for later.
+    [PostgreSqlFact]
+    public async Task AC73_ARenameKeepsOwnershipAndNoFederationRuntimeExists()
+    {
+        await using var fixture = await StartAsync();
+        var (id, username) = await fixture.AccountAsync();
+        using var browser = await fixture.LoggedInAsync(username);
+        using var before = await browser.SendAsync(HttpMethod.Get, "/api/agents");
+        var agents = await before.Content.ReadAsStringAsync();
+        using (var renamed = await browser.SendAsync(HttpMethod.Put, "/api/account/profile", new { displayName = "Someone Else Entirely" }))
+            Assert.Equal(HttpStatusCode.NoContent, renamed.StatusCode);
+        using (var me = await browser.SendAsync(HttpMethod.Get, "/api/me"))
+        {
+            var profile = await me.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal(id, profile.GetProperty("id").GetGuid());
+            Assert.Equal("Someone Else Entirely", profile.GetProperty("displayName").GetString());
+        }
+        using var after = await browser.SendAsync(HttpMethod.Get, "/api/agents");
+        Assert.Equal(agents, await after.Content.ReadAsStringAsync());
+        var project = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "../../../../../src/Harness.Server/Harness.Server.csproj"));
+        foreach (var package in new[] { "Ldap", "OpenIdConnect", "Novell.Directory", "DirectoryServices" }) Assert.DoesNotContain(package, project, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // AC61, and the UI half of AC05: what the real server answers, through the web client's own decoders, as a real signed-in User and
+    // Administrator. A fixture cannot catch a decoder and a route drifting apart; this can (the ledger's MD26 records one that did).
+    [PostgreSqlFact]
+    public async Task AC61_TheWebClientDecodesWhatTheRealServerAnswers()
+    {
+        await using var fixture = await StartAsync();
+        var (_, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+        var (_, userName) = await fixture.AccountAsync();
+        using var admin = await fixture.LoggedInAsync(adminName);
+        using var user = await fixture.LoggedInAsync(userName);
+        var directory = Directory.CreateTempSubdirectory("harness-web-contract").FullName;
+        try
+        {
+            var repository = System.IO.Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../.."));
+            var captures = new List<(string File, string Decoder)>();
+            async Task CaptureAsync(Browser browser, string role, string path, string decoder)
+            {
+                using var response = await browser.SendAsync(HttpMethod.Get, path);
+                Assert.True(response.IsSuccessStatusCode, $"{role} {path}: {response.StatusCode}");
+                var file = $"{role}-{captures.Count}.json";
+                await File.WriteAllTextAsync(Path.Combine(directory, file), await response.Content.ReadAsStringAsync());
+                captures.Add((file, decoder));
+            }
+            foreach (var (browser, role) in new[] { (user, "user"), (admin, "admin") })
+            {
+                await CaptureAsync(browser, role, "/api/auth/state", "accountSession.decodeAuthState");
+                await CaptureAsync(browser, role, "/api/client/bootstrap", "clientBootstrap.decodeClientBootstrap");
+                await CaptureAsync(browser, role, "/api/me", "accountApi.decodeOwnProfile");
+                await CaptureAsync(browser, role, "/api/account/sessions", "accountApi.decodeOwnSessions");
+                await CaptureAsync(browser, role, "/api/account/providers", "accountApi.decodeAccountProviders");
+                await CaptureAsync(browser, role, "/api/provider-plugins", "providerRegistry.decodeProviderPlugins");
+            }
+            await CaptureAsync(admin, "admin", "/api/admin/accounts", "accountApi.decodeManagedAccounts");
+            await CaptureAsync(admin, "admin", "/api/admin/audit", "accountApi.decodeAuditEntries");
+            var script = "import fs from 'node:fs';\n"
+                + string.Concat(captures.Select(capture => capture.Decoder.Split('.')[0]).Distinct().Select(module =>
+                    $"import * as {module} from '{repository}/web/src/{module}.ts';\n"))
+                + string.Concat(captures.Select(capture => $"{capture.Decoder}(JSON.parse(fs.readFileSync('{directory}/{capture.File}', 'utf8')));\n"));
+            var scriptPath = Path.Combine(directory, "decode.mjs");
+            await File.WriteAllTextAsync(scriptPath, script);
+            var start = new System.Diagnostics.ProcessStartInfo("node") { WorkingDirectory = Path.Combine(repository, "web"), RedirectStandardError = true, RedirectStandardOutput = true };
+            foreach (var argument in new[] { "--experimental-strip-types", "--no-warnings", scriptPath }) start.ArgumentList.Add(argument);
+            using var node = System.Diagnostics.Process.Start(start)!;
+            var stderr = await node.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
+            await node.WaitForExitAsync(TestContext.Current.CancellationToken);
+            Assert.True(node.ExitCode == 0, stderr);
+        }
+        finally { Directory.Delete(directory, recursive: true); }
     }
 }
