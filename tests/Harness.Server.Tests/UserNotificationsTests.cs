@@ -355,6 +355,9 @@ public sealed class UserNotificationsTests
             new JsonSerializerOptions(JsonSerializerDefaults.Web));
         Assert.DoesNotContain(owner.ToString(), pushJson, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(conversation.ToString(), pushJson, StringComparison.OrdinalIgnoreCase);
+        // Identifiers only: the conversation title and agent name never reach the push service.
+        Assert.DoesNotContain("ccc", pushJson, StringComparison.Ordinal);
+        Assert.DoesNotContain("aaa", pushJson, StringComparison.Ordinal);
         Assert.True(System.Text.Encoding.UTF8.GetByteCount(pushJson) < 4_096);
     }
 

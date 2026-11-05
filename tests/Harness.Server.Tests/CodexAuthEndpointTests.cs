@@ -383,6 +383,14 @@ public sealed class CodexAuthEndpointTests
         internal static CurrentUser User { get; } =
             new(Guid.Parse("19fe4d41-1788-4dbb-b988-f15130c36ac1"), "Codex auth owner");
 
+        // The sign-in these tests drive was started by this owner in this session; any other identifier reads as absent.
+        protected override void ConfigureClient(HttpClient client)
+        {
+            base.ConfigureClient(client);
+            Services.GetRequiredService<NativeSignInSessions>().Bind(ProviderTypes.Codex, "opaque-login-id",
+                User.Id, TestAuthenticationHandler.SessionContext, DateTimeOffset.MaxValue);
+        }
+
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.ConfigureServices(services =>

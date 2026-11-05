@@ -48,6 +48,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
         return JsonDocument.Parse(body).RootElement.Clone();
     }
 
+    // Templates belong to the instance and outlive the account that made one, so a test removes what it adds.
+    private static async Task DeleteCommandTemplateAsync(string connectionString, string name)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("DELETE FROM command_templates WHERE name=@name", connection);
+        command.Parameters.AddWithValue("name", name);
+        await command.ExecuteNonQueryAsync();
+    }
+
     private static Task<HttpResponseMessage> CommandAsync(HttpClient client, Guid conversationId, string name,
         string? arguments = null, string? requestId = null) =>
         client.PostAsJsonAsync($"/api/conversations/{conversationId}/commands", new { name, arguments, requestId });
@@ -59,6 +69,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"command-templates-{Guid.NewGuid():N}", "Command Templates"));
         var root = Directory.CreateTempSubdirectory("harness-command-templates-").FullName;
+        await DeleteCommandTemplateAsync(connectionString, "review");
         try
         {
             await using var factory = CommandFactory(connectionString, owner, root);
@@ -92,8 +103,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 new { name = "review", content = "---\ndescription: Global review\n---\nGlobal review of $1", expectedRevision = 1 }),
                 HttpStatusCode.OK);
             Assert.Equal(2, updated.GetProperty("revision").GetInt32());
-            Assert.Equal("review", Assert.Single((await JsonAsync(await client.GetAsync("/api/command-templates"),
-                HttpStatusCode.OK)).EnumerateArray()).GetProperty("name").GetString());
+            Assert.Contains("review", (await JsonAsync(await client.GetAsync("/api/command-templates"),
+                HttpStatusCode.OK)).EnumerateArray().Select(template => template.GetProperty("name").GetString()));
 
             WriteTemplate(root, conversation.AgentId, ".harness/commands", "review.md", "Workspace review");
             WriteTemplate(root, conversation.AgentId, ".harness/commands", "deploy.md",
@@ -109,7 +120,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var listing = await JsonAsync(await client.GetAsync($"/api/commands?conversation_id={conversation.Id}"), HttpStatusCode.OK);
             var commands = listing.GetProperty("commands").EnumerateArray()
                 .Select(command => (command.GetProperty("name").GetString()!, command.GetProperty("source").GetString()!,
-                    command.GetProperty("kind").GetString()!)).ToArray();
+                    command.GetProperty("kind").GetString()!))
+                // The global list is shared with whatever else runs against this instance.
+                .Where(command => command.Item2 != "global" || command.Item1 == "review").ToArray();
             Assert.Equal(
             [
                 ("new", "builtin", "control"), ("stop", "builtin", "control"), ("model", "builtin", "control"),
@@ -120,7 +133,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             ], commands);
             var stop = listing.GetProperty("commands")[1];
             Assert.Equal("cancel", Assert.Single(stop.GetProperty("aliases").EnumerateArray()).GetString());
-            Assert.Equal(".harness/commands/deploy.md", listing.GetProperty("commands")[11].GetProperty("path").GetString());
+            Assert.Equal(".harness/commands/deploy.md", listing.GetProperty("commands").EnumerateArray()
+                .Single(command => command.GetProperty("name").GetString() == "deploy").GetProperty("path").GetString());
             var diagnostics = listing.GetProperty("diagnostics").EnumerateArray()
                 .Select(item => (item.GetProperty("severity").GetString()!, item.GetProperty("path").GetString()!,
                     item.GetProperty("message").GetString()!)).ToArray();
@@ -145,6 +159,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
         finally
         {
+            await DeleteCommandTemplateAsync(connectionString, "review");
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
             Directory.Delete(root, recursive: true);
         }
@@ -286,6 +301,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"child-commands-{Guid.NewGuid():N}", "Child Commands"));
         var root = Directory.CreateTempSubdirectory("harness-child-commands-").FullName;
+        await DeleteCommandTemplateAsync(connectionString, "owned");
         try
         {
             await using var factory = CommandFactory(connectionString, owner, root);
@@ -354,6 +370,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
         finally
         {
+            await DeleteCommandTemplateAsync(connectionString, "owned");
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
             Directory.Delete(root, recursive: true);
         }

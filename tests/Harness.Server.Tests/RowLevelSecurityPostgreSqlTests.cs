@@ -55,7 +55,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
         await connection.OpenAsync();
         await using var who = new NpgsqlCommand("""
             SELECT current_user, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb,
-                   (SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tableowner=current_user)
+                   (SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tableowner=current_user)
             FROM pg_roles r WHERE r.rolname=current_user
             """, connection);
         await using var reader = await who.ExecuteReaderAsync();
@@ -78,7 +78,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
         await using (var command = new NpgsqlCommand("""
             SELECT c.relname, c.relrowsecurity, EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid)
             FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname='public' AND c.relkind IN ('r','p')
+            WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
             """, connection))
         await using (var reader = await command.ExecuteReaderAsync())
             while (await reader.ReadAsync()) actual[reader.GetString(0)] = (reader.GetBoolean(1), reader.GetBoolean(2));
