@@ -281,6 +281,26 @@ public sealed class StorageHelperTests : IDisposable
     }
 
     [Fact]
+    public void RetiringAnOwnerRefusesAnUnmountedStoreAndALink()
+    {
+        var owner = Path.Combine(Options.UsersDirectory, _owner.ToString("D"));
+        var marker = Path.Combine(Options.WorkspaceRoot, WorkspaceLayout.BackingMarkerName);
+        File.Delete(marker);
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, Assert.Throws<StorageOperationException>(() => Manager().RetireOwner(_owner)).Code);
+        Assert.True(Directory.Exists(owner));
+        File.WriteAllText(marker, "");
+
+        // A link standing in for the owner's directory is not followed.
+        var elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        Directory.Delete(owner);
+        File.CreateSymbolicLink(owner, elsewhere);
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, Assert.Throws<StorageOperationException>(() => Manager().RetireOwner(_owner)).Code);
+        Assert.True(Directory.Exists(elsewhere));
+        File.Delete(owner);
+        Directory.CreateDirectory(owner);
+    }
+
+    [Fact]
     public async Task SmbCredentialFileExistsOnlyForTheMountAttemptWhateverItsOutcome()
     {
         var seen = new List<string>();
