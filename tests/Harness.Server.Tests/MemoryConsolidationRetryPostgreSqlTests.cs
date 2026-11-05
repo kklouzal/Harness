@@ -120,7 +120,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task FailedProfileMigrationPreservesNullableLegacyAndRepeatedBootstrapEvidence()
     {
-        await using var f = await VectorRepairFixture.Create();
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await using var f = await VectorRepairFixture.Create(schema.ConnectionString);
         // Existing rows remain unclassified rather than guessing their historical
         // provider. One current reevaluation establishes the new bounded policy.
         await f.Sql("UPDATE memory_maintenance_runs SET embedding_unavailable=TRUE WHERE id=@run");

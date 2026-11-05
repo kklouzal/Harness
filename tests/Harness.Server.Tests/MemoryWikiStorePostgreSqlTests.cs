@@ -538,7 +538,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task SchemaHasExactScopedKeysConstraintsForeignKeyCascadeAndIsIdempotent()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var username = $"wiki-schema-{Guid.NewGuid():N}";
         var displayName = "Wiki Schema";
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -1047,7 +1049,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task QueueMigrationReconcilesDuplicatesAndEnforcesActiveExactContentUniqueness()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var username = $"memory-partial-{Guid.NewGuid():N}";
         var displayName = "Memory Partial";
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(

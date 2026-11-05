@@ -125,7 +125,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
             ["Embeddings:Model"] = "test-embedding-model",
             ["Embeddings:Dimensions"] = "3"
         }).Build();
-        await DatabaseInitializer.MigrateAsync(configuration);
+        await TestDatabase.EnsureMigratedAsync(configuration);
         // The shared test database may hold other tests' rows; capacity counts only this instance's real state.
         await using (var connection = new NpgsqlConnection(cs))
         {

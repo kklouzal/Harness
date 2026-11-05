@@ -133,7 +133,7 @@ public sealed class ProviderDeletionTests
     });
 
     [PostgreSqlFact]
-    public Task Delete_PreservesHistoricalSnapshotsAcrossRestart() => WithFixture(async fixture =>
+    public Task Delete_PreservesHistoricalSnapshotsAcrossRestart() => WithOwnSchemaFixture(async fixture =>
     {
         var conversation = await fixture.CreateConversation();
         var run = Guid.NewGuid();
@@ -177,7 +177,7 @@ public sealed class ProviderDeletionTests
     });
 
     [PostgreSqlFact]
-    public Task Delete_LegacyHttpSnapshotsUseTheirOwnTransportAfterRestart() => WithFixture(async fixture =>
+    public Task Delete_LegacyHttpSnapshotsUseTheirOwnTransportAfterRestart() => WithOwnSchemaFixture(async fixture =>
     {
         await fixture.Execute("""
             UPDATE providers SET type='llama.cpp', base_url='https://retired.invalid/',
@@ -408,9 +408,17 @@ public sealed class ProviderDeletionTests
             'ledgers', (SELECT jsonb_agg(to_jsonb(l) ORDER BY id) FROM conversation_goal_ledger_updates l WHERE owner_user_id=@owner))::text
         """;
 
-    private static async Task WithFixture(Func<Fixture, Task> scenario)
+    // A restart runs the schema path again, which only a schema of the test's own may do.
+    private static async Task WithOwnSchemaFixture(Func<Fixture, Task> scenario)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await WithFixture(scenario, schema.ConnectionString);
+    }
+
+    private static async Task WithFixture(Func<Fixture, Task> scenario, string? ownConnectionString = null)
+    {
+        var connectionString = ownConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"provider-deletion-{Guid.NewGuid():N}", "Deletion tests");
         var owner = await TestDatabase.InitializeAsync(configuration);

@@ -70,7 +70,9 @@ public sealed class StorageGovernancePostgreSqlTests
     [PostgreSqlFact]
     public async Task AttachmentDreamReceiptProjectionMigrationRunsOnlyOnce()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var identityKey = $"receipt-migration-{Guid.NewGuid():N}";
         var configuration = PostgresTestSupport.Configuration(
             connectionString, identityKey, "Receipt Migration");

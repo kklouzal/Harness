@@ -714,7 +714,9 @@ public sealed class ConversationCompactionPostgreSqlTests
     [PostgreSqlFact]
     public async Task SchemaIsIdempotentAndEnforcesLifecycleIntegrityAndCasPublication()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var identityKey = $"compaction-{Guid.NewGuid():N}";
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, identityKey, "Owner"));

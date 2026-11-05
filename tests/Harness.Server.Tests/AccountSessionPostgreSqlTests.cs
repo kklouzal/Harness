@@ -150,7 +150,7 @@ public sealed class AccountSessionPostgreSqlTests
     private static async Task<Fixture> StartAsync()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        await DatabaseInitializer.MigrateAsync(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        await TestDatabase.EnsureMigratedAsync(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:Postgres"] = connectionString,
             ["LlamaCpp:BaseUrl"] = "http://provider.invalid/",

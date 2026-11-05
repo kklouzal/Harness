@@ -9,7 +9,9 @@ public sealed class GoalBoundaryFailureTests
     public async Task RunWarningPreservesFirstFailureWithoutFailingMainWork()
     {
         var token = TestContext.Current.CancellationToken;
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(connectionString,
             $"goal-warning-{Guid.NewGuid():N}", "Goal warning owner");
         var owner = await TestDatabase.InitializeAsync(configuration);

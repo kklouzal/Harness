@@ -11,7 +11,9 @@ public sealed class ExecutionScopesPostgreSqlTests
     [PostgreSqlFact]
     public async Task RestartPreservesExistingScopeWithRunBackedCompaction()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(cs, $"scope-restart-{Guid.NewGuid():N}", "Restart owner");
         var owner = await TestDatabase.InitializeAsync(configuration);
         try

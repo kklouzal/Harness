@@ -238,7 +238,9 @@ public sealed class DatabaseInitializerPostgreSqlTests
     [PostgreSqlFact]
     public async Task InitializationCanonicalizesHistoricalFileToolNames()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(
             connectionString,
             $"file-tool-rename-{Guid.NewGuid():N}",

@@ -402,7 +402,9 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
     [PostgreSqlFact]
     public async Task EnhancementInitializationIsRepeatableWithoutRewritingExistingKnowledge()
     {
-        await using var f = await Fixture.Create();
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await using var f = await Fixture.Create(schema.ConnectionString);
         var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/database", "Database", "A preserved fact, not a new observation.", f.Token);
         await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, "Queued original request.", f.Token);
         await TestDatabase.InitializeAsync(f.Configuration);
@@ -956,14 +958,14 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         internal required IConfiguration Configuration { get; init; }
         internal Guid Agent { get; } = Guid.NewGuid();
         internal Guid OtherAgent { get; } = Guid.NewGuid();
-        internal string ConnectionString => PostgreSqlFactAttribute.ConnectionString!;
+        internal string ConnectionString => Configuration.GetConnectionString("Postgres")!;
         internal CancellationToken Token => TestContext.Current.CancellationToken;
         internal MemoryWikiWakeSignal Wake { get; } = new();
         internal MemoryEditQueue Queue => new(Configuration, Wake);
         internal MemoryWikiStore Wiki => new(ConnectionString);
-        internal static async Task<Fixture> Create()
+        internal static async Task<Fixture> Create(string? ownConnectionString = null)
         {
-            var config = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!, $"wiki-enhancement-{Guid.NewGuid():N}", "Wiki enhancement");
+            var config = PostgresTestSupport.Configuration(ownConnectionString ?? PostgreSqlFactAttribute.ConnectionString!, $"wiki-enhancement-{Guid.NewGuid():N}", "Wiki enhancement");
             var owner = await TestDatabase.InitializeAsync(config);
             var fixture = new Fixture { Owner = owner.Id, Configuration = config };
             try

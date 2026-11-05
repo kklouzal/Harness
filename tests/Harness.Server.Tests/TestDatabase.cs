@@ -22,7 +22,7 @@ internal static class TestDatabase
     private const string RawSetting = "HARNESS_TEST_POSTGRES";
     private static readonly Lazy<string?> Shared = new(ResolveConnectionString);
     private static readonly SemaphoreSlim MigrationGate = new(1, 1);
-    private static readonly HashSet<string> SharedAccounts = new(StringComparer.Ordinal);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> SharedAccounts = new(StringComparer.Ordinal);
     private static bool _sharedMigrated;
 
     // Fixtures log in as the schema owner, which row-level security does not bind, while all application
@@ -74,25 +74,36 @@ internal static class TestDatabase
         await grant.ExecuteNonQueryAsync();
     }
 
+    private static bool IsShared(string? connectionString) =>
+        new NpgsqlConnectionStringBuilder(connectionString).SearchPath == new NpgsqlConnectionStringBuilder(ConnectionString).SearchPath;
+
+    /// <summary>
+    /// The shared schema migrates once: a repeat takes exclusive locks in an order that deadlocks the suite's
+    /// parallel classes. A schema a test made for itself migrates on every call, because that test is restarting,
+    /// repairing or refusing through the schema path.
+    /// </summary>
+    internal static async Task EnsureMigratedAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
+    {
+        var shared = IsShared(configuration.GetConnectionString("Postgres"));
+        await MigrationGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (shared && _sharedMigrated) return;
+            await DatabaseInitializer.MigrateAsync(configuration, cancellationToken);
+            if (shared) _sharedMigrated = true;
+        }
+        finally { MigrationGate.Release(); }
+    }
+
     internal static async Task<CurrentUser> InitializeAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
     {
         var identityKey = configuration["TrustedLan:IdentityKey"] ?? "test-user";
         var displayName = configuration["TrustedLan:DisplayName"] ?? "Test User";
         var connectionString = configuration.GetConnectionString("Postgres")!;
-        // A repeated migration takes exclusive locks the suite's parallel classes would wait on, so an account's
-        // first call on the shared schema skips it once the schema has migrated. Calling again for the same account
-        // is a restart, and a schema a test made for itself is the test's to alter: both run the one schema path.
-        await MigrationGate.WaitAsync(cancellationToken);
-        try
-        {
-            var shared = new NpgsqlConnectionStringBuilder(connectionString).SearchPath
-                == new NpgsqlConnectionStringBuilder(ConnectionString).SearchPath;
-            var restarted = !SharedAccounts.Add(identityKey);
-            if (!shared || !_sharedMigrated || restarted)
-                await DatabaseInitializer.MigrateAsync(configuration, cancellationToken);
-            if (shared) _sharedMigrated = true;
-        }
-        finally { MigrationGate.Release(); }
+        if (IsShared(connectionString) && !SharedAccounts.TryAdd(identityKey, 0))
+            throw new InvalidOperationException(
+                $"'{identityKey}' already initialized on the shared schema, which migrates once. Use a PrivatePostgresSchema to run the schema path again.");
+        await EnsureMigratedAsync(configuration, cancellationToken);
         var user = await ProvisionAsync(connectionString, identityKey, displayName, cancellationToken);
         await BootstrapProvidersAsync(connectionString, configuration, cancellationToken);
         return user;

@@ -97,9 +97,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         internal required MemoryWikiStore.WikiPage Candidate { get; init; }
         internal required MemoryMaintenanceStore.MaintenanceRun Run { get; set; }
         internal CancellationToken Token => TestContext.Current.CancellationToken;
-        internal static async Task<VectorRepairFixture> Create()
+        internal static async Task<VectorRepairFixture> Create(string? ownConnectionString = null)
         {
-            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var cs = ownConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
             var config = PostgresTestSupport.Configuration(cs, "wiki-vector-repair-" + Guid.NewGuid().ToString("N"), "Vector repair owner");
             var token = TestContext.Current.CancellationToken;
             var owner = await TestDatabase.InitializeAsync(config, token);

@@ -556,7 +556,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
     [PostgreSqlFact]
     public async Task InboundEventKindChecksAreKeptWhenAlreadyFinal()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"command-kind-skip-{Guid.NewGuid():N}", "Command Kind Skip");
         var owner = await TestDatabase.InitializeAsync(configuration);
@@ -608,7 +610,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
     [PostgreSqlFact]
     public async Task LegacySemanticCommandKindsMigrateToGenericCommands()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"command-kind-migration-{Guid.NewGuid():N}", "Command Kind Migration");
         var owner = await TestDatabase.InitializeAsync(configuration);

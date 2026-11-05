@@ -396,7 +396,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task DatabaseInitializationPreservesConcurrentConversationScopedDreamRuns()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"maintenance-restart-{Guid.NewGuid():N}",
             "Maintenance Restart");
@@ -2009,7 +2011,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task InitializationRepairsInterruptedWikiRevisionMigrationConservatively()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"maintenance-revision-repair-{Guid.NewGuid():N}",
             "Maintenance Revision Repair");
@@ -2417,7 +2421,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     [PostgreSqlFact]
     public async Task InitializationMigratesOnlyLegacyCompletedConsolidationRows()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(
             connectionString, $"maintenance-consolidation-migration-{Guid.NewGuid():N}",
             "Maintenance Consolidation Migration");

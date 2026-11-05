@@ -5,14 +5,14 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // The database backstop itself (spec 8.1, AC14-AC18), through the restricted serving role.
-public sealed class RowLevelSecurityPostgreSqlTests
+public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema) : IClassFixture<PrivatePostgresSchema>
 {
     private const string Role = "harness_test_runtime";
 
-    private static string Owner => PostgreSqlFactAttribute.ConnectionString!;
-    private static string Runtime => $"{Owner};Options=-c role={Role}";
+    private string Owner => schema.ConnectionString;
+    private string Runtime => schema.RuntimeConnectionString;
 
-    private static async Task MigrateAsync()
+    private async Task MigrateAsync()
     {
         await DatabaseInitializer.MigrateAsync(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -26,7 +26,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
         }).Build());
     }
 
-    private static async Task<(Guid Alice, Guid Bob, Guid AliceAgent)> TwoOwnersAsync()
+    private async Task<(Guid Alice, Guid Bob, Guid AliceAgent)> TwoOwnersAsync()
     {
         var alice = await TestDatabase.ProvisionAsync(Owner, "rls-" + Guid.NewGuid(), "Alice");
         var bob = await TestDatabase.ProvisionAsync(Owner, "rls-" + Guid.NewGuid(), "Bob");
@@ -41,7 +41,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
     }
 
     // Conversations need a chat default, which a provisioned account gets from the provider import.
-    private static async Task<(Guid Alice, Guid Bob, Guid AliceAgent)> TwoProvidedOwnersAsync()
+    private async Task<(Guid Alice, Guid Bob, Guid AliceAgent)> TwoProvidedOwnersAsync()
     {
         var alice = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(Owner, "rls-" + Guid.NewGuid(), "Alice"));
         var bob = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(Owner, "rls-" + Guid.NewGuid(), "Bob"));
@@ -66,7 +66,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
         await connection.OpenAsync();
         await using var who = new NpgsqlCommand("""
             SELECT current_user, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb,
-                   (SELECT count(*) FROM pg_tables WHERE schemaname='public' AND tableowner=current_user)
+                   (SELECT count(*) FROM pg_tables WHERE schemaname=current_schema() AND tableowner=current_user)
             FROM pg_roles r WHERE r.rolname=current_user
             """, connection);
         await using var reader = await who.ExecuteReaderAsync();
@@ -89,7 +89,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
         await using (var command = new NpgsqlCommand("""
             SELECT c.relname, c.relrowsecurity, EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid=c.oid)
             FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-            WHERE n.nspname='public' AND c.relkind IN ('r','p')
+            WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
             """, connection))
         await using (var reader = await command.ExecuteReaderAsync())
             while (await reader.ReadAsync()) actual[reader.GetString(0)] = (reader.GetBoolean(1), reader.GetBoolean(2));
@@ -127,7 +127,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
         }
     }
 
-    private static async Task ExecuteAsOwnerRoleAsync(string sql, params (string Name, object Value)[] values)
+    private async Task ExecuteAsOwnerRoleAsync(string sql, params (string Name, object Value)[] values)
     {
         await using var connection = new NpgsqlConnection(Owner);
         await connection.OpenAsync();
@@ -136,7 +136,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
         await command.ExecuteNonQueryAsync();
     }
 
-    private static async Task<long> CountAsOwnerRoleAsync(string sql, params (string Name, object Value)[] values)
+    private async Task<long> CountAsOwnerRoleAsync(string sql, params (string Name, object Value)[] values)
     {
         await using var connection = new NpgsqlConnection(Owner);
         await connection.OpenAsync();
@@ -308,7 +308,7 @@ public sealed class RowLevelSecurityPostgreSqlTests
         }
     }
 
-    private static async Task<NpgsqlConnection> SystemDbFor()
+    private async Task<NpgsqlConnection> SystemDbFor()
     {
         var connection = new NpgsqlConnection(Runtime);
         await connection.OpenAsync();

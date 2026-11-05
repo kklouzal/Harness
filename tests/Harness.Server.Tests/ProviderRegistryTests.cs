@@ -570,7 +570,9 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Bootstrap_ImportsCompleteConfigurationsOnly_DeduplicatesCompaction_AndPreservesEditsOnRestart()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var users = new List<Guid>();
         try
         {
@@ -741,7 +743,9 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task Bootstrap_ReusesMatchingImportedProviderForEmbeddings_Idempotently()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var users = new List<Guid>();
         try
         {
@@ -792,7 +796,9 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task BootstrapNeverReusesMatchingTensorFoldChatForUnsupportedEmbeddings()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var identityKey = $"provider-tensorfold-no-embedding-reuse-{Guid.NewGuid():N}";
         var owner = await TestDatabase.InitializeAsync(Configuration(connectionString, identityKey,
             "TensorFold reuse isolation", ("LlamaCpp:BaseUrl", "https://shared.invalid/root"),
@@ -1262,7 +1268,9 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task SkillDefaultIsIndependentOwnedGuardedAndClearingSurvivesInitialization()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var identity = $"skill-provider-{Guid.NewGuid():N}";
         var configuration = Configuration(connectionString, identity, "skill-provider",
             ("LlamaCpp:BaseUrl", "https://skill-provider.invalid"), ("LlamaCpp:Model", "original"));
@@ -1797,7 +1805,9 @@ public sealed class ProviderRegistryTests
     [PostgreSqlFact]
     public async Task InitializeAsync_BackfillsLegacyProviderReferencesAndSnapshots_AndIsIdempotent()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
         var identityKey = $"provider-migration-{Guid.NewGuid():N}";
         var configuration = Configuration(
             connectionString,

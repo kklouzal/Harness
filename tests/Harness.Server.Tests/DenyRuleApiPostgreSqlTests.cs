@@ -6,7 +6,9 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class DenyRuleApiPostgreSqlTests
+// Global defaults reach the accounts that exist when migration runs, so these tests migrate after creating one,
+// in a schema of their own.
+public sealed class DenyRuleApiPostgreSqlTests(PrivatePostgresSchema schema) : IClassFixture<PrivatePostgresSchema>
 {
     private static async Task<JsonElement> Json(HttpResponseMessage response)
     {
@@ -14,12 +16,11 @@ public sealed class DenyRuleApiPostgreSqlTests
         return document.RootElement.Clone();
     }
 
-    private static async Task<(CurrentUser Owner, DatabaseApplicationFactory Factory, HttpClient Client, string Workspace)> StartAsync(string prefix)
+    private async Task<(CurrentUser Owner, DatabaseApplicationFactory Factory, HttpClient Client, string Workspace)> StartAsync(string prefix)
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = schema.ConnectionString;
         var configuration = PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Rules fixture");
         var owner = await TestDatabase.InitializeAsync(configuration);
-        // Migration seeds global defaults for the accounts that exist then.
         await DatabaseInitializer.MigrateAsync(configuration);
         var workspace = Path.Combine(Path.GetTempPath(), "harness-tests", $"rules-{Guid.NewGuid():N}");
         Directory.CreateDirectory(workspace);
@@ -30,7 +31,7 @@ public sealed class DenyRuleApiPostgreSqlTests
     [PostgreSqlFact]
     public async Task DefaultsAreSeededOnceAndStayDeletedOnLaterStartups()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = schema.ConnectionString;
         var (owner, factory, client, _) = await StartAsync("rules-defaults");
         try
         {
@@ -91,7 +92,7 @@ public sealed class DenyRuleApiPostgreSqlTests
     [PostgreSqlFact]
     public async Task RulesAreValidatedRevisionedAndOwnerScoped()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = schema.ConnectionString;
         var (owner, factory, client, _) = await StartAsync("rules-crud");
         var (other, otherFactory, otherClient, _) = await StartAsync("rules-crud-other");
         try
@@ -219,7 +220,7 @@ public sealed class DenyRuleApiPostgreSqlTests
     [PostgreSqlFact]
     public async Task EvaluationExplainsDecisionsWithoutRunningAnything()
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = schema.ConnectionString;
         var (owner, factory, client, workspace) = await StartAsync("rules-evaluate");
         try
         {
