@@ -473,4 +473,97 @@ public sealed class MemoryMaintenanceCoordinatorTests
         return new MemoryWikiStore.WikiPage(
             Guid.NewGuid(), path, title, markdown, created, created);
     }
+
+    // C-DREAM-2 equivalence: the page selection against the batch-by-batch form it replaced, kept here as the oracle
+    // (it counted the whole selection after every batch). Random transcripts mix turn groups, run-less messages, sizes
+    // that reach the 1 MiB byte bound, early and late ends, and monotone token weights with a random limit.
+    [Fact]
+    public async Task DreamPageSelectionMatchesTheBatchByBatchSelection()
+    {
+        var random = new Random(20261106);
+        long oldCounts = 0, newCounts = 0, oldCountedMessages = 0, newCountedMessages = 0;
+        var maxOld = 0; var maxNew = 0; var moreCounts = 0; var moreMessages = 0;
+        const int cases = 400;
+        for (var trial = 0; trial < cases; trial++)
+        {
+            var total = random.Next(0, 5) == 0 ? random.Next(0, 300) : random.Next(300, 6000);
+            var large = random.Next(0, 3) == 0;
+            var messages = new List<MemoryMaintenanceStore.DreamMessage>(total);
+            Guid? run = null;
+            var at = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            for (var index = 0; index < total; index++)
+            {
+                if (random.Next(0, 4) == 0) run = random.Next(0, 5) == 0 ? null : Guid.NewGuid();
+                var length = large ? random.Next(1, 40_000) : random.Next(1, 400);
+                messages.Add(new(Guid.NewGuid(), Guid.Empty, index % 2 == 0 ? "user" : "assistant",
+                    new string((char)('a' + index % 26), length), at = at.AddSeconds(1), run));
+            }
+            var weights = messages.Select(message => 1 + message.Content.Length / random.Next(2, 6)).ToArray();
+            var limit = random.Next(0, 6) == 0 ? int.MaxValue : random.Next(1, weights.Sum() + 2);
+            var (countsBefore, messagesBefore, newBefore, newMessagesBefore) = (oldCounts, oldCountedMessages, newCounts, newCountedMessages);
+            var expected = await Select(oldForm: true);
+            var actual = await Select(oldForm: false);
+            if (newCounts - newBefore > oldCounts - countsBefore) moreCounts++;
+            if (newCountedMessages - newMessagesBefore > oldCountedMessages - messagesBefore) moreMessages++;
+            Assert.True(expected == actual, $"trial {trial}: old {expected}, new {actual}, total {total}, limit {limit}");
+
+            async Task<int> Select(bool oldForm)
+            {
+                var selected = new List<MemoryMaintenanceStore.DreamMessage>();
+                var counts = 0;
+                Task<MemoryMaintenanceStore.DreamMessageBatch> Fetch(int count)
+                {
+                    var page = messages.Skip(selected.Count).Take(count).ToArray();
+                    return Task.FromResult(new MemoryMaintenanceStore.DreamMessageBatch(page, selected.Count + page.Length < messages.Count));
+                }
+                Task<bool> Fits(int length)
+                {
+                    counts++;
+                    if (oldForm) oldCountedMessages += length; else newCountedMessages += length;
+                    return Task.FromResult(weights.Take(length).Sum() <= limit);
+                }
+                var result = oldForm ? await OldSelection(selected, Fetch, Fits)
+                    : await MemoryMaintenanceCoordinator.SelectDreamPagePrefixAsync(selected, Fetch, Fits);
+                if (oldForm) { oldCounts += counts; maxOld = Math.Max(maxOld, counts); }
+                else { newCounts += counts; maxNew = Math.Max(maxNew, counts); }
+                return result;
+            }
+        }
+        TestContext.Current.TestOutputHelper?.WriteLine(
+            $"Dream page counts over {cases} transcripts: old {oldCounts} (max {maxOld}, {oldCountedMessages} messages counted), new {newCounts} (max {maxNew}, {newCountedMessages} messages counted); transcripts where new used more counts {moreCounts}, more counted messages {moreMessages}");
+        // Never more remote counts for any transcript (the galloping search), and fewer in total.
+        Assert.Equal(0, moreCounts);
+        Assert.True(newCounts < oldCounts);
+    }
+
+    private static async Task<int> OldSelection(List<MemoryMaintenanceStore.DreamMessage> selected,
+        Func<int, Task<MemoryMaintenanceStore.DreamMessageBatch>> fetch, Func<int, Task<bool>> fits)
+    {
+        while (selected.Count < MemoryMaintenanceCoordinator.MaxDreamPageMessages)
+        {
+            var batch = await fetch(Math.Min(MemoryMaintenanceCoordinator.DreamCandidateFetchSize,
+                MemoryMaintenanceCoordinator.MaxDreamPageMessages - selected.Count));
+            selected.AddRange(batch.Messages);
+            if (selected.Count == 0) return 0;
+            var byteFitting = MemoryMaintenanceCoordinator.LargestByteBoundedDreamPrefix(selected).Count;
+            if (byteFitting < selected.Count)
+                return MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(selected, Math.Max(1, byteFitting));
+            int fitting;
+            if (await fits(selected.Count)) fitting = selected.Count;
+            else
+            {
+                var low = 1; var high = selected.Count - 1; fitting = 0;
+                while (low <= high)
+                {
+                    var middle = low + (high - low) / 2;
+                    if (await fits(middle)) { fitting = middle; low = middle + 1; }
+                    else high = middle - 1;
+                }
+            }
+            fitting = MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(selected, fitting);
+            if (fitting < selected.Count) return Math.Max(1, fitting);
+            if (!batch.HasMore || batch.Messages.Count == 0) break;
+        }
+        return selected.Count;
+    }
 }
