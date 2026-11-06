@@ -234,8 +234,8 @@ public sealed class FeatureEndpointTests
         }
     }
 
-    // Channel files wait in the same table: one not yet admitted, or detached by a channel edit, keeps its native ID. It is
-    // not the web composer's to list, count against its turn, attach or delete.
+    // Channel files wait in the same table: one not yet admitted, or detached by a channel edit, keeps its event. It is not
+    // the web composer's to list, count against its turn, attach or delete.
     [PostgreSqlFact]
     public async Task StagedFileSurfacesLeaveChannelFilesAlone()
     {
@@ -255,10 +255,20 @@ public sealed class FeatureEndpointTests
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync();
-                await using var command = new NpgsqlCommand(
-                    "UPDATE message_attachments SET native_source_attachment_id='native-'||id WHERE id=ANY(@ids)", connection);
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state)
+                        VALUES(@account,@owner,'Staging','fixture','not_required');
+                    INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,
+                        native_conversation_id,native_user_id,native_message_id,content,status)
+                        VALUES(@event,@owner,@account,'staging','message','group','room','user','message','Files','received');
+                    UPDATE message_attachments SET source_channel_event_id=@event, native_source_attachment_id='native-'||id
+                    WHERE id=ANY(@ids);
+                    """, connection);
+                command.Parameters.AddWithValue("account", Guid.NewGuid());
+                command.Parameters.AddWithValue("event", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", owner.Id);
                 command.Parameters.AddWithValue("ids", channelIds.ToArray());
-                Assert.Equal(channelIds.Count, await command.ExecuteNonQueryAsync());
+                await command.ExecuteNonQueryAsync();
             }
 
             // A full turn of channel files does not count against the composer's own.
