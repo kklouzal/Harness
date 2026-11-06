@@ -352,6 +352,9 @@ internal sealed class ChannelMessageMutationService(
             goalLedgerObserver?.NotifyEvidence(owner, changedConversation, invalidatesProjection: true);
         if (cancelledRunId is { } cancelledId)
             cancellationCoordinator.Cancel(cancelledId);
+        // Announced now, not after the steering handoff (up to 15 s) and file cleanup (up to 10 s) below: they would
+        // delay it, and a failure in either would withhold it from open streams and the workers.
+        AnnounceCommitted(owner, stateChanged ? source.ConversationId : null);
         if (steeredRunId is { } steeredId && steeredGeneration is { } generation)
         {
             var accepted = false;
@@ -381,6 +384,8 @@ internal sealed class ChannelMessageMutationService(
                 await RequeueAfterMissedSteerAsync(
                     generation, steeredId, mutationId,
                     input.Content!, ProjectContent(input.Content!, source), recoveryCommit.Token);
+                // Its own commit: the run cancelled and the edit returned to the inbox, or a newer edit kept.
+                AnnounceCommitted(owner, source.ConversationId);
             }
             else if (source.ConversationId is { } steeredConversation)
             {
@@ -396,7 +401,13 @@ internal sealed class ChannelMessageMutationService(
         else if (retainedAttachments is not null)
             await DiscardAttachmentsAsync(
                 cleanupGeneration, retainedAttachments, cleanupCommit.Token);
-        if (stateChanged && source.ConversationId is { } conversationId)
+    }
+
+    // After a commit of this mutation: the conversation's streams and workers learn of a transcript change, and the
+    // channel workers of a changed inbox, run or typing state.
+    private void AnnounceCommitted(Guid owner, Guid? changedConversation)
+    {
+        if (changedConversation is { } conversationId)
             broadcaster.NotifyDurableStateChanged(owner, conversationId);
         runWakeSignal.Signal();
         inboxWakeSignal.Signal();
