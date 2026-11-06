@@ -222,7 +222,7 @@ internal sealed partial class SshStore(string connectionString)
         command.Parameters.AddWithValue("private", ciphertext);
         command.Parameters.AddWithValue("origin", origin);
         DateTimeOffset created;
-        try { created = (DateTimeOffset)(await command.ExecuteScalarAsync(cancellationToken))!; }
+        try { created = new DateTimeOffset(DateTime.SpecifyKind((DateTime)(await command.ExecuteScalarAsync(cancellationToken))!, DateTimeKind.Utc)); }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
         {
             throw new SshStoreException("name_taken", "Another key already has this name.", "name");
