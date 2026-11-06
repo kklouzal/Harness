@@ -36,6 +36,7 @@ import { CommandTemplateSettings } from '/src/CommandTemplateSettings.tsx'
 import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
 import { McpResourcePicker } from '/src/McpResourcePicker.tsx'
+import { useContextInjections } from '/src/contextInjections.ts'
 const fixture = window.viewFixture
 function ResourcePicker() {
   // The conversation's server list can change while the picker is open (a /mcp reply re-reads it).
@@ -61,6 +62,11 @@ function Channels() {
         h('aside', { 'aria-label': bindingsActive ? 'Channel bindings' : 'Channel accounts' }, view.rail), h('div', { id: 'channel-actions' }, view.actions),
         h('section', { 'aria-label': 'Channel detail' }, view.detail))))
 }
+// Show Injections' record of a conversation with an active run, as ChatWorkspace reads it.
+function Injections() {
+  const state = useContextInjections(fixture.conversationId, true, 'transcript', true)
+  return h('p', null, state.error ?? state.injections.length + ' injections')
+}
 const views = {
   wiki: () => h(Wiki),
   channels: () => h(Channels),
@@ -74,6 +80,7 @@ const views = {
   rules: () => h(RulesSettings, { agents: fixture.agents }),
   'command-templates': () => h(CommandTemplateSettings),
   'mcp-resource-picker': () => h(ResourcePicker),
+  injections: () => h(Injections),
   question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
     h(MaintenanceFailureNotices, { failures: fixture.failures }),
     fixture.compactions.map((compaction) => h(ConversationCompactionBubble, { key: compaction.id, compaction })),
@@ -1612,6 +1619,26 @@ try {
       await setHidden(page, false)
       await page.waitForTimeout(150)
       assert.equal(requests.filter(runtimeRead).length > 0, true)
+    })
+  }, { fakeClock: true })
+
+  const injectionRead = (request) => request.path === `/api/conversations/${agentId}/context-injections`
+  await scenario('Show Injections polling', 'injections', { conversationId: agentId }, (request) => {
+    if (injectionRead(request)) return { json: { injections: [], inputSpans: [], nextSequence: null } }
+    return null
+  }, async ({ page, requests, check }) => {
+    await page.getByText('0 injections', { exact: true }).waitFor()
+    await page.waitForTimeout(150)
+    await check('an active run\'s record is re-read every five seconds while the page is visible', async () => {
+      assert.equal(await countAfter(page, requests, injectionRead, 5_100), 1)
+    })
+    await check('a hidden tab stops the re-reads and reads once when shown again', async () => {
+      await setHidden(page, true)
+      assert.equal(await countAfter(page, requests, injectionRead, 60_000), 0)
+      const before = requests.filter(injectionRead).length
+      await setHidden(page, false)
+      await page.waitForTimeout(150)
+      assert.equal(requests.filter(injectionRead).length - before, 1)
     })
   }, { fakeClock: true })
 

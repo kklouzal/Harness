@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeContextInjectionPage, injectionCarrierText, inputSpanLabel, placeInjections, type ContextInjection } from './contextInjections.ts'
+import { decodeContextInjectionPage, injectionCarrierText, inputSpanLabel, placeInjections, readContextInjections, type ContextInjection } from './contextInjections.ts'
 
 const injection = (overrides: Partial<ContextInjection> = {}): ContextInjection => ({
   id: 'i1', runId: 'r1', providerRequest: 1, kind: 'prefix', label: 'Harness context status', carrier: 'user_prefix',
@@ -45,4 +45,28 @@ test('where text went is worded, and an unknown carrier stays visible', () => {
   assert.match(inputSpanLabel('wake_turn'), /whole message/)
   assert.match(inputSpanLabel('user_steering'), /steering/)
   assert.match(inputSpanLabel('internal_wake'), /by Harness/)
+})
+
+test('a read follows the pages and takes the input spans from the last one, keeping held spans when it stops before it', async () => {
+  const row = (sequence: number) => ({ id: `ci-${sequence}`, sequence, runId: null, providerRequest: 1, kind: 'prefix', label: 'L',
+    carrier: 'user_prefix', anchorKind: 'none', anchorId: null, position: 'before', content: 'c', contentChars: 1, createdAt: '2026-01-01T00:00:00Z' })
+  const span = { messageId: 'm', origin: 'internal_wake', content: 'Wake' }
+  const pages = new Map<number, unknown>([
+    [0, { injections: [row(1), row(2)], inputSpans: [], nextSequence: 2 }],
+    [2, { injections: [row(3)], inputSpans: [span], nextSequence: null }],
+  ])
+  const afters: number[] = []
+  const read = async (after: number) => { afters.push(after); return pages.get(after) }
+  const whole = await readContextInjections(read, { injections: [], inputSpans: [], cursor: 0 })
+  assert.deepEqual(afters, [0, 2])
+  assert.deepEqual(whole.injections.map((item) => item.id), ['ci-1', 'ci-2', 'ci-3'])
+  assert.deepEqual(whole.inputSpans, [span])
+  assert.equal(whole.cursor, 3)
+  // Ten full pages and more to come: the read stops at its bound with the spans it held.
+  let next = 100
+  const endless = async () => ({ injections: [row(++next)], inputSpans: [], nextSequence: next })
+  const capped = await readContextInjections(endless, { injections: [], inputSpans: [span], cursor: 100 })
+  assert.equal(capped.injections.length, 10)
+  assert.deepEqual(capped.inputSpans, [span])
+  assert.equal(capped.cursor, 110)
 })

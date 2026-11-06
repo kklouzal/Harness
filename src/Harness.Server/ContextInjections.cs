@@ -349,6 +349,8 @@ internal static class ContextInjectionStore
     /// <summary>Text Harness wrote into a user row, which the transcript shows as if the user typed it.</summary>
     internal sealed record InputSpan(Guid MessageId, string Origin, string Content);
 
+    /// <summary>One page of up to <see cref="PageRows"/> injections after a sequence cursor. <c>InputSpans</c> (the newest 500)
+    /// come with the last page, the one whose <c>NextSequence</c> is null; earlier pages carry none.</summary>
     internal sealed record Page(IReadOnlyList<Row> Injections, IReadOnlyList<InputSpan> InputSpans, long? NextSequence);
 
     internal static async Task<Page?> ReadAsync(string connectionString, Guid ownerUserId, Guid conversationId, long after,
@@ -376,7 +378,11 @@ internal static class ContextInjectionStore
                 WHERE message.owner_user_id=@owner AND message.conversation_id=@conversation
                   AND message.run_sequence=0 AND run.request_id LIKE 'wake:%'
                 ORDER BY created_at DESC LIMIT 500
-            ) span ORDER BY span.created_at, span.start_offset;
+            ) span
+            -- Spans come with the last page only: a reader walking the pages needs them once, after the last.
+            WHERE (SELECT count(*) FROM (SELECT 1 FROM context_injections
+                WHERE owner_user_id=@owner AND conversation_id=@conversation AND sequence > @after LIMIT @limit) remaining) < @limit
+            ORDER BY span.created_at, span.start_offset;
             """, connection);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);

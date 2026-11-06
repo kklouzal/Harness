@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from './appApi.ts'
 import { isRecord } from './jsonValues.ts'
+import { pollWhileVisible } from './visiblePolling.ts'
 
 /** Text Harness added to the model's input that the transcript does not show as such. */
 export type ContextInjection = {
@@ -117,44 +118,58 @@ const EMPTY_STATE: ContextInjectionState = { injections: [], inputSpans: [], err
 const ACTIVE_RUN_REFRESH_MS = 5_000
 const MAX_PAGES_PER_READ = 10
 
+type InjectionRecord = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; cursor: number }
+
+/** Reads the injections after `held.cursor`, up to `MAX_PAGES_PER_READ` pages. The server sends the input spans with
+ * the last page only, so a read that stops before it keeps the spans it held. */
+export async function readContextInjections(read: (after: number) => Promise<unknown>, held: InjectionRecord): Promise<InjectionRecord> {
+  let cursor = held.cursor
+  const injections = [...held.injections]
+  let inputSpans = held.inputSpans
+  for (let pages = 0; pages < MAX_PAGES_PER_READ; pages++) {
+    const page = decodeContextInjectionPage(await read(cursor))
+    injections.push(...page.injections)
+    cursor = Math.max(cursor, page.lastSequence)
+    if (page.nextSequence === null) { inputSpans = page.inputSpans; break }
+  }
+  return { injections, inputSpans, cursor }
+}
+
 /** The conversation's recorded injections while `enabled`; nothing is requested while it is off.
- * `changeKey` rereads when the transcript changes, and an active run rereads on a short interval. */
+ * `changeKey` rereads when the transcript changes, and an active run rereads on a short interval while the page is
+ * visible (and at once when it becomes visible again). */
 export function useContextInjections(conversationId: string | null, enabled: boolean, changeKey: string, runActive: boolean): ContextInjectionState {
   const [state, setState] = useState<ContextInjectionState & { owner: string | null; cursor: number }>({ ...EMPTY_STATE, owner: null, cursor: 0 })
   const [tick, setTick] = useState(0)
   useEffect(() => {
     if (!enabled || !runActive) return
-    const timer = setInterval(() => setTick((value) => value + 1), ACTIVE_RUN_REFRESH_MS)
-    return () => clearInterval(timer)
+    const controller = new AbortController()
+    // A visible page's first refresh would repeat the read the change key just started; a hidden one refreshes when shown.
+    let skip = !document.hidden
+    pollWhileVisible(async () => { if (skip) skip = false; else setTick((value) => value + 1) },
+      () => ACTIVE_RUN_REFRESH_MS, controller.signal)
+    return () => controller.abort()
   }, [enabled, runActive])
   const owner = enabled ? conversationId : null
   useEffect(() => {
     if (!owner) return
     const controller = new AbortController()
-    const read = async () => {
-      let cursor = state.owner === owner ? state.cursor : 0
-      const injections = state.owner === owner ? [...state.injections] : []
-      let inputSpans: ContextInputSpan[] = []
-      for (let pages = 0; pages < MAX_PAGES_PER_READ; pages++) {
-        const page = decodeContextInjectionPage(await api<unknown>(
-          `/api/conversations/${encodeURIComponent(owner)}/context-injections?after=${cursor}`, { signal: controller.signal }))
-        injections.push(...page.injections)
-        inputSpans = page.inputSpans
-        cursor = Math.max(cursor, page.lastSequence)
-        if (page.nextSequence === null) break
-      }
-      if (controller.signal.aborted) return
-      // An unchanged read keeps the state's identity, or every poll would rebuild the transcript's rows.
-      setState((current) => current.owner === owner && !current.error && current.cursor === cursor
-        && JSON.stringify(current.inputSpans) === JSON.stringify(inputSpans)
-        ? current : { injections, inputSpans, error: null, owner, cursor })
-    }
-    read().catch((reason: unknown) => {
-      if (controller.signal.aborted) return
-      const error = reason instanceof Error ? reason.message : 'Injections could not be read.'
-      // A failure keeps this conversation's rows and cursor; another conversation's never carry over.
-      setState((current) => current.owner === owner ? { ...current, error } : { ...EMPTY_STATE, owner, cursor: 0, error })
-    })
+    const held = state.owner === owner ? state : { injections: [], inputSpans: [], cursor: 0 }
+    readContextInjections((after) => api<unknown>(
+      `/api/conversations/${encodeURIComponent(owner)}/context-injections?after=${after}`, { signal: controller.signal }), held)
+      .then(({ injections, inputSpans, cursor }) => {
+        if (controller.signal.aborted) return
+        // An unchanged read keeps the state's identity, or every poll would rebuild the transcript's rows.
+        setState((current) => current.owner === owner && !current.error && current.cursor === cursor
+          && JSON.stringify(current.inputSpans) === JSON.stringify(inputSpans)
+          ? current : { injections, inputSpans, error: null, owner, cursor })
+      })
+      .catch((reason: unknown) => {
+        if (controller.signal.aborted) return
+        const error = reason instanceof Error ? reason.message : 'Injections could not be read.'
+        // A failure keeps this conversation's rows and cursor; another conversation's never carry over.
+        setState((current) => current.owner === owner ? { ...current, error } : { ...EMPTY_STATE, owner, cursor: 0, error })
+      })
     return () => controller.abort()
     // The cursor state is the read's input, not a reason to read again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
