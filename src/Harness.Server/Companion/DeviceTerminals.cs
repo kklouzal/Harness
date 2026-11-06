@@ -37,9 +37,9 @@ internal static class DeviceTerminals
         _ => status
     };
 
-    internal static async Task<IReadOnlyList<InteractiveSessionSummary>> ListAsync(string? connectionString, Guid ownerId, Guid agentId, Guid runId, CancellationToken token)
+    internal static async Task<IReadOnlyList<InteractiveSessionSummary>> ListAsync(string connectionString, Guid ownerId, Guid agentId, Guid runId, CancellationToken token)
     {
-        await using var scope = await OwnerDb.ScopeAsync(ConfigurationValue.Required(connectionString, "ConnectionStrings:Postgres"), ownerId, token);
+        await using var scope = await OwnerDb.ScopeAsync(connectionString, ownerId, token);
         var connection = scope.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {Columns} FROM exec_jobs job

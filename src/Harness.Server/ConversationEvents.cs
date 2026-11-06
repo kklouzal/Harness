@@ -28,6 +28,7 @@ internal static class ConversationEvents
         ILoggerFactory loggerFactory)
     {
         var logger = loggerFactory.CreateLogger("ConversationEvents");
+        var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
         // includeOutput=false: older succeeded tool rows carry output sizes, not text (ToolOutputColumns).
         if (!FeatureEndpoints.TryParseIncludeFlag(
                 context.Request.Query.TryGetValue("includeOutput", out var includeOutputValue)
@@ -86,7 +87,7 @@ internal static class ConversationEvents
             try
             {
                 snapshot = await ReadSnapshotAsync(
-                    configuration.GetConnectionString("Postgres"),
+                    connectionString,
                     conversationId,
                     currentIdentity.User.Id,
                     queryPlan,
@@ -202,7 +203,7 @@ internal static class ConversationEvents
                     await pendingDurableStateChange;
                     pendingDurableStateChange = null;
                     var current = await ReadSnapshotAsync(
-                        configuration.GetConnectionString("Postgres"),
+                        connectionString,
                         conversationId,
                         currentIdentity.User.Id,
                         queryPlan,
@@ -279,7 +280,7 @@ internal static class ConversationEvents
                 {
                     var interactiveSessions = await TryListInteractiveSessionsAsync(
                         ownerRuntimes,
-                        configuration.GetConnectionString("Postgres"),
+                        connectionString,
                         currentIdentity.User.Id,
                         snapshot.AgentId,
                         snapshot.Runs,
@@ -737,7 +738,7 @@ internal static class ConversationEvents
     }
 
     private static async Task<ConversationStateSnapshot?> ReadSnapshotAsync(
-        string? connectionString,
+        string connectionString,
         Guid conversationId,
         Guid ownerUserId,
         SnapshotQueryPlan queryPlan,
@@ -760,7 +761,7 @@ internal static class ConversationEvents
         var compactions = new List<ConversationCompactionResponse>();
         GoalLedgerState? goalLedger = null;
         Guid? goalScope = null;
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString!, ownerUserId, cancellationToken, IsolationLevel.RepeatableRead);
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken, IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         var capacity = await schedulingPolicy.ReadCapacityAsync(connection, transaction, ownerUserId, cancellationToken);
@@ -911,7 +912,7 @@ internal static class ConversationEvents
 
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
         IOwnerRuntimes ownerRuntimes,
-        string? connectionString,
+        string connectionString,
         Guid ownerUserId,
         Guid agentId,
         IReadOnlyList<RunResponse> runs,
