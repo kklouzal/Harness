@@ -2587,7 +2587,7 @@ internal sealed partial class CloakBridgeProcess(
         if (value.TryGetProperty("byteLength", out var length)
             && length.ValueKind != JsonValueKind.Null)
         {
-            if (!length.TryGetInt64(out var parsed) || parsed < 0
+            if (length.ValueKind != JsonValueKind.Number || !length.TryGetInt64(out var parsed) || parsed < 0
                 || parsed > AttachmentLimits.MediaCeilingBytes) return false;
             byteLength = parsed;
         }
@@ -2604,6 +2604,7 @@ internal sealed partial class CloakBridgeProcess(
         {
             if (didSucceed || retryable.GetBoolean() || byteLength.HasValue
                 || !value.TryGetProperty("observedByteLength", out var observedValue)
+                || observedValue.ValueKind != JsonValueKind.Number
                 || !observedValue.TryGetInt64(out var observedLength)
                 || observedLength <= AttachmentLimits.MediaCeilingBytes) return false;
             observed = observedLength;

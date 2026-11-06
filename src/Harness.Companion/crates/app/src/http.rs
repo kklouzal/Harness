@@ -2,7 +2,7 @@
 //! Redirects are never followed. Response sizes are bounded before they are buffered.
 use crate::failure::{Failure, codes};
 use crate::registration::check_origin;
-use crate::tls::{self, ClientIdentity, PresentedCert, TrustSource};
+use crate::tls::{self, ClientIdentity, TrustSource};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -25,9 +25,7 @@ struct ApiErrorBody {
 
 pub struct Response {
     pub status: StatusCode,
-    pub headers: http::HeaderMap,
     pub body: Incoming,
-    pub server_cert: Option<PresentedCert>,
 }
 
 pub struct HttpClient {
@@ -37,7 +35,7 @@ pub struct HttpClient {
 impl HttpClient {
     async fn send(&self, base: &str, method: Method, path_and_query: &str, body: Vec<u8>, identity: Option<&ClientIdentity>, range_from: Option<u64>) -> Result<Response, Failure> {
         let origin = check_origin(base, "https").map_err(|e| Failure::new(codes::SETUP_INVALID, e))?;
-        let (config, seen) = tls::client_config(&self.trust, identity)?;
+        let (config, _) = tls::client_config(&self.trust, identity)?;
         let stream = tls::connect(&origin.host, origin.port, config, REQUEST_TIMEOUT).await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
@@ -59,7 +57,7 @@ impl HttpClient {
             .map_err(|_| Failure::retryable(codes::SERVER_UNREACHABLE, "The server did not answer in time."))?
             .map_err(|e| Failure::retryable(codes::SERVER_UNREACHABLE, format!("Request failed: {e}")))?;
         let (parts, body) = response.into_parts();
-        Ok(Response { status: parts.status, headers: parts.headers, body, server_cert: seen.get() })
+        Ok(Response { status: parts.status, body })
     }
 
     pub async fn post_json<T: Serialize, R: DeserializeOwned>(&self, base: &str, path: &str, payload: &T, identity: Option<&ClientIdentity>) -> Result<R, Failure> {

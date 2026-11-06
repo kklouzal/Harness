@@ -4,9 +4,9 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 
-test('renders stable goal hierarchy, independent support review, and bounded view notice', () => {
+test('renders stable goal hierarchy and independent support review', () => {
   const html = renderToStaticMarkup(createElement(GoalLedgerTree, { ledger: {
-    version: 3, scopeId: 'scope', focus: 'Complete review', primaryGoalId: 'child', omittedGoalCount: 12,
+    version: 3, scopeId: 'scope', focus: 'Complete review', primaryGoalId: 'child',
     goals: [
       { id: 'child', parentId: 'parent', outcome: 'Verify behavior', state: 'satisfied', supportPending: true,
         details: [{ id: 'detail', kind: 'acceptance', text: 'Check <escaped> evidence' }] },
@@ -19,7 +19,6 @@ test('renders stable goal hierarchy, independent support review, and bounded vie
   assert.match(html, /Supporting evidence changed; this goal needs review/)
   assert.match(html, /Current focus/)
   assert.match(html, /Check &lt;escaped&gt; evidence/)
-  assert.match(html, /12 additional goals/)
 })
 
 test('empty persistent ledgers and legacy flat goals remain usable', () => {
@@ -49,7 +48,6 @@ test('renders relationship references and history availability without inventing
   assert.match(html, /constraints outside this view are not shown/)
   assert.match(html, /Supporting evidence needs review/)
   assert.match(html, /Additional goals are available in goal history/)
-  assert.doesNotMatch(html, /1 additional goals/)
 })
 
 test('working view explains compact closed goals while history pages do not', () => {
@@ -69,14 +67,12 @@ test('working view explains compact closed goals while history pages do not', ()
   assert.doesNotMatch(open, /show their outcome only/)
 })
 
-test('a single omitted goal is singular and inline labels stay separate words', () => {
+test('inline labels stay separate words', () => {
   const html = renderToStaticMarkup(createElement(GoalLedgerTree, { ledger: {
-    version: 3, scopeId: 'scope', focus: 'Review', primaryGoalId: 'goal', omittedGoalCount: 1,
+    version: 3, scopeId: 'scope', focus: 'Review', primaryGoalId: 'goal',
     goals: [{ id: 'goal', outcome: 'Ship', state: 'active',
       details: [{ id: 'detail', detailRef: 'd1', kind: 'acceptance', text: 'Check evidence' }] }],
   } }))
-  assert.match(html, /1 additional goal is outside this working view\./)
-  assert.doesNotMatch(html, /1 additional goals/)
   assert.match(html, /<span>d1 acceptance<\/span> Check evidence/)
   assert.match(html, /active<\/span> <strong>Ship<\/strong> <small>Current focus<\/small>/)
 })

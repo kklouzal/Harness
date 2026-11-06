@@ -35,7 +35,9 @@ the share at the project path:
 - Renames between the share and local storage fail with `EXDEV`; temporary files must be created
   on the mount they are published into. The file tools stage in
   `projects/<id>/worktrees/.harness-staging`, which is on the share
-  ([file publication](execution.md#output-and-file-operations)); the other stores write beside
+  ([file publication](execution.md#output-and-file-operations)), and retired attachment copies are
+  quarantined in `projects/<id>/worktrees/.harness-retirements` beside it
+  ([retiring staged copies](media.md#retiring-staged-copies)); the other stores write beside
   their target.
 - **Workspace layout.** `mount.nfs`, `mount.cifs` and `umount` resolve the target by path, as
   root, in a separate process, so no directory on that path may be one the workspace user could

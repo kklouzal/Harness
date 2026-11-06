@@ -60,9 +60,14 @@ internal static class ChannelOwners
 
     /// <summary>The first item any active owner has, trying each owner at most once.</summary>
     internal static async Task<T?> ClaimAsync<T>(this OwnerRotation rotation, string connectionString, Func<Guid, Task<T?>> claim, CancellationToken cancellationToken)
+        where T : class =>
+        await rotation.ClaimAsync(await ActiveAsync(connectionString, cancellationToken), claim);
+
+    /// <summary>The same over owners the caller already read for this pass.</summary>
+    internal static async Task<T?> ClaimAsync<T>(this OwnerRotation rotation, IReadOnlyList<Guid> owners, Func<Guid, Task<T?>> claim)
         where T : class
     {
-        foreach (var owner in rotation.Order(await ActiveAsync(connectionString, cancellationToken)))
+        foreach (var owner in rotation.Order(owners))
             if (await claim(owner) is { } item)
             {
                 rotation.Served(owner);

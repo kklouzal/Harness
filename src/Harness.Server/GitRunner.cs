@@ -380,8 +380,7 @@ internal sealed class GitRunnerClient(IOwnerRuntimes owners)
         if (root.OwnerUserId == Guid.Empty) throw new ArgumentException("Git needs the root's owner; no command was sent.", nameof(root));
         if (root.RunningOnly)
         {
-            var running = owners.TryRunning(root.OwnerUserId) ?? throw new OwnerRuntimeUnavailableException(
-                OwnerRuntimeUnavailableException.Stopped, "The execution environment is stopped.");
+            var running = owners.TryRunning(root.OwnerUserId) ?? throw OwnerRuntimeUnavailableException.NotRunning();
             return await running.RunGitAsync(request, cancellationToken);
         }
         await using var lease = await owners.AcquireAsync(root.OwnerUserId, OwnerRuntimePurpose.Git, cancellationToken);

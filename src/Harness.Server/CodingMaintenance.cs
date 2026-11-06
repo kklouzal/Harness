@@ -562,7 +562,8 @@ internal sealed class CodingMaintenanceWorker(CodingMaintenance maintenance, Cod
 
     // Once per start, before the host starts the server (hosted services start first): the marks a crash left
     // (git claims, worktrees mid-clean) are released before any request of this lifetime can claim, so a claim a
-    // request makes is never released under it; then credential files whose project row is gone.
+    // request makes is never released under it; then credential files and local project directories whose project row is
+    // gone (no request can be deleting a project yet).
     public override async Task StartAsync(CancellationToken cancellationToken)
     {
         try
@@ -571,11 +572,13 @@ internal sealed class CodingMaintenanceWorker(CodingMaintenance maintenance, Cod
             foreach (var owner in await AccountDirectory.AllOwnersAsync(coding.Store.ConnectionString, cancellationToken))
                 await coding.Store.ReleaseInterruptedClaimsAsync(owner, cancellationToken);
             await coding.RemoveOrphanedStorageCredentialsAsync(cancellationToken);
+            if (await coding.RemoveOrphanedProjectDirectoriesAsync(cancellationToken) is > 0 and var removed && logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation("Removed {Count} project directories whose projects were deleted", removed);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception)
         {
-            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Orphaned project storage credentials or interrupted coding claims could not be settled");
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Orphaned project storage credentials or directories, or interrupted coding claims, could not be settled");
         }
         await base.StartAsync(cancellationToken);
     }

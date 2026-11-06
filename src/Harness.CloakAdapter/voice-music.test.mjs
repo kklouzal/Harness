@@ -12,6 +12,7 @@ import {
   formatMusicTime, formatNowPlaying, formatQueue,
   createYtDlpPlaylistReader, downloadFailureText, musicGain, parseMusicCommand, prepareMusicDirectory, youtubeLink,
 } from './voice-music.mjs'
+import { referenceVoiceMix } from './test-fixtures/voice-mix-reference.mjs'
 
 const BOT = '0123456789abcdef0123456789abcdef'
 const BOT_DASHED = '01234567-89ab-cdef-0123-456789abcdef'
@@ -655,6 +656,95 @@ test('an undecodable reply fails without stopping the music', async () => {
   for (let index = 0; index < 3; index++) assert.equal((await pull.next()).done, false)
   assert.equal(mix.speaking, false)
   await pull.return()
+})
+
+// A seeded mix session: music (full-scale noise, a short last chunk, sometimes a decoder failure),
+// up to four replies joining at any point (chunks of 1 sample to past the 100 ms music chunk, empty
+// chunks, slow readers, failures), sometimes a skip (endMusic) or a stopped player.
+function mixScenario(seed) {
+  let state = seed
+  const random = () => { state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0; return state / 2 ** 32 }
+  const pick = values => values[Math.floor(random() * values.length)]
+  const integer = (low, high) => low + Math.floor(random() * (high - low + 1))
+  const musicChunks = integer(0, 24)
+  const musicSamples = Array.from({ length: musicChunks }, (_, index) => {
+    const chunk = new Int16Array(index === musicChunks - 1 ? integer(1, CHUNK) : CHUNK)
+    for (let at = 0; at < chunk.length; at++) chunk[at] = (state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0) >>> 16
+    return chunk
+  })
+  const replies = Array.from({ length: integer(0, 4) }, (_, id) => {
+    const sizes = []
+    const usual = pick([1, 7, 960, 4_800, 4_801, 32_768, integer(1, 50_000)])
+    for (let left = pick([0, 1, 4_799, 4_800, 9_601, 48_000, 120_000, integer(1, 150_000)]); left > 0;) {
+      const size = Math.min(left, random() < 0.8 ? Math.max(usual, Math.ceil(left / 64)) : integer(1, 50_000))
+      sizes.push(size, ...(random() < 0.1 ? [0] : []))
+      left -= size
+    }
+    return { id, at: integer(0, musicChunks + 2), sizes, value: integer(-20_000, 20_000),
+      stall: random() < 0.3 ? integer(1, 4) : 0, fails: random() < 0.1 }
+  })
+  return { musicSamples, musicFails: random() < 0.15, replies,
+    endMusicAt: random() < 0.25 ? integer(0, musicChunks) : -1,
+    stopAt: random() < 0.15 ? integer(1, musicChunks + 2) : -1 }
+}
+
+// What a mix yields for a scenario, when each reply starts and settles, and how the mix ends.
+async function recordMixSession(createMix, { musicSamples, musicFails, replies, endMusicAt, stopAt }) {
+  const music = (async function* () {
+    for (const chunk of musicSamples) yield Int16Array.from(chunk)
+    if (musicFails) throw new Error('ffmpeg failed (1)')
+  })()
+  const events = []
+  const output = []
+  const mix = createMix(music)
+  const pull = mix.pcm[Symbol.asyncIterator]()
+  let pulls = 0
+  const addReplies = () => {
+    for (const reply of replies.filter(reply => reply.at === pulls)) {
+      const resource = { sampleRate: 48_000, channels: 1, pcm: (async function* () {
+        for (const size of reply.sizes) {
+          for (let wait = 0; wait < reply.stall; wait++) await settle()
+          yield new Int16Array(size).fill(reply.value)
+        }
+        if (reply.fails) throw new Error(`reply ${reply.id} failed`)
+      })() }
+      const finished = mix.add(resource, () => events.push(['start', reply.id, pulls]))
+      events.push(['add', reply.id, pulls, finished !== null])
+      void finished?.then(() => events.push(['played', reply.id, pulls]),
+        reason => events.push(['failed', reply.id, pulls, reason.message]))
+    }
+  }
+  try {
+    for (;;) {
+      addReplies()
+      if (pulls === endMusicAt) mix.endMusic()
+      if (pulls === stopAt) { await pull.return(); events.push(['stopped', pulls]); break }
+      const next = await pull.next()
+      if (next.done) { events.push(['done', pulls]); break }
+      output.push(Int16Array.from(next.value))
+      events.push(['chunk', pulls, mix.speaking, mix.carriedSpeech])
+      pulls++
+      await settle()
+    }
+  } catch (reason) { events.push(['threw', pulls, reason.message]) }
+  for (let index = 0; index < 8; index++) await settle()
+  return { output, events }
+}
+
+test('the mix hands replies out in runs with exactly the per-sample output and callbacks', async () => {
+  let started = 0
+  for (let seed = 1; seed <= 160; seed++) {
+    const scenario = mixScenario(seed)
+    const expected = await recordMixSession(referenceVoiceMix, scenario)
+    const actual = await recordMixSession(createVoiceMix, scenario)
+    assert.deepEqual(actual.events, expected.events, `seed ${seed}`)
+    assert.equal(actual.output.length, expected.output.length, `seed ${seed}`)
+    actual.output.forEach((chunk, index) => assert.ok(Buffer.from(chunk.buffer).equals(Buffer.from(expected.output[index].buffer)),
+      `seed ${seed} chunk ${index}`))
+    started += expected.events.filter(event => event[0] === 'start').length
+  }
+  // The seeds cover replies actually mixed in, not just music.
+  assert.ok(started >= 100, String(started))
 })
 
 // A player that really pulls its resource, one chunk per tick, like VoicePlayer.

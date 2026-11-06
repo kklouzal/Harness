@@ -12,8 +12,10 @@ type ParsedEvent = { type: string; data: string; lastEventId: string }
 
 /** The event-stream line and field rules of the HTML standard's "interpret an event stream". */
 export function createEventStreamParser(dispatch: (event: ParsedEvent) => void, maxCharacters = MAX_BUFFERED_CHARACTERS): (chunk: string) => void {
-  let buffer = ''
-  let scanned = 0
+  // The current line's text from earlier chunks, which holds no line end. It is joined only when its line ends, so a
+  // long line arriving in many chunks is copied once rather than at every chunk.
+  let pending: string[] = []
+  let pendingCharacters = 0
   let skipLineFeed = false
   let eventType = ''
   let data: string[] = []
@@ -46,33 +48,33 @@ export function createEventStreamParser(dispatch: (event: ParsedEvent) => void, 
       if (text[0] === '\n') text = text.slice(1)
       skipLineFeed = false
     }
-    buffer += text
+    const carriageReturns = text.includes('\r')
     let start = 0
     for (;;) {
-      const end = nextLineEnd(buffer, scanned)
-      if (end >= buffer.length) {
-        scanned = buffer.length
-        break
-      }
-      const terminator = buffer[end]
-      line(buffer.slice(start, end))
+      const end = nextLineEnd(text, start, carriageReturns)
+      if (end >= text.length) break
+      const piece = text.slice(start, end)
+      line(pending.length > 0 ? pending.join('') + piece : piece)
+      pending = []
+      pendingCharacters = 0
       start = end + 1
-      if (terminator === '\r') {
-        if (start === buffer.length) skipLineFeed = true
-        else if (buffer[start] === '\n') start += 1
+      if (text[end] === '\r') {
+        if (start === text.length) skipLineFeed = true
+        else if (text[start] === '\n') start += 1
       }
-      scanned = start
     }
-    if (start > 0) {
-      buffer = buffer.slice(start)
-      scanned -= start
+    if (start < text.length) {
+      pending.push(start === 0 ? text : text.slice(start))
+      pendingCharacters += text.length - start
     }
-    if (buffer.length + dataCharacters > maxCharacters) throw new Error('A server-sent event exceeded the client bound.')
+    if (pendingCharacters + dataCharacters > maxCharacters) throw new Error('A server-sent event exceeded the client bound.')
   }
 }
 
-function nextLineEnd(text: string, from: number): number {
+/** Without a carriage return in the text, a search for one would rescan the rest of the text at every line. */
+function nextLineEnd(text: string, from: number, carriageReturns: boolean): number {
   const lineFeed = text.indexOf('\n', from)
+  if (!carriageReturns) return lineFeed < 0 ? text.length : lineFeed
   const carriageReturn = text.indexOf('\r', from)
   if (lineFeed < 0 && carriageReturn < 0) return text.length
   if (lineFeed < 0) return carriageReturn

@@ -111,7 +111,7 @@ internal sealed class HarnessUserStore(IConfiguration configuration, IOptions<Id
     }
 
     public Task<IdentityResult> DeleteAsync(HarnessAccount user, CancellationToken cancellationToken) =>
-        throw new NotSupportedException("Account deletion is the settled lifecycle in AccountDeletion, never a store call.");
+        throw new NotSupportedException("Account deletion is the settled lifecycle in AccountLifecycle and AccountPurge, never a store call.");
 
     public async Task<HarnessAccount?> FindByIdAsync(string userId, CancellationToken cancellationToken) =>
         Guid.TryParse(userId, out var id) ? await ReadOneAsync(SelectAccount + " WHERE u.id=@value", id, cancellationToken) : null;

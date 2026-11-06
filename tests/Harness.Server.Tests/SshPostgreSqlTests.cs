@@ -13,6 +13,13 @@ namespace Harness.Server.Tests;
 public sealed class SshPostgreSqlTests
 {
     private static string Cs => PostgreSqlFactAttribute.ConnectionString!;
+
+    // The tool catalog's read, in the owner's transaction as a run's catalog refresh makes it.
+    private static async Task<bool> HasEnabledHostsAsync(Guid owner)
+    {
+        await using var scope = await OwnerDb.ScopeAsync(Cs, owner, Token);
+        return await SshStore.HasEnabledHostsAsync(scope.Connection, scope.Transaction, owner, Token);
+    }
     private static CancellationToken Token => TestContext.Current.CancellationToken;
 
     private static async Task<CurrentUser> OwnerAsync(string key) =>
@@ -47,8 +54,8 @@ public sealed class SshPostgreSqlTests
             Assert.Null(await store.ReadKeyCiphertextAsync(bob.Id, key.Id, Token));
             Assert.False(await store.DeleteKeyAsync(bob.Id, key.Id, Token));
             Assert.False(await store.DeleteHostAsync(bob.Id, host.Id, Token));
-            Assert.False(await store.HasEnabledHostsAsync(bob.Id, Token));
-            Assert.True(await store.HasEnabledHostsAsync(alice.Id, Token));
+            Assert.False(await HasEnabledHostsAsync(bob.Id));
+            Assert.True(await HasEnabledHostsAsync(alice.Id));
             // Another owner's key cannot be named by ID.
             var stolen = await Assert.ThrowsAsync<SshStoreException>(() => store.CreateHostAsync(bob.Id, Guid.NewGuid(), Host("mine", key.Id), Token));
             Assert.Equal(("invalid_host", "keyId"), (stolen.Code, stolen.Field));

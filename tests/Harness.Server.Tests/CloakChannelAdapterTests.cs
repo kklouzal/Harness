@@ -117,6 +117,9 @@ public sealed class CloakChannelAdapterTests
     [InlineData("{\"succeeded\":true,\"retryable\":false,\"byteLength\":3,\"tooLarge\":true,\"observedByteLength\":268435457}", false)]
     [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":\"yes\",\"observedByteLength\":268435457}", false)]
     [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":false}", true)]
+    // Malformed numbers are a rejected result, never an exception out of the bridge reader.
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true,\"observedByteLength\":\"268435457\"}", false)]
+    [InlineData("{\"succeeded\":true,\"retryable\":false,\"byteLength\":\"3\"}", false)]
     public void TooLargeDownloadsAreAPermanentFailureWithTheirObservedSize(string fields, bool valid)
     {
         using var document = JsonDocument.Parse(fields.Insert(1, $"\"operationId\":\"{Guid.NewGuid()}\","));
@@ -552,6 +555,8 @@ public sealed class CloakChannelAdapterTests
             Assert.Throws<ChannelProtocolException>(() =>
                 CloakDisconnectRecoveryMapper.Parse(
                     JsonSerializer.SerializeToElement(invalid)));
+        Assert.Throws<ChannelProtocolException>(() => CloakDisconnectRecoveryMapper.Parse(
+            JsonSerializer.SerializeToElement(new { complete = true, recoveredCount = "3", warning = (string?)null })));
     }
 
     [Fact]

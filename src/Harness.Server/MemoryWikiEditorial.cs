@@ -55,19 +55,9 @@ internal static class MemoryWikiEditorial
         var links = new HashSet<string>(StringComparer.Ordinal);
         foreach (var inline in document.Descendants())
         {
-            // A CommonMark angle-bracket URI is an AutolinkInline, not a
-            // LinkInline. Both render as navigable links in the Wiki, so both
-            // must participate in the same final-state and backlink proof.
-            var url = inline switch
-            {
-                LinkInline link => link.Url,
-                AutolinkInline link => link.Url,
-                _ => null
-            };
-            if (url is null || !url.StartsWith("wiki:", StringComparison.OrdinalIgnoreCase)) continue;
-            var target = url[5..];
-            if (inline is LinkInline { IsImage: true } || !MemoryWikiValidation.TryNormalizePath(target, out var normalized, out _)
-                || target != normalized || target.Contains('#') || target.Contains('?'))
+            var target = InternalTarget(inline);
+            if (target is null) continue;
+            if (target.Length == 0)
             {
                 if (issues.Count < MaxIssues) issues.Add(new("wiki_link_invalid", path,
                     "Internal links must use [label](wiki:lowercase/path), without fragments, queries, or images.", true));
@@ -82,6 +72,36 @@ internal static class MemoryWikiEditorial
             links.Add(target);
         }
         return new(links.Order(StringComparer.Ordinal).ToArray(), titles.Take(64).ToArray(), issues.ToArray());
+    }
+
+    // The canonical target of an internal link; "" for an internal link that is
+    // invalid; null for anything else. A CommonMark angle-bracket URI is an
+    // AutolinkInline, not a LinkInline. Both render as navigable links in the
+    // Wiki, so both participate in the same final-state and backlink proof.
+    private static string? InternalTarget(MarkdownObject inline)
+    {
+        var url = inline switch
+        {
+            LinkInline link => link.Url,
+            AutolinkInline link => link.Url,
+            _ => null
+        };
+        if (url is null || !url.StartsWith("wiki:", StringComparison.OrdinalIgnoreCase)) return null;
+        var target = url[5..];
+        return inline is LinkInline { IsImage: true } || !MemoryWikiValidation.TryNormalizePath(target, out var normalized, out _)
+            || target != normalized || target.Contains('#') || target.Contains('?') ? "" : target;
+    }
+
+    // Every valid internal link of a stored page. Unlike Inspect, there is no
+    // per-article cap: the 64-link limit governs what may be written, while an
+    // inbound proof must also see the links of an older page beyond it. Stored
+    // Markdown is bounded by its column CHECK, so the set is bounded too.
+    internal static HashSet<string> LinkTargets(string markdown)
+    {
+        var links = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var inline in Markdown.Parse(markdown, Pipeline).Descendants())
+            if (InternalTarget(inline) is { Length: > 0 } target) links.Add(target);
+        return links;
     }
 
     private static string Namespace(string path) => path.LastIndexOf('/') is var slash && slash >= 0 ? path[..slash] : "";
@@ -169,14 +189,19 @@ internal static class MemoryWikiEditorial
         await command.ExecuteNonQueryAsync(token);
     }
 
+    // One bounded batch of the agent's pages in path order (C collation), after
+    // the path `after` when given: at most 256 bodies and 2 MiB of Markdown. A
+    // further row with a null body marks that more pages follow the batch; a
+    // page is at most 1 MiB, so every batch returns at least one body.
     internal static NpgsqlCommand LinkScanCommand(NpgsqlConnection connection, NpgsqlTransaction? transaction,
-        Guid owner, Guid agent, IReadOnlyList<string> excludedPaths)
+        Guid owner, Guid agent, IReadOnlyList<string> excludedPaths, string? after = null)
     {
         var command = new NpgsqlCommand("""
             WITH candidates AS MATERIALIZED (
                 SELECT id,path,title,octet_length(markdown) AS size
                 FROM agent_memory_wiki_pages
                 WHERE owner_user_id=@owner AND agent_id=@agent AND NOT(path=ANY(@excluded))
+                  AND (@after::text IS NULL OR path COLLATE "C" > @after::text COLLATE "C")
                 ORDER BY path COLLATE "C" LIMIT 257
             ), bounded AS (
                 SELECT *,sum(size) OVER(ORDER BY path COLLATE "C") AS bytes,
@@ -194,6 +219,7 @@ internal static class MemoryWikiEditorial
         command.Parameters.AddWithValue("agent", agent);
         command.Parameters.AddWithValue("excluded", excludedPaths.ToArray());
         command.Parameters.AddWithValue("budget", MaxLinkScanBytes);
+        command.Parameters.AddWithValue("after", NpgsqlTypes.NpgsqlDbType.Text, (object?)after ?? DBNull.Value);
         return command;
     }
 
@@ -257,21 +283,28 @@ internal static class MemoryWikiEditorial
         // Forgiveness of old lint never authorizes an ordinary merge to leave
         // dangling references. Explicit privacy withdrawal takes precedence over
         // navigation; deleted knowledge is not retained solely to preserve a link.
+        // Every retained page is read, one bounded batch at a time, so the proof
+        // is complete however large the Wiki is; it stops early only once the
+        // issues already reported fill the correction.
         if (removed.Count > 0 && !privacyWithdrawal)
         {
-            await using var inbound = LinkScanCommand(connection, transaction, owner, agent, changedPaths);
-            await using var reader = await inbound.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token))
+            string? after = null;
+            while (issues.Count < MaxIssues)
             {
-                if (reader.IsDBNull(3))
+                string? last = null; var more = false;
+                await using (var inbound = LinkScanCommand(connection, transaction, owner, agent, changedPaths, after))
+                await using (var reader = await inbound.ExecuteReaderAsync(token))
                 {
-                    issues.Add(new("wiki_link_scan_bound", "operations", "Inbound-link validation exceeds this bounded edit. Preserve existing page identities; reorganize without deleting them.", true)); break;
+                    while (await reader.ReadAsync(token))
+                    {
+                        if (reader.IsDBNull(3)) { more = true; break; }
+                        last = reader.GetString(1);
+                        foreach (var target in LinkTargets(reader.GetString(3)).Where(removed.Contains).Order(StringComparer.Ordinal))
+                            issues.Add(new("wiki_inbound_link", target, $"Retained page {last} links here. Load and update that page or retain this identity.", true));
+                    }
                 }
-                var structure = Inspect(reader.GetString(1), reader.GetString(3));
-                if (structure.Issues.Any(issue => issue.Code == "wiki_link_bound"))
-                    issues.Add(new("wiki_link_scan_bound", reader.GetString(1), "An existing page has more links than can be verified here. Preserve the target identity rather than assume no inbound reference.", true));
-                foreach (var target in structure.Links.Where(removed.Contains))
-                    issues.Add(new("wiki_inbound_link", target, $"Retained page {reader.GetString(1)} links here. Load and update that page or retain this identity.", true));
+                if (!more) break;
+                after = last ?? throw new InvalidOperationException("A Wiki link-scan batch returned no page body.");
             }
         }
         if (issues.Count > 0) throw new WikiEditorialException(issues.Take(MaxIssues).ToArray());

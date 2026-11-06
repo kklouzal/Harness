@@ -27,10 +27,16 @@ internal sealed class OwnerRuntimeLease : IAsyncDisposable
     }
 }
 
-/// <summary>Per-owner access to execution. Acquire starts the Pod when needed; TryRunning never does.</summary>
+/// <summary>Per-owner access to execution. Acquire starts the Pod when needed; AcquireIfRunning and TryRunning never do.</summary>
 internal interface IOwnerRuntimes
 {
     Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken);
+    /// <summary>
+    /// A lease on the Pod only if it is running, for automatic background work: refused with
+    /// <see cref="OwnerRuntimeUnavailableException.Stopped"/> otherwise. Unlike <see cref="TryRunning"/> it holds the Pod while held.
+    /// </summary>
+    Task<OwnerRuntimeLease> AcquireIfRunningAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
+        TryRunning(owner) is null ? throw OwnerRuntimeUnavailableException.NotRunning() : AcquireAsync(owner, purpose, cancellationToken);
     IExecRuntime? TryRunning(Guid owner);
     INativeWorkerClient? TryRunningNative(Guid owner);
     /// <summary>Owners with a connected generation right now, for passive observation. Never wakes anything.</summary>
@@ -249,7 +255,13 @@ internal sealed class OwnerRuntimeCoordinator(
         }
     }
 
-    public async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken)
+    public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
+        AcquireAsync(owner, start: true, cancellationToken);
+
+    public Task<OwnerRuntimeLease> AcquireIfRunningAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
+        AcquireAsync(owner, start: false, cancellationToken);
+
+    private async Task<OwnerRuntimeLease> AcquireAsync(Guid owner, bool start, CancellationToken cancellationToken)
     {
         await WaitForReconciliationAsync(cancellationToken);
         var entry = EntryFor(owner);
@@ -272,7 +284,9 @@ internal sealed class OwnerRuntimeCoordinator(
                 if (!await AccountDirectory.IsActiveAsync(ConnectionString, owner, deadline.Token))
                     throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.AccountInactive, "This account cannot start work.");
                 await RequireNoUnclaimedPodsAsync(entry, deadline.Token);
-                var connection = entry.Connection ?? await StartAsync(entry, deadline.Token);
+                // Under the gate the idle drain also takes, so a lease taken here holds a Pod the drain has not begun to stop.
+                var connection = entry.Connection
+                    ?? (start ? await StartAsync(entry, deadline.Token) : throw OwnerRuntimeUnavailableException.NotRunning());
                 Interlocked.Increment(ref entry.Leases);
                 Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
                 return new OwnerRuntimeLease(owner, entry.Generation, connection.Execution, connection.Native, () =>

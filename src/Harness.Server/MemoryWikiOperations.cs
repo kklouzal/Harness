@@ -362,9 +362,7 @@ internal sealed partial class MemoryWikiStore
             while (await reader.ReadAsync(token))
             {
                 if (reader.IsDBNull(3) || inbound.Count == 25) { incomplete = true; break; }
-                var structure = MemoryWikiEditorial.Inspect(reader.GetString(1), reader.GetString(3));
-                incomplete |= structure.Issues.Any(issue => issue.Code == "wiki_link_bound");
-                if (structure.Links.Contains(page.Path, StringComparer.Ordinal))
+                if (MemoryWikiEditorial.LinkTargets(reader.GetString(3)).Contains(page.Path))
                     inbound.Add(new(reader.GetGuid(0).ToString("D"), reader.GetString(1), reader.GetString(2)));
             }
         }

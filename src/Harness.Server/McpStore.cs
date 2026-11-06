@@ -17,9 +17,15 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
 
-    private const string ServerColumns = """
+    // What a connection or a call needs (McpServerConfig): no counts, no JSON. ReadConfig reads ordinals 0-14.
+    private const string ConfigColumns = """
         s.id, s.enabled, s.name, s.url, s.transport, s.auth_kind, s.allow_private_network, s.trust_annotations,
         s.default_enabled, s.connect_timeout_seconds, s.call_timeout_seconds, s.result_model_bytes, s.protocol_era, s.revision,
+        s.credential_generation
+        """;
+
+    private const string ServerColumns = ConfigColumns + """
+        ,
         s.server_info::text, s.instructions, s.last_status, s.last_error, s.last_checked_at, s.created_at, s.updated_at,
         CASE WHEN s.auth_kind='oauth' THEN COALESCE(c.oauth_client, false) ELSE c.server_id IS NOT NULL END,
         COALESCE(c.header_names, '{}'), COALESCE(c.has_token, false),
@@ -29,7 +35,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         s.offer_prompts, s.capabilities::text,
         (SELECT count(*)::int FROM mcp_server_prompts p WHERE p.server_id=s.id AND p.removed_at IS NULL),
         s.resource_count, s.resource_template_count, s.resource_counts_complete,
-        c.oauth_issuer, c.oauth_scope, c.oauth_expires_at, s.credential_generation, s.retired_at IS NOT NULL
+        c.oauth_issuer, c.oauth_scope, c.oauth_expires_at, s.retired_at IS NOT NULL
         """;
 
     // The credential of the server's kind: 'oauth' for oauth servers, otherwise 'static'.
@@ -100,33 +106,38 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     }
 
     internal async Task<McpServerConfig?> GetConfigAsync(Guid id, CancellationToken token) =>
-        (await GetServerAsync(id, token))?.Config;
+        await FindConfigAsync("s.id=@key", id, token);
 
-    internal async Task<McpServerConfig?> FindConfigByNameAsync(string name, CancellationToken token)
+    internal async Task<McpServerConfig?> FindConfigByNameAsync(string name, CancellationToken token) =>
+        await FindConfigAsync("s.name=@key", name, token);
+
+    private async Task<McpServerConfig?> FindConfigAsync(string predicate, object key, CancellationToken token)
     {
         await using var connection = await SystemDb.OpenAsync(connectionString, token);
-        await using var command = new NpgsqlCommand($"SELECT {ServerColumns} {ServerFrom} WHERE s.name=@name AND s.retired_at IS NULL", connection);
-        command.Parameters.AddWithValue("name", name);
+        await using var command = new NpgsqlCommand($"SELECT {ConfigColumns} FROM mcp_servers s WHERE {predicate} AND s.retired_at IS NULL", connection);
+        command.Parameters.AddWithValue("key", key);
         await using var reader = await command.ExecuteReaderAsync(token);
-        return await reader.ReadAsync(token) ? ReadServer(reader).Config : null;
+        return await reader.ReadAsync(token) ? ReadConfig(reader) : null;
     }
+
+    private static McpServerConfig ReadConfig(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetString(2), new Uri(reader.GetString(3)),
+        reader.GetString(4), reader.GetString(5), reader.GetBoolean(6), reader.GetBoolean(7), reader.GetBoolean(8),
+        reader.GetInt32(9), reader.GetInt32(10), reader.GetInt32(11), reader.IsDBNull(12) ? null : reader.GetString(12),
+        reader.GetInt64(13), reader.GetInt64(14), reader.GetBoolean(1));
 
     private static McpServerRow ReadServer(NpgsqlDataReader reader)
     {
-        var config = new McpServerConfig(reader.GetGuid(0), reader.GetString(2), new Uri(reader.GetString(3)),
-            reader.GetString(4), reader.GetString(5), reader.GetBoolean(6), reader.GetBoolean(7), reader.GetBoolean(8),
-            reader.GetInt32(9), reader.GetInt32(10), reader.GetInt32(11), reader.IsDBNull(12) ? null : reader.GetString(12),
-            reader.GetInt64(13), reader.GetInt64(36), reader.GetBoolean(1));
-        JsonElement? info = reader.IsDBNull(14) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(14));
-        return new(config, info, reader.IsDBNull(15) ? null : reader.GetString(15), reader.GetString(16),
-            reader.IsDBNull(17) ? null : reader.GetString(17), reader.IsDBNull(18) ? null : reader.GetDateTime(18),
-            reader.GetDateTime(19), reader.GetDateTime(20),
-            new(reader.GetBoolean(21), reader.GetFieldValue<string[]>(22), reader.GetBoolean(23),
-                reader.IsDBNull(33) ? null : reader.GetString(33), reader.IsDBNull(34) ? null : reader.GetString(34),
-                reader.IsDBNull(35) ? null : reader.GetDateTime(35)),
-            reader.GetInt32(24), reader.GetInt32(25), reader.GetInt32(26), reader.GetBoolean(27),
-            McpServerFeatures.FromJson(reader.IsDBNull(28) ? null : reader.GetString(28)), reader.GetInt32(29),
-            reader.IsDBNull(30) ? null : new(reader.GetInt32(30), reader.GetInt32(31), reader.GetBoolean(32)), reader.GetBoolean(37));
+        var config = ReadConfig(reader);
+        JsonElement? info = reader.IsDBNull(15) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(15));
+        return new(config, info, reader.IsDBNull(16) ? null : reader.GetString(16), reader.GetString(17),
+            reader.IsDBNull(18) ? null : reader.GetString(18), reader.IsDBNull(19) ? null : reader.GetDateTime(19),
+            reader.GetDateTime(20), reader.GetDateTime(21),
+            new(reader.GetBoolean(22), reader.GetFieldValue<string[]>(23), reader.GetBoolean(24),
+                reader.IsDBNull(34) ? null : reader.GetString(34), reader.IsDBNull(35) ? null : reader.GetString(35),
+                reader.IsDBNull(36) ? null : reader.GetDateTime(36)),
+            reader.GetInt32(25), reader.GetInt32(26), reader.GetInt32(27), reader.GetBoolean(28),
+            McpServerFeatures.FromJson(reader.IsDBNull(29) ? null : reader.GetString(29)), reader.GetInt32(30),
+            reader.IsDBNull(31) ? null : new(reader.GetInt32(31), reader.GetInt32(32), reader.GetBoolean(33)), reader.GetBoolean(37));
     }
 
     /// <param name="createdBy">Attribution only; the row outlives this account (spec 9.4).</param>
@@ -1240,18 +1251,19 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <summary>What a call needs at dispatch: the live server configuration and the tool's current flags.</summary>
     internal sealed record CallTarget(McpServerConfig Server, string ToolName, bool ReadOnly, bool Present, string Kind = "tool");
 
+    // One statement per dispatch: the configuration columns only, joined to the tool's row.
     internal async Task<CallTarget?> GetCallTargetAsync(Guid owner, Guid serverId, string toolName, CancellationToken token)
     {
         await using var ownerDb = await ScopeAsync(owner, token);
-        var connection = ownerDb.Connection;
-        var server = await GetServerAsync(connection, ownerDb.Transaction, serverId, token);
-        if (server is null) return null;
-        await using var command = new NpgsqlCommand(
-            "SELECT read_only, removed_at IS NULL, kind FROM mcp_server_tools WHERE server_id=@server AND tool_name=@tool", connection);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {ConfigColumns}, t.read_only, t.removed_at IS NULL, t.kind
+            FROM mcp_servers s JOIN mcp_server_tools t ON t.server_id=s.id AND t.tool_name=@tool
+            WHERE s.id=@server AND s.retired_at IS NULL
+            """, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("server", serverId);
         command.Parameters.AddWithValue("tool", toolName);
         await using var reader = await command.ExecuteReaderAsync(token);
         return await reader.ReadAsync(token)
-            ? new(server.Config, toolName, reader.GetBoolean(0), reader.GetBoolean(1), reader.GetString(2)) : null;
+            ? new(ReadConfig(reader), toolName, reader.GetBoolean(15), reader.GetBoolean(16), reader.GetString(17)) : null;
     }
 }

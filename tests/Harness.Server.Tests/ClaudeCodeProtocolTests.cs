@@ -192,6 +192,52 @@ public sealed class ClaudeCodeProtocolTests
         Assert.Equal(0, count);
     }
 
+    // The skip decision for --verbose echoes against the document path it replaces (oracle): a frame is skipped
+    // only when parsing it as a document succeeds and finds the type "user"; every other frame goes to that parse.
+    [Theory]
+    [InlineData("""{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":[{"type":"image","source":{"data":"AQID"}}]}]},"session_id":"s"}""", true)]
+    [InlineData("""  {"type" : "user", "message": [1, 2.5e3, null, true, {"a": "é"}]}  """, true)]
+    [InlineData("""{"type":"user","type":"user"}""", true)]
+    [InlineData("""{"message":{"type":"assistant"},"type":"user"}""", true)]
+    [InlineData("""{"type":"user","type":"assistant"}""", false)]
+    [InlineData("""{"type":"assistant","type":"user"}""", false)]
+    [InlineData("""{"type":"assistant","message":{"role":"assistant"}}""", false)]
+    [InlineData("""{"type":"control_request","request":{"type":"user"}}""", false)]
+    [InlineData("""{"message":{"type":"user"}}""", false)]
+    [InlineData("""{"type":1}""", false)]
+    [InlineData("""{"type":"user",}""", false)]
+    [InlineData("""{"type":"user"} {}""", false)]
+    [InlineData("""{"type":"user"/*c*/}""", false)]
+    [InlineData("""{"type":"user","message":{"content":"unterminated}""", false)]
+    [InlineData("""{"type":"user","message":"\x"}""", false)]
+    [InlineData("""["type","user"]""", false)]
+    [InlineData("\"user\"", false)]
+    [InlineData("", false)]
+    public void UserEchoesAreSkippedOnlyWhereTheDocumentParseFindsAUserFrame(string frame, bool skipped)
+    {
+        var bytes = Encoding.UTF8.GetBytes(frame);
+        Assert.Equal(skipped, ClaudeCodeProtocol.IsUserEcho(bytes));
+        if (skipped) Assert.Equal("user", DocumentType(bytes));
+    }
+
+    [Theory]
+    [InlineData(64, true)]
+    [InlineData(65, false)]
+    public void UserEchoDepthBoundIsTheDocumentParseBound(int depth, bool skipped)
+    {
+        // The root object is depth 1; nested arrays fill the rest.
+        var bytes = Encoding.UTF8.GetBytes("""{"type":"user","m":""" + new string('[', depth - 1) + new string(']', depth - 1) + "}");
+        Assert.Equal(skipped, ClaudeCodeProtocol.IsUserEcho(bytes));
+        if (skipped) Assert.Equal("user", DocumentType(bytes));
+        else Assert.ThrowsAny<JsonException>(() => DocumentType(bytes));
+    }
+
+    private static string DocumentType(byte[] frame)
+    {
+        using var document = JsonDocument.Parse(frame, ClaudeCodeProtocol.FrameOptions);
+        return ClaudeCodeProtocol.String(document.RootElement, "type", 100);
+    }
+
     private static ClaudeCodeCatalog Catalog(params object[] models) => ClaudeCodeProtocol.Catalog(
         JsonSerializer.SerializeToElement(new { claude_code_version = ClaudeCodeSettings.NativeVersion, models }));
 }

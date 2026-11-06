@@ -441,7 +441,7 @@ function SshHostForm({ host, keys, submitLabel, submit, select }: {
       {shown('port', 'Port', 'Usually 22.',
         <input {...field('port')} inputMode="numeric" onChange={(event) => change({ port: event.target.value })} value={draft.port} />)}
     </div>
-    {clearsPin && <p className="https-warning" role="status">Changing the address or port forgets the confirmed host key. Test the host again after saving.</p>}
+    {clearsPin && <p className="warning-notice" role="status">Changing the address or port forgets the confirmed host key. Test the host again after saving.</p>}
     {shown('username', 'User name', 'The account Harness signs in as.',
       <input {...field('username')} autoCapitalize="none" maxLength={64} onChange={(event) => change({ username: event.target.value })} placeholder="admin" spellCheck={false} value={draft.username} />)}
     {shown('keyId', 'Key', 'Its public key must be installed for this user on the host.',
@@ -560,7 +560,7 @@ function SshHostDetails({ host, keys, available, request, state, select }: {
   return <>
     <section aria-labelledby="ssh-host-status-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader actions={<span className={`status-chip ${status.tone}`}>{status.label}</span>} description={`${sshHostTarget(host)} · ${sshPlatformLabels[host.platform]}`} title="Status" titleId="ssh-host-status-title" />
-      {host.mismatch && <p className="https-warning ssh-mismatch" role="alert">
+      {host.mismatch && <p className="warning-notice ssh-mismatch" role="alert">
         <strong>The host presented a different key.</strong> {host.mismatch.at ? `On ${when(host.mismatch.at)}` : 'Recently'} a connection to {host.name} saw <code>{host.mismatch.fingerprint}</code> instead of the confirmed key, so nothing was run. If the host was reinstalled or its keys were replaced on purpose, use Test and confirm the new key. Otherwise someone may be intercepting the connection.
       </p>}
       <dl className="https-certificate-details">
@@ -579,7 +579,7 @@ function SshHostDetails({ host, keys, available, request, state, select }: {
       <WorkspaceSurfaceHeader title="Settings" titleId="ssh-host-edit-title" />
       <SshHostForm host={host} key={formKey} keys={keys} select={select} submit={submit} submitLabel="Save host" />
     </section>
-    <section className="cron-danger-zone">
+    <section className="danger-zone">
       <div><strong>Delete host</strong><p>Agents can no longer reach it. The key stays, and so does its public key on the host.</p></div>
       <ConfirmButton className="danger-button" confirmLabel={`Confirm delete ${host.name}`} disabled={deleting} label={`Delete ${host.name}`}
         message={`Delete ${host.name}? Agents can no longer run commands on it. Its confirmed host key is forgotten.`} onConfirm={() => void remove()}>Delete host</ConfirmButton>
@@ -641,7 +641,7 @@ function SshTestOutcome({ result, host, sshKey, busy, trust, dismiss, select }: 
     return <div className="ssh-test-outcome" role="status">
       <h4>Confirm the host key</h4>
       {previous
-        ? <p className="https-warning" role="alert">This is not the key confirmed on {when(previous.pinnedAt)} (<code>{previous.fingerprint}</code>). Trust the new key only if you know why it changed, such as a reinstall.</p>
+        ? <p className="warning-notice" role="alert">This is not the key confirmed on {when(previous.pinnedAt)} (<code>{previous.fingerprint}</code>). Trust the new key only if you know why it changed, such as a reinstall.</p>
         : <p>Harness has not connected to {host.name} before. Make sure this is really its key before trusting it.</p>}
       <dl className="https-certificate-details">
         <div><dt>Presented key</dt><dd><code>{presented.fingerprint}</code> · {sshAlgorithmLabel(presented.algorithm)}</dd></div>

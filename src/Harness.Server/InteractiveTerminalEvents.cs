@@ -35,8 +35,9 @@ internal static class InteractiveTerminalEvents
             return;
         }
 
+        var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
         var agentId = await ReadOwnedAgentIdAsync(
-            configuration.GetConnectionString("Postgres"),
+            connectionString,
             currentIdentity.User.Id,
             conversationId,
             runId,
@@ -46,7 +47,6 @@ internal static class InteractiveTerminalEvents
             await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
             return;
         }
-        var connectionString = configuration.GetConnectionString("Postgres");
         if (await DeviceTerminals.IsDeviceSessionAsync(connectionString, currentIdentity.User.Id, conversationId, runId, sessionId, context.RequestAborted))
         {
             await DeviceTerminals.StreamAsync(context, applicationLifetime, context.RequestServices.GetRequiredService<ExecutionRootResolver>(),
@@ -212,7 +212,7 @@ internal static class InteractiveTerminalEvents
     }
 
     private static async Task<Guid?> ReadOwnedAgentIdAsync(
-        string? connectionString,
+        string connectionString,
         Guid ownerUserId,
         Guid conversationId,
         Guid runId,
@@ -227,7 +227,7 @@ internal static class InteractiveTerminalEvents
               AND c.owner_user_id = @owner_user_id
               AND r.id = @run_id;
             """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString!, ownerUserId, cancellationToken);
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);

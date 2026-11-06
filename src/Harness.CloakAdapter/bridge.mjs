@@ -106,7 +106,14 @@ let checkedKeystore = null
 let stopping = false
 let terminalFailure = false
 let inputStarted = false
+// Replies, typing, activity reactions and question retirement: a conversation sees them in the
+// order Core sent them.
 const sendQueue = createBoundedSerialQueue(64)
+// Reads nothing on sendQueue is ordered against, each on its own chain so neither holds back a
+// reply nor the other: attachment downloads (up to 90 s each, one body in memory at a time) and
+// binding-save channel resolution (Core waits 30 s).
+const attachmentQueue = createBoundedSerialQueue(64)
+const channelResolveQueue = createBoundedSerialQueue(64)
 const directoryQueue = createBoundedSerialQueue(4)
 // Core admits at most 16 voice operations (MaxPendingSends); the bridge's own room-lifecycle
 // work has separate admission so a full command backlog can never drop a media release.
@@ -115,6 +122,9 @@ const voiceStatusQueue = createBoundedSerialQueue(16)
 // Activity-state writes ("Thinking…" on the bot's member row and voice tile); the SDK paces them.
 const botStateQueue = createBoundedSerialQueue(16)
 const playbackStatusQueue = createBoundedSerialQueue(16)
+// Every command queue: shutdown closes their admission and joins their admitted work.
+const commandQueues = [sendQueue, attachmentQueue, channelResolveQueue, directoryQueue, voiceQueue, voiceStatusQueue,
+  botStateQueue, playbackStatusQueue]
 let quiescing = null
 let shutdownTask = null
 let credentialToRedact = null
@@ -139,6 +149,14 @@ let musicPlaylists = null
 let musicSearch = null
 let musicDescribe = null
 const handledMusicMessages = new Set()
+// Music commands and agent music actions still running: shutdown joins them before the client goes
+// (their searches are aborted and their lookups abandoned by then), so no reply or result is lost.
+const musicOperations = new Set()
+function trackMusicOperation(operation) {
+  const settled = Promise.resolve(operation).catch(reason => emit({ type: 'error', error: safeError(reason) }))
+  musicOperations.add(settled)
+  void settled.finally(() => musicOperations.delete(settled))
+}
 // The SDK membership (VoiceConnection object) the current media was attached for.
 let voiceMediaConnection = null
 let voiceNativeOwner = null
@@ -150,38 +168,44 @@ let voiceDecoder = null
 let voiceCaptureRoom = null
 let voiceCaptureGeneration = 0
 let voiceCaptureReady = false
-// Per-speaker voice receive counters, reported to Core as 'diagnostic' events when they change
-// (counts and identities only, never audio or text).
+// Per-speaker voice receive counters of the current attachment, reported to Core as 'diagnostic'
+// events when they change (counts and identities only, never audio or text).
 const voiceDiagnostics = new Map()
 let voiceDiagnosticsReported = ''
 let voiceDiagnosticsTimer = null
 export function countVoiceDiagnostic(kind, identity = '-') {
   const key = `${kind}:${identity}`
   voiceDiagnostics.set(key, (voiceDiagnostics.get(key) ?? 0) + 1)
-  if (voiceDiagnosticsTimer === null && voiceDiagnostics.size <= 512) {
+  if (voiceDiagnosticsTimer === null) {
     voiceDiagnosticsTimer = setInterval(reportVoiceDiagnostics, 30_000)
     voiceDiagnosticsTimer.unref?.()
   }
 }
 // Peak sample level per speaker (decrypted silence or a muted microphone stays near zero) and how
-// many frames reach the speech threshold.
+// many frames reach the speech threshold. Returns the frame's RMS level for the segmenter, from the
+// same pass over its samples.
 const voiceLevels = new Map()
 function recordVoiceLevel(identity, frame) {
   const data = frame?.data
-  if (!(data instanceof Int16Array)) return
+  if (!(data instanceof Int16Array)) return undefined
   let peak = 0
+  let squareSum = 0
   for (let index = 0; index < data.length; index++) {
-    const value = Math.abs(data[index])
-    if (value > peak) peak = value
+    const value = data[index]
+    squareSum += value * value
+    const magnitude = Math.abs(value)
+    if (magnitude > peak) peak = magnitude
   }
+  const rms = Math.sqrt(squareSum / data.length)
   const now = performance.now()
   voiceLastFrameAt.set(identity, now)
   voiceLevels.set(identity, Math.max(voiceLevels.get(identity) ?? 0, peak))
-  if (frameIsSpeech(frame, VOICE_VAD_THRESHOLD)) {
+  if (rms >= VOICE_VAD_THRESHOLD) {
     voiceLastLoudAt.set(identity, now)
     voiceRoomSpeechAt = now
     countVoiceDiagnostic('speech-frame', identity)
   }
+  return rms
 }
 
 // Receive repair. A participant whose frame key never got installed (the SDK installs the keys of
@@ -300,6 +324,21 @@ function startVoiceReceiveRepair(session, connection, room, speakerAllowed) {
 function emitVoiceEvent(kind, connection, fields = {}) {
   emit({ type: 'voice_event', kind, scopeId: connection?.serverId ?? null,
     conversationId: connection?.channelId ?? null, occurredAt: new Date().toISOString(), ...fields })
+}
+// Receive state belongs to one attachment: its counters are reported, then everything per speaker
+// is forgotten, so the maps stay bounded by one membership's speakers, a repair backoff never
+// carries into the next session, and speech heard before a detach never holds a later reply.
+function resetVoiceReceiveState() {
+  reportVoiceDiagnostics()
+  voiceDiagnostics.clear()
+  voiceDiagnosticsReported = ''
+  voiceLevels.clear()
+  voiceLastFrameAt.clear()
+  voiceLastLoudAt.clear()
+  voiceSubscribedAt.clear()
+  voiceRepairBackoff.clear()
+  voiceRoomSpeakers = new Set()
+  voiceRoomSpeechAt = Number.NEGATIVE_INFINITY
 }
 function reportVoiceDiagnostics() {
   for (const [identity, peak] of voiceLevels) voiceDiagnostics.set(`peak:${identity}`, peak)
@@ -763,12 +802,12 @@ function validInboundAttachmentLimit(maxBytes) {
   return Number.isSafeInteger(maxBytes) && maxBytes >= 1 && maxBytes <= MAX_INBOUND_ATTACHMENT_LIMIT_BYTES
 }
 
+// Install the startup-validated limits; start() and the tests both go through these.
 export function configureInboundAttachmentLimit(maxBytes) {
   if (!validInboundAttachmentLimit(maxBytes)) throw new Error('Invalid Cloak inbound attachment limit.')
   inboundAttachmentMaxBytes = maxBytes
 }
 
-// Installs the startup-validated limits; tests install them the same way.
 export function configureOutboundAttachmentLimits(limits) {
   if (!validOutboundAttachmentLimits(limits))
     throw new Error('Invalid Cloak outbound attachment limits.')
@@ -1517,6 +1556,9 @@ export function createBindingRuntime(activeClient, {
             .filter((target) => target.threadId !== null)
             .map((target) => normalizedCloakId(target.conversationId))).size)
         for (let scopeIndex = 0; scopeIndex < scopes.length; scopeIndex++) {
+          // A stop or disconnect discards whatever the rest of the batch would observe; reconnecting
+          // probes again.
+          if (stopped || !connected) break
           const scopeId = scopes[scopeIndex]
           const normalizedScopeId = normalizedCloakId(scopeId)
           const generation = visibilityGeneration
@@ -2172,6 +2214,7 @@ async function detachVoiceMedia() {
   voiceReceiveError = null
   voiceDecoder = null
   voiceCaptureRoom = null
+  if (session) resetVoiceReceiveState()
   if (failures.length) throw new AggregateError(failures, 'Cloak voice detach completed with an operation failure.')
 }
 
@@ -2402,11 +2445,10 @@ function millisecondsToSamples(milliseconds, sampleRate) {
   return Math.ceil(milliseconds * sampleRate / 1_000)
 }
 
-function frameIsSpeech(frame, threshold) {
-  if (!(frame?.data instanceof Int16Array) || frame.data.length === 0) return false
+function frameRms(frame) {
   let squareSum = 0
   for (const sample of frame.data) squareSum += sample * sample
-  return Math.sqrt(squareSum / frame.data.length) >= threshold
+  return Math.sqrt(squareSum / frame.data.length)
 }
 
 // Copy active utterances into adaptive blocks: exact initial storage, geometric
@@ -2697,7 +2739,8 @@ export class PcmUtteranceSegmenter {
     return this.preRoll.allocatedBytes + (this.active?.pcm.allocatedBytes ?? 0)
   }
 
-  *push(frame) {
+  // rms: the frame's RMS level when the caller already measured it (recordVoiceLevel).
+  *push(frame, rms) {
     if (!(frame?.data instanceof Int16Array)
         || frame.sampleRate !== this.sampleRate || frame.channels !== this.channels
         || !Number.isSafeInteger(frame.samplesPerChannel)
@@ -2711,7 +2754,7 @@ export class PcmUtteranceSegmenter {
     this.bufferBudget?.reserve(borrowedBytes)
     try {
     const bytes = pcmFrameBytes(frame)
-    const loud = frameIsSpeech(frame, this.threshold)
+    const loud = (rms ?? frameRms(frame)) >= this.threshold
     const turn = this.turn
     turn?.observe(frame.data, loud, this.active !== null)
     // Without working models, loudness and a fixed silence decide; with them, these are unused.
@@ -3017,8 +3060,8 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
     }
     state.lastReceivedAt = receivedAt
     countVoiceDiagnostic('frame', identity)
-    recordVoiceLevel(identity, item.frame)
-    for (const pcm of state.segmenter.push(item.frame)) {
+    const rms = recordVoiceLevel(identity, item.frame)
+    for (const pcm of state.segmenter.push(item.frame, rms)) {
       countVoiceDiagnostic('utterance', identity)
       await consume(identity, state, pcm)
       if (state.invalid) break
@@ -3073,9 +3116,13 @@ export async function refreshAllowedVoiceSubscriptions(session, speakerAllowed, 
 // File preparation may suspend across both room changes and participant
 // depart/rejoin. Retire an invalidated complete WAV before publishing ingress;
 // the allowed identity alone does not prove the same membership still owns it.
+// With onDropped, a write that failed and left nothing behind (ENOSPC, EIO) loses only this
+// utterance: onDropped(reason) reports it and the result is null, so receiving goes on. A failed
+// cleanup or an existing file (EEXIST) still rejects: the spool's ownership is then unknown.
 export async function prepareVoiceUtteranceSpool(path, pcm, bufferBudget, readFence, publish, {
   write = writeFile,
   remove = unlink,
+  onDropped = null,
 } = {}) {
   const admitted = readFence()
   if (!admitted?.sessionId || !admitted.speakerEpoch) {
@@ -3087,14 +3134,16 @@ export async function prepareVoiceUtteranceSpool(path, pcm, bufferBudget, readFe
   catch (reason) {
     // A failed write (ENOSPC, EIO) can leave the partial file it created; never publish or keep
     // it. EEXIST means this write created nothing, so the existing file is not ours to remove.
-    if (reason?.code !== 'EEXIST') {
-      try { await remove(path) }
-      catch (cleanup) {
-        if (cleanup?.code !== 'ENOENT')
-          throw new AggregateError([reason, cleanup], 'Cloak voice spool write and its cleanup failed.')
-      }
+    if (reason?.code === 'EEXIST') throw reason
+    try { await remove(path) }
+    catch (cleanup) {
+      if (cleanup?.code !== 'ENOENT')
+        throw new AggregateError([reason, cleanup], 'Cloak voice spool write and its cleanup failed.')
     }
-    throw reason
+    if (onDropped === null) throw reason
+    countVoiceDiagnostic('spool-write-failed')
+    onDropped(reason)
+    return null
   }
   finally { bufferBudget.release(pcm.length + 44) }
   const current = readFence()
@@ -3122,7 +3171,8 @@ async function spoolVoiceUtterance(session, connection, identity, pcm, bufferBud
   await prepareVoiceUtteranceSpool(path, pcm, bufferBudget, () =>
     session === voiceMedia && voiceRuntime?.speakerAllowed(connection, identity) === true
       ? { sessionId: voiceContext?.currentId(), speakerEpoch: voiceRuntime.speakerEpoch(identity) }
-      : null, sessionId => emit(voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, nameResolver)))
+      : null, sessionId => emit(voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, nameResolver)),
+  { onDropped: reason => emit({ type: 'error', error: `A voice utterance could not be written and was dropped: ${safeError(reason)}` }) })
 }
 
 // The speaker's visible name comes from the cache only: no lookup can delay the utterance.
@@ -3416,6 +3466,31 @@ export function createActivityPager(rowId, label) {
   }
 }
 
+// Thread and forum-post listings read by activity (most recent first, archived included, 50 rows a
+// page) through createActivityPager. visit(rows, hasMore) returns the result, or undefined to read
+// the next page; a listing longer than maximumPages is a permanent error.
+const THREAD_LISTING = Object.freeze({ rows: 'threads', id: 'threadId', invalid: 'Cloak returned an invalid thread page.' })
+const POST_LISTING = Object.freeze({ rows: 'posts', id: 'postId', invalid: 'Cloak returned an invalid forum-post page.' })
+async function readActivityListing(listing, label, maximumPages, fetchPage, visit) {
+  let before
+  const pager = createActivityPager((row) => row?.[listing.id], label)
+  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
+    const page = await fetchPage({
+      sort: 'activity', includeArchived: true, limit: 50,
+      ...(before === undefined ? {} : { before }),
+    })
+    const rows = page?.[listing.rows]
+    if (!Array.isArray(rows) || rows.length > 50 || typeof page.hasMore !== 'boolean')
+      throw new Error(listing.invalid)
+    const result = visit(rows, page.hasMore)
+    if (result !== undefined) return result
+    before = pager.next(rows)
+  }
+  const error = new Error(`Cloak ${label} exceeded its bounded page limit.`)
+  error.retryable = false
+  throw error
+}
+
 export async function findThread(
   activeClient, serverId, parentChannelId, threadId,
   maximumPages = MAX_THREAD_DISCOVERY_PAGES,
@@ -3425,28 +3500,14 @@ export async function findThread(
       || !Number.isSafeInteger(maximumPages) || maximumPages < 1) {
     throw new Error('Invalid Cloak thread-discovery target.')
   }
-  let before
-  const pager = createActivityPager((thread) => thread?.threadId, 'thread discovery')
-  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
-    const page = await activeClient.fetchThreads(serverId, parentChannelId, {
-      sort: 'activity', includeArchived: true, limit: 50,
-      ...(before === undefined ? {} : { before }),
-    })
-    if (!page || !Array.isArray(page.threads) || page.threads.length > 50
-        || typeof page.hasMore !== 'boolean')
-      throw new Error('Cloak returned an invalid thread page.')
-    const found = page.threads.find((thread) => thread?.threadId === threadId)
-    if (found) {
+  return readActivityListing(THREAD_LISTING, 'thread discovery', maximumPages,
+    (options) => activeClient.fetchThreads(serverId, parentChannelId, options), (threads, hasMore) => {
+      const found = threads.find((thread) => thread?.threadId === threadId)
+      if (!found) return hasMore ? undefined : null
       if (found.serverId !== serverId || found.parentChannelId !== parentChannelId)
         throw new Error('Cloak returned a thread under the wrong parent channel.')
       return found
-    }
-    if (!page.hasMore) return null
-    before = pager.next(page.threads)
-  }
-  const error = new Error('Cloak thread discovery exceeded its bounded page limit.')
-  error.retryable = false
-  throw error
+    })
 }
 
 export function forumStarterMessage(post, activeClient = null) {
@@ -3505,33 +3566,21 @@ export async function fetchForumRecoveryPosts(
   }
   const posts = []
   const seen = new Set()
-  let before
-  const pager = createActivityPager((post) => post?.postId, 'forum recovery scan')
-  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
-    const page = await activeClient.fetchForumPosts(serverId, forumChannelId, {
-      sort: 'activity', includeArchived: true, limit: 50,
-      ...(before === undefined ? {} : { before }),
-    })
-    if (!page || !Array.isArray(page.posts) || page.posts.length > 50
-        || typeof page.hasMore !== 'boolean')
-      throw new Error('Cloak returned an invalid forum-post page.')
-    for (const post of page.posts) {
-      if (validString(post?.postId) && !seen.has(post.postId)) {
-        seen.add(post.postId)
-        posts.push(post)
+  return readActivityListing(POST_LISTING, 'forum recovery scan', maximumPages,
+    (options) => activeClient.fetchForumPosts(serverId, forumChannelId, options), (page, hasMore) => {
+      for (const post of page) {
+        if (validString(post?.postId) && !seen.has(post.postId)) {
+          seen.add(post.postId)
+          posts.push(post)
+        }
       }
-    }
-    const unpinnedTimes = page.posts
-      .filter((post) => post?.pinned !== true)
-      .map(forumPostActivityAt)
-      .filter((timestamp) => timestamp !== null)
-    if (!page.hasMore || minimumActiveAt == null
-        || unpinnedTimes.some((timestamp) => timestamp <= minimumActiveAt)) return posts
-    before = pager.next(page.posts)
-  }
-  const error = new Error('Cloak forum recovery scan exceeded its bounded page limit.')
-  error.retryable = false
-  throw error
+      const unpinnedTimes = page
+        .filter((post) => post?.pinned !== true)
+        .map(forumPostActivityAt)
+        .filter((timestamp) => timestamp !== null)
+      return !hasMore || minimumActiveAt == null
+        || unpinnedTimes.some((timestamp) => timestamp <= minimumActiveAt) ? posts : undefined
+    })
 }
 
 export async function findForumPost(
@@ -3543,24 +3592,9 @@ export async function findForumPost(
       || !Number.isSafeInteger(maximumPages) || maximumPages < 1) {
     throw new Error('Invalid Cloak forum-post recovery target.')
   }
-  let before
-  const pager = createActivityPager((post) => post?.postId, 'forum-post recovery')
-  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
-    const page = await activeClient.fetchForumPosts(serverId, forumChannelId, {
-      sort: 'activity', includeArchived: true, limit: 50,
-      ...(before === undefined ? {} : { before }),
-    })
-    if (!page || !Array.isArray(page.posts) || page.posts.length > 50
-        || typeof page.hasMore !== 'boolean')
-      throw new Error('Cloak returned an invalid forum-post page.')
-    const found = page.posts.find((post) => post?.postId === postId)
-    if (found) return found
-    if (!page.hasMore) return null
-    before = pager.next(page.posts)
-  }
-  const error = new Error('Cloak forum-post recovery exceeded its bounded page limit.')
-  error.retryable = false
-  throw error
+  return readActivityListing(POST_LISTING, 'forum-post recovery', maximumPages,
+    (options) => activeClient.fetchForumPosts(serverId, forumChannelId, options),
+    (posts, hasMore) => posts.find((post) => post?.postId === postId) ?? (hasMore ? undefined : null))
 }
 
 export function compactForumRecoveryState(target, posts, nextScanFloor) {
@@ -3670,19 +3704,25 @@ export function parseRecoveredServerControl(content, commands) {
 export function splitForSend(content, maximumBytes = MAX_SEND_CHUNK_BYTES) {
   if (!validString(content, MAX_PROJECTED_CONTENT_CHARS) || !Number.isInteger(maximumBytes)
       || maximumBytes < 1) throw new Error('Invalid Cloak outbound content.')
+  if (Buffer.byteLength(content, 'utf8') <= maximumBytes) return [content]
+  // Greedy split at code point boundaries. validString admits only well-formed UTF-16, so a high
+  // surrogate always starts a 4-byte pair.
   const chunks = []
-  let current = ''
-  let currentBytes = 0
-  for (const character of content) {
-    const bytes = Buffer.byteLength(character, 'utf8')
+  let start = 0
+  let chunkBytes = 0
+  for (let index = 0; index < content.length;) {
+    const unit = content.charCodeAt(index)
+    const units = unit >= 0xD800 && unit <= 0xDBFF ? 2 : 1
+    const bytes = units === 2 ? 4 : unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3
     if (bytes > maximumBytes)
       throw new Error('Cloak outbound byte ceiling cannot contain one Unicode character.')
-    if (currentBytes > 0 && currentBytes + bytes > maximumBytes) {
-      chunks.push(current); current = ''; currentBytes = 0
+    if (chunkBytes > 0 && chunkBytes + bytes > maximumBytes) {
+      chunks.push(content.slice(start, index)); start = index; chunkBytes = 0
     }
-    current += character; currentBytes += bytes
+    chunkBytes += bytes
+    index += units
   }
-  if (current) chunks.push(current)
+  chunks.push(content.slice(start))
   return chunks
 }
 
@@ -3952,6 +3992,18 @@ export function questionTextContent(fields) {
   const answer = typeof fields?.answer === 'string' ? fields.answer.trim() : null
   if (!validString(answer, 4_000)) throw inboundError('Invalid custom question response.')
   return answer
+}
+
+// The free-text answer form of a question card's custom-response button.
+async function showCustomResponseModal(interaction, customId) {
+  const questionId = customId.slice('harness:q:custom:'.length)
+  if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
+  await interaction.showModal({
+    title: 'Custom response',
+    customId: `harness:q:modal:${questionId}`,
+    inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
+      required: true, minLength: 1, maxLength: 4_000 }],
+  })
 }
 
 export function questionInteractionAllowed(interaction, ownCard = null) {
@@ -4361,7 +4413,7 @@ export async function executeSend(command, activeClient, readAttachment = readOu
       ...(skipped.length > 0 ? { skippedAttachments: skipped.length } : {}) }
   } catch (reason) {
     return dispatched
-        ? { outcome: 'indeterminate', error: `A multi-part Cloak send may be partial: ${safeError(reason)}` }
+        ? { outcome: 'indeterminate', error: `A Cloak send was dispatched but did not complete; it may be partial or unconfirmed: ${safeError(reason)}` }
         : classifySendError(reason, remoteAttempted)
   }
 }
@@ -5675,7 +5727,7 @@ async function handleMusicCommand(msg, command) {
       await reply(`Volume set to ${command.level}/10.`)
     }
   } catch (reason) {
-    await reply(`Couldn't do that: ${reason?.message ?? 'unknown error'}`)
+    await reply(`Couldn't do that: ${safeError(reason)}`)
   }
 }
 
@@ -5923,7 +5975,7 @@ function quiesce() {
   nameResolver?.close()
   const runtimes = [bindingRuntime, threadRecoveryRuntime, voiceRuntime, forumRuntime].filter(Boolean)
   for (const runtime of runtimes) runtime.stop()
-  for (const queue of [sendQueue, directoryQueue, voiceQueue, voiceStatusQueue, playbackStatusQueue]) queue.close()
+  for (const queue of commandQueues) queue.close()
   const activeClient = client
   mediaCommandRuntime?.close()
   invalidateMediaCaptures('Cloak account is shutting down.')
@@ -5938,8 +5990,8 @@ function quiesce() {
     // keystore through completion; queued work is explicitly not dispatched.
     const joined = await Promise.allSettled([
       ...runtimes.map(runtime => runtime.settled()),
-      sendQueue.settled(), directoryQueue.settled(), directoryRuntime?.settled(), voiceQueue.settled(), voiceStatusQueue.settled(), playbackStatusQueue.settled(),
-      mediaCommandRuntime?.settled(), inboundLane?.settled(), musicClosed, musicVolumes?.settled(),
+      ...commandQueues.map(queue => queue.settled()), directoryRuntime?.settled(),
+      mediaCommandRuntime?.settled(), inboundLane?.settled(), musicClosed, musicVolumes?.settled(), ...musicOperations,
     ])
     for (const result of joined) if (result.status === 'rejected') failures.push(result.reason)
     try { await mediaCaptureLoading; await mediaCaptureRuntime?.cleanup() }
@@ -5979,8 +6031,8 @@ async function start(raw) {
   seedNativeObservedAt(config.nativeObservedAtFloor)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
-  outboundAttachmentLimits = config.outboundAttachmentLimits
-  inboundAttachmentMaxBytes = config.inboundAttachmentMaxBytes
+  configureOutboundAttachmentLimits(config.outboundAttachmentLimits)
+  configureInboundAttachmentLimit(config.inboundAttachmentMaxBytes)
   if (config.mode === 'runtime') await startMusic(config)
   const names = new VisibleNameCache()
   mediaCommandRuntime = createMediaCommandRuntime({
@@ -6265,9 +6317,8 @@ async function start(raw) {
   activeClient.on('voiceConnectionState', observeVoiceContext)
   activeClient.on('voiceKeyUpdate', ({ serverId }) => {
     countVoiceDiagnostic('key-update')
-    const keyConnection = activeClient.voiceConnection()
-    if (keyConnection?.serverId === serverId) emitVoiceEvent('key_update', keyConnection)
     const observed = activeClient.voiceConnection()
+    if (observed?.serverId === serverId) emitVoiceEvent('key_update', observed)
     if (!voiceMedia || !observed || observed.serverId !== serverId) return
     invalidateMediaCaptures('Cloak voice keys changed.')
     interruptVoicePlayback()
@@ -6280,12 +6331,10 @@ async function start(raw) {
       }
       catch (reason) {
         emit({ type: 'error', error: safeError(reason) })
+        // Rejoin the same room with fresh media, as a join command would (roster refresh included).
         const channelId = connection.channelId
         await leaveVoiceSession(activeClient)
-        const replacement = await activeClient.joinVoice(serverId, channelId, {
-          muted: false, deafened: false,
-        })
-        await attachVoiceMedia(replacement)
+        await ensureVoiceSession(activeClient, { scopeId: serverId, conversationId: channelId })
       }
     }).catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   })
@@ -6346,14 +6395,7 @@ async function start(raw) {
       let ownCard = ownQuestionCards.get(interaction.messageId)
       let acknowledged = false
       if (!ownCard && customButton) {
-        const questionId = customId.slice('harness:q:custom:'.length)
-        if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
-        await interaction.showModal({
-          title: 'Custom response',
-          customId: `harness:q:modal:${questionId}`,
-          inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
-            required: true, minLength: 1, maxLength: 4_000 }],
-        })
+        await showCustomResponseModal(interaction, customId)
         void recoverQuestionCard(interaction)
         return
       }
@@ -6371,14 +6413,7 @@ async function start(raw) {
         return
       }
       if (customButton) {
-        const questionId = customId.slice('harness:q:custom:'.length)
-        if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
-        await interaction.showModal({
-          title: 'Custom response',
-          customId: `harness:q:modal:${questionId}`,
-          inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
-            required: true, minLength: 1, maxLength: 4_000 }],
-        })
+        await showCustomResponseModal(interaction, customId)
         return
       }
       let content = null
@@ -6460,7 +6495,7 @@ async function start(raw) {
         if (!handledMusicMessages.has(msg.messageId)) {
           handledMusicMessages.add(msg.messageId)
           if (handledMusicMessages.size > 256) handledMusicMessages.delete(handledMusicMessages.values().next().value)
-          void handleMusicCommand(msg, music)
+          trackMusicOperation(handleMusicCommand(msg, music))
         }
         return true
       }
@@ -6723,12 +6758,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       else emit({ type: 'directory_result', operationId: safeCorrelationId(value?.operationId), succeeded: false,
         retryable: true, error: 'Cloak directory discovery is unavailable until the account is ready.' })
     } else if (value?.type === 'channel_resolve') {
-      void sendQueue.run(() => handleChannelResolve(value)).catch((reason) => emit({
+      void channelResolveQueue.run(() => handleChannelResolve(value)).catch((reason) => emit({
         type: 'channel_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'attachment_download') {
-      void sendQueue.run(() => handleAttachmentDownload(value)).catch((reason) => emit({
+      void attachmentQueue.run(() => handleAttachmentDownload(value)).catch((reason) => emit({
         type: 'attachment_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
@@ -6770,10 +6805,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'music') {
-      void handleMusicTool(value).then(
+      trackMusicOperation(handleMusicTool(value).then(
         result => emit({ type: 'music_result', operationId: value.operationId, succeeded: true, result }),
         reason => emit({ type: 'music_result', operationId: safeCorrelationId(value?.operationId),
-          succeeded: false, error: safeError(reason) }))
+          succeeded: false, error: safeError(reason) })))
     } else if (value?.type === 'bot_state') {
       void botStateQueue.run(() => handleBotState(value)).catch((reason) => emit({
         type: 'bot_state_result', operationId: safeCorrelationId(value?.operationId),

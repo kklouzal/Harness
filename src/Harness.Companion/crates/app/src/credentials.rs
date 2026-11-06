@@ -6,7 +6,7 @@ use crate::failure::{Failure, codes};
 use crate::http::HttpClient;
 use crate::jws::{self, Challenge};
 use crate::keystore::{DeviceKey, KeyStore, key_id, spki_der};
-use crate::registration::{Registration, check_origin, control_url_for};
+use crate::registration::{Registration, check_origin};
 use crate::state::{ConfigStore, Credential, PendingEnrollment, PendingRenewal, RegistrationState};
 use crate::tls::{ClientIdentity, LeafFacts};
 use base64::Engine;
@@ -216,21 +216,21 @@ pub async fn run_enrollment(http: &HttpClient, store: &ConfigStore, keys: &dyn K
     };
     let response: CertificateResponse = http.post_json(&config.companion_url, "/api/companion/enroll", &request, None).await?;
     let check = validate_response(&response, &config.instance_id, &config.device_id, key.as_ref(), now)?;
-    let endpoints = checked_endpoints(&response)?;
+    checked_endpoints(&response)?;
     let credential = to_credential(&response)?;
     store.update(|c| {
         c.enrollment = None;
         c.state = RegistrationState::Active;
         c.trust_generation = c.trust_generation.max(response.trust_generation);
-        c.harness_url = endpoints.0.clone();
+        c.harness_url = response.harness_url.clone();
         c.credential = (check == ChainCheck::Good).then_some(credential);
     })
 }
 
-fn checked_endpoints(response: &CertificateResponse) -> Result<(String, String), Failure> {
+fn checked_endpoints(response: &CertificateResponse) -> Result<(), Failure> {
     check_origin(&response.harness_url, "https").map_err(|e| Failure::new(codes::CERTIFICATE_INVALID, e))?;
-    let origin = check_origin(&response.companion_url, "https").map_err(|e| Failure::new(codes::CERTIFICATE_INVALID, e))?;
-    Ok((response.harness_url.clone(), control_url_for(&origin)))
+    check_origin(&response.companion_url, "https").map_err(|e| Failure::new(codes::CERTIFICATE_INVALID, e))?;
+    Ok(())
 }
 
 /// Whether a credential must be renewed now. A missing credential always must.

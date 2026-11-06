@@ -281,7 +281,7 @@ internal static class AttachmentEndpoints
                 stagedRetired = true,
                 cleanupPending = true,
                 workspacePath = failure.Copy.WorkspacePath,
-                quarantinePath = failure.Copy.QuarantinePath,
+                quarantinePath = failure.QuarantinePath,
                 errorCode = failure.ErrorCode
             },
                 statusCode: StatusCodes.Status503ServiceUnavailable);

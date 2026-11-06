@@ -496,6 +496,14 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         result = Assert.Single((await unavailable.RunAsync(_layout.Descriptor(CodingMode.Build), null, null, Token)).Packs);
         Assert.Equal(("fake", "unavailable"), (result.Pack, result.Status));
         Assert.Contains("project checks are unavailable", result.Message);
+
+        // A passive root (an automatic analysis) finds the Pod stopped and never starts it.
+        var stopped = new TestOwnerRuntimes(new FailingRuntime()) { Stopped = true };
+        result = Assert.Single((await new LanguagePackProjectChecks(new TestPackSource(pack), stopped)
+            .RunAsync(_layout.Descriptor(CodingMode.Plan).IfRunning(), null, null, Token)).Packs);
+        Assert.Equal(("fake", "unavailable"), (result.Pack, result.Status));
+        Assert.Contains("execution environment is stopped", result.Message);
+        Assert.Equal(0, stopped.AcquireAttempts);
     }
 
     private sealed class FailingRuntime : IExecRuntime

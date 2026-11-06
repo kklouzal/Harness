@@ -337,39 +337,19 @@ internal sealed class MemoryMaintenanceCoordinator(
         CancellationToken cancellationToken)
     {
         var selected = new List<MemoryMaintenanceStore.DreamMessage>();
-        while (selected.Count < MaxDreamPageMessages)
-        {
-            var last = selected.LastOrDefault();
-            var batch = await store.LoadDreamMessageBatchAsync(
-                run, Math.Min(DreamCandidateFetchSize,
-                    MaxDreamPageMessages - selected.Count),
-                last?.CreatedAt, last?.Id, legacyStageOne, cancellationToken);
-            selected.AddRange(batch.Messages);
-            if (selected.Count == 0) return null;
-
-            var byteFitting = LargestByteBoundedDreamPrefix(selected).Count;
-            if (byteFitting < selected.Count)
+        var prompt = legacyStageOne ? DreamStageTwoSystemPrompt : DreamSystemPrompt;
+        var stage = legacyStageOne ? 2 : 1;
+        var count = await SelectDreamPagePrefixAsync(selected,
+            async limit =>
             {
-                var retained = Math.Max(1, byteFitting);
-                retained = PreserveCompleteTurnBoundary(selected, retained);
-                selected.RemoveRange(retained, selected.Count - retained);
-                break;
-            }
-
-            var prompt = legacyStageOne ? DreamStageTwoSystemPrompt : DreamSystemPrompt;
-            var stage = legacyStageOne ? 2 : 1;
-            var promptLimit = await DreamPromptTokenLimitCachedAsync(
-                provider, stage, promptLimits, cancellationToken);
-            var fitting = await LargestDreamFittingPrefixAsync(
-                provider, selected, prompt, promptLimit, cancellationToken);
-            fitting = PreserveCompleteTurnBoundary(selected, fitting);
-            if (fitting < selected.Count)
-            {
-                selected.RemoveRange(Math.Max(1, fitting), selected.Count - Math.Max(1, fitting));
-                break;
-            }
-            if (!batch.HasMore || batch.Messages.Count == 0) break;
-        }
+                var last = selected.LastOrDefault();
+                return await store.LoadDreamMessageBatchAsync(
+                    run, limit, last?.CreatedAt, last?.Id, legacyStageOne, cancellationToken);
+            },
+            async length => await FitsDreamPromptAsync(provider, selected, length, prompt,
+                await DreamPromptTokenLimitCachedAsync(provider, stage, promptLimits, cancellationToken), cancellationToken));
+        if (count == 0) return null;
+        selected.RemoveRange(count, selected.Count - count);
 
         var initialStage = legacyStageOne ? 2 : 1;
         if (legacyStageOne && selected.Any(message => message.StageOneCompletedAt is null))
@@ -729,19 +709,8 @@ internal sealed class MemoryMaintenanceCoordinator(
         int promptLimit,
         CancellationToken cancellationToken)
     {
-        var metrics = providerAdapters
-            .ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
-        async Task<bool> Fits(int length)
-        {
-            var source = SerializeDreamSource(candidates.Take(length).ToArray(),
-                DreamStage(systemPrompt));
-            if (!FitsContentBound(systemPrompt, source)) return false;
-            var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
-                await metrics.CountPlainPromptTokensAsync(
-                    provider, Prompt(systemPrompt, source),
-                    DreamCountOptions, cancellationToken));
-            return promptTokens <= promptLimit;
-        }
+        Task<bool> Fits(int length) =>
+            FitsDreamPromptAsync(provider, candidates, length, systemPrompt, promptLimit, cancellationToken);
         if (candidates.Count == 0) return 0;
         if (await Fits(candidates.Count)) return candidates.Count;
         var low = 1;
@@ -758,6 +727,107 @@ internal sealed class MemoryMaintenanceCoordinator(
             else high = middle - 1;
         }
         return best;
+    }
+
+    // Whether the first `length` candidates fit the Dream prompt: the content bound, then one exact remote count.
+    private async Task<bool> FitsDreamPromptAsync(
+        ProviderConfig provider,
+        IReadOnlyList<MemoryMaintenanceStore.DreamMessage> candidates,
+        int length,
+        string systemPrompt,
+        int promptLimit,
+        CancellationToken cancellationToken)
+    {
+        var source = SerializeDreamSource(candidates.Take(length).ToArray(), DreamStage(systemPrompt));
+        if (!FitsContentBound(systemPrompt, source)) return false;
+        var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
+            await providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type)
+                .CountPlainPromptTokensAsync(provider, Prompt(systemPrompt, source), DreamCountOptions, cancellationToken));
+        return promptTokens <= promptLimit;
+    }
+
+    /// <summary>
+    /// How many of the next transcript messages a new Dream page takes. <paramref name="fetch"/> returns the next batch (at
+    /// most the given count), which is appended to <paramref name="selected"/>; <paramref name="fits"/> says whether a
+    /// prefix fits the prompt (a remote count). The result is the one the batch-by-batch form gave (count the whole
+    /// selection after every batch, stop at the first batch that does not fit, then search below it; a batch that crosses
+    /// the byte bound decides without a count), because a longer prefix never fits where a shorter one does not, which
+    /// both forms assume. The first non-fitting batch boundary is found by a galloping search (boundaries 1, 2, 4, 8, ...
+    /// batches, fetched only as far as a probe needs), then a binary search; then the largest fitting prefix below it,
+    /// from the previous boundary, which is known to fit. A limit in batch i costs about log2(i) + 1 + 7 counts instead of
+    /// i + log2(128 i). Messages fetched past the result are dropped by the caller. Zero means no message is waiting.
+    /// </summary>
+    internal static async Task<int> SelectDreamPagePrefixAsync(
+        List<MemoryMaintenanceStore.DreamMessage> selected,
+        Func<int, Task<MemoryMaintenanceStore.DreamMessageBatch>> fetch,
+        Func<int, Task<bool>> fits)
+    {
+        // Selection sizes after each batch that kept the whole selection within the byte bound.
+        var boundaries = new List<int>();
+        int? byteBounded = null;
+        var exhausted = false;
+        async Task<bool> FetchThroughAsync(int index)
+        {
+            while (boundaries.Count <= index && !exhausted)
+            {
+                if (selected.Count >= MaxDreamPageMessages) { exhausted = true; break; }
+                var batch = await fetch(Math.Min(DreamCandidateFetchSize, MaxDreamPageMessages - selected.Count));
+                selected.AddRange(batch.Messages);
+                if (selected.Count == 0) { exhausted = true; break; }
+                var byteFitting = LargestByteBoundedDreamPrefix(selected).Count;
+                if (byteFitting < selected.Count)
+                {
+                    byteBounded = PreserveCompleteTurnBoundary(selected, Math.Max(1, byteFitting));
+                    exhausted = true;
+                    break;
+                }
+                boundaries.Add(selected.Count);
+                if (!batch.HasMore || batch.Messages.Count == 0) exhausted = true;
+            }
+            return boundaries.Count > index;
+        }
+        var fitting = -1;                   // the highest boundary index known to fit
+        var first = -1;                     // the lowest boundary index known not to fit
+        for (var probe = 0; ; probe = probe * 2 + 1)
+        {
+            if (!await FetchThroughAsync(probe)) probe = boundaries.Count - 1;
+            if (probe <= fitting) break;    // every boundary there is fits
+            if (!await fits(boundaries[probe]))
+            {
+                first = probe;
+                break;
+            }
+            fitting = probe;
+            if (exhausted && probe == boundaries.Count - 1) break;
+        }
+        if (first < 0) return byteBounded ?? (boundaries.Count == 0 ? 0 : boundaries[^1]);
+        var low = fitting + 1;
+        var high = first - 1;
+        while (low <= high)
+        {
+            var middle = low + (high - low) / 2;
+            if (await fits(boundaries[middle])) low = middle + 1;
+            else
+            {
+                first = middle;
+                high = middle - 1;
+            }
+        }
+        // The largest fitting prefix shorter than that boundary; the previous boundary is known to fit.
+        var best = first == 0 ? 0 : boundaries[first - 1];
+        low = best + 1;
+        high = boundaries[first] - 1;
+        while (low <= high)
+        {
+            var middle = low + (high - low) / 2;
+            if (await fits(middle))
+            {
+                best = middle;
+                low = middle + 1;
+            }
+            else high = middle - 1;
+        }
+        return Math.Max(1, PreserveCompleteTurnBoundary(selected, best));
     }
 
     private async Task<string> LargestDreamFittingContentPrefixAsync(

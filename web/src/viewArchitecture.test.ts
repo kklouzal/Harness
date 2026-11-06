@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   renderWorkspaceView,
+  userWorkViewsText,
   workspaceClasses,
   workspaceViewIds,
   workspaceViews,
@@ -50,4 +51,8 @@ test('the canonical view renderer is exhaustive and evaluates only the active wo
 
   assert.equal(renderWorkspaceView('agents', renderers), 'Agents workspace')
   assert.deepEqual(rendered, ['agents'])
+})
+
+test('a User is pointed to every section of their own, and to no administrative one', () => {
+  assert.equal(userWorkViewsText(), 'Chat, Cron, Agents, Devices, Memory Wiki, Skill Library and Account')
 })

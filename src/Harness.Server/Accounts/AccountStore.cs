@@ -4,7 +4,8 @@ using Microsoft.AspNetCore.Identity;
 using Npgsql;
 using NpgsqlTypes;
 
-internal enum AccountChange { Applied, NotFound, Conflict, LastAdministrator, NotEligible, Invalid }
+/// <summary>What an administrative change did. <see cref="Unchanged"/>: the account already was so, and nothing follows from it.</summary>
+internal enum AccountChange { Applied, Unchanged, NotFound, LastAdministrator, NotEligible, Invalid }
 
 internal sealed record InvitationIssued(Guid UserId, string Capability, DateTimeOffset ExpiresAt);
 
@@ -303,7 +304,7 @@ internal sealed class AccountStore(
         await TakeLifecycleLockAsync(connection, transaction, cancellationToken);
         var row = await LockAccountAsync(connection, transaction, target, cancellationToken);
         if (row is null) return AccountChange.NotFound;
-        if (row.Value.Role == role) return AccountChange.Applied;
+        if (row.Value.Role == role) return AccountChange.Unchanged;
         if (row.Value.State == AccountStates.Deleting) return AccountChange.NotEligible;
         if (row.Value.Role == AccountRoles.Administrator
             && !await AnotherUsableAdministratorAsync(connection, transaction, target, cancellationToken))

@@ -345,13 +345,14 @@ internal static class NativeFrameCodec
 {
     private static ReadOnlySpan<byte> Newline => "\n"u8;
 
-    internal static byte[] Encode(NativeFrame frame)
+    // The writer's own buffer, not a copy of it: each frame is written once and dropped.
+    internal static ReadOnlyMemory<byte> Encode(NativeFrame frame)
     {
         var buffer = new ArrayBufferWriter<byte>(256);
         using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = NativeBridgeJson.Options.Encoder, SkipValidation = true }))
             JsonSerializer.Serialize(writer, frame, NativeBridgeJson.Options);
         buffer.Write(Newline);
-        return buffer.WrittenSpan.ToArray();
+        return buffer.WrittenMemory;
     }
 
     /// <summary>Reads one line without retaining more than the frame bound. Null is a clean end of stream.</summary>

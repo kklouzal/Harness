@@ -885,6 +885,34 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ANonStartingLeaseHoldsARunningPodAndNeverStartsOne()
+    {
+        await using var fixture = await StartAsync();
+        var owner = await fixture.OwnerAsync();
+        var refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireIfRunningAsync(owner, OwnerRuntimePurpose.Language, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.Stopped, refused.Code);
+        Assert.Equal(0, fixture.Pods.Creates);
+
+        var started = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
+        await started.DisposeAsync();
+        var held = await fixture.Coordinator.AcquireIfRunningAsync(owner, OwnerRuntimePurpose.Language, CancellationToken.None);
+        Assert.Equal(started.Generation, held.Generation);
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+
+        await held.DisposeAsync();
+        fixture.Time.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Coordinator.ReconcileOnceAsync(CancellationToken.None);
+        Assert.Equal(OwnerRuntimeStates.Draining, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+        refused = await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
+            fixture.Coordinator.AcquireIfRunningAsync(owner, OwnerRuntimePurpose.Language, CancellationToken.None));
+        Assert.Equal(OwnerRuntimeUnavailableException.Stopped, refused.Code);
+        Assert.Equal(1, fixture.Pods.Creates);
+    }
+
+    [PostgreSqlFact]
     public async Task RecentActivityPostponesIdleAndPassiveLookupsDoNotStartAnything()
     {
         await using var fixture = await StartAsync();

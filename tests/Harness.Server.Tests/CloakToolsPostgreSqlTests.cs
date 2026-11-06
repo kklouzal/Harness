@@ -57,6 +57,38 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ACatalogRefreshReadsTheBindingAndEveryProbeInOneOwnerTransaction()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"cloak-tools-refresh-{Guid.NewGuid():N}", "Catalog refresh"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await InsertRoutingAsync(cs, owner.Id, Guid.NewGuid(), Guid.NewGuid(), conversation.AgentId, conversation.Id, channelMode: "voice");
+            var service = factory.Services.GetRequiredService<ICloakToolService>();
+            var transactions = new List<NpgsqlTransaction>();
+            ToolAvailabilityProbe Probe(bool available) => (connection, transaction, token) =>
+            {
+                Assert.Same(connection, transaction.Connection);
+                transactions.Add(transaction);
+                return Task.FromResult(available);
+            };
+            var catalog = new ConversationToolCatalog(false, service, owner.Id, conversation.Id, Probe(true), null,
+                Probe(false), Probe(true), connectionString: cs);
+            Assert.True(await catalog.RefreshAsync(CancellationToken.None));
+            Assert.Equal(3, transactions.Count);
+            Assert.Single(transactions.Distinct());
+            // The binding was read in that transaction too: a voice binding, so the music tool is offered.
+            Assert.Contains(catalog.Tools, tool => tool.Name == CloakTools.MusicName);
+            Assert.Contains(catalog.Tools, tool => tool.Name == SshTool.Name);
+            Assert.Throws<ArgumentException>(() => new ConversationToolCatalog(false, service, owner.Id, conversation.Id, Probe(true)));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task CloakCaptureRetainsUnsupportedMediaAndRejectsRevokedBindingBeforeWorkspacePublication()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;

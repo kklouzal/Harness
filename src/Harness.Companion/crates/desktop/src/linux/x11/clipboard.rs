@@ -134,7 +134,7 @@ pub(super) fn read_clipboard(display: &str) -> Result<Previous, DesktopError> {
         let name = conn.get_atom_name(atom).map_err(unavailable)?.reply().map_err(unavailable)?;
         let name = String::from_utf8_lossy(&name.name).into_owned();
         // Meta targets and legacy text aliases carry nothing the text does not.
-        if !matches!(name.as_str(), "MULTIPLE" | "SAVE_TARGETS" | "DELETE" | "COMPOUND_TEXT" | "SAVE_TARGETS\0") {
+        if !matches!(name.as_str(), "MULTIPLE" | "SAVE_TARGETS" | "DELETE" | "COMPOUND_TEXT") {
             lost_formats.push(name);
         }
     }

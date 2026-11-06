@@ -26,6 +26,8 @@ internal sealed class OwnerRuntimeUnavailableException(string code, string messa
     internal const string Quarantined = "execution_quarantined";
     internal const string AccountInactive = "account_inactive";
     internal const string NetworkPolicy = "execution_network_policy";
+
+    internal static OwnerRuntimeUnavailableException NotRunning() => new(Stopped, "The execution environment is stopped.");
 }
 
 internal sealed record OwnerRuntimeStatus(

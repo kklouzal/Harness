@@ -5,13 +5,10 @@
 /// </summary>
 internal sealed record WorkspaceSettings(string ManagedRootPath)
 {
-    internal const string UsersDirectory = "users";
+    internal const string UsersDirectory = Harness.Storage.StoreLayout.UsersDirectory;
 
-    /// <summary>
-    /// Written by deployment provisioning on the real backing filesystem. Its absence means the store is not
-    /// mounted here, so nothing may be created: an empty tree on the wrong disk would look like an owner with no files.
-    /// </summary>
-    internal const string BackingMarkerName = ".harness-backing";
+    /// <inheritdoc cref="Harness.Storage.StoreLayout.BackingMarkerName"/>
+    internal const string BackingMarkerName = Harness.Storage.StoreLayout.BackingMarkerName;
 
     internal static WorkspaceSettings FromConfiguration(IConfiguration configuration)
     {
