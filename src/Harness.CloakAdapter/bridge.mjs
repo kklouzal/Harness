@@ -4409,7 +4409,7 @@ export async function executeSend(command, activeClient, readAttachment = readOu
       ...(skipped.length > 0 ? { skippedAttachments: skipped.length } : {}) }
   } catch (reason) {
     return dispatched
-        ? { outcome: 'indeterminate', error: `A multi-part Cloak send may be partial: ${safeError(reason)}` }
+        ? { outcome: 'indeterminate', error: `A Cloak send was dispatched but did not complete; it may be partial or unconfirmed: ${safeError(reason)}` }
         : classifySendError(reason, remoteAttempted)
   }
 }

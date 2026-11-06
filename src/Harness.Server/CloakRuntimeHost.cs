@@ -152,6 +152,7 @@ internal static class CloakDisconnectRecoveryMapper
         if (!value.TryGetProperty("complete", out var completeValue)
             || completeValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("recoveredCount", out var recoveredCountValue)
+            || recoveredCountValue.ValueKind != JsonValueKind.Number
             || !recoveredCountValue.TryGetInt32(out var recoveredCount)
             || recoveredCount is < 0 or > 1_000
             || !value.TryGetProperty("warning", out var warningValue))
@@ -1670,10 +1671,12 @@ internal sealed class CloakRuntimeHost(
                     {
                         var postCount = value.TryGetProperty(
                                             "postCount", out var postCountValue)
+                                        && postCountValue.ValueKind == JsonValueKind.Number
                                         && postCountValue.TryGetInt32(out var posts)
                             ? posts : 0;
                         var recoveredCount = value.TryGetProperty(
                                                  "recoveredCount", out var recoveredValue)
+                                             && recoveredValue.ValueKind == JsonValueKind.Number
                                              && recoveredValue.TryGetInt32(out var recovered)
                             ? recovered : 0;
                         logger.LogInformation(

@@ -310,7 +310,7 @@ internal sealed class ChannelMessageMutationService(
                       AND attachment.message_id=message.id;
 
                     UPDATE channel_inbound_events
-                    SET content='[Deleted channel message.]',
+                    SET content=@deleted_marker,
                         disposition='message_deleted', updated_at=clock_timestamp()
                     WHERE id=@id AND source_mutation_revision=@revision
                     RETURNING source_mutation_revision;
@@ -327,6 +327,7 @@ internal sealed class ChannelMessageMutationService(
                 mark.Parameters.AddWithValue("revision", source.MutationRevision);
                 mark.Parameters.AddWithValue("run_id", deleteRunId);
                 mark.Parameters.AddWithValue("deleted_content", deletedContent);
+                mark.Parameters.AddWithValue("deleted_marker", DeletedMarker);
                 cleanupGeneration = cleanupGeneration with
                 {
                     Revision = (long)(await mark.ExecuteScalarAsync(cancellationToken)

@@ -447,7 +447,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly OwnerRotation _rotation = new();
 
-    internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken)
+    internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
     {
         const string sql = """
             -- Each run is projected once: the runs not yet projected are chosen first, by one index probe each
@@ -485,7 +485,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             WHERE pending.status <> 'succeeded' OR terminal.content IS NOT NULL
             ON CONFLICT DO NOTHING;
             """;
-        foreach (var owner in await ChannelOwners.ActiveAsync(_connectionString, cancellationToken))
+        foreach (var owner in owners ?? await ActiveOwnersAsync(cancellationToken))
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
             await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
@@ -494,8 +494,12 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         }
     }
 
-    internal Task<ChannelVoiceOutboxItem?> ClaimAsync(CancellationToken cancellationToken) =>
-        _rotation.ClaimAsync(_connectionString, owner => ClaimAsync(owner, cancellationToken), cancellationToken);
+    /// <summary>The owners one idle pass visits: its projection and its claim share this read.</summary>
+    internal Task<IReadOnlyList<Guid>> ActiveOwnersAsync(CancellationToken cancellationToken) =>
+        ChannelOwners.ActiveAsync(_connectionString, cancellationToken);
+
+    internal async Task<ChannelVoiceOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null) =>
+        await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken), owner => ClaimAsync(owner, cancellationToken));
 
     // A visible older queued head remains ordered even while an administrative
     // delete locks it and may roll back. Independent account heads stay eligible.
@@ -651,8 +655,9 @@ internal sealed class ChannelVoiceOutboxWorker(
                 ChannelVoiceOutboxItem? item = null;
                 try
                 {
-                    await store.ProjectTerminalRunsAsync(stoppingToken);
-                    item = await store.ClaimAsync(stoppingToken);
+                    var owners = await store.ActiveOwnersAsync(stoppingToken);
+                    await store.ProjectTerminalRunsAsync(stoppingToken, owners);
+                    item = await store.ClaimAsync(stoppingToken, owners);
                     if (item is null)
                     {
                         await wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
@@ -748,8 +753,9 @@ internal sealed class ChannelVoiceOutboxWorker(
             reply.Chunks++;
             if (spool is null)
             {
-                reply.Outcome = "skipped_not_media_ready";
-                await store.CompleteAsync(item, "skipped", "The bot was not media-ready in the source voice channel when the response completed.", cancellationToken);
+                var (status, outcome, error) = MediaLost(first);
+                reply.Outcome = outcome;
+                await store.CompleteAsync(item, status, error, cancellationToken);
                 return;
             }
             var transferred = false;
@@ -761,8 +767,9 @@ internal sealed class ChannelVoiceOutboxWorker(
                 if (session.Status != "connected" || !session.CanSpeak
                     || session.ScopeId != item.Target.ScopeId || session.ConversationId != item.Target.ConversationId)
                 {
-                    reply.Outcome = "skipped_not_media_ready";
-                    await store.CompleteAsync(item, "skipped", "The bot was not media-ready in the source voice channel when the response completed.", lifetime.Token);
+                    var (status, outcome, error) = MediaLost(first);
+                    reply.Outcome = outcome;
+                    await store.CompleteAsync(item, status, error, lifetime.Token);
                     return;
                 }
                 var synthesisStarted = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -803,6 +810,17 @@ internal sealed class ChannelVoiceOutboxWorker(
         await store.CompleteAsync(item, "played", null, cancellationToken);
         reply.Outcome = "played";
     }
+
+    /// <summary>
+    /// How a delivery ends when the bot is not media-ready in its voice channel. Before the first chunk
+    /// nothing was heard and the reply is skipped; after it, some of it was (the first-audio marker is set,
+    /// and a marked delivery is never <c>skipped</c>), so it ends <c>indeterminate</c>.
+    /// </summary>
+    internal static (string Status, string Outcome, string Error) MediaLost(bool firstChunk) => firstChunk
+        ? ("skipped", "skipped_not_media_ready",
+            "The bot was not media-ready in the source voice channel when the response completed.")
+        : ("indeterminate", "interrupted_not_media_ready",
+            "The bot stopped being media-ready in the source voice channel while the response was playing; only its start was played.");
 
     /// <summary>
     /// Hands one synthesized chunk to the bridge. Before the first chunk the first-audio marker is set by

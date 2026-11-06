@@ -568,6 +568,27 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AReplyThatLosesItsVoiceChannelEndsSkippedBeforeAudioAndIndeterminateAfter()
+    {
+        await WithVoiceFixtureAsync("media-lost", async voice =>
+        {
+            foreach (var (key, heard) in new[] { ("a1", false), ("b1", true) })
+            {
+                var run = await voice.RunOfAsync(await voice.SayAsync(key, "allowed", "james", "hello"));
+                await voice.CompleteAsync(run, "a long reply");
+                await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+                var delivery = Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
+                // A later chunk finds the bot gone after the first chunk was handed over (and heard).
+                if (heard) Assert.True(await voice.Outbox.MarkFirstAudioAsync(delivery, CancellationToken.None));
+                var (status, _, error) = ChannelVoiceOutboxWorker.MediaLost(firstChunk: !heard);
+                await voice.Outbox.CompleteAsync(delivery, status, error, CancellationToken.None);
+                Assert.Equal(heard ? "indeterminate" : "skipped", await ScalarAsync<string>(voice.Cs,
+                    "SELECT status FROM channel_voice_outbox WHERE id=@id", delivery.Id));
+            }
+        }, coalescing: false);
+    }
+
+    [PostgreSqlFact]
     public async Task ACombinedTurnReplaysByItsEventsWithoutAnotherRun()
     {
         await WithVoiceFixtureAsync("replay", async voice =>
