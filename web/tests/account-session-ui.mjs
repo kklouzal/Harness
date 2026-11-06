@@ -160,6 +160,8 @@ async function handle(server, route, labels) {
     entry.status = 200
     return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': fixture stream ends, as a dropped connection does\n\n' })
   }
+  // Whole histories: every window reaches the first run.
+  if (pathname.endsWith('/history-window')) return reply({ fromRunId: null })
   if (pathname.endsWith('/messages')) return reply([{ id: 'message-a', conversationId: conversationOf(server.account), runId: null, runSequence: null, role: 'user', content: `${server.account.secret} message`, createdAt: stamp,
     attachments: [{ id: attachmentId, fileName: 'photo.png', kind: 'image', mediaType: 'image/png', previewable: true, byteLength: 4, sha256: 'f'.repeat(64), workspacePath: 'inbox/photo.png', createdAt: stamp }] }])
   if (/\/api\/attachments\/.*\/(preview|content)$/.test(pathname)) { entry.status = 200; return route.fulfill({ status: 200, contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64') }) }
@@ -569,7 +571,7 @@ try {
     assert.deepEqual(JSON.parse(sent('/api/admin/mail-settings').at(-1).body), { host: 'mail.example', port: 587, username: null, password: null, fromAddress: 'harness@example.test' })
   })
 
-  await check('a deletion whose account row is gone stays listed by its ID with what it waits for, and offers no action', async () => {
+  await check('a deletion whose account row is gone stays listed by its ID with what it waits for, offers no action, and leaves once settled', async () => {
     server.removed = [{ id: 'removed-account-id', removed: true, state: 'deleting',
       settlement: { kind: 'delete', phase: 'files', requestedAt: stamp, settledAt: stamp, attempts: 2, blocker: 'share_still_mounted', unresolvedRetirements: 0 } }]
     await first.reload()
@@ -577,7 +579,24 @@ try {
     const row = first.locator('.accounts-row', { hasText: 'removed-account-id' })
     await row.getByText('Removing its files: waiting (share_still_mounted)').waitFor()
     assert.equal(await row.getByRole('button').count(), 0)
+    // While a row settles the list is reread, but not while the page is hidden; becoming visible rereads at once.
+    const listReads = () => server.log.filter((entry) => entry.pathname === '/api/admin/accounts' && entry.method === 'GET').length
+    const visibility = (hidden) => first.evaluate((value) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, hidden)
+    await visibility(true)
+    const hiddenReads = listReads()
+    await first.waitForTimeout(6_000)
+    assert.equal(listReads(), hiddenReads, 'no list reads while the page is hidden')
     server.removed = []
+    await visibility(false)
+    await row.waitFor({ state: 'detached' })
+    assert.equal(listReads(), hiddenReads + 1)
+    // Nothing is left settling, so the rereads stop.
+    await first.waitForTimeout(6_000)
+    assert.equal(listReads(), hiddenReads + 1, 'no list reads once nothing settles')
+    await first.evaluate(() => { delete document.hidden })
   })
 
   await check('the audit names the accounts it knows and shows any other by its ID', async () => {

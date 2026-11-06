@@ -20,8 +20,11 @@ import { api, failureText, jsonRequest } from './appApi.ts'
 import { decodeRemoteRoots, parseRemoteRootLines, remoteRootLine, remoteRootPaths } from './remoteRoots.ts'
 import { ConfirmButton, CountBadge, FormStatus, formatLocalDateTime, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { pollWhileVisible } from './visiblePolling.ts'
 
 const AUDIT_PAGE = 100
+/** How often the list is reread while a disablement or deletion is still settling. */
+export const SETTLING_POLL_MS = 5_000
 const stateLabels: Record<ManagedAccount['state'], string> = { pending: 'Invited', active: 'Active', disabled: 'Disabled', deleting: 'Deleting' }
 const stateTones: Record<ManagedAccount['state'], string> = { pending: 'checking', active: 'reachable', disabled: 'unavailable', deleting: 'unavailable' }
 
@@ -42,6 +45,15 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
     void load(abort.signal)
     return () => abort.abort()
   }, [load])
+  // A disablement or deletion settles in the background: reread the list until none is left settling, while visible.
+  const settling = accounts?.some(accountSettling) ?? false
+  useEffect(() => {
+    if (!settling) return
+    const abort = new AbortController()
+    let skip = !document.hidden
+    pollWhileVisible(async () => { if (skip) skip = false; else await load(abort.signal) }, () => SETTLING_POLL_MS, abort.signal)
+    return () => abort.abort()
+  }, [load, settling])
   return <>
     {invitation && <InvitationLink close={() => setInvitation(null)} invitation={invitation} />}
     <CreateAccountForm onCreated={(issued, username) => { setInvitation({ ...issued, username }); void load() }} request={request} />
@@ -62,6 +74,11 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
     <MailSettingsForm request={request} />
   </>
 }
+
+/** Whether an entry still owes work: a deletion whose files are being removed, or a disablement or deletion not yet
+ * settled (`settled` and `completed` are the settlement's final phases, AccountSchema.cs). */
+export const accountSettling = (account: AccountListEntry) => 'removed' in account
+  || (account.settlement !== null && account.settlement.phase !== 'settled' && account.settlement.phase !== 'completed')
 
 function InvitationLink({ invitation, close }: { invitation: IssuedInvitation & { username: string }; close: () => void }) {
   const [copied, setCopied] = useState<string | null>(null)
@@ -172,8 +189,8 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
       <p className="muted">Account ID <code className="accounts-row-id">{account.id}</code></p>
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="workspace-success" role="status">{notice}</p>}
-      {account.settlement && account.settlement.phase !== 'settled' && <p className="muted" role="status">
-        {account.state === 'deleting' ? 'Deleting' : 'Stopping its work'}{account.settlement.blocker ? `: waiting (${account.settlement.blocker})` : '…'}
+      {accountSettling(account) && <p className="muted" role="status">
+        {account.state === 'deleting' ? 'Deleting' : 'Stopping its work'}{account.settlement?.blocker ? `: waiting (${account.settlement.blocker})` : '…'}
       </p>}
       <div className="form-actions">
         {account.state === 'pending' && <>

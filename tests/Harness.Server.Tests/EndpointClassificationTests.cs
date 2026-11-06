@@ -99,6 +99,7 @@ public sealed class EndpointClassificationTests
         "GET /api/conversations/{conversationId}/execution-scopes",
         "GET /api/conversations/{conversationId}/goals",
         "GET /api/conversations/{conversationId}/goals/{goalId}/history",
+        "GET /api/conversations/{conversationId}/history-window",
         "GET /api/conversations/{conversationId}/maintenance-failures",
         "GET /api/conversations/{conversationId}/messages",
         "GET /api/conversations/{conversationId}/node-selection",

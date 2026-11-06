@@ -125,6 +125,8 @@ try {
       : route.fulfill({ json: indexStatus })
     if (pathname === `/api/agents/${agentId}/memory-wiki/maintenance`) return route.fulfill({ status: 503, json: { error: 'Wiki curation is separate from the index fixture.' } })
     if (pathname === `/api/agents/${agentId}/memory-wiki/directory`) return route.fulfill({ json: { pages: [], hasMore: false, nextCursor: null } })
+    // Whole histories: every window reaches the first run.
+    if (pathname === `/api/conversations/${conversationId}/history-window`) return route.fulfill({ json: { fromRunId: null } })
     if (pathname === `/api/conversations/${conversationId}/messages`) return route.fulfill({ json: messages })
     if (pathname === `/api/conversations/${conversationId}/runs`) return route.fulfill({ json: malformedRestMetrics ? [{
       ...run(), providerMetrics: {

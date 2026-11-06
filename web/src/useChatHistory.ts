@@ -26,9 +26,11 @@ function captureAnchor(element: HTMLElement): Anchor | null {
   return key ? { key, contentTop: row.getBoundingClientRect().top - top + element.scrollTop } : null
 }
 
+/** `loadEarlier` reads what precedes the loaded rows: an older summary boundary, or (resolving true) an older window of
+ * history rows, which is then shown at once instead of reading on to the next boundary. */
 export function useChatHistory<T extends Row>(
   rows: T[], conversationKey: string, active: boolean,
-  hasEarlier: boolean, loadEarlier: (signal: AbortSignal) => Promise<void>,
+  hasEarlier: boolean, loadEarlier: (signal: AbortSignal) => Promise<boolean | void>,
   retainedKey: string | null = null,
 ) {
   const messagesRef = useRef<HTMLDivElement>(null)
@@ -41,6 +43,7 @@ export function useChatHistory<T extends Row>(
   const [request, setRequest] = useState<{ key: string; loading: boolean; error: string | null } | null>(null)
   const controller = useRef<AbortController | null>(null)
   const revealing = useRef(false)
+  const loadedRows = useRef(false)
   const selectedStart = selection?.key === conversationKey ? selection.start : undefined
   const window = useMemo(() => windowTranscript(rows, selectedStart, retainedKey), [rows, selectedStart, retainedKey])
   const loadingOlder = request?.key === conversationKey && request.loading
@@ -106,6 +109,7 @@ export function useChatHistory<T extends Row>(
     controller.current?.abort()
     controller.current = null
     revealing.current = false
+    loadedRows.current = false
     setSelection(null)
     setRequest(null)
     return () => { controller.current?.abort() }
@@ -127,7 +131,8 @@ export function useChatHistory<T extends Row>(
   // containing only failed summaries advances its cursor before another request.
   useLayoutEffect(() => {
     if (!loadingOlder || !revealing.current || controller.current) return
-    if (window.olderStartKey !== null || !hasEarlier) {
+    if (window.olderStartKey !== null || !hasEarlier || loadedRows.current) {
+      loadedRows.current = false
       setSelection({ key: conversationKey, start: window.olderStartKey })
       setRequest(null)
       revealing.current = false
@@ -135,9 +140,10 @@ export function useChatHistory<T extends Row>(
     }
     const pending = new AbortController()
     controller.current = pending
-    void loadEarlier(pending.signal).then(() => {
+    void loadEarlier(pending.signal).then((rowsLoaded) => {
       if (pending.signal.aborted) return
       controller.current = null
+      loadedRows.current = rowsLoaded === true
       setRequest({ key: conversationKey, loading: true, error: null })
     }).catch((error: unknown) => {
       if (pending.signal.aborted) return
@@ -151,6 +157,7 @@ export function useChatHistory<T extends Row>(
   const forceBottom = () => {
     controller.current?.abort(); controller.current = null
     revealing.current = false
+    loadedRows.current = false
     setSelection(null); setRequest(null)
     anchor.current = null; userScrollPending.current = false; unreportedScroll.current = 0
     const element = messagesRef.current

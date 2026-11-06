@@ -155,38 +155,48 @@ public sealed class FeatureEndpointTests
         }
     }
 
-    // The message, run and tool lists stay whole without `limit`; with it, pages walk back through exactly the whole list.
+    // The message, reasoning, run and tool lists stay whole without a window. History windows from the newest back to the
+    // first run read every row exactly once, each within its item budget unless one run alone exceeds it.
     [PostgreSqlFact]
-    public async Task HistoryListPagesWalkBackThroughTheWholeList()
+    public async Task HistoryWindowsWalkBackThroughTheWholeList()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, $"history-pages-{Guid.NewGuid():N}", "History Owner"));
+            connectionString, $"history-windows-{Guid.NewGuid():N}", "History Owner"));
         try
         {
             await using var factory = new DatabaseApplicationFactory(connectionString, owner);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
+            Guid queuedRun;
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync();
                 // Seven runs with equal timestamps in pairs, so the cursor order needs its id tie-break; each run has a
-                // user and an assistant message and one to three tool rows. The second run's message carries a file.
+                // user and an assistant message, a reasoning row and one to three tool rows. The second run's message
+                // carries a file, a message without a run sits among the runs, and the oldest run is still queued.
                 await using var seed = new NpgsqlCommand("""
                     INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,completed_at)
-                    SELECT md5(@conversation::text||n)::uuid,@owner,@conversation,'succeeded',
-                        timestamp '2026-01-01'+(n/2)*interval '1 minute',timestamp '2026-01-01'+(n/2)*interval '1 minute'
+                    SELECT md5(@conversation::text||n)::uuid,@owner,@conversation,CASE n WHEN 1 THEN 'queued' ELSE 'succeeded' END,
+                        timestamp '2026-01-01'+(n/2)*interval '1 minute',
+                        CASE n WHEN 1 THEN NULL ELSE timestamp '2026-01-01'+(n/2)*interval '1 minute' END
                     FROM generate_series(1,7) n;
                     INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content,created_at)
                     SELECT gen_random_uuid(),@owner,@conversation,md5(@conversation::text||n)::uuid,k,
                         CASE k WHEN 0 THEN 'user' ELSE 'assistant' END,'message '||n||'.'||k,
                         timestamp '2026-01-01'+(n/2)*interval '1 minute'
                     FROM generate_series(1,7) n, (VALUES (0),(4)) seq(k);
+                    INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
+                    VALUES (gen_random_uuid(),@owner,@conversation,'user','posted without a run',timestamp '2026-01-01'+interval '2 minutes');
+                    INSERT INTO reasoning_messages(id,owner_user_id,conversation_id,run_id,run_sequence,content,created_at)
+                    SELECT gen_random_uuid(),@owner,@conversation,md5(@conversation::text||n)::uuid,2,'thinking '||n,
+                        timestamp '2026-01-01'+(n/2)*interval '1 minute'
+                    FROM generate_series(1,7) n;
                     INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
                         provider_call_id,command,status,stdout,stderr,requested_at,started_at,completed_at,exit_code)
                     SELECT gen_random_uuid(),@owner,@agent,@conversation,md5(@conversation::text||n)::uuid,k,k,'call-'||n||'-'||k,
                         'true','succeeded','','',timestamp '2026-01-01',timestamp '2026-01-01',timestamp '2026-01-01',0
-                    FROM generate_series(1,7) n, generate_series(1,3) k WHERE k <= 1 + n % 3;
+                    FROM generate_series(2,7) n, generate_series(1,3) k WHERE k <= 1 + n % 3;
                     INSERT INTO message_attachments(id,owner_user_id,agent_id,conversation_id,message_id,ordinal,original_file_name,
                         kind,media_type,byte_length,sha256,content,workspace_relative_path,attached_at)
                     SELECT gen_random_uuid(),@owner,@agent,@conversation,m.id,0,'note.txt','file','text/plain',2,
@@ -197,36 +207,118 @@ public sealed class FeatureEndpointTests
                 seed.Parameters.AddWithValue("agent", conversation.AgentId);
                 seed.Parameters.AddWithValue("conversation", conversation.Id);
                 await seed.ExecuteNonQueryAsync();
+                await using var queued = new NpgsqlCommand("SELECT md5(@conversation::text||1)::uuid", connection);
+                queued.Parameters.AddWithValue("conversation", conversation.Id);
+                queuedRun = (Guid)(await queued.ExecuteScalarAsync())!;
             }
 
-            async Task<JsonElement[]> Read(string list, string query = "") =>
-                (await client.GetFromJsonAsync<JsonElement[]>($"/api/conversations/{conversation.Id}/{list}{query}"))!;
-            foreach (var (list, extra, rows) in new[] { ("messages", "", 14), ("runs", "", 7), ("tool-executions", "&includeOutput=false", 14) })
+            string Path(string list, params string?[] query) =>
+                $"/api/conversations/{conversation.Id}/{list}?{string.Join('&', query.OfType<string>())}";
+            async Task<JsonElement[]> Read(string list, params string?[] query) =>
+                (await client.GetFromJsonAsync<JsonElement[]>(Path(list, query)))!;
+            async Task<Guid?> WindowStart(int limit, Guid? before)
             {
-                var whole = await Read(list, extra.Length == 0 ? "" : "?" + extra[1..]);
-                Assert.Equal(rows, whole.Length);
-                var walked = new List<JsonElement>();
+                var value = await client.GetFromJsonAsync<JsonElement>(Path("history-window", $"limit={limit}",
+                    before is { } id ? $"beforeRunId={id}" : null));
+                var from = value.GetProperty("fromRunId");
+                return from.ValueKind == JsonValueKind.Null ? null : from.GetGuid();
+            }
+            string[] Rows(IEnumerable<JsonElement> rows) => rows.Select(row => row.GetRawText()).Order(StringComparer.Ordinal).ToArray();
+            var lists = new[] { ("messages", (string?)null), ("reasoning-messages", "includeContent=false"), ("runs", null),
+                ("tool-executions", "includeOutput=false") };
+            var whole = new Dictionary<string, JsonElement[]>();
+            foreach (var (list, extra) in lists) whole[list] = await Read(list, extra);
+            Assert.Equal([15, 7, 7, 12], lists.Select(list => whole[list.Item1].Length));
+
+            foreach (var limit in new[] { 1, 5, 9, FeatureEndpoints.MaxHistoryWindow })
+            {
+                var walked = lists.ToDictionary(list => list.Item1, _ => new List<JsonElement>());
                 Guid? before = null;
                 while (true)
                 {
-                    var page = await Read(list, $"?limit=3{(before is { } id ? $"&beforeId={id}" : "")}{extra}");
-                    Assert.True(page.Length <= 3);
-                    walked.InsertRange(0, page);
-                    if (page.Length < 3) break;
-                    before = page[0].GetProperty("id").GetGuid();
+                    var from = await WindowStart(limit, before);
+                    var cursors = new[] { from is { } start ? $"fromRunId={start}" : null, before is { } end ? $"beforeRunId={end}" : null };
+                    var window = new Dictionary<string, JsonElement[]>();
+                    foreach (var (list, extra) in lists) window[list] = await Read(list, [extra, .. cursors]);
+                    // The newest window also lists the old queued run; it is counted with its own window below.
+                    var runs = window["runs"].Where(run => before is not null || run.GetProperty("id").GetGuid() != queuedRun
+                        || from is null).ToArray();
+                    if (before is null && from is not null)
+                        Assert.Contains(window["runs"], run => run.GetProperty("id").GetGuid() == queuedRun);
+                    Assert.True(window["messages"].Length + window["tool-executions"].Length <= limit || runs.Length == 1,
+                        $"limit {limit}: a window of {runs.Length} runs holds more items than its budget");
+                    foreach (var (list, _) in lists) walked[list].AddRange(list == "runs" ? runs : window[list]);
+                    if (from is null) break;
+                    before = from;
                 }
-                Assert.Equal(whole.Select(row => row.GetRawText()), walked.Select(row => row.GetRawText()));
-
-                using (var unpaired = await client.GetAsync($"/api/conversations/{conversation.Id}/{list}?beforeId={Guid.NewGuid()}"))
-                    Assert.Equal(HttpStatusCode.BadRequest, unpaired.StatusCode);
-                foreach (var limit in new[] { 0, FeatureEndpoints.MaxHistoryPage + 1 })
-                    using (var invalid = await client.GetAsync($"/api/conversations/{conversation.Id}/{list}?limit={limit}"))
-                        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
-                // A cursor from another list is not a row of this one.
-                var foreign = (await Read(list == "runs" ? "messages" : "runs"))[0].GetProperty("id").GetGuid();
-                using (var missing = await client.GetAsync($"/api/conversations/{conversation.Id}/{list}?limit=3&beforeId={foreign}"))
-                    Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+                foreach (var (list, _) in lists) Assert.Equal(Rows(whole[list]), Rows(walked[list]));
             }
+            // The first window of a generous budget is the whole history.
+            Assert.Null(await WindowStart(FeatureEndpoints.MaxHistoryWindow, null));
+
+            foreach (var limit in new[] { "limit=0", $"limit={FeatureEndpoints.MaxHistoryWindow + 1}", null })
+                using (var invalid = await client.GetAsync(Path("history-window", limit)))
+                    Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            // A cursor that is not a run of this conversation (here a message) is not found, for the window and every list.
+            var message = whole["messages"][0].GetProperty("id").GetGuid();
+            using (var missing = await client.GetAsync(Path("history-window", "limit=3", $"beforeRunId={message}")))
+                Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+            foreach (var (list, extra) in lists)
+                foreach (var cursor in new[] { "fromRunId", "beforeRunId" })
+                    using (var missing = await client.GetAsync(Path(list, extra, $"{cursor}={message}")))
+                        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    // Show Injections pages through a conversation's injections; the Harness-written spans inside user rows come with the
+    // last page only, so a long record does not re-read them for every page.
+    [PostgreSqlFact]
+    public async Task ContextInjectionPagesCarryInputSpansOnTheLastPageOnly()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"injection-pages-{Guid.NewGuid():N}", "Injection Owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                // A wake turn's user message is one span; 205 injections make two pages.
+                await using var seed = new NpgsqlCommand("""
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,request_id,created_at,completed_at)
+                    VALUES (@run,@owner,@conversation,'succeeded','wake:pages',clock_timestamp(),clock_timestamp());
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                    VALUES (@message,@owner,@conversation,@run,0,'user','Wake up.');
+                    INSERT INTO context_injections(owner_user_id,conversation_id,run_id,provider_request,kind,label,carrier,
+                        anchor_kind,anchor_id,position,content,content_chars,content_sha256,dedupe_key)
+                    SELECT @owner,@conversation,@run,1,'prefix','Notice '||n,'user_prefix','message',@message,'before',
+                        'notice '||n,length('notice '||n),sha256(('notice '||n)::bytea),sha256(('key '||n)::bytea)
+                    FROM generate_series(1,205) n;
+                    """, connection);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation.Id);
+                seed.Parameters.AddWithValue("run", Guid.NewGuid());
+                seed.Parameters.AddWithValue("message", Guid.NewGuid());
+                await seed.ExecuteNonQueryAsync();
+            }
+
+            var first = await client.GetFromJsonAsync<JsonElement>($"/api/conversations/{conversation.Id}/context-injections");
+            Assert.Equal(ContextInjectionStore.PageRows, first.GetProperty("injections").GetArrayLength());
+            Assert.Equal(JsonValueKind.Number, first.GetProperty("nextSequence").ValueKind);
+            Assert.Equal(0, first.GetProperty("inputSpans").GetArrayLength());
+            var last = await client.GetFromJsonAsync<JsonElement>(
+                $"/api/conversations/{conversation.Id}/context-injections?after={first.GetProperty("nextSequence").GetInt64()}");
+            Assert.Equal(5, last.GetProperty("injections").GetArrayLength());
+            Assert.Equal(JsonValueKind.Null, last.GetProperty("nextSequence").ValueKind);
+            var span = Assert.Single(last.GetProperty("inputSpans").EnumerateArray());
+            Assert.Equal("wake_turn", span.GetProperty("origin").GetString());
         }
         finally
         {

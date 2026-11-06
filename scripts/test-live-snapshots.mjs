@@ -103,6 +103,8 @@ try {
       selectedProviderId = body.providerId; selectedModel = body.model; selectedReasoningEffort = body.reasoningEffort
       return route.fulfill({ json: conversation(conversationId) })
     }
+    // Whole histories: every window reaches the first run.
+    if (pathname.endsWith('/history-window')) return route.fulfill({ json: { fromRunId: null } })
     if (pathname === `/api/conversations/${conversationId}/messages`) {
       reads++
       if (hold) { hold = false; held = route; return }

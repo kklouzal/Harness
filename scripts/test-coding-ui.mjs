@@ -606,6 +606,8 @@ async function route(state, request) {
         checks: { state: 'failure', total: 4, failed: 1, partial: true } }
       return json({ pullRequest: state.pullRequests[id], created: true, push: 'created' })
     }
+    // Whole histories: every window reaches the first run.
+    if (tail === 'history-window') return json({ fromRunId: null })
     if (tail === 'messages' && state.failHistory?.delete(id)) return json({ error: 'Controlled history failure' }, 503)
     if (tail === 'messages') return json(state.transcripts[id]?.messages ?? [{ id: uuid(800), conversationId: id, runId: null, runSequence: null,
       role: 'user', content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
@@ -1293,10 +1295,15 @@ try {
     await check('Edit on a sent message drafts it with the file-restore notice; sending posts edit-turn and restores the draft', async () => {
       const composer = page.locator('#message')
       await composer.fill('an unsent draft')
+      const codingReads = () => state.requests.filter(item => item.method === 'GET' && item.path === `/api/conversations/${c1}/coding`).length
+      const readsBefore = codingReads()
       await page.locator('.messages article[data-role="user"]', { hasText: 'Add the coding rail.' }).getByRole('button', { name: 'Edit' }).click()
       assert.equal(await composer.inputValue(), 'Add the coding rail.')
+      // The conversation's project says it codes: the notice is right at once and the edit reads nothing to know it.
       const banner = page.locator('.turn-edit-banner')
-      await banner.getByText(/This project's files are restored to how they were before this message\./).waitFor()
+      assert.match(await banner.textContent(), /This project's files are restored to how they were before this message\./)
+      await page.waitForTimeout(300)
+      assert.equal(codingReads(), readsBefore, 'starting an edit reads no coding state')
       await composer.fill('Add the coding rail with counts.')
       state.settlingRefusals = { 'edit-turn': 1 }
       state.settlingBodies = []
