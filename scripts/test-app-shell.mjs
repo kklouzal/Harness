@@ -2123,7 +2123,7 @@ try {
       selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Text room', conversationKind: 'group', nativeScopeId: 'server',
       nativeConversationId: 'text-room', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, projectId: null, projectName: null, attachDiff: false,
       showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null,
-      nativeObservedAt: null, revision: 3, createdAt: stamp(0), updatedAt: stamp(0),
+      nativeObservedAt: null, revision: 3, createdAt: stamp(0), updatedAt: stamp(0), disabledTools: [],
       allowedUsers: [{ id: uuid(850), nativeUserId: 'speaker', displayName: 'Speaker', enabled: true, createdAt: stamp(0), updatedAt: stamp(0) },
         { id: uuid(851), nativeUserId: 'outside-disabled', displayName: 'Outside disabled', enabled: false, createdAt: stamp(0), updatedAt: stamp(0) },
         { id: uuid(852), nativeUserId: 'outside-enabled', displayName: 'Outside enabled', enabled: true, createdAt: stamp(0), updatedAt: stamp(0) }] }

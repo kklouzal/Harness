@@ -225,7 +225,7 @@ try {
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
     nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [] }
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [], disabledTools: [] }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
     if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
@@ -594,6 +594,99 @@ try {
       await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
       assert.equal(multiUserSaves.at(-1).multiUser, false)
       assert.equal(multiUserSaves.at(-1).conversationKind, 'direct')
+    })
+  })
+
+  // The per-binding tool switches (docs/design/ssh-implementation.md section 7). The catalog is the shared fixture's six tools.
+  const toolsBinding = { ...voiceBinding, displayName: 'Tools room', nativeConversationId: 'text-tools', channelMode: 'text', disabledTools: ['exec'] }
+  const toolsBindings = [toolsBinding]
+  const toolsSaves = []
+  let toolListOutage = true
+  await scenario('Binding tools', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
+    if (request.path === '/api/channel-bindings/tools' && toolListOutage) { toolListOutage = false; return { status: 503, json: { error: 'Tool list outage.' } } }
+    if (request.path === '/api/channel-plugins') return { json: [multiUserPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
+    if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
+    if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: toolsBindings }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (request.path.endsWith('/runtime')) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
+      connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
+      indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
+    if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
+        || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
+      const body = raw.postDataJSON()
+      toolsSaves.push(body)
+      const id = request.method === 'POST' ? `new-binding-${toolsSaves.length}` : bindingId
+      const previous = toolsBindings.find((binding) => binding.id === id) ?? { ...toolsBinding, disabledTools: [] }
+      // Omitted disabledTools keeps the binding's set, as the server does.
+      const saved = { ...previous, ...body, id, selectedModel: body.model, nativeScopeId: body.nativeScopeId, revision: (body.expectedRevision ?? -1) + 1,
+        allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: `allowed-${index}`, createdAt: stamp, updatedAt: stamp })) }
+      const index = toolsBindings.findIndex((binding) => binding.id === id)
+      if (index < 0) toolsBindings.push(saved)
+      else toolsBindings[index] = saved
+      return { json: saved }
+    }
+    return null
+  }, async ({ page, check }) => {
+    const rail = page.getByRole('complementary', { name: 'Channel bindings', exact: true })
+    const tools = page.locator('.channel-binding-tools')
+    const summary = (value) => page.locator('.channel-binding dd', { hasText: value }).first()
+    const edit = async () => {
+      await rail.getByRole('button', { name: /^Tools room/ }).click()
+      await page.getByRole('button', { name: 'Edit Tools room', exact: true }).click()
+      await page.getByLabel('Allowed users', { exact: true }).fill('member')
+    }
+    const save = async (label = 'Save binding') => {
+      await page.getByRole('button', { name: label, exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+    }
+    await check('an unread tool list says so in the editor, and the save leaves the set to the server', async () => {
+      await rail.getByRole('button', { name: /^Tools room/ }).click()
+      await summary('1 switched off').waitFor()
+      await edit()
+      await tools.getByRole('alert').filter({ hasText: 'The tool list could not be read: Tool list outage.' }).waitFor()
+      assert.match(await tools.innerText(), /MCP tools are not listed here/)
+      assert.equal(await tools.getByRole('checkbox').count(), 0)
+      await save()
+      assert.equal(Object.hasOwn(toolsSaves.at(-1), 'disabledTools'), false)
+      await summary('1 switched off').waitFor()
+    })
+    await check('Retry loads the switches: a checked box is on, and the saved set comes back', async () => {
+      await edit()
+      await tools.getByRole('button', { name: 'Retry', exact: true }).click()
+      await tools.getByRole('checkbox', { name: 'Run commands' }).waitFor()
+      assert.equal(await tools.getByRole('checkbox').count(), 6)
+      assert.equal(await tools.getByRole('checkbox', { name: 'Run commands' }).isChecked(), false)
+      assert.equal(await tools.getByRole('checkbox', { name: 'SSH hosts' }).isChecked(), true)
+      assert.deepEqual(await tools.locator('legend').allTextContents(), ['Tools', 'Commands', 'Files', 'Web', 'Devices'])
+      await tools.getByText('5 of 6 tools on', { exact: true }).waitFor()
+    })
+    await check('switches and group toggles save the switched-off tools in catalog order', async () => {
+      await tools.getByRole('checkbox', { name: 'Run commands' }).check()
+      await tools.getByRole('button', { name: 'Switch off all Web tools', exact: true }).click()
+      assert.equal(await tools.getByRole('button', { name: 'Switch off all Web tools', exact: true }).isDisabled(), true)
+      await tools.getByRole('checkbox', { name: 'SSH hosts' }).uncheck()
+      await tools.getByText('3 of 6 tools on', { exact: true }).waitFor()
+      await save()
+      assert.deepEqual(toolsSaves.at(-1).disabledTools, ['web_search', 'web_fetch', 'ssh'])
+      await summary('3 of 6 tools on').waitFor()
+      await edit()
+      assert.equal(await tools.getByRole('checkbox', { name: 'Web search' }).isChecked(), false)
+      await tools.getByRole('button', { name: 'Switch on all Web tools', exact: true }).click()
+      await save()
+      assert.deepEqual(toolsSaves.at(-1).disabledTools, ['ssh'])
+    })
+    await check('a new binding starts with every tool on and sends an empty set', async () => {
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await tools.getByText('6 of 6 tools on', { exact: true }).waitFor()
+      for (const box of await tools.getByRole('checkbox').all()) assert.equal(await box.isChecked(), true)
+      await page.getByLabel('Display name', { exact: true }).fill('New tools room')
+      await page.getByLabel('Server ID', { exact: true }).fill('server-1')
+      await page.getByLabel('Channel ID', { exact: true }).fill('new-tools')
+      await page.getByLabel('Allowed users', { exact: true }).fill('member')
+      await save('Create binding')
+      assert.deepEqual(toolsSaves.at(-1).disabledTools, [])
     })
   })
 

@@ -1,6 +1,7 @@
 // The production-built App in Chromium against a mocked API: Devices page, conversation Node
 // dropdown, binding and cron node options, Settings -> HTTPS, root transition banner, composer
-// limits. Fixtures follow docs/api.md. Never contacts a live service, and says nothing about the
+// limits, the Devices SSH section, and the binding Tools section. Fixtures follow docs/api.md and
+// docs/design/ssh-implementation.md. Never contacts a live service, and says nothing about the
 // real server or real devices. Run: npm run test:companion (screenshots go to $COMPANION_UI_SHOTS).
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
@@ -9,6 +10,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
+import { bindingToolCatalog } from '../../scripts/companion-test-fixture.mjs'
 import { clientBootstrap, fixtureSessionContext, installSessionRoutes, installFetchEventStreams } from '../../scripts/session-test-fixture.mjs'
 
 const withContext = (path) => `${path}${path.includes('?') ? '&' : '?'}sessionContext=${fixtureSessionContext}`
@@ -30,6 +32,12 @@ const offlineId = '44444444-4444-4444-8444-444444444445'
 const pendingDeviceId = '44444444-4444-4444-8444-444444444446'
 const enrollmentId = '55555555-5555-4555-8555-555555555555'
 const bindingAccountId = '66666666-6666-4666-8666-666666666666'
+const sshKeyId = 'abababab-0000-4000-8000-000000000001'
+const sshHostId = 'cdcdcdcd-0000-4000-8000-000000000001'
+const sshHost2Id = 'cdcdcdcd-0000-4000-8000-000000000002'
+const hostPrint = `SHA256:${'h'.repeat(43)}`
+const otherPrint = `SHA256:${'m'.repeat(43)}`
+const sshPublicKey = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKey'
 const digest = 'd'.repeat(64)
 const rootPrint = 'a1'.repeat(32)
 const newRootPrint = 'b2'.repeat(32)
@@ -64,12 +72,22 @@ const cronJob = (overrides = {}) => ({ id: '77777777-7777-4777-8777-777777777777
 const channelField = (label) => ({ label, helpText: `${label} help.`, placeholder: null, required: true })
 const channelPlugin = { type: 'cloak', displayName: 'Cloak', capabilityNames: ['inboundText', 'inboundGroupMessages'], configurationFields: [], bindingPresentation: { helpText: 'Bind a channel.', displayName: channelField('Display name'), allowedUsers: channelField('Allowed users'), direct: null, group: { label: 'Channel', helpText: 'A channel.', conversationId: channelField('Channel ID'), scopeId: null, threadId: null, subconversations: null }, discoverTopology: false } }
 
+const sshKeyRow = (overrides = {}) => ({ id: sshKeyId, name: 'homelab', algorithm: 'ssh-ed25519', publicKey: sshPublicKey, fingerprint: `SHA256:${'k'.repeat(43)}`, origin: 'generated', createdAt: stamp, hosts: [], ...overrides })
+const sshHostRow = (overrides = {}) => ({ id: sshHostId, name: 'core', address: '172.16.8.1', port: 22, username: 'admin', keyId: sshKeyId, keyName: 'homelab', platform: 'linux', tags: ['lab'], notes: '', enabled: true,
+  hostKey: null, mismatch: null, lastStatus: null, lastCheckedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, ...overrides })
+const pinned = (fingerprint = hostPrint) => ({ algorithm: 'ssh-ed25519', fingerprint, pinnedAt: stamp })
+// What the server derives: each key's host names, each host's key name and state.
+const sshKeyView = (s, key) => ({ ...key, hosts: s.ssh.hosts.filter((host) => host.keyId === key.id).map((host) => host.name).sort() })
+const sshHostView = (s, host) => ({ ...host, keyName: s.ssh.keys.find((key) => key.id === host.keyId)?.name ?? host.keyName, state: !host.enabled ? 'disabled' : host.hostKey ? 'ready' : 'not_pinned' })
+const sshRefusal = (error, code, field = null, detail = null) => ({ error, code, field, detail })
+
 function state() {
   return {
     support: { ...supportOk }, list: { devices: [devRow()], pending: [] }, https: { ...httpsBase, companion: { ...companionStatus }, trust: { ...trustStable } },
     selection: { conversationId, source: 'web', editable: true, reason: null, hidden: false, scope: 'any_device', nodeId: null, node: harnessNode, options: [harnessNode, nodeOf(deviceId, 'dev-01'), nodeOf(offlineId, 'laptop', { online: false, desktop: null })] },
     nodes: [harnessNode, nodeOf(deviceId, 'dev-01')], jobs: [cronJob()], binding: null, writes: [], selectedModel: 'small', uploadRefusal: null, uploads: 0,
     run: 'succeeded', errors: [],
+    ssh: { available: true, unavailableReason: null, keys: [], hosts: [] }, sshPresented: hostPrint, sshAuth: 'ok', sshTests: [],
   }
 }
 
@@ -103,6 +121,63 @@ async function open(browser, origin, width, height, s) {
       if (!s.support.https) return json({ error: 'Setup material contains a secret, so it is generated only over HTTPS.', code: 'https_required', httpsUrl: s.support.httpsUrl }, 403)
       s.list = { ...s.list, pending: [pendingRow({ platform: body.platform, architecture: body.architecture, delivery: body.delivery })] }
       return json({ enrollmentId, deviceId: pendingDeviceId, platform: body.platform, architecture: body.architecture, delivery: body.delivery, expiresAt: '2099-01-01T00:00:00Z', setupPath: `/api/devices/enrollments/${enrollmentId}/setup`, registrationPath: `/api/devices/enrollments/${enrollmentId}/registration`, fileName: body.delivery === 'installer' ? windowsTarget.fileName : null, unsigned: true }, 201)
+    }
+    if (pathname === '/api/devices/ssh' && method === 'GET') return json({ available: s.ssh.available, unavailableReason: s.ssh.unavailableReason, keys: s.ssh.keys.map((key) => sshKeyView(s, key)), hosts: s.ssh.hosts.map((host) => sshHostView(s, host)) })
+    if (pathname === '/api/devices/ssh/keys' && method === 'POST') {
+      const body = request.postDataJSON()
+      if (s.ssh.keys.some((key) => key.name.toLowerCase() === body.name.trim().toLowerCase())) return json(sshRefusal('Another key already has this name.', 'name_taken', 'name'), 409)
+      if (body.import?.privateKey.includes('ENCRYPTED') && !body.import.passphrase) return json(sshRefusal('This key is encrypted. Enter its passphrase.', 'key_passphrase_required', 'passphrase'), 400)
+      const rsa = body.generate?.algorithm === 'rsa'
+      const key = sshKeyRow({ id: `abababab-0000-4000-8000-${String(s.ssh.keys.length + 10).padStart(12, '0')}`, name: body.name.trim(), algorithm: rsa ? 'ssh-rsa' : 'ssh-ed25519',
+        publicKey: rsa ? 'ssh-rsa AAAAB3NzaC1yc2EFixture' : 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINewKey', origin: body.import ? 'imported' : 'generated' })
+      s.ssh.keys.push(key)
+      return json(sshKeyView(s, key), 201)
+    }
+    const sshKeyPath = /^\/api\/devices\/ssh\/keys\/([^/]+)$/.exec(pathname)
+    if (sshKeyPath && method === 'PATCH') {
+      const key = s.ssh.keys.find((item) => item.id === sshKeyPath[1])
+      key.name = request.postDataJSON().name.trim()
+      return json(sshKeyView(s, key))
+    }
+    if (sshKeyPath && method === 'DELETE') {
+      const users = s.ssh.hosts.filter((host) => host.keyId === sshKeyPath[1]).map((host) => host.name)
+      if (users.length > 0) return json(sshRefusal(`Hosts use this key: ${users.join(', ')}. Give them another key first.`, 'key_in_use', null, { hosts: users }), 409)
+      s.ssh.keys = s.ssh.keys.filter((key) => key.id !== sshKeyPath[1])
+      return route.fulfill({ status: 204 })
+    }
+    if (pathname === '/api/devices/ssh/hosts' && method === 'POST') {
+      const body = request.postDataJSON()
+      if (s.ssh.hosts.some((host) => host.name === body.name)) return json(sshRefusal('Another host already has this name.', 'name_taken', 'name'), 409)
+      const host = sshHostRow({ ...body, id: sshHost2Id, revision: 1 })
+      s.ssh.hosts.push(host)
+      return json(sshHostView(s, host), 201)
+    }
+    const sshHostPath = /^\/api\/devices\/ssh\/hosts\/([^/]+)(\/test)?$/.exec(pathname)
+    const sshHost = sshHostPath && s.ssh.hosts.find((host) => host.id === sshHostPath[1])
+    if (sshHostPath && !sshHost) return json(sshRefusal('That SSH host does not exist.', 'not_found'), 404)
+    if (sshHostPath && !sshHostPath[2] && method === 'PUT') {
+      const { expectedRevision, ...body } = request.postDataJSON()
+      if (expectedRevision !== sshHost.revision) return json(sshRefusal('This host changed since it was loaded. Reload and try again.', 'revision_conflict', null, { revision: sshHost.revision }), 409)
+      if (body.address !== sshHost.address || body.port !== sshHost.port) sshHost.hostKey = null
+      Object.assign(sshHost, body, { revision: sshHost.revision + 1 })
+      return json(sshHostView(s, sshHost))
+    }
+    if (sshHostPath && !sshHostPath[2] && method === 'DELETE') {
+      s.ssh.hosts = s.ssh.hosts.filter((host) => host.id !== sshHost.id)
+      return route.fulfill({ status: 204 })
+    }
+    if (sshHostPath?.[2] && method === 'POST') {
+      // Section 4: an unconfirmed key ends the test before authentication; a matching acceptFingerprint pins it first.
+      const accept = request.postData() ? request.postDataJSON().acceptFingerprint : null
+      s.sshTests.push(accept ?? null)
+      const presented = { algorithm: 'ssh-ed25519', fingerprint: s.sshPresented }
+      if (sshHost.hostKey?.fingerprint !== presented.fingerprint && accept !== presented.fingerprint)
+        return json({ status: 'host_key_unconfirmed', hostKey: presented, pinned: sshHost.hostKey !== null, matches: false, auth: null, error: null, host: sshHostView(s, sshHost) })
+      if (accept === presented.fingerprint) Object.assign(sshHost, { hostKey: pinned(presented.fingerprint), mismatch: null, revision: sshHost.revision + 1 })
+      const ok = s.sshAuth === 'ok'
+      Object.assign(sshHost, { lastStatus: ok ? 'ok' : 'auth_refused', lastCheckedAt: stamp })
+      return json({ status: ok ? 'ok' : 'auth_refused', hostKey: presented, pinned: true, matches: true, auth: ok ? 'ok' : 'refused',
+        error: ok ? null : 'The host refused key homelab. Install its public key for admin.', host: sshHostView(s, sshHost) })
     }
     if (pathname.startsWith('/api/devices/') && method === 'DELETE') {
       const id = pathname.split('/').at(-1)
@@ -176,6 +251,7 @@ async function open(browser, origin, width, height, s) {
     if (pathname === '/api/channel-plugins') return json([channelPlugin])
     if (pathname === '/api/channel-accounts') return json([{ id: bindingAccountId, name: 'Fixture account', type: 'cloak', configuration: {}, authenticationState: 'notRequired', authenticationDisplayName: null, voiceFollowTargetUserId: null, enabled: true, revision: 1, createdAt: stamp, updatedAt: stamp, bindingCount: 0 }])
     if (pathname === '/api/channel-bindings') return json(s.binding ? [s.binding] : [])
+    if (pathname === '/api/channel-bindings/tools') return json(bindingToolCatalog)
     if (pathname === '/api/projects') return json([])
     return json({ error: `No fixture for ${method} ${pathname}` }, 404)
   })
@@ -340,6 +416,222 @@ try {
       await page.waitForFunction(() => !document.body.innerText.includes('Unused setups'))
       assert.ok(s.writes.some((write) => write.method === 'DELETE' && write.pathname === `/api/devices/${pendingDeviceId}`))
       await context.close()
+    })
+
+    await check(`${label}: the SSH group lists keys and hosts, and the keys pane shows each key with its install steps`, async () => {
+      const s = state()
+      s.ssh.keys = [sshKeyRow()]
+      s.ssh.hosts = [sshHostRow({ hostKey: pinned(), mismatch: { fingerprint: otherPrint, at: stamp }, lastStatus: 'host_key_changed', lastCheckedAt: stamp }),
+        sshHostRow({ id: sshHost2Id, name: 'shed', platform: 'routeros', address: '172.16.9.4' })]
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await openRail(page)
+      const group = page.getByRole('group', { name: 'SSH', exact: true })
+      await group.getByRole('button', { name: /^core/ }).waitFor()
+      assert.match(await group.getByRole('button', { name: /^core/ }).innerText(), /Host key changed/)
+      assert.match(await group.getByRole('button', { name: /^shed/ }).innerText(), /Host key not confirmed · RouterOS/)
+      await group.getByRole('button', { name: /^SSH keys/ }).click()
+      await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
+      for (const text of [`SHA256:${'k'.repeat(43)}`, 'Ed25519 · generated by Harness']) assert.ok(await page.getByText(text, { exact: false }).count() > 0, text)
+      assert.equal(await page.getByRole('textbox', { name: 'Public key for homelab' }).inputValue(), `${sshPublicKey} harness:homelab`)
+      await page.getByText('Install it on a host').click()
+      const help = await page.locator('.ssh-install').innerText()
+      assert.match(help, /echo 'restrict,pty ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixtureKey harness:homelab' >> ~\/\.ssh\/authorized_keys/)
+      assert.match(help, /\/user ssh-keys import public-key-file=harness-homelab\.pub user=<user>/)
+      assert.match(help, /administrators_authorized_keys/)
+      assert.equal(await page.getByRole('link', { name: 'Download harness-homelab.pub' }).getAttribute('download'), 'harness-homelab.pub')
+      assert.equal(await noPageOverflow(page), true, 'no horizontal page scroll')
+      await shot(page, `${label}-ssh-keys`)
+      await page.getByRole('button', { name: 'core', exact: true }).click()
+      await page.getByRole('heading', { name: 'Test' }).waitFor()
+      await page.getByRole('alert').filter({ hasText: 'The host presented a different key.' }).filter({ hasText: otherPrint }).waitFor()
+      assert.equal(await noPageOverflow(page), true, 'no horizontal page scroll on the host page')
+      await shot(page, `${label}-ssh-host-mismatch`)
+      await context.close()
+      assert.deepEqual(s.errors, [])
+    })
+
+    if (!phone) await check(`${label}: SSH keys are generated, imported (passphrase asked for), renamed, and deleted unless a host uses them`, async () => {
+      const s = state()
+      s.ssh.keys = [sshKeyRow()]
+      s.ssh.hosts = [sshHostRow()]
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
+      const generate = page.getByRole('region', { name: 'Generate a key' })
+      await generate.getByLabel('Key name').fill('old-router')
+      await generate.getByLabel('Type').selectOption('rsa')
+      await generate.getByRole('button', { name: 'Generate key' }).click()
+      await page.getByText('Key old-router generated.', { exact: false }).waitFor()
+      assert.deepEqual(s.writes.at(-1), { method: 'POST', pathname: '/api/devices/ssh/keys', body: { name: 'old-router', generate: { algorithm: 'rsa' } } })
+      await page.getByText('RSA · generated by Harness', { exact: false }).waitFor()
+
+      const importing = page.getByRole('region', { name: 'Import a key' })
+      assert.match(await importing.innerText(), /never shows either again/)
+      await importing.getByLabel('Key name').fill('laptop')
+      await importing.getByLabel('Private key').fill('-----BEGIN OPENSSH PRIVATE KEY-----\nENCRYPTED\n-----END OPENSSH PRIVATE KEY-----')
+      await importing.getByRole('button', { name: 'Import key' }).click()
+      await importing.locator('.field-error', { hasText: 'Enter its passphrase.' }).waitFor()
+      assert.equal(await importing.getByLabel(/Passphrase/).getAttribute('aria-invalid'), 'true')
+      assert.equal(await importing.getByLabel('Private key').inputValue() !== '', true, 'a refused import keeps what was pasted')
+      await importing.getByLabel(/Passphrase/).fill('correct horse')
+      await importing.getByRole('button', { name: 'Import key' }).click()
+      await importing.getByText(/Key laptop imported/).waitFor()
+      assert.deepEqual(s.writes.at(-1).body.import, { privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nENCRYPTED\n-----END OPENSSH PRIVATE KEY-----', passphrase: 'correct horse' })
+      assert.equal(await importing.getByLabel('Private key').inputValue(), '', 'the private key leaves the page once imported')
+      assert.equal(await importing.getByLabel(/Passphrase/).inputValue(), '')
+
+      await page.getByRole('button', { name: 'Rename laptop', exact: true }).click()
+      await page.getByLabel('New name').fill('laptop-2')
+      await page.getByRole('button', { name: 'Save name' }).click()
+      await page.getByRole('button', { name: 'Rename laptop-2', exact: true }).waitFor()
+      assert.deepEqual(s.writes.at(-1).body, { name: 'laptop-2' })
+      assert.equal(s.writes.at(-1).method, 'PATCH')
+
+      await page.getByRole('button', { name: 'Delete homelab', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm delete homelab' }).click()
+      await page.getByRole('alert').filter({ hasText: 'homelab is still used by core. Give that host another key first.' }).waitFor()
+      await page.getByRole('button', { name: 'Delete laptop-2', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm delete laptop-2' }).click()
+      await page.getByText('Key laptop-2 deleted.').waitFor()
+      await page.getByRole('button', { name: 'Rename laptop-2', exact: true }).waitFor({ state: 'detached' })
+      await shot(page, `${label}-ssh-keys-managed`)
+      await context.close()
+      assert.deepEqual(s.errors, [])
+    })
+
+    if (!phone) await check(`${label}: Add SSH host needs a key, checks the name first, and posts the normalized host`, async () => {
+      const s = state()
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await page.getByRole('button', { name: /Add SSH host/ }).click()
+      await page.getByText('Create or import a key first.').waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Add host' }).isDisabled(), true)
+      await page.getByRole('button', { name: 'Open SSH keys' }).click()
+      await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
+      await context.close()
+
+      const withKey = state()
+      withKey.ssh.keys = [sshKeyRow()]
+      withKey.ssh.hosts = [sshHostRow({ id: sshHostId, name: 'taken' })]
+      const second = await open(browser, origin, width, height, withKey)
+      await go(second.page, origin, 'devices')
+      await second.page.getByRole('button', { name: /Add SSH host/ }).click()
+      const form = second.page.locator('.ssh-host-form')
+      await form.getByLabel('Name', { exact: true }).fill('Core Router!')
+      await form.getByRole('button', { name: 'Add host' }).click()
+      await form.locator('.field-error', { hasText: /lowercase letters/ }).waitFor()
+      assert.equal(withKey.writes.length, 0, 'nothing is sent before the form is valid')
+      assert.match(await form.innerText(), /The agent sees these notes/)
+      await form.getByLabel('Name', { exact: true }).fill('taken')
+      await form.getByLabel('Address').fill('172.16.8.1')
+      await form.getByLabel('User name').fill('admin')
+      await form.getByLabel('Platform').selectOption('routeros')
+      await form.getByLabel('Tags').fill('Mikrotik, core core')
+      await form.getByLabel('Notes').fill('Main router')
+      await form.getByRole('button', { name: 'Add host' }).click()
+      await form.locator('.field-error', { hasText: 'Another host already has this name.' }).waitFor()
+      await form.getByLabel('Name', { exact: true }).fill('core')
+      await form.getByRole('button', { name: 'Add host' }).click()
+      await second.page.getByRole('heading', { name: 'Test' }).waitFor()
+      assert.deepEqual(withKey.writes.at(-1), { method: 'POST', pathname: '/api/devices/ssh/hosts', body: { name: 'core', address: '172.16.8.1', port: 22, username: 'admin', keyId: sshKeyId, platform: 'routeros', tags: ['mikrotik', 'core'], notes: 'Main router', enabled: true } })
+      await second.page.getByText('Not confirmed. Use Test to confirm it before anything can run.').waitFor()
+      assert.match(await second.page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).innerText(), /Host key not confirmed/)
+      await shot(second.page, `${label}-ssh-host-added`)
+      await second.context.close()
+      assert.deepEqual(withKey.errors, [])
+    })
+
+    if (!phone) await check(`${label}: Test asks to confirm the host key, trusts it on request, then reports the sign-in`, async () => {
+      const s = state()
+      s.ssh.keys = [sshKeyRow()]
+      s.ssh.hosts = [sshHostRow()]
+      s.sshAuth = 'refused'
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      await page.getByRole('button', { name: 'Test connection' }).click()
+      const outcome = page.locator('.ssh-test-outcome')
+      await outcome.getByRole('heading', { name: 'Confirm the host key' }).waitFor()
+      assert.match(await outcome.innerText(), new RegExp(`${hostPrint}[\\s\\S]*ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key\\.pub`))
+      assert.deepEqual(s.sshTests, [null], 'the first test sends no fingerprint')
+      await shot(page, `${label}-ssh-test-confirm`)
+      await outcome.getByRole('button', { name: 'Trust this key' }).click()
+      await page.getByText(/core refused the key homelab/).waitFor()
+      assert.deepEqual(s.sshTests, [null, hostPrint])
+      assert.deepEqual(s.writes.at(-1).body, { acceptFingerprint: hostPrint })
+      assert.equal(await page.getByRole('textbox', { name: 'Public key for homelab' }).inputValue(), `${sshPublicKey} harness:homelab`)
+      await page.locator('.https-certificate-details').getByText(hostPrint).waitFor()
+      s.sshAuth = 'ok'
+      await page.getByRole('button', { name: 'Test connection' }).click()
+      await page.getByText('Connected and authenticated as admin@172.16.8.1:22.').waitFor()
+      assert.deepEqual(s.sshTests, [null, hostPrint, null])
+      // A pinned host presenting another key: the old pin is named beside the new one.
+      s.sshPresented = otherPrint
+      await page.getByRole('button', { name: 'Test connection' }).click()
+      await outcome.getByRole('alert').filter({ hasText: hostPrint }).filter({ hasText: 'This is not the key confirmed on' }).waitFor()
+      await outcome.getByText(otherPrint).waitFor()
+      // The pin bumped the revision; an untouched settings form follows it and saves without a conflict.
+      await page.locator('.ssh-host-form').getByLabel('Notes').fill('Pinned now')
+      await page.getByRole('button', { name: 'Save host' }).click()
+      await page.getByText('Host saved.').waitFor()
+      assert.equal(s.writes.at(-1).body.expectedRevision, 2)
+      await context.close()
+      assert.deepEqual(s.errors, [])
+    })
+
+    if (!phone) await check(`${label}: host edits warn before forgetting the pin, report a conflict with Reload, and delete after confirmation`, async () => {
+      const s = state()
+      s.ssh.keys = [sshKeyRow()]
+      s.ssh.hosts = [sshHostRow({ hostKey: pinned() })]
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      const form = page.locator('.ssh-host-form')
+      await form.getByLabel('Port').fill('2222')
+      await form.getByText(/forgets the confirmed host key/).waitFor()
+      await form.getByLabel('Port').fill('22')
+      await form.getByText(/forgets the confirmed host key/).waitFor({ state: 'detached' })
+      await form.getByLabel('Notes').fill('Edge router')
+      await page.getByRole('button', { name: 'Save host' }).click()
+      await page.getByText('Host saved.').waitFor()
+      assert.deepEqual(s.writes.at(-1), { method: 'PUT', pathname: `/api/devices/ssh/hosts/${sshHostId}`, body: { name: 'core', address: '172.16.8.1', port: 22, username: 'admin', keyId: sshKeyId, platform: 'linux', tags: ['lab'], notes: 'Edge router', enabled: true, expectedRevision: 1 } })
+      // Someone else changes it before the next save.
+      Object.assign(s.ssh.hosts[0], { notes: 'Changed elsewhere', revision: 7 })
+      await form.getByLabel('Tags').fill('lab edge')
+      await page.getByRole('button', { name: 'Save host' }).click()
+      const conflict = page.getByRole('alert').filter({ hasText: 'This host changed since you opened it.' })
+      await conflict.waitFor()
+      await conflict.getByRole('button', { name: 'Reload' }).click()
+      await page.waitForFunction(() => document.querySelector('.ssh-host-form textarea')?.value === 'Changed elsewhere')
+      assert.equal(await form.getByLabel('Tags').inputValue(), 'lab')
+      await page.getByRole('button', { name: 'Delete core', exact: true }).click()
+      assert.equal(s.writes.filter((write) => write.method === 'DELETE').length, 0, 'nothing happens before confirmation')
+      await page.getByRole('button', { name: 'Confirm delete core' }).click()
+      await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
+      assert.deepEqual(s.writes.at(-1), { method: 'DELETE', pathname: `/api/devices/ssh/hosts/${sshHostId}`, body: null })
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).waitFor({ state: 'detached' })
+      await context.close()
+      assert.deepEqual(s.errors, [])
+    })
+
+    if (!phone) await check(`${label}: without SSH support the reason is shown, keys and tests are disabled, and hosts stay editable`, async () => {
+      const s = state()
+      s.ssh = { available: false, unavailableReason: 'This deployment has no per-account execution environment, so Harness cannot open SSH connections (Kubernetes only).', keys: [sshKeyRow()], hosts: [sshHostRow()] }
+      const { page, context } = await open(browser, origin, width, height, s)
+      await go(page, origin, 'devices')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
+      await page.getByRole('heading', { name: 'SSH connections are unavailable' }).waitFor()
+      await page.getByText(/Kubernetes only/).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Generate key' }).isDisabled(), true)
+      assert.equal(await page.getByRole('button', { name: 'Import key' }).isDisabled(), true)
+      assert.equal(await page.getByRole('textbox', { name: 'Public key for homelab' }).inputValue(), `${sshPublicKey} harness:homelab`, 'keys are still listed')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      assert.equal(await page.getByRole('button', { name: 'Test connection' }).isDisabled(), true)
+      assert.equal(await page.getByRole('button', { name: 'Save host' }).isDisabled(), false)
+      await shot(page, `${label}-ssh-unavailable`)
+      await context.close()
+      assert.deepEqual(s.errors, [])
     })
 
     await check(`${label}: conversation Node dropdown saves, shows offline and removed, and locks during a run`, async () => {
@@ -628,6 +920,12 @@ try {
     await page.getByText(/unless the agent names another/).waitFor()
     assert.equal(await page.getByText(/can then run commands on dev-01/).count(), 0)
     await shot(page, 'desktop-binding-node-unrestricted')
+    const tools = page.locator('.channel-binding-tools')
+    await tools.getByText('6 of 6 tools on', { exact: true }).waitFor()
+    await tools.getByRole('checkbox', { name: 'SSH hosts' }).uncheck()
+    await tools.getByText('5 of 6 tools on', { exact: true }).waitFor()
+    await tools.scrollIntoViewIfNeeded()
+    await shot(page, 'desktop-binding-tools')
     await context.close()
   })
 } finally {

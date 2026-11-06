@@ -6,8 +6,11 @@ import { AcknowledgedResponseError, createRequestId, jsonRequest } from './appAp
 import {
   accountAuthenticationReady,
   applyChannelAuthentication,
+  bindingDisabledTools,
+  bindingToolsSummary,
   bindingVoiceJoined,
   bindingVoiceSummary,
+  decodeBindingToolCatalog,
   decodeChannelAuthentication,
   decodeChannelAccounts,
   decodeChannelBindings,
@@ -20,6 +23,7 @@ import {
   parseAllowedUsers,
   pluginSupportsInboundKind,
   projectBindingDefaults,
+  type BindingTool,
   type ChannelAccount,
   type ChannelBinding,
   type ChannelBindingFieldPresentation,
@@ -52,6 +56,7 @@ import { channelMemberLabel, type ChannelDirectoryUser } from './channelDiscover
 import { ChannelDirectoryPicker } from './ChannelDirectoryPicker.tsx'
 import type { ChannelDirectoryEntry } from './channelDiscovery.ts'
 import { BindingAccessPanel } from './BindingAccessPanel.tsx'
+import { BindingToolsField } from './BindingToolsField.tsx'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
 import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
@@ -92,6 +97,8 @@ type BindingDraft = {
   attachDiff: boolean
   allowedUsers: string
   enabled: boolean
+  /** Tools switched off for this binding. */
+  disabledTools: string[]
 }
 
 const defaultProvider = (
@@ -137,6 +144,7 @@ const emptyBinding = (
     attachDiff: false,
     allowedUsers: '',
     enabled: true,
+    disabledTools: [],
   }
 }
 
@@ -339,6 +347,10 @@ export function ChannelSettings({
   const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
   const loadGenerationRef = useRef(0)
+  // The switchable tools are fixed per server build: read once per mount, or again after a failed read's Retry.
+  const [toolCatalog, setToolCatalog] = useState<BindingTool[] | null>(null)
+  const [toolCatalogError, setToolCatalogError] = useState<string | null>(null)
+  const [toolCatalogAttempt, setToolCatalogAttempt] = useState(0)
 
   function publishBindingSnapshot(loaded: ChannelBinding[]) {
     setBindings(current => {
@@ -410,6 +422,18 @@ export function ChannelSettings({
     return () => controller.abort()
   }, [active, bindingsActive])
 
+
+  useEffect(() => {
+    if (!active || !bindingsActive || toolCatalog) return
+    const controller = new AbortController()
+    setToolCatalogError(null)
+    void request<unknown>('/api/channel-bindings/tools', { signal: controller.signal }).then(decodeBindingToolCatalog).then((tools) => {
+      if (!controller.signal.aborted) setToolCatalog(tools)
+    }).catch((reason) => {
+      if (!controller.signal.aborted) setToolCatalogError(reason instanceof Error ? reason.message : 'The tool list could not be read.')
+    })
+    return () => controller.abort()
+  }, [active, bindingsActive, request, toolCatalogAttempt])
 
   const selectedBinding = bindings.find((binding) => binding.id === selectedBindingId) ?? null
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null
@@ -812,6 +836,7 @@ export function ChannelSettings({
       attachDiff: binding.attachDiff,
       allowedUsers: formatAllowedUsers(binding.allowedUsers),
       enabled: binding.enabled,
+      disabledTools: binding.disabledTools,
     }, false)
     bindingDraftEditedRef.current = false
     setShowBindingForm(true)
@@ -948,6 +973,8 @@ export function ChannelSettings({
         // Coding bindings are text channels or forums; a voice binding never targets a project.
         projectId: bindingDraft.channelMode === 'text' && bindingDraft.projectId || null,
         attachDiff: bindingDraft.channelMode === 'text' && Boolean(bindingDraft.projectId) && bindingDraft.attachDiff,
+        // Without the tool list the editor showed no switches, so the server keeps the binding's set (none for a new one).
+        ...(toolCatalog ? { disabledTools: bindingDisabledTools(bindingDraft.disabledTools, toolCatalog) } : {}),
         expectedRevision: editing?.revision ?? null,
       }
       const validateSavedBinding = (value: unknown) => {
@@ -1262,6 +1289,7 @@ export function ChannelSettings({
                 <label className="checkbox-label"><input aria-describedby="channel-binding-usage-embed-help" aria-label="Token usage embed" checked={bindingDraft.showTokenUsage} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showTokenUsage: event.target.checked })} /><span>Token usage embed<small id="channel-binding-usage-embed-help">Include context and token utilization at the bottom of rich responses.</small></span></label>
               </>}
               {bindingDraft.channelMode === 'text' && bindingDraft.projectId && <label className="checkbox-label"><input aria-describedby="channel-binding-diff-help" aria-label="Attach diff" checked={bindingDraft.attachDiff} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, attachDiff: event.target.checked })} /><span>Attach diff<small id="channel-binding-diff-help">Replies after a turn that changed files always end with a short change summary. With this on they also carry the turn’s patch as a .diff file (cut at 256 KiB).</small></span></label>}
+              <BindingToolsField disabled={bindingDraft.disabledTools} error={toolCatalogError} onChange={(disabledTools) => setBindingDraft({ ...bindingDraft, disabledTools })} retry={() => setToolCatalogAttempt((attempt) => attempt + 1)} tools={toolCatalog} />
               <label className="checkbox-label"><input checked={bindingDraft.enabled} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, enabled: event.target.checked })} /><span>Binding enabled</span></label>
               <div className={workspaceClasses.toolbar}><button disabled={!canBind || mutation || bindingWriteUnconfirmed || supportedKinds.length === 0 || providerCatalogLoading || !providerSelectionReady} type="submit">{editingBindingId ? 'Save binding' : 'Create binding'}</button><button onClick={closeBindingForm} type="button">Cancel</button></div>
             </form>}
@@ -1276,7 +1304,7 @@ export function ChannelSettings({
                 ].filter(Boolean).join(' · ')
                 return <article className="channel-binding" key={binding.id}>
                   <div><strong>{binding.displayName}</strong><small>{binding.channelMode === 'voice' ? 'Voice channel' : binding.routingMode === 'subconversation' ? kind?.subconversations?.label ?? 'One conversation per sub-conversation' : binding.conversationKind === 'group' ? 'Text channel — one conversation' : kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? binding.nativeAvailable ? 'enabled' : `native route unavailable${binding.nativeAvailabilityReason ? ` (${binding.nativeAvailabilityReason.replaceAll('_', ' ')})` : ''}` : binding.suspendedReason ? `suspended (${binding.suspendedReason.replaceAll('_', ' ')}); re-enable to resume` : 'disabled'}</small></div>
-                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}<div><dt>Tools run on</dt><dd>{binding.projectId ? 'Harness' : bindingNodeSummary(binding.node ? nodeOptionLabel(binding.node) : 'Harness', binding.nodeRestricted)}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : bindingVoiceSummary(voiceSession, binding)}</dd></div>}</dl>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.conversationKind === 'group' && <div><dt>Multi-user channel</dt><dd>{binding.multiUser ? 'on · each message carries its sender’s name' : 'off'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Rapid voice messages</dt><dd>{binding.voiceCoalescing ? 'combined into one reply' : 'answered one by one'}</dd></div>}<div><dt>Tools</dt><dd>{bindingToolsSummary(binding.disabledTools, toolCatalog)}</dd></div><div><dt>Tools run on</dt><dd>{binding.projectId ? 'Harness' : bindingNodeSummary(binding.node ? nodeOptionLabel(binding.node) : 'Harness', binding.nodeRestricted)}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : bindingVoiceSummary(voiceSession, binding)}</dd></div>}</dl>
                   <div className={workspaceClasses.toolbar}>
                     <button aria-label={`${binding.routingMode === 'subconversation' ? 'Open defaults for' : binding.channelMode === 'voice' ? 'Open voice transcript for' : 'Open chat for'} ${binding.displayName}`} disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">{binding.routingMode === 'subconversation' ? 'Open defaults' : binding.channelMode === 'voice' ? 'Open voice transcript' : 'Open chat'}</button>
                     {binding.channelMode === 'text' && binding.routingMode === 'single' && <ConfirmButton confirmLabel="Confirm fresh start" disabled={mutation} label={`Start fresh conversation for ${binding.displayName}`}

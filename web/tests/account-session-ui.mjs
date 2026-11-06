@@ -182,6 +182,7 @@ async function handle(server, route, labels) {
   ])
   if (pathname === '/api/devices/support') return reply({ available: false, code: 'hostname_missing', reason: 'Save a hostname in Settings > HTTPS first.', https: true, httpsUrl: null, companionUrl: null, payloadProblem: null, version: null, unsigned: true, targets: [], roots: [{ generation: 1, sha256: 'a'.repeat(64) }] })
   if (pathname === '/api/devices') return reply({ devices: [], pending: [] })
+  if (pathname === '/api/devices/ssh') return reply({ available: true, unavailableReason: null, keys: [], hosts: [] })
   // Administrator routes below.
   if (pathname === '/api/admin/accounts' && method === 'GET') return reply([{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed, ...(server.removed ?? [])])
   if (pathname === '/api/admin/accounts' && method === 'POST') {

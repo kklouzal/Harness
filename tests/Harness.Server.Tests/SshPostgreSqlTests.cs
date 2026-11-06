@@ -154,7 +154,9 @@ public sealed class SshPostgreSqlTests
             Assert.Equal(HttpStatusCode.Created, hostCreated.StatusCode);
             var hostId = (await hostCreated.Content.ReadFromJsonAsync<JsonElement>(Token)).GetProperty("id").GetGuid();
 
-            using var first = await client.PostAsJsonAsync($"/api/devices/ssh/hosts/{hostId}/test", new { }, Token);
+            // The page's first Test sends no body at all.
+            using var first = await client.PostAsync($"/api/devices/ssh/hosts/{hostId}/test", null, Token);
+            Assert.Equal(HttpStatusCode.OK, first.StatusCode);
             var probe = await first.Content.ReadFromJsonAsync<JsonElement>(Token);
             Assert.Equal(SshStatuses.HostKeyUnconfirmed, probe.GetProperty("status").GetString());
             var fingerprint = probe.GetProperty("hostKey").GetProperty("fingerprint").GetString();

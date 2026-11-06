@@ -153,6 +153,8 @@ export type ChannelBinding = NodeAssignment & {
   createdAt: string
   updatedAt: string
   allowedUsers: ChannelAllowedUser[]
+  /** Built-in tools an Administrator switched off for this binding; every other tool is on. */
+  disabledTools: string[]
 }
 
 /**
@@ -444,7 +446,8 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
           || item.suspendedReason === 'connection_identity_changed')
         || item.nativeObservedAt !== null && !timestamp(item.nativeObservedAt)
         || !integer(item.revision) || !timestamp(item.createdAt)
-        || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)) {
+        || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)
+        || !Array.isArray(item.disabledTools) || !item.disabledTools.every((name) => string(name, 100))) {
       throw new Error('Channel bindings response is invalid.')
     }
     const userIds = new Set<string>()
@@ -504,8 +507,42 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
       allowedUsers,
+      disabledTools: item.disabledTools as string[],
     }
   })
+}
+
+/** A built-in tool an Administrator can switch off for a binding (GET /api/channel-bindings/tools). */
+export type BindingTool = { name: string; group: string; label: string }
+
+export function decodeBindingToolCatalog(value: unknown): BindingTool[] {
+  const body = object(value)
+  if (!body || !Array.isArray(body.tools)) throw new Error('The binding tool list is invalid.')
+  const names = new Set<string>()
+  return body.tools.map((candidate) => {
+    const tool = object(candidate)
+    if (!tool || !string(tool.name, 100) || names.has(tool.name) || !string(tool.group, 100) || !string(tool.label, 200))
+      throw new Error('The binding tool list is invalid.')
+    names.add(tool.name)
+    return { name: tool.name, group: tool.group, label: tool.label }
+  })
+}
+
+/** The catalog's groups, in the order the server lists them. */
+export function groupBindingTools(tools: BindingTool[]): { group: string; tools: BindingTool[] }[] {
+  const groups = new Map<string, BindingTool[]>()
+  for (const tool of tools) groups.set(tool.group, [...groups.get(tool.group) ?? [], tool])
+  return [...groups].map(([group, members]) => ({ group, tools: members }))
+}
+
+/** What a save sends: switched-off tools the catalog still knows, in catalog order. */
+export const bindingDisabledTools = (disabled: readonly string[], tools: BindingTool[]): string[] =>
+  tools.filter((tool) => disabled.includes(tool.name)).map((tool) => tool.name)
+
+export function bindingToolsSummary(disabled: readonly string[], tools: BindingTool[] | null): string {
+  if (tools === null) return disabled.length === 0 ? 'all on' : `${disabled.length} switched off`
+  const on = tools.length - bindingDisabledTools(disabled, tools).length
+  return `${on} of ${tools.length} tools on`
 }
 
 // The coding projects a binding can target (GET /api/projects), reduced to what

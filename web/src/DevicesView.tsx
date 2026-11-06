@@ -40,8 +40,11 @@ import { Icon } from './icons.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
 
-type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string }
+type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane
+
+const isSshPane = (pane: Pane): pane is SshPane => pane.kind === 'ssh-keys' || pane.kind === 'ssh-add' || pane.kind === 'ssh-host'
 
 // Status settles quickly while a setup is being downloaded and run.
 const ADD_POLL_MS = 3_000
@@ -65,6 +68,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
   paneRef.current = pane
   const listGeneration = useRef(0)
   const supportGeneration = useRef(0)
+  const ssh = useSshInventory(request)
 
   const loadList = useCallback(async (signal?: AbortSignal) => {
     const isCurrent = latestRequestGuard(listGeneration, signal)
@@ -114,6 +118,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
   const devices = list?.devices ?? []
   const shownDevice = pane.kind === 'device' ? devices.find((device) => device.id === pane.id) ?? null : null
   const now = Date.now()
+  const sshPane = isSshPane(pane) ? pane : null
   return <WorkspaceFrame
     labelledBy="devices-title"
     railLabel="Devices"
@@ -133,19 +138,22 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
           <span><strong>{deviceDisplayName(device)}</strong><small>{deviceStatus(device, support).label} · {platformLabel(device.platform)}</small></span>
         </button>)}
       </div>
+      <SshRail inventory={ssh.inventory} pane={pane} select={setPane} />
     </WorkspaceRail>}
   >
     <WorkspaceContent labelledBy="devices-content-title">
       <WorkspaceHeader
-        eyebrow="Devices"
-        title={pane.kind === 'add' ? 'Add device' : shownDevice ? deviceDisplayName(shownDevice) : 'All devices'}
+        eyebrow={sshPane ? 'SSH' : 'Devices'}
+        title={sshPane ? sshPaneTitle(sshPane, ssh.inventory) : pane.kind === 'add' ? 'Add device' : shownDevice ? deviceDisplayName(shownDevice) : 'All devices'}
         titleId="devices-content-title"
-        meta={pane.kind === 'list' ? 'Computers where this Harness can run tools.' : undefined}
+        meta={pane.kind === 'list' ? 'Computers where this Harness can run tools.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
       />
       <WorkspaceBody className="settings-body devices-body">
-        {listError && <div className="error" role="alert"><span>{listError}</span><button onClick={() => void loadList()} type="button">Retry</button></div>}
-        {supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={() => void loadSupport()} type="button">Retry</button></div>}
-        {actionError && <p className="error" role="alert">{actionError}</p>}
+        {sshPane && <SshContent pane={sshPane} request={request} select={setPane} state={ssh} />}
+        {/* Device read failures belong to the device panes; SshContent reports its own. */}
+        {!sshPane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={() => void loadList()} type="button">Retry</button></div>}
+        {!sshPane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={() => void loadSupport()} type="button">Retry</button></div>}
+        {!sshPane && actionError && <p className="error" role="alert">{actionError}</p>}
         {pane.kind === 'list' && <>
           <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />
           <DeviceTable devices={devices} loaded={list !== null} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />

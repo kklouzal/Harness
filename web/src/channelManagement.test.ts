@@ -3,8 +3,11 @@ import test from 'node:test'
 import {
   accountAuthenticationReady,
   applyChannelAuthentication,
+  bindingDisabledTools,
+  bindingToolsSummary,
   bindingVoiceJoined,
   bindingVoiceSummary,
+  decodeBindingToolCatalog,
   decodeChannelAccounts,
   decodeChannelAuthentication,
   decodeChannelBindings,
@@ -14,6 +17,7 @@ import {
   decodeChannelRuntime,
   decodeChannelVoiceSession,
   formatAllowedUsers,
+  groupBindingTools,
   parseAllowedUsers,
   pluginSupportsInboundKind,
   projectBindingDefaults,
@@ -159,7 +163,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     showThinking: false, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true,
-    nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp,
+    nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp, disabledTools: [],
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
     allowedUsers: [{ id: 'allowed', nativeUserId: 'user', displayName: 'User', enabled: true, createdAt: timestamp, updatedAt: timestamp }],
   }])
@@ -189,7 +193,7 @@ test('multi-user bindings are group bindings with a strict boolean flag', () => 
     nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
     channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [],
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   assert.equal(decodeChannelBindings([base])[0]?.multiUser, true)
@@ -210,7 +214,7 @@ test('voice coalescing is a strict boolean flag of voice bindings', () => {
     nativeConversationId: 'voice', nativeThreadId: null, routingMode: 'single',
     channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: true, nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [],
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   assert.equal(decodeChannelBindings([base])[0]?.voiceCoalescing, true)
@@ -233,7 +237,7 @@ test('coding bindings carry their project and diff setting consistently', () => 
     nativeConversationId: 'forum', nativeThreadId: null, routingMode: 'subconversation',
     channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: 'project', projectName: 'Parser', attachDiff: true,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [],
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   const [binding] = decodeChannelBindings([base])
@@ -335,4 +339,39 @@ test('runtime diagnostics accept an empty stored bridge error but keep its lengt
   }
   assert.equal(decodeChannelRuntime(runtime).lastError, '')
   assert.throws(() => decodeChannelRuntime({ ...runtime, lastError: 'x'.repeat(1_001) }))
+})
+
+test('bindings carry the tools switched off for them, as strings', () => {
+  const [binding] = decodeChannelBindings([{
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak', agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
+    providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null, displayName: 'room', conversationKind: 'group',
+    nativeScopeId: 'server', nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
+    multiUser: false, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
+    attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 0,
+    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: ['exec', 'ssh'],
+  }])
+  assert.ok(binding)
+  assert.deepEqual(binding.disabledTools, ['exec', 'ssh'])
+  for (const invalid of [undefined, null, 'exec', [1], ['']])
+    assert.throws(() => decodeChannelBindings([{ ...binding, disabledTools: invalid }]), /bindings response is invalid/)
+})
+
+test('the binding tool catalog is strict, grouped in server order, and counts what is on', () => {
+  const tools = decodeBindingToolCatalog({ tools: [
+    { name: 'exec', group: 'Commands', label: 'Run commands' },
+    { name: 'web_search', group: 'Web', label: 'Web search' },
+    { name: 'exec_status', group: 'Commands', label: 'Background job status' },
+    { name: 'ssh', group: 'Devices', label: 'SSH hosts' },
+  ] })
+  assert.deepEqual(groupBindingTools(tools).map(({ group, tools: members }) => [group, members.map((tool) => tool.name)]),
+    [['Commands', ['exec', 'exec_status']], ['Web', ['web_search']], ['Devices', ['ssh']]])
+  for (const invalid of [null, {}, { tools: null }, { tools: [{ name: 'exec', group: 'Commands' }] },
+    { tools: [{ name: 'exec', group: 'Commands', label: 'a' }, { name: 'exec', group: 'Web', label: 'b' }] }])
+    assert.throws(() => decodeBindingToolCatalog(invalid), /tool list is invalid/)
+  // A save sends only names the catalog knows, in its order; an unknown stored name is dropped.
+  assert.deepEqual(bindingDisabledTools(['ssh', 'retired_tool', 'exec'], tools), ['exec', 'ssh'])
+  assert.equal(bindingToolsSummary([], tools), '4 of 4 tools on')
+  assert.equal(bindingToolsSummary(['ssh', 'retired_tool'], tools), '3 of 4 tools on')
+  assert.equal(bindingToolsSummary([], null), 'all on')
+  assert.equal(bindingToolsSummary(['ssh'], null), '1 switched off')
 })
