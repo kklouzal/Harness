@@ -55,19 +55,11 @@ impl Ledger {
 
     /// `Ok(None)` when no ledger exists yet.
     pub fn load(path: &Path) -> Result<Option<Self>, String> {
-        let metadata = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("ledger: {e}")),
-        };
-        if !metadata.is_file() || metadata.len() > MAX_LEDGER_BYTES {
-            return Err("ledger is not a regular bounded file".into());
-        }
-        // A directory someone else planted, with a forged ledger in it, would decide what machine rights add.
+        // A directory or file someone else planted, with a forged ledger, would decide what machine rights add.
+        let Some(bytes) = crate::apply::read_machine_file(path, MAX_LEDGER_BYTES).map_err(|e| format!("ledger: {e}"))? else { return Ok(None) };
         if let Some(parent) = path.parent() {
             crate::apply::require_machine_owned(parent)?;
         }
-        let bytes = std::fs::read(path).map_err(|e| format!("ledger: {e}"))?;
         let ledger: Ledger = serde_json::from_slice(&bytes).map_err(|e| format!("ledger: {e}"))?;
         if ledger.schema != SCHEMA {
             return Err(format!("ledger schema {} is not supported", ledger.schema));
@@ -80,7 +72,7 @@ impl Ledger {
             crate::apply::ensure_machine_directory(parent).map_err(|e| format!("ledger directory: {e}"))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("ledger: {e}"))?;
-        crate::write_atomic(path, &bytes, 0o644).map_err(|e| format!("ledger: {e}"))
+        crate::apply::write_machine_file(path, &bytes).map_err(|e| format!("ledger: {e}"))
     }
 
     pub fn instance(&self, id: &str) -> Option<&InstanceEntry> {
@@ -91,8 +83,9 @@ impl Ledger {
         self.instances.iter_mut().find(|i| i.instance_id == id)
     }
 
-    /// Every root this machine's ledger knows, for browser policy.
+    /// Every root this machine's ledger has installed, for browser policy. A pending one is not
+    /// installed until something that may install it finishes it.
     pub fn all_root_ders(&self) -> Vec<Vec<u8>> {
-        self.instances.iter().flat_map(|i| i.roots.iter()).filter_map(|r| r.der().ok()).collect()
+        self.instances.iter().flat_map(|i| i.roots.iter()).filter(|r| !r.pending).filter_map(|r| r.der().ok()).collect()
     }
 }

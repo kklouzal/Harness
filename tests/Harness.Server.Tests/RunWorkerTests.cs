@@ -681,10 +681,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                     INSERT INTO cron_jobs (
                         id, owner_user_id, agent_id, conversation_id, prompt,
                         interval_seconds, max_run_duration_seconds, isolated,
-                        schedule_offset_seconds, next_run_at)
+                        next_run_at)
                     VALUES (
                         @job_id, @owner_user_id, @agent_id, @conversation_id,
-                        'Second user', 3600, 600, true, 0, clock_timestamp());
+                        'Second user', 3600, 600, true, clock_timestamp());
                     INSERT INTO cron_job_runs (
                         cron_job_id, run_id, owner_user_id, agent_id,
                         conversation_id, scheduled_for)
@@ -6563,7 +6563,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task ProviderSnapshotAndNativeIdConstraintsReconcileWrongDefinitionsAndValidateUpgrades()
+    public async Task ProviderSnapshotConstraintsReconcileWrongDefinitionsAndValidate()
     {
         var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
         var schema = $"codex_native_upgrade_{Guid.NewGuid():N}";
@@ -6588,11 +6588,6 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 await connection.OpenAsync();
                 await using var corrupt = new NpgsqlCommand("""
-                    ALTER TABLE conversations
-                        DROP CONSTRAINT conversations_provider_continuation_id_check;
-                    ALTER TABLE conversations
-                        ADD CONSTRAINT conversations_provider_continuation_id_check
-                        CHECK (provider_continuation_id IS NULL) NOT VALID;
                     ALTER TABLE runs DROP CONSTRAINT runs_provider_snapshot_check;
                     ALTER TABLE runs ADD CONSTRAINT runs_provider_snapshot_check
                         CHECK (provider_type IS NULL OR provider_type = 'codex') NOT VALID;
@@ -6601,10 +6596,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                     ALTER TABLE conversation_compactions
                         ADD CONSTRAINT conversation_compactions_provider_snapshot_check
                         CHECK (provider_type IS NULL OR provider_type = 'codex') NOT VALID;
-                    ALTER TABLE runs DROP CONSTRAINT runs_provider_native_ids_check;
-                    ALTER TABLE runs ADD CONSTRAINT runs_provider_native_ids_check
-                        CHECK (provider_continuation_id IS NULL AND provider_native_turn_id IS NULL)
-                        NOT VALID;
                     """, connection);
                 await corrupt.ExecuteNonQueryAsync();
             }
@@ -6617,11 +6608,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var query = new NpgsqlCommand("""
                 SELECT conname, convalidated, pg_get_constraintdef(oid)
                 FROM pg_constraint
-                WHERE (conrelid = 'conversations'::regclass
-                       AND conname = 'conversations_provider_continuation_id_check')
-                   OR (conrelid = 'runs'::regclass
-                       AND conname IN ('runs_provider_snapshot_check',
-                                       'runs_provider_native_ids_check'))
+                WHERE (conrelid = 'runs'::regclass AND conname = 'runs_provider_snapshot_check')
                    OR (conrelid = 'conversation_compactions'::regclass
                        AND conname = 'conversation_compactions_provider_snapshot_check')
                 ORDER BY conname;
@@ -6631,7 +6618,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             while (await reader.ReadAsync())
                 constraints.Add(reader.GetString(0), (reader.GetBoolean(1), reader.GetString(2)));
 
-            Assert.Equal(4, constraints.Count);
+            Assert.Equal(2, constraints.Count);
             Assert.All(constraints.Values, constraint => Assert.True(constraint.Validated));
             Assert.Contains("provider_base_url IS NULL",
                 constraints["runs_provider_snapshot_check"].Definition,
@@ -6644,12 +6631,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                 StringComparison.Ordinal);
             Assert.Contains("btrim(provider_type)",
                 constraints["conversation_compactions_provider_snapshot_check"].Definition,
-                StringComparison.Ordinal);
-            Assert.Contains("provider_continuation_id",
-                constraints["conversations_provider_continuation_id_check"].Definition,
-                StringComparison.Ordinal);
-            Assert.Contains("provider_native_turn_id",
-                constraints["runs_provider_native_ids_check"].Definition,
                 StringComparison.Ordinal);
         }
         finally

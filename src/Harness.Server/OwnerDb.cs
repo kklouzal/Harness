@@ -185,27 +185,47 @@ internal static class SystemDb
     }
 }
 
-/// <summary>
-/// Account enumeration for system work: schedulers visit each owner, then claim due work in that owner's
-/// transaction, so no query reads across owners. The directory holds identity and state, no content.
-/// </summary>
 internal static class HarnessInstance
 {
     /// <summary>The one instance UUID. No account selects or owns it.</summary>
     internal static async Task<Guid> ReadIdAsync(string connectionString, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        return await ReadIdAsync(connection, cancellationToken);
+    }
+
+    /// <summary>The same, on a <see cref="SystemDb"/> connection the caller goes on using.</summary>
+    internal static async Task<Guid> ReadIdAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
         await using var command = new NpgsqlCommand("SELECT instance_id FROM harness_instance", connection);
         return (Guid)(await command.ExecuteScalarAsync(cancellationToken)
             ?? throw new InvalidOperationException("The Harness instance record is missing."));
     }
 }
 
+/// <summary>
+/// Account enumeration for system work: schedulers visit each owner, then claim due work in that owner's
+/// transaction, so no query reads across owners. The directory holds identity and state, no content.
+/// </summary>
 internal static class AccountDirectory
 {
     /// <summary>Owners whose work may start: only active accounts.</summary>
     internal static Task<IReadOnlyList<Guid>> ActiveOwnersAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM users WHERE state = 'active' ORDER BY id", cancellationToken);
+
+    /// <summary>
+    /// Active owners with queued runs, queued background jobs or undelivered wakes: one statement through a narrow
+    /// definer function (SystemProjections), so an idle claim poll does not open a transaction per account. The list is
+    /// a snapshot like <see cref="ActiveOwnersAsync"/>; each claim still holds its owner's account row.
+    /// </summary>
+    internal static Task<IReadOnlyList<Guid>> OwnersWithQueuedRunsAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_queued_runs() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithQueuedExecJobsAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_queued_exec_jobs() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithPendingWakesAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_pending_wakes() AS id ORDER BY id", cancellationToken);
 
     /// <summary>Every owner in any state, for settlement, retention and deletion maintenance only.</summary>
     internal static Task<IReadOnlyList<Guid>> AllOwnersAsync(string connectionString, CancellationToken cancellationToken) =>

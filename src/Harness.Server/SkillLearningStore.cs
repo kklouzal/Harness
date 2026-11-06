@@ -59,16 +59,6 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             CHECK(total_tokens IS NULL OR total_tokens>=0));
         CREATE INDEX IF NOT EXISTS skill_learning_calls_started_provider_idx
             ON skill_learning_calls(provider_id) WHERE status='started';
-        DO $migration$
-        BEGIN
-            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skill_learning_calls'::regclass
-                AND conname='skill_learning_calls_status_check'
-                AND position('deferred' IN pg_get_constraintdef(oid))=0) THEN
-                ALTER TABLE skill_learning_calls DROP CONSTRAINT skill_learning_calls_status_check;
-                ALTER TABLE skill_learning_calls ADD CONSTRAINT skill_learning_calls_status_check
-                    CHECK(status IN ('started','completed','failed','unknown','deferred'));
-            END IF;
-        END $migration$;
         CREATE INDEX IF NOT EXISTS skill_learning_messages_cursor ON messages
             (execution_scope_id,(COALESCE(goal_ledger_changed_at,created_at)),id);
         CREATE INDEX IF NOT EXISTS skill_learning_user_setup ON messages

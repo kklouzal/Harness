@@ -36,18 +36,6 @@ internal static class ConversationMaintenanceFailures
             CONSTRAINT maintenance_failure_lifecycle CHECK((state='failed' AND resolved_at IS NULL)
                 OR (state='resolved' AND resolved_at IS NOT NULL AND resolved_at>=last_failed_at))
         );
-        -- Development/upgrade databases may already have the earlier unnamed
-        -- nullable check. Retain rows, but enforce the authoritative lifecycle.
-        DO $lifecycle$ BEGIN
-            IF NOT EXISTS(SELECT 1 FROM pg_constraint
-                WHERE conrelid='conversation_maintenance_failures'::regclass
-                  AND conname='maintenance_failure_lifecycle') THEN
-                ALTER TABLE conversation_maintenance_failures
-                    ADD CONSTRAINT maintenance_failure_lifecycle CHECK(
-                        (state='failed' AND resolved_at IS NULL)
-                        OR (state='resolved' AND resolved_at IS NOT NULL AND resolved_at>=last_failed_at));
-            END IF;
-        END $lifecycle$;
         """;
 
     internal static async Task<Guid?> ReadVersionAsync(string connectionString, Guid owner,

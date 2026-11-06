@@ -109,8 +109,8 @@ async function serverSerial(port, trust) {
   return serial;
 }
 
-// One request over a fresh TLS connection, with raw header control.
-async function request(port, trust, method, target, headers = [], options = {}, body = '') {
+// One request over a fresh TLS connection, with raw header control: its status and body.
+async function exchange(port, trust, method, target, headers = [], options = {}, body = '') {
   const socket = await connect(port, { ca: trust, ...options });
   socket.write(`${method} ${target} HTTP/1.1\r\nHost: ${hostname}\r\nConnection: close\r\n` +
     (body ? `Content-Length: ${body.length}\r\n` : '') + headers.map(line => `${line}\r\n`).join('') + '\r\n' + body);
@@ -118,7 +118,11 @@ async function request(port, trust, method, target, headers = [], options = {}, 
   try { for await (const chunk of socket) chunks.push(chunk); }
   catch (failure) { if (!chunks.length) throw failure; }
   const text = Buffer.concat(chunks).toString('latin1');
-  return Number(text.match(/^HTTP\/1\.1 (\d{3})/)?.[1]);
+  return { status: Number(text.match(/^HTTP\/1\.1 (\d{3})/)?.[1]), body: text.slice(text.indexOf('\r\n\r\n') + 4) };
+}
+
+async function request(...args) {
+  return (await exchange(...args)).status;
 }
 
 class WebSocketClient {
@@ -300,6 +304,20 @@ try {
   check('bodies above 256 KiB are refused');
   await assert.rejects(connect(tlsPort, { ca: trust, maxVersion: 'TLSv1.2', minVersion: 'TLSv1.2' }));
   check('only TLS 1.3 is accepted');
+
+  // Unauthenticated renewal challenges: a burst of 4 after the first, then 4 a minute from one address,
+  // in any case or encoding the server routes, refused in the companion's own error body.
+  const challenge = target => exchange(tlsPort, trust, 'POST', target, ['Content-Type: application/json'], {}, '{}');
+  const reached = seen.length;
+  for (let index = 0; index < 5; index++) assert.equal((await challenge('/api/companion/certificate-challenges')).status, 200, `challenge ${index}`);
+  const limited = await challenge('/api/companion/Certificate-Challenges/');
+  assert.equal(limited.status, 429);
+  assert.deepEqual(JSON.parse(limited.body), { code: 'overload', message: 'Too many renewal challenges from this address.', retryable: true, retry_after_seconds: 60 });
+  assert.equal((await challenge('/api/companion/certificate%2Dchallenges')).status, 429);
+  assert.equal(seen.length, reached + 5, 'a limited challenge reached the server');
+  assert.equal(await request(tlsPort, trust, 'POST', '/api/companion/certificate-renewals', [], {}, '{}'), 200);
+  assert.equal(await request(tlsPort, trust, 'POST', '/api/companion/enroll', [], {}, '{}'), 200);
+  check('renewal challenges are limited per address, in the companion error body, and nothing else is');
 
   // The proof that was still open: a real WebSocket through the real configuration.
   const webSocket = await WebSocketClient.open(tlsPort, trust, device);

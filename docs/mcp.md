@@ -83,7 +83,7 @@ Progress notifications of an MCP call restart its inactivity timeout and reach t
 
 Instance tables have no owner column and are outside row-level security, because they hold no private content; selections and elicitations are bound by their owner column, and no foreign key from a private row to a shared one cascades.
 
-**Conversion.** The migration from per-owner rows converts in place, once: identifiers, ciphertext (bound to the server id and kind, so no re-encryption), definitions and selections stay, and the old owner becomes `created_by_user_id`. Pending sign-in flows are dropped, since each lived in its process's memory. It refuses the whole migration, changing nothing, when two accounts hold a server of one name, an advertised tool name or an offered prompt command; the operator renames or removes the rows that should not become shared and runs it again ([cutover](design/multi-user-implementation.md)).
+**Conversion.** Servers became instance configuration at the multi-user cutover: identifiers, ciphertext (bound to the server id and kind), definitions and selections were kept, and the old owner became `created_by_user_id` ([cutover](design/multi-user-implementation.md)). Schema version 4 no longer carries that conversion: every deployed database had already made it.
 
 ## Disabling and removing
 

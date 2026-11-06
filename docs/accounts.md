@@ -40,7 +40,7 @@ that moment whatever happens next. Settlement then runs in this order, and repea
 1. **Server**: runs (a subagent's child run is a run), background jobs, terminals, project analyses.
 2. **Device**: new work is fenced and work connections close. A disabled device keeps its maintenance connection; a deleted account's
    registrations are revoked. `DeviceJobSupervisor` ends the account's device jobs from their rows.
-3. **Provider**: background model calls, compaction and media compression in this process, which settlement then waits for (each such piece of work enters its fence and then rechecks the account before any provider or data work, so one chosen just before the disablement is refused); that account's live MCP sessions (a demotion leaves them, since a User still consumes shared servers); pending elicitations. A pending native sign-in has already ended with its session.
+3. **Provider**: background model calls, compaction and media compression in this process, which settlement then waits for (each such piece of work enters its fence and then rechecks the account before any provider or data work, so one chosen just before the disablement is refused); that account's live MCP sessions (a demotion leaves them, since a User still consumes shared servers; no new one opens for an account that is not active); pending elicitations. A pending native sign-in has already ended with its session.
 4. **Channel**: bindings suspend and unsent delivery settles, as `ChannelRouteLifecycle` does for any closed route.
 5. **Pod**: the owner's Pod is deleted by its exact UID, live work or not. It counts as stopped only with the proof spec 13 requires.
 

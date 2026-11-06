@@ -66,9 +66,10 @@ internal static class ClientBootstrapEndpoints
         {
             // The same, for a status read that outlasted its bound.
         }
+        var (instanceId, devices, providers) = await ReadFactsAsync(connectionString, identity.User.Id, httpsView?.Trust?.TransitionGeneration, cancellationToken);
         return Results.Ok(new
         {
-            instanceId = await HarnessInstance.ReadIdAsync(connectionString, cancellationToken),
+            instanceId,
             contextSettings = new ContextSettingsView(current.Revision, goalLedger.Resolve(current).WireMode),
             languagePacks = languagePacks.Catalog.Packs
                 .Where(pack => languagePacks.Installed.Any(installed => installed.Id == pack.Manifest.Id))
@@ -76,8 +77,8 @@ internal static class ClientBootstrapEndpoints
                 .OrderBy(pack => pack.Id, StringComparer.Ordinal)
                 .ToArray(),
             https = httpsView,
-            devices = await ReadOwnDevicesAsync(connectionString, identity.User.Id, httpsView?.Trust?.TransitionGeneration, cancellationToken),
-            providers = await ReadProvidersAsync(connectionString, identity.User.Id, cancellationToken)
+            devices,
+            providers
         });
     }
 
@@ -91,38 +92,51 @@ internal static class ClientBootstrapEndpoints
             trust.DownloadableGenerations, administrator ? trust.Failure : null),
         roots);
 
-    private static async Task<ProvidersView> ReadProvidersAsync(string connectionString, Guid owner, CancellationToken cancellationToken)
+    // Every page load and sign-in waits for this, so it is one pooled connection and one round trip per part: the instance id
+    // (no owner), then the caller's devices and chat provider in one owner transaction and one batch.
+    private static async Task<(Guid InstanceId, DevicesView Devices, ProvidersView Providers)> ReadFactsAsync(
+        string connectionString, Guid owner, int? transitionGeneration, CancellationToken cancellationToken)
     {
-        await using var scope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand(
+        var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        Guid instanceId;
+        try
+        {
+            instanceId = await HarnessInstance.ReadIdAsync(connection, cancellationToken);
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+        // Reads only: the transaction rolls back when disposed.
+        await using var scope = await OwnerDb.BeginOnAsync(connection, owner, cancellationToken);
+        await using var batch = new NpgsqlBatch(scope.Connection, scope.Transaction);
+        var devices = new NpgsqlBatchCommand(
+            """
+            SELECT count(*)::int, count(*) FILTER (WHERE trust_generation_ack >= @generation OR successor_root_ack >= @generation)::int
+            FROM companion_devices WHERE owner_user_id = @owner AND state = 'active' AND registered_at IS NOT NULL
+            """);
+        devices.Parameters.AddWithValue("owner", owner);
+        devices.Parameters.Add(new NpgsqlParameter<int?>("generation", NpgsqlTypes.NpgsqlDbType.Integer) { TypedValue = transitionGeneration });
+        var providers = new NpgsqlBatchCommand(
             """
             SELECT p.id, p.owner_user_id IS NULL, p.enabled,
                    EXISTS (SELECT 1 FROM provider_defaults d JOIN providers shared ON shared.id=d.default_chat_provider_id
                        WHERE d.owner_user_id IS NULL AND shared.enabled)
             FROM (SELECT 1) one
             LEFT JOIN providers p ON p.id=harness_effective_chat_provider(@owner) AND (p.owner_user_id IS NULL OR p.owner_user_id=@owner)
-            """, scope.Connection, scope.Transaction);
-        command.Parameters.AddWithValue("owner", owner);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            """);
+        providers.Parameters.AddWithValue("owner", owner);
+        batch.BatchCommands.Add(devices);
+        batch.BatchCommands.Add(providers);
+        await using var reader = await batch.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        return reader.IsDBNull(0)
-            ? new(null, null, false, reader.GetBoolean(3))
-            : new(reader.GetGuid(0), reader.GetBoolean(1) ? ProviderScope.Instance : ProviderScope.Personal, reader.GetBoolean(2), reader.GetBoolean(3));
-    }
-
-    private static async Task<DevicesView> ReadOwnDevicesAsync(
-        string connectionString, Guid owner, int? transitionGeneration, CancellationToken cancellationToken)
-    {
-        await using var scope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand(
-            """
-            SELECT count(*)::int, count(*) FILTER (WHERE trust_generation_ack >= @generation OR successor_root_ack >= @generation)::int
-            FROM companion_devices WHERE owner_user_id = @owner AND state = 'active' AND registered_at IS NOT NULL
-            """, scope.Connection, scope.Transaction);
-        command.Parameters.AddWithValue("owner", owner);
-        command.Parameters.Add(new NpgsqlParameter<int?>("generation", NpgsqlTypes.NpgsqlDbType.Integer) { TypedValue = transitionGeneration });
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var ownDevices = new DevicesView(reader.GetInt32(0), reader.GetInt32(1));
+        await reader.NextResultAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        return new DevicesView(reader.GetInt32(0), reader.GetInt32(1));
+        var chat = reader.IsDBNull(0)
+            ? new ProvidersView(null, null, false, reader.GetBoolean(3))
+            : new ProvidersView(reader.GetGuid(0), reader.GetBoolean(1) ? ProviderScope.Instance : ProviderScope.Personal, reader.GetBoolean(2), reader.GetBoolean(3));
+        return (instanceId, ownDevices, chat);
     }
 }

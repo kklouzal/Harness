@@ -23,8 +23,6 @@ internal static class PersistentGoalStore
             initialized boolean NOT NULL DEFAULT FALSE,
             CHECK(semantic_revision>=0 AND progress_revision>=0 AND next_alias>0)
         );
-        ALTER TABLE goal_ledgers ADD COLUMN IF NOT EXISTS initialized boolean NOT NULL DEFAULT FALSE;
-        ALTER TABLE goal_ledgers ADD COLUMN IF NOT EXISTS failed_generation bigint NOT NULL DEFAULT -1;
         CREATE TABLE IF NOT EXISTS goal_nodes (
             scope_id uuid NOT NULL REFERENCES goal_ledgers(scope_id) ON DELETE CASCADE,
             id uuid NOT NULL,

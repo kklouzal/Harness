@@ -25,7 +25,6 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     CHECK(jsonb_typeof(rejected_proposals)='array' AND jsonb_array_length(rejected_proposals)<={GoalLedgerSettings.MaxProposalCorrections + 1}
                         AND octet_length(rejected_proposals::text)<={MaxRejectedProposalStorageBytes});
             END IF;
-            ALTER TABLE conversation_goal_ledger_updates DROP CONSTRAINT IF EXISTS goal_rejected_proposals_bound_check;
             IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_context_requests_bound_check'
                 AND conrelid='conversation_goal_ledger_updates'::regclass) THEN
                 ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_context_requests_bound_check
@@ -265,10 +264,10 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
               revision,status,isolated,source_message_id,source_message_created_at,source_content_sha256,
               provider_id,provider_name,provider_type,provider_base_url,provider_model,
               provider_request_timeout_seconds,provider_configuration,prompt_version,schema_version,
-              started_at,base_revision,observation_cursor,evidence_version,execution_scope_id,base_progress_revision)
+              started_at,observation_cursor,evidence_version,execution_scope_id,base_progress_revision)
             VALUES (@id,@owner,@conversation,@run,@revision,'pending',@isolated,@source,@time,@hash,
               @provider_id,@provider_name,@provider_type,@provider_url,@provider_model,@provider_timeout,
-              @provider_configuration::jsonb,@prompt,@schema,clock_timestamp(),@base,@cursor::jsonb,
+              @provider_configuration::jsonb,@prompt,@schema,clock_timestamp(),@cursor::jsonb,
               @epoch,@scope,@progress);
             """, connection, transaction))
         {
@@ -283,7 +282,6 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             command.Parameters.AddWithValue("source", sourceId);
             command.Parameters.AddWithValue("time", sourceTime);
             command.Parameters.AddWithValue("hash", sourceHash);
-            command.Parameters.AddWithValue("base", baseRevision);
             command.Parameters.AddWithValue("cursor", JsonSerializer.Serialize(selected.Count > 0 ? Cursor(selected[^1]) : cursor));
             command.Parameters.AddWithValue("prompt", GoalLedgerObserver.PromptVersion);
             command.Parameters.AddWithValue("schema", GoalLedgerObserver.SchemaVersion);

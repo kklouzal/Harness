@@ -27,7 +27,7 @@ There is one instance row of these defaults, and it names shared services only, 
 
 A change to a shared provider or an instance default records one durable request, and `ProviderMaintenanceWorker` retries each active account's held goal work in that account's own transaction.
 
-On upgrade, the skill-learning selection can be seeded from the prior goal selection once; subsequent changes and explicit clears remain independent. Environment sections are imported once for the instance by the migration job, into shared rows with stable identifiers; the flags in `provider_registry_imports` survive reruns, so operator edits stay, and no later account imports anything. See [Configuration](configuration.md).
+The skill-learning selection is independent of the goal selection. Environment sections are imported once for the instance by the migration job, into shared rows with stable identifiers; the flags in `provider_registry_imports` survive reruns, so operator edits stay, and no later account imports anything. See [Configuration](configuration.md).
 
 ## OpenAI-compatible transports
 
