@@ -1,3 +1,4 @@
+using System.Text;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -104,5 +105,36 @@ public sealed class SshKeysTests
         var small = new SshCapture.Builder(30);
         small.Append("hello"u8);
         Assert.Equal(new SshCapture("hello", 5, false), small.Build());
+    }
+
+    // Head 20 bytes and tail 10: each cut falls inside a multi-byte character, which is omitted whole, never shown as U+FFFD.
+    [Theory]
+    [InlineData("é")]
+    [InlineData("€")]
+    [InlineData("🌄")]
+    public void TheCaptureCutsOnCharacterBoundaries(string character)
+    {
+        foreach (var offset in Enumerable.Range(0, 4))
+        {
+            var text = new string('a', 19 - offset) + string.Concat(Enumerable.Repeat(character, 20)) + new string('z', 5);
+            var bytes = Encoding.UTF8.GetBytes(text);
+            var capture = new SshCapture.Builder(30);
+            foreach (var chunk in bytes.Chunk(7)) capture.Append(chunk);
+            var built = capture.Build();
+            Assert.True(built.Truncated);
+            Assert.Equal(bytes.Length, built.TotalBytes);
+            Assert.DoesNotContain('\uFFFD', built.Text);
+            var parts = built.Text.Split('\n');
+            Assert.StartsWith(parts[0], text, StringComparison.Ordinal);
+            Assert.EndsWith(parts[2], text, StringComparison.Ordinal);
+            var omitted = bytes.Length - Encoding.UTF8.GetByteCount(parts[0]) - Encoding.UTF8.GetByteCount(parts[2]);
+            Assert.Equal($"[... {omitted} bytes omitted ...]", parts[1]);
+        }
+
+        // Within the budget the halves join before decoding, so a character across them stays whole.
+        var whole = new SshCapture.Builder(30);
+        whole.Append(Encoding.UTF8.GetBytes(new string('a', 19) + character));
+        whole.Append("tail"u8);
+        Assert.Equal(new SshCapture(new string('a', 19) + character + "tail", 19 + Encoding.UTF8.GetByteCount(character) + 4, false), whole.Build());
     }
 }

@@ -179,7 +179,7 @@ internal sealed class AccountPurge(
     /// refuses until the runtime is proved stopped, which settlement already required. The trees go through descriptors, following
     /// no link. A backing store that is not mounted, or a mount still inside the tree, stops it: an absent tree on the wrong disk
     /// proves nothing, and walking into a share would delete the user's remote data. Quarantined retirement copies live outside
-    /// every owner tree. All of it is safe to repeat.
+    /// every owner tree, apart from a remote project's, which stay on its share. All of it is safe to repeat.
     /// </summary>
     internal async Task DeleteFilesAsync(Guid owner, CancellationToken cancellationToken)
     {

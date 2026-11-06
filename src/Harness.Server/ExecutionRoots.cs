@@ -155,7 +155,7 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
 /// </summary>
 internal static class ExecutionRootLayout
 {
-    internal const string ProjectsDirectory = "projects";
+    internal const string ProjectsDirectory = Harness.Storage.StoreLayout.ProjectsDirectory;
     internal const string WorktreesDirectory = "worktrees";
     internal const string RepositoryDirectory = "repo.git";
     internal const string CachesDirectory = "caches";

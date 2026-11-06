@@ -20,6 +20,24 @@ public sealed class RemoteStorageEndToEndTests
 
     public static TheoryData<string> Kinds => new() { "nfs", "smb" };
 
+    // The retirement steps on any separate mount at the project directory, for a host without the share fixtures: run in a
+    // container with a tmpfs mounted at users/<TestWorkspaces.Owner>/projects/<HARNESS_TEST_PROJECT_MOUNT_PROJECT> beneath
+    // HARNESS_TEST_PROJECT_MOUNT_WORKSPACES. Skipped otherwise.
+    [Fact]
+    public async Task AManagedCopyOnAProjectMountIsRetiredOnThatMount()
+    {
+        var workspaces = Variable("HARNESS_TEST_PROJECT_MOUNT_WORKSPACES");
+        Assert.SkipWhen(workspaces is null, "Needs a project directory that is its own mount (HARNESS_TEST_PROJECT_MOUNT_*).");
+        var project = Guid.Parse(Variable("HARNESS_TEST_PROJECT_MOUNT_PROJECT")!);
+        var conversation = Guid.NewGuid();
+        var settings = TestWorkspaces.Create(workspaces!);
+        var worktree = settings.OwnerPath(TestWorkspaces.Owner, ExecutionRootLayout.ProjectsDirectory, project.ToString("D"),
+            ExecutionRootLayout.WorktreesDirectory, conversation.ToString("D"));
+        Directory.CreateDirectory(worktree);
+        await RetiresAManagedCopyOnTheShareAsync(settings, TestWorkspaces.Owner, Guid.NewGuid(), project, conversation, worktree,
+            TestContext.Current.CancellationToken);
+    }
+
     [Theory]
     [MemberData(nameof(Kinds))]
     public async Task ProjectIsCreatedOnTheShareThroughTheServerCodePath(string kind)
@@ -67,10 +85,12 @@ public sealed class RemoteStorageEndToEndTests
             var conversation = Guid.NewGuid();
             await engine.AddWorktreeAsync(root, conversation, "harness/e2e", main, token);
             var worktree = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, agent, project, conversation, CodingMode.Build);
-            var serverWorktree = Path.Combine(workspaces!, ExecutionRootLayout.WorktreeRelativePath(project, conversation));
+            var serverWorktree = Path.Combine(workspaces!, WorkspaceSettings.UsersDirectory, owner.ToString("D"),
+                ExecutionRootLayout.WorktreeRelativePath(project, conversation));
             await File.WriteAllTextAsync(Path.Combine(serverWorktree, "hello.txt"), "on the share\n", token);
             var tree = await engine.CaptureTreeAsync(worktree, serverWorktree, token);
             Assert.Matches("^[0-9a-f]{40}$", tree.TreeSha);
+            await RetiresAManagedCopyOnTheShareAsync(TestWorkspaces.Create(workspaces!), owner, agent, project, conversation, serverWorktree, token);
             var filemode = await engine.RunAsync(root, ["config", "--get", "core.filemode"], token: token);
             Assert.Equal(report.GitConfig["core.filemode"], System.Text.Encoding.UTF8.GetString(filemode.Stdout).Trim());
             Assert.Equal("succeeded", (await engine.RunAsync(root, ["fsck", "--no-progress"], token: token)).Status);
@@ -82,6 +102,37 @@ public sealed class RemoteStorageEndToEndTests
         {
             await storage.UnmountAsync(owner, project, removeMountPoint: true, CancellationToken.None);
         }
+    }
+
+    // A managed attachment copy in a worktree on the share: a rename into the managed root's quarantine crosses mounts (EXDEV),
+    // so its quarantine is the share's own worktrees/.harness-retirements, where capture, the byte proof and cleanup work.
+    // ManagedAttachmentRetirementPostgreSqlTests cover the journal around these steps.
+    private static async Task RetiresAManagedCopyOnTheShareAsync(WorkspaceSettings settings, Guid owner, Guid agent, Guid project,
+        Guid conversation, string serverWorktree, CancellationToken token)
+    {
+        var bytes = "managed copy on the share 🌄\n"u8.ToArray();
+        var id = Guid.NewGuid();
+        var copy = new ManagedAttachmentRetirement(id, owner, agent, conversation, $".harness/inbox/{id:D}/note.txt", "note.txt",
+            bytes.Length, System.Security.Cryptography.SHA256.HashData(bytes), null, null, null);
+        Directory.CreateDirectory(Path.Combine(serverWorktree, ".harness", "inbox", id.ToString("D")));
+        await File.WriteAllBytesAsync(Path.Combine(serverWorktree, copy.WorkspacePath), bytes, token);
+        using (var source = WorkspaceFileSystem.OpenParent(serverWorktree, copy.WorkspacePath, createParents: false))
+        {
+            using (var local = WorkspaceFileSystem.OpenRetirementDestination(settings.ManagedRootPath, id, copy.FileName))
+                Assert.True(WorkspaceFileSystem.IsCrossMountPublication(Assert.ThrowsAny<IOException>(() => source.TryMoveTo(local))));
+            using var quarantines = RetirementQuarantines.Open(settings, copy, project);
+            Assert.Equal($"users/{owner:D}/projects/{project:D}/worktrees/.harness-retirements/{id:D}/note.txt", quarantines.Path);
+            Assert.True(source.TryMoveTo(quarantines.CaptureTarget(source)));
+            Assert.False(source.EntryExists());
+            var held = Assert.NotNull(quarantines.Holding());
+            Assert.Equal(quarantines.Path, held.Path);
+            await using (var stream = held.Directory.OpenFileForRead())
+                Assert.True(await ManagedAttachmentRetirements.MatchesSavedBytesAsync(stream, bytes.Length, copy.Sha256, token));
+            Assert.True(held.Directory.TryDeleteFile(copy.FileName));
+            Assert.True(quarantines.TryRemove());
+        }
+        Assert.False(Directory.Exists(Path.Combine(Path.GetDirectoryName(serverWorktree)!, ".harness-retirements", id.ToString("D"))));
+        Assert.False(Directory.Exists(Path.Combine(settings.ManagedRootPath, ".harness-retirements", id.ToString("D"))));
     }
 
     // The helper and shares are the subject here; approval is covered by ProjectStorageTests and RemoteRootPostgreSqlTests.

@@ -31,8 +31,17 @@ Delivered attachments and ordinary user files are not retired by this operation.
 Physical cleanup atomically captures the old managed name into the service-private
 `Workspaces:RootPath/.harness-retirements/<attachment-id>/<filename>` directory,
 outside every agent workspace. The directory must be service-owned mode0700.
-Capture never overwrites or follows a symlink and has no cross-filesystem copying
-fallback. A new file subsequently created at the original name is never recaptured.
+Capture is a rename, which never crosses a mount, so a copy in a remote project's
+worktree (the share is mounted at the project directory) is captured on the share
+instead, in `users/<owner>/projects/<project>/worktrees/.harness-retirements/<attachment-id>/<filename>`:
+a sibling of every worktree, beside the file tools' publication staging, that no
+sandbox policy grants. A share's modes and owners are the mount's, so that
+directory's are not checked. While the share is offline such a copy waits, as an
+uncaptured one does. Capture never overwrites or follows a symlink and has no
+cross-filesystem copying fallback. The original's directory and its quarantine are
+opened, and their mount checked, before the capture intent below is recorded, so a
+failure there leaves nothing that blocks a later attempt. A new file subsequently
+created at the original name is never recaptured.
 Captured bytes must match the saved length/hash and be a regular file before
 unlinking; changed/nonregular copies remain inspectable, not silently discarded.
 Hash reads are bounded to the recorded length plus one overflow witness; short or

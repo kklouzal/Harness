@@ -743,29 +743,14 @@ internal static class ExecRuntimeHost
 
     internal static async Task RunAsync(string[] args)
     {
-        var socketPath = Environment.GetEnvironmentVariable("HARNESS_EXEC_RUNTIME_SOCKET")
-                         ?? ExecRuntimeClient.DefaultSocketPath;
-        var workspaceRoot = Environment.GetEnvironmentVariable("HARNESS_EXEC_WORKSPACE_ROOT")
-                            ?? DefaultWorkspaceRoot;
-        var tokenPath = Environment.GetEnvironmentVariable("HARNESS_EXEC_CONTROL_FILE")
-                        ?? ExecRuntimeClient.DefaultTokenPath;
+        // The isolated image's fixed layout: the owner Pod mounts the workspace, socket and token at these paths.
+        const string socketPath = ExecRuntimeClient.DefaultSocketPath;
         var launcherPath = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
-        if (!Path.IsPathFullyQualified(socketPath) || !Path.IsPathFullyQualified(workspaceRoot))
-            throw new InvalidOperationException("Execution runtime paths must be absolute.");
-        if (!string.Equals(
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot)),
-                DefaultWorkspaceRoot,
-                StringComparison.Ordinal))
-            throw new InvalidOperationException(
-                $"Execution runtime workspace root must be '{DefaultWorkspaceRoot}'.");
-        if (!string.Equals(Path.GetFullPath(socketPath), ExecRuntimeClient.DefaultSocketPath, StringComparison.Ordinal)
-            || !string.Equals(Path.GetFullPath(tokenPath), ExecRuntimeClient.DefaultTokenPath, StringComparison.Ordinal))
-            throw new InvalidOperationException("Execution runtime control paths do not match the isolated image layout.");
         if (!string.Equals(launcherPath, ExecSandbox.TrustedLauncherPath, StringComparison.Ordinal)
             || !File.Exists(ExecSandbox.TrustedLauncherPath))
             throw new InvalidOperationException("Execution runtime trusted launcher is unavailable.");
         ExecTool.ValidateConfiguredEnvironment();
-        var controlToken = File.ReadAllText(tokenPath).Trim();
+        var controlToken = File.ReadAllText(ExecRuntimeClient.DefaultTokenPath).Trim();
         if (controlToken.Length < 32)
             throw new InvalidOperationException("Execution runtime control token is invalid.");
         var expectedAuthorization = Encoding.UTF8.GetBytes($"Bearer {controlToken}");
@@ -774,8 +759,7 @@ internal static class ExecRuntimeHost
         ComponentLifetime.HoldUntilExit(Path.GetDirectoryName(socketPath)!);
         if (File.Exists(socketPath)) File.Delete(socketPath);
         // This container's one owner tree, mounted from that owner's subtree; it never learns whose it is.
-        var workspaces = new OwnerWorkspace(Path.TrimEndingDirectorySeparator(
-            Path.GetFullPath(workspaceRoot)));
+        var workspaces = new OwnerWorkspace(DefaultWorkspaceRoot);
 
         var builder = WebApplication.CreateSlimBuilder(args[1..]);
         builder.Services.ConfigureHttpJsonOptions(options =>

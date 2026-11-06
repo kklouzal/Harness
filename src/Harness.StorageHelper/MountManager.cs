@@ -44,11 +44,11 @@ internal sealed record StorageHelperOptions(
     /// <summary>Host name resolution (the node's resolver: the helper uses host networking). Tests substitute it.</summary>
     internal Func<string, CancellationToken, Task<IPAddress[]>> Resolve { get; init; } = Dns.GetHostAddressesAsync;
 
-    internal string UsersDirectory => Path.Combine(WorkspaceRoot, WorkspaceLayout.UsersName);
+    internal string UsersDirectory => Path.Combine(WorkspaceRoot, StoreLayout.UsersDirectory);
 
     /// <summary>The only mount target: computed from the two UUIDs, never taken from a request as a path.</summary>
     internal string Target(Guid ownerId, Guid projectId) =>
-        Path.Combine(UsersDirectory, ownerId.ToString("D"), WorkspaceLayout.ProjectsName, projectId.ToString("D"));
+        Path.Combine(UsersDirectory, ownerId.ToString("D"), StoreLayout.ProjectsDirectory, projectId.ToString("D"));
 }
 
 /// <summary>A helper operation failure with its protocol code and HTTP status.</summary>
@@ -86,7 +86,7 @@ internal sealed class MountManager(
             if (!entry.MountPoint.StartsWith(prefix, StringComparison.Ordinal)) continue;
             // users/<owner>/projects/<project>: exactly this shape, in canonical form.
             var parts = entry.MountPoint[prefix.Length..].Split(Path.DirectorySeparatorChar);
-            if (parts.Length == 3 && parts[1] == WorkspaceLayout.ProjectsName
+            if (parts.Length == 3 && parts[1] == StoreLayout.ProjectsDirectory
                 && Guid.TryParseExact(parts[0], "D", out var owner) && owner.ToString("D") == parts[0]
                 && Guid.TryParseExact(parts[2], "D", out var project) && project.ToString("D") == parts[2])
                 mounts.Add(new(owner, new(project, true, entry.FileSystemType, entry.Source, null, null, null)));

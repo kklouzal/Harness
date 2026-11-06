@@ -8,7 +8,8 @@ internal sealed record ManagedAttachmentRetirement(
     string FileName, long ByteLength, byte[] Sha256, Guid? ToolExecutionId,
     Guid? ChannelEventId, string? NativeAttachmentId, long? ChannelSourceMutationRevision = null)
 {
-    internal string QuarantinePath => $".harness-retirements/{Id:D}/{FileName}";
+    // Relative to the managed root, or for a remote project's copy to its share's worktrees directory (RetirementQuarantines).
+    internal string QuarantinePath => $"{WorkspaceFileSystem.RetirementDirectoryName}/{Id:D}/{FileName}";
     internal static ManagedAttachmentRetirement Read(DbDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetGuid(offset + 3),
         reader.GetString(offset + 4), reader.GetString(offset + 5), reader.GetInt64(offset + 6), reader.GetFieldValue<byte[]>(offset + 7),
@@ -28,12 +29,85 @@ internal sealed class AttachmentRetirementUnconfirmedException(
     internal bool RetirementConfirmed { get; } = retirementConfirmed;
 }
 
-internal sealed class AttachmentRetirementCleanupException(ManagedAttachmentRetirement copy, string errorCode, Exception? failure = null)
+internal sealed class AttachmentRetirementCleanupException(ManagedAttachmentRetirement copy, string errorCode,
+    Exception? failure = null, string? quarantinePath = null)
     : IOException($"Staged attachment {copy.Id:D} is durably retired, but physical cleanup is pending ({errorCode}). " +
-        $"Inspect original '{copy.WorkspacePath}' and private quarantine '{copy.QuarantinePath}' before explicit reconciliation.", failure)
+        $"Inspect original '{copy.WorkspacePath}' and private quarantine '{quarantinePath ?? copy.QuarantinePath}' before explicit reconciliation.", failure)
 {
     internal ManagedAttachmentRetirement Copy { get; } = copy;
     internal string ErrorCode { get; } = errorCode;
+    /// <summary>The private quarantine relative to the managed root (<see cref="RetirementQuarantines"/>).</summary>
+    internal string QuarantinePath { get; } = quarantinePath ?? copy.QuarantinePath;
+}
+
+/// <summary>
+/// Where one copy's private quarantine is. Capture is a rename, and a rename never crosses a mount, so a copy goes to the
+/// service-private <c>.harness-retirements</c> in the managed root, outside every owner's tree, when it is on that mount,
+/// and otherwise to <c>worktrees/.harness-retirements</c> on its own mount: a remote project's share is mounted at its
+/// project directory (docs/remote-storage.md), so its worktrees can reach nothing else. That directory follows the
+/// publication staging beside it: a sibling of every worktree that no sandbox policy grants. Lookups check the managed
+/// root's first, so a copy an operator placed there is still found.
+/// </summary>
+internal sealed class RetirementQuarantines : IDisposable
+{
+    private readonly WorkspaceSettings _workspaces;
+    private readonly ManagedAttachmentRetirement _copy;
+    private readonly WorkspaceFileSystem.DirectoryHandle _local;
+    private readonly WorkspaceFileSystem.DirectoryHandle? _share;
+    private readonly string? _shareRoot;
+
+    private RetirementQuarantines(WorkspaceSettings workspaces, ManagedAttachmentRetirement copy,
+        WorkspaceFileSystem.DirectoryHandle local, WorkspaceFileSystem.DirectoryHandle? share, string? shareRoot)
+    {
+        _workspaces = workspaces; _copy = copy; _local = local; _share = share; _shareRoot = shareRoot;
+        Path = shareRoot is null ? copy.QuarantinePath
+            : $"{System.IO.Path.GetRelativePath(workspaces.ManagedRootPath, shareRoot)}/{copy.QuarantinePath}";
+    }
+
+    /// <summary>The capture destination, relative to the managed root.</summary>
+    internal string Path { get; }
+
+    /// <summary>The quarantines of a copy whose root is in <paramref name="project"/> (a worktree), or an agent workspace.</summary>
+    internal static RetirementQuarantines Open(WorkspaceSettings workspaces, ManagedAttachmentRetirement copy, Guid? project)
+    {
+        var local = WorkspaceFileSystem.OpenRetirementDestination(workspaces.ManagedRootPath, copy.Id, copy.FileName);
+        try
+        {
+            if (project is not { } projectId) return new(workspaces, copy, local, null, null);
+            using var worktrees = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(copy.OwnerUserId),
+                [.. ExecutionRootLayout.ProjectSegments(projectId), ExecutionRootLayout.WorktreesDirectory]);
+            if (worktrees.MountId() == local.MountId()) return new(workspaces, copy, local, null, null);
+            var share = worktrees.OpenShareRetirementDestination(copy.Id, copy.FileName);
+            return new(workspaces, copy, local, share, System.IO.Path.Combine(workspaces.OwnerRoot(copy.OwnerUserId),
+                ExecutionRootLayout.ProjectRelativePath(projectId), ExecutionRootLayout.WorktreesDirectory));
+        }
+        catch { local.Dispose(); throw; }
+    }
+
+    /// <summary>The quarantine holding the copy, or null.</summary>
+    internal (WorkspaceFileSystem.DirectoryHandle Directory, string Path)? Holding() =>
+        _local.EntryExists() ? (_local, _copy.QuarantinePath)
+        : _share is not null && _share.EntryExists() ? (_share, Path) : null;
+
+    /// <summary>The destination on the original's own mount; a layout where none is refuses before anything moves.</summary>
+    internal WorkspaceFileSystem.DirectoryHandle CaptureTarget(WorkspaceFileSystem.DirectoryHandle source)
+    {
+        var target = _share ?? _local;
+        if (source.MountId() != target.MountId())
+            throw new IOException("The managed copy is on another mount than its retirement quarantine, which is not a supported storage layout; nothing was moved.");
+        return target;
+    }
+
+    /// <summary>Removes the private copy and its empty directory from every quarantine; false when one could not be.</summary>
+    internal bool TryRemove() =>
+        WorkspaceFileSystem.TryDeleteFileAndEmptyParent(_copy.QuarantinePath, _workspaces.ManagedRootPath)
+        & (_shareRoot is null || WorkspaceFileSystem.TryDeleteFileAndEmptyParent(_copy.QuarantinePath, _shareRoot));
+
+    public void Dispose()
+    {
+        _local.Dispose();
+        _share?.Dispose();
+    }
 }
 
 internal static class ManagedAttachmentRetirements
@@ -262,20 +336,24 @@ internal static class ManagedAttachmentRetirements
     // current root (agent workspace or worktree). Otherwise the root changed
     // under the copy, and absence at the new root proves nothing; capture then
     // waits (a captured copy needs only its private quarantine).
-    private static async Task<string?> ResolveCopyRootAsync(ExecutionRootResolver roots,
+    private static async Task<CopyRoot> ResolveCopyRootAsync(ExecutionRootResolver roots,
         ManagedAttachmentRetirement copy, CancellationToken token)
     {
         ExecutionRoot root;
         // An offline remote project share is an unavailable root like any other: the copy
-        // keeps its journal entry and bounded retry, and a captured copy still finishes in
-        // its private quarantine (CleanupCoreAsync) instead of the failure escaping untyped.
+        // keeps its journal entry and bounded retry instead of the failure escaping untyped.
+        // A captured copy also waits unless it is in the managed root's quarantine, since
+        // the share's own quarantine cannot be read (RetirementQuarantines).
         try { root = await roots.ResolveAsync(copy.OwnerUserId, copy.AgentId, copy.ConversationId, token); }
-        catch (ProjectStorageOfflineException) { return null; }
+        catch (ProjectStorageOfflineException) { return new(null, null, ShareOffline: true); }
         foreach (var area in new[] { "inbox", "outbox" })
             if (copy.WorkspacePath == $"{root.ManagedAreaDirectory(area)}/{copy.Id:D}/{copy.FileName}")
-                return root.ServerPath;
-        return null;
+                return new(root.ServerPath, root.ProjectId, ShareOffline: false);
+        return default;
     }
+
+    // Path: the copy's current root, null when unavailable or changed. Project: that root's project (a worktree).
+    private readonly record struct CopyRoot(string? Path, Guid? Project, bool ShareOffline);
 
     internal static bool IsManaged(ManagedAttachmentRetirement copy) =>
         copy.Id != Guid.Empty && copy.OwnerUserId != Guid.Empty && copy.AgentId != Guid.Empty
@@ -475,11 +553,27 @@ internal static class ManagedAttachmentRetirements
         // Resolve the copy's root before any capture intent, so an unavailable
         // or changed root never leaves an unowned intent behind.
         var workspaces = roots.Workspaces;
-        string? sourceRoot = null;
+        var root = default(CopyRoot);
         if (error is null)
         {
-            sourceRoot = await ResolveCopyRootAsync(roots, copy, bounded);
-            if (sourceRoot is null && !captured) error = "workspace_unavailable";
+            root = await ResolveCopyRootAsync(roots, copy, bounded);
+            if (root.Path is null && !captured) error = "workspace_unavailable";
+        }
+        string? quarantinePath = null;
+        if (error is null && captureAttempt is null)
+        {
+            // Likewise open the original's directory and a quarantine on its mount before
+            // the intent: an intent is never released, so a definite failure here (no
+            // quarantine, another mount) must leave none behind for a later attempt.
+            try
+            {
+                using var quarantines = RetirementQuarantines.Open(workspaces, copy, root.Project);
+                quarantinePath = quarantines.Path;
+                using var source = WorkspaceFileSystem.OpenParentIfExists(root.Path!, copy.WorkspacePath);
+                if (source is not null) _ = quarantines.CaptureTarget(source);
+            }
+            catch (UnauthorizedAccessException) { error = "workspace_unavailable"; }
+            catch (IOException) { error = "cleanup_unavailable"; }
         }
         if (error is null)
         {
@@ -502,11 +596,11 @@ internal static class ManagedAttachmentRetirements
                 // A separate acknowledgement, never capture or deletion. The
                 // durable intent above survives an unknown final COMMIT so a
                 // later name cannot be adopted by automatic recovery.
-                using var destination = WorkspaceFileSystem.OpenRetirementDestination(workspaces.ManagedRootPath, copy.Id, copy.FileName);
-                using var source = sourceRoot is null ? null
-                    : WorkspaceFileSystem.OpenParentIfExists(sourceRoot, copy.WorkspacePath);
-                if (destination.EntryExists() || source is not null && source.EntryExists())
-                    throw new AttachmentRetirementCleanupException(copy, "copies_present");
+                using var quarantines = RetirementQuarantines.Open(workspaces, copy, root.Project);
+                using var source = root.Path is null ? null
+                    : WorkspaceFileSystem.OpenParentIfExists(root.Path, copy.WorkspacePath);
+                if (quarantines.Holding() is not null || source is not null && source.EntryExists())
+                    throw new AttachmentRetirementCleanupException(copy, "copies_present", quarantinePath: quarantines.Path);
                 await using var confirmedMissing = new NpgsqlCommand("""
                     UPDATE managed_attachment_retirements SET captured_at=COALESCE(captured_at,clock_timestamp()),
                         completed_at=clock_timestamp(),last_error_code=NULL WHERE attachment_id=@id;
@@ -519,9 +613,10 @@ internal static class ManagedAttachmentRetirements
             var needsCaptureProof = false;
             try
             {
-                using var destination = WorkspaceFileSystem.OpenRetirementDestination(workspaces.ManagedRootPath, copy.Id, copy.FileName);
-                var present = destination.EntryExists();
-                if (!present && !captured)
+                using var quarantines = RetirementQuarantines.Open(workspaces, copy, root.Project);
+                quarantinePath = quarantines.Path;
+                var held = quarantines.Holding();
+                if (held is null && !captured)
                 {
                     if (captureAttempt != captureOwner)
                     {
@@ -531,28 +626,31 @@ internal static class ManagedAttachmentRetirements
                     {
                         // Native ENOENT alone proves absence. Permission, links,
                         // directories or arbitrary IO failures are never absence.
-                        using var source = WorkspaceFileSystem.OpenParentIfExists(sourceRoot!, copy.WorkspacePath);
-                        if (source is not null) _ = source.TryMoveTo(destination);
+                        using var source = WorkspaceFileSystem.OpenParentIfExists(root.Path!, copy.WorkspacePath);
+                        if (source is not null) _ = source.TryMoveTo(quarantines.CaptureTarget(source));
                         needsCaptureProof = true; // Includes the one owned absence observation.
                     }
-                    present = destination.EntryExists();
+                    held = quarantines.Holding();
                 }
-                if (present)
+                if (held is { } destination)
                 {
+                    quarantinePath = destination.Path;
                     if (!captured) needsCaptureProof = true;
                     else
                     {
-                        await using var stream = destination.OpenFileForRead();
+                        await using var stream = destination.Directory.OpenFileForRead();
                         if (!await MatchesSavedBytesAsync(stream, copy.ByteLength, copy.Sha256, bounded)) error = "copy_changed";
-                        else destination.TryDeleteFile(copy.FileName);
+                        else destination.Directory.TryDeleteFile(copy.FileName);
                     }
                 }
+                // Absent from the managed root's quarantine proves nothing while the share holding the other is offline.
+                else if (captured && root.ShareOffline) error = "workspace_unavailable";
                 if (!needsCaptureProof && error is null)
                 {
-                    if (!WorkspaceFileSystem.TryDeleteFileAndEmptyParent(copy.QuarantinePath, workspaces.ManagedRootPath))
+                    if (!quarantines.TryRemove())
                         error = "cleanup_unavailable";
-                    else if (sourceRoot is not null)
-                        WorkspaceFileSystem.PruneEmptyFileParent(copy.WorkspacePath, sourceRoot);
+                    else if (root.Path is not null)
+                        WorkspaceFileSystem.PruneEmptyFileParent(copy.WorkspacePath, root.Path);
                 }
             }
             catch (UnauthorizedAccessException) { error = "workspace_unavailable"; }
@@ -591,7 +689,7 @@ internal static class ManagedAttachmentRetirements
             await failed.ExecuteNonQueryAsync(bounded);
         }
         await transaction.CommitAsync(bounded);
-        throw new AttachmentRetirementCleanupException(copy, error);
+        throw new AttachmentRetirementCleanupException(copy, error, quarantinePath: quarantinePath);
     }
 
     // Caller retains/disposes the stream. Observe at most expected bytes plus

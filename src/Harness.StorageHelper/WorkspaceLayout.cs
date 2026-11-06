@@ -1,3 +1,4 @@
+using Harness.Storage;
 using Microsoft.Win32.SafeHandles;
 
 namespace Harness.StorageHelper;
@@ -22,16 +23,15 @@ namespace Harness.StorageHelper;
 internal static class WorkspaceLayout
 {
     internal const uint SharedDirectoryMode = 0x3f8; // 01770
-    internal const string BackingMarkerName = ".harness-backing";
 
     /// <summary>At helper start: takes ownership of the workspace root and, once provisioned, <c>users</c>.</summary>
     internal static void Secure(StorageHelperOptions options)
     {
         using var root = OpenRoot(options);
         Native.SetOwnerAndMode(root, options.GuardUserId, options.WorkspaceGroupId, SharedDirectoryMode);
-        if (Native.TryGetMetadataAt(root, UsersName) is null) return;
-        using var users = OpenChild(root, UsersName, "The workspace users directory");
-        SecureOpened(options, root, users, UsersName, "The workspace users directory");
+        if (Native.TryGetMetadataAt(root, StoreLayout.UsersDirectory) is null) return;
+        using var users = OpenChild(root, StoreLayout.UsersDirectory, "The workspace users directory");
+        SecureOpened(options, root, users, StoreLayout.UsersDirectory, "The workspace users directory");
     }
 
     /// <summary>
@@ -42,20 +42,20 @@ internal static class WorkspaceLayout
     internal static SafeFileHandle OpenOwnerProjects(StorageHelperOptions options, Guid ownerId)
     {
         using var root = OpenRoot(options);
-        if (Native.TryGetMetadataAt(root, BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
+        if (Native.TryGetMetadataAt(root, StoreLayout.BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
             throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.WorkspaceUnsafe, 503,
-                $"{options.WorkspaceRoot} has no {BackingMarkerName} marker, so the workspace store is not mounted here; nothing was mounted or unmounted.");
+                $"{options.WorkspaceRoot} has no {StoreLayout.BackingMarkerName} marker, so the workspace store is not mounted here; nothing was mounted or unmounted.");
         RequireSecured(options, Native.GetMetadata(root), options.WorkspaceRoot);
-        using var users = OpenChild(root, UsersName, "The workspace users directory");
+        using var users = OpenChild(root, StoreLayout.UsersDirectory, "The workspace users directory");
         RequireSecured(options, Native.GetMetadata(users), options.UsersDirectory);
         var ownerName = ownerId.ToString("D");
         using var owner = OpenChild(users, ownerName, "The owner's workspace directory");
         SecureOpened(options, users, owner, ownerName, "The owner's workspace directory");
-        Native.TryMakeDirectoryAt(owner, ProjectsName, OwnerOnlyMode);
-        var projects = OpenChild(owner, ProjectsName, "The owner's projects directory");
+        Native.TryMakeDirectoryAt(owner, StoreLayout.ProjectsDirectory, OwnerOnlyMode);
+        var projects = OpenChild(owner, StoreLayout.ProjectsDirectory, "The owner's projects directory");
         try
         {
-            SecureOpened(options, owner, projects, ProjectsName, "The owner's projects directory");
+            SecureOpened(options, owner, projects, StoreLayout.ProjectsDirectory, "The owner's projects directory");
             return projects;
         }
         catch { projects.Dispose(); throw; }
@@ -117,11 +117,11 @@ internal static class WorkspaceLayout
     internal static int RemoveOwnerSkeleton(StorageHelperOptions options, Guid ownerId)
     {
         using var root = OpenRoot(options);
-        if (Native.TryGetMetadataAt(root, BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
+        if (Native.TryGetMetadataAt(root, StoreLayout.BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
             throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.WorkspaceUnsafe, 503,
-                $"{options.WorkspaceRoot} has no {BackingMarkerName} marker, so the workspace store is not mounted here; nothing was removed.");
+                $"{options.WorkspaceRoot} has no {StoreLayout.BackingMarkerName} marker, so the workspace store is not mounted here; nothing was removed.");
         RequireSecured(options, Native.GetMetadata(root), options.WorkspaceRoot);
-        using var users = OpenChild(root, UsersName, "The workspace users directory");
+        using var users = OpenChild(root, StoreLayout.UsersDirectory, "The workspace users directory");
         RequireSecured(options, Native.GetMetadata(users), options.UsersDirectory);
         var ownerName = ownerId.ToString("D");
         if (Native.TryGetMetadataAt(users, ownerName) is null) return 0;
@@ -129,15 +129,15 @@ internal static class WorkspaceLayout
         var removed = 0;
         try
         {
-            if (Native.TryGetMetadataAt(owner, ProjectsName) is not null)
+            if (Native.TryGetMetadataAt(owner, StoreLayout.ProjectsDirectory) is not null)
             {
-                using var projects = OpenChild(owner, ProjectsName, "The owner's projects directory");
+                using var projects = OpenChild(owner, StoreLayout.ProjectsDirectory, "The owner's projects directory");
                 foreach (var entry in Entries(projects))
                 {
                     Native.RemoveDirectoryAt(projects, Path.GetFileName(entry));
                     removed++;
                 }
-                Native.RemoveDirectoryAt(owner, ProjectsName);
+                Native.RemoveDirectoryAt(owner, StoreLayout.ProjectsDirectory);
             }
             Native.RemoveDirectoryAt(users, ownerName);
         }
@@ -163,8 +163,6 @@ internal static class WorkspaceLayout
     private static IEnumerable<string> Entries(SafeFileHandle directory) =>
         System.IO.Directory.EnumerateFileSystemEntries($"/proc/self/fd/{(int)directory.DangerousGetHandle()}");
 
-    internal const string UsersName = "users";
-    internal const string ProjectsName = "projects";
     // Creation mode until the final owner and mode are set on the open directory.
     private const uint OwnerOnlyMode = 0x1c0; // 0700
 
