@@ -85,8 +85,9 @@ public sealed class DeploymentConfigurationTests
             .Where(line => !line.StartsWith('#') && !string.IsNullOrWhiteSpace(line))
             .Select(line => line.Trim()).ToArray();
         Assert.Contains("review", patterns);
-        Assert.Contains("CLEANUP*.md", patterns);
-        Assert.Contains("REMEDIATION*.md", patterns);
+        // Historical reports live under review/, so that one exclusion covers them all.
+        Assert.Empty(Directory.GetFiles(RepositoryRoot, "CLEANUP*.md"));
+        Assert.Empty(Directory.GetFiles(RepositoryRoot, "REMEDIATION*.md"));
         Assert.DoesNotContain("src", patterns);
         Assert.DoesNotContain("web", patterns);
         Assert.DoesNotContain("deploy", patterns);
@@ -382,6 +383,19 @@ public sealed class DeploymentConfigurationTests
         Assert.Equal(ClaudeCodeSettings.NativeVersion, Argument("CLAUDE_CODE_VERSION"));
         Assert.Equal(ClaudeCodeSettings.NativeVersion + " (Claude Code)",
             ClaudeCodeSettings.DefaultRequiredVersion);
+    }
+
+    // Agent commands run in owner Pods, so the server image installs only what the server process itself runs: bash for
+    // the permission initializer, ffmpeg/ffprobe for video media, git for upstream fetch and push, GSSAPI for Npgsql.
+    [Fact]
+    public void TheServerImageInstallsOnlyWhatTheServerRuns()
+    {
+        var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var server = dockerfile.Split(" AS final", StringSplitOptions.None)[1];
+        var install = Regex.Match(server, @"apt-get install -y --no-install-recommends \\(?<packages>(?:\s+[a-z0-9.+-]+ \\)+)");
+        Assert.True(install.Success);
+        var packages = install.Groups["packages"].Value.Split([' ', '\\', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(["bash", "ffmpeg", "git", "libgssapi-krb5-2"], packages);
     }
 
     // Spec 9.2.2: every native launch is in an owner's Pod. The server image has no CLI to launch and the deployments
