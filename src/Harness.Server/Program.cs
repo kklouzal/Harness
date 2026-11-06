@@ -328,6 +328,7 @@ builder.Services.AddSingleton<SubagentStore>();
 // can create new ones (hosted services start in registration order).
 builder.Services.AddHostedService(sp => sp.GetRequiredService<McpElicitationService>());
 builder.Services.AddHostedService<RunWorker>();
+builder.Services.AddHostedService<RunCancellationListener>();
 builder.Services.AddHostedService<SubagentWorker>();
 builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();

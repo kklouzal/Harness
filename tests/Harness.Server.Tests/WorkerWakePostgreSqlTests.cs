@@ -204,6 +204,37 @@ public sealed partial class GoalLedgerDynamicWorkerTests
         finally { await worker.StopAsync(CancellationToken.None); }
     }
 
+    // A goal runtime-setting edit (the Settings store, the serving role in the instance context) re-arms held evidence
+    // the same way: row-level security hides every ledger from its trigger, so the edit records the maintenance request,
+    // whose owner-scoped retry then signals. Before, the trigger's own UPDATE matched no row and nothing woke.
+    [PostgreSqlFact]
+    public async Task ARuntimeGoalSettingEditReArmsHeldEvidenceThroughProviderMaintenanceAndWakesTheIdleWorker()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        // Settles the request the fixture's default-provider change left, which would re-arm the evidence by itself.
+        await PostgresTestSupport.RunProviderMaintenanceAsync(fixture.Configuration, token);
+        await ScalarAsync(fixture.ConnectionString, HoldPendingEvidenceSql, token);
+        using var worker = fixture.CreateWorker(ActiveMode(), TimeProvider.System, idleFallback: WorkerWake.NeverPoll);
+        await worker.StartAsync(token);
+        try
+        {
+            await Task.Delay(WorkerWake.Settle, token);
+            Assert.Equal(0, fixture.Plugin.Calls);
+            Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, "SELECT count(*) FROM provider_maintenance_requests", token));
+            var settings = new RuntimeSettingsStore(fixture.Configuration);
+            var current = await settings.GetAsync(token);
+            Assert.NotNull(await PersistentGoalStorePostgreSqlTests.Save(settings,
+                current with { GoalLedgerMaxTokens = current.GoalLedgerMaxTokens - 1 }, token));
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            await new ProviderMaintenanceWorker(fixture.Configuration,
+                new ProviderRetirementProcessor(fixture.Configuration, broadcaster, NullLogger<ProviderRetirementProcessor>.Instance),
+                new DatabaseInitializationReadiness(), NullLogger<ProviderMaintenanceWorker>.Instance, fixture.Wake).RetryGoalsAsync(token);
+            await WorkerWake.UntilAsync(() => Task.FromResult(fixture.Plugin.Calls == 1), "the re-armed evidence", token, () => DiagnoseAsync(fixture, token));
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
     // Evidence the provider-load gate deferred sits before its owner's rotation cursor. The pass after the recheck
     // delay scans past the cursor and finds nothing, so it rescans at the active interval, not the idle fallback.
     [PostgreSqlFact]

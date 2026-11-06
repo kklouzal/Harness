@@ -153,7 +153,8 @@ internal sealed class SkillStore
             RETURN jsonb_set(document,'{skills}',COALESCE(entries,'[]'::jsonb))::text;
         END $function$;
         CREATE OR REPLACE FUNCTION withdraw_skill_contexts() RETURNS trigger LANGUAGE plpgsql AS $function$
-        DECLARE key text; affected_run uuid; cancelled_id uuid; retention boolean := current_setting('harness.skill_cleanup',true)='retention';
+        DECLARE key text; affected_run uuid; cancelled_id uuid; cancelled_conversation uuid; cancelled_started boolean;
+            retention boolean := current_setting('harness.skill_cleanup',true)='retention';
         BEGIN
             -- An owner deletion already cascades every scoped run and receipt.
             -- Cancelling those doomed runs here would enqueue notifications for
@@ -201,13 +202,18 @@ internal sealed class SkillStore
                 WITH cancelled AS (
                     UPDATE runs SET status='cancelled',completed_at=GREATEST(clock_timestamp(),COALESCE(started_at,created_at)),error=NULL
                     WHERE id=affected_run AND owner_user_id=OLD.owner_user_id AND status IN ('queued','running')
-                    RETURNING id,owner_user_id,execution_scope_id
+                    RETURNING id,owner_user_id,execution_scope_id,conversation_id,started_at
                 ), reset_continuation AS (
                     UPDATE execution_scopes s SET provider_continuation_id=NULL,provider_continuation_fingerprint=NULL,
                         autonomous_epoch=s.autonomous_epoch+1 FROM cancelled
                     WHERE s.id=cancelled.execution_scope_id AND s.owner_user_id=cancelled.owner_user_id
-                ) SELECT id INTO cancelled_id FROM cancelled;
+                ) SELECT id,conversation_id,started_at IS NOT NULL INTO cancelled_id,cancelled_conversation,cancelled_started FROM cancelled;
                 IF cancelled_id IS NOT NULL THEN
+                    -- The writer that fired this does not know which runs it cancelled. PostgreSQL delivers the notice at
+                    -- its commit (nothing on rollback), and RunCancellationListener then stops the run in process and
+                    -- refreshes its conversation, as an explicit cancellation does after its own commit.
+                    PERFORM pg_notify('harness_run_cancelled', json_build_object('run',cancelled_id,'owner',OLD.owner_user_id,
+                        'conversation',cancelled_conversation,'started',cancelled_started)::text);
                     UPDATE tool_executions SET status='execution_failed',
                         completed_at=GREATEST(clock_timestamp(),COALESCE(started_at,requested_at)),
                         error=CASE status WHEN 'pending' THEN 'Run was cancelled before this tool began.' ELSE 'Run was cancelled while this tool was executing.' END,

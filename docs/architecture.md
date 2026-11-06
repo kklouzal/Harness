@@ -76,6 +76,8 @@ Source ordering, semantic goal revision, observation progress, and process-local
 
 The supported deployment has one server runtime. Database guards and process-local execution-settlement ownership complement one another: terminal database status does not alone prove that callbacks or child processes have finished. Cleanup uncertainty leaves the affected conversation quarantined rather than authorizing overlapping new effects.
 
+Writers signal process-local workers and open conversation streams after their commit. Runs cancelled by the skill-withdrawal trigger are the exception: the writer whose edit corrected a learned skill's evidence cannot know which runs that cancelled, so the trigger sends a PostgreSQL notification, delivered at that commit, on which `RunCancellationListener` stops each run and refreshes its conversation as an explicit cancellation does.
+
 ## Context, memory, and skills
 
 These mechanisms have separate purposes:
