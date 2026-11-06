@@ -68,6 +68,50 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // Only a run in a cron job's conversation can change what the cron scheduler or the one-shot retirement worker finds,
+    // so only such a run wakes them when it ends (RunClaim.CronConversation).
+    [PostgreSqlFact]
+    public async Task ClaimMarksOnlyRunsOfACronJobsConversation()
+    {
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = fixture.ConnectionString })
+                .Build();
+            var ordinary = (await RunWorker.ClaimAsync(fixture.ConnectionString, token))!;
+            Assert.Equal(fixture.RunId, ordinary.Id);
+            Assert.False(ordinary.CronConversation);
+            await using (var connection = new Npgsql.NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var finish = new Npgsql.NpgsqlCommand(
+                    "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", connection);
+                finish.Parameters.AddWithValue("run", fixture.RunId);
+                await finish.ExecuteNonQueryAsync(token);
+            }
+
+            var provider = await new ProviderRegistryStore(configuration).GetDefaultChatAsync(fixture.UserId, token);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration,
+                new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var now = DateTime.UtcNow;
+            var created = await store.CreateAsync(fixture.UserId, fixture.AgentId,
+                new CronJobInput("Check in.", 60, 60, false, false, provider!, provider!.Model, null), now.AddMinutes(-2), token);
+            Assert.Equal(CronMutationStatus.Succeeded, created.Status);
+            var queued = await store.ProcessOneAsync(fixture.UserId, now, token);
+            Assert.NotNull(queued.QueuedRunId);
+            var scheduled = (await RunWorker.ClaimAsync(fixture.ConnectionString, token))!;
+            Assert.Equal(queued.QueuedRunId, scheduled.Id);
+            Assert.True(scheduled.CronConversation);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     // A runtime whose browser-ownership catalogue cannot be read: deletion settlement is unavailable.
     private sealed class UnreachableBrowserRuntime : IExecRuntime
     {

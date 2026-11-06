@@ -236,7 +236,7 @@ internal sealed class RunWorker(
                 activityTracker.Complete(claim.Id);
                 // Pending steering may have become the conversation's next queued turn.
                 wakeSignal.Signal();
-                cronJobWakeSignal.Signal();
+                if (claim.CronConversation) cronJobWakeSignal.Signal();
                 conversationWakeSignal.Signal();
                 await _settlement.RetireAsync(execution,
                     token => CloseRunResourcesAsync(claim, runtime, token), TimeSpan.FromSeconds(7), stoppingToken,
@@ -560,7 +560,8 @@ internal sealed class RunWorker(
                       candidate.isolated, (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id=r.conversation_id),
                       r.step_limit,
                       {CompactedHistoryPayload.OmitSql("r.execution_scope_id")},
-                      r.default_node_id, r.node_scope, r.disabled_tools;
+                      r.default_node_id, r.node_scope, r.disabled_tools,
+                      EXISTS (SELECT 1 FROM cron_jobs job WHERE job.conversation_id=r.conversation_id);
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
@@ -583,7 +584,8 @@ internal sealed class RunWorker(
                 reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13),
                 reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15),
                 reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17),
-                reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)))
+                reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
+                reader.GetBoolean(19))
             : null;
     }
 
@@ -6610,7 +6612,10 @@ internal sealed class RunWorker(
         // The run's node snapshot (companion specification 17.2): null means Harness.
         Guid? DefaultNodeId = null, string NodeScope = NodeScopes.AnyDevice,
         // Tools an Administrator switched off for the run's channel binding (ChannelToolSwitches), as claimed.
-        IReadOnlySet<string>? DisabledToolSet = null)
+        IReadOnlySet<string>? DisabledToolSet = null,
+        // The conversation is a cron job's own (CronJobStore creates one per job): only such a run's end can let the
+        // scheduler queue a pending occurrence or the retirement worker retire a finished one-shot job.
+        bool CronConversation = false)
     {
         internal IReadOnlySet<string> DisabledTools => DisabledToolSet ?? ChannelToolSwitches.Empty;
         // A subagent child's run: its parent conversation lists it (SubagentStore.ReadListAsync).
