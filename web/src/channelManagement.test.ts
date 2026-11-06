@@ -27,7 +27,7 @@ const timestamp = '2026-08-30T12:00:00Z'
 
 test('late channel authentication cannot undo a newer account edit', () => {
   const [account] = decodeChannelAccounts([{
-    id: 'account', name: 'Community bot', type: 'discord', configuration: {},
+    id: 'account', name: 'Community bot', type: 'cloak', configuration: {},
     authenticationState: 'authenticated', authenticationDisplayName: 'Bot',
     voiceFollowTargetUserId: null,
     enabled: false, revision: 3, createdAt: timestamp, updatedAt: timestamp,
@@ -48,22 +48,22 @@ test('late channel authentication cannot undo a newer account edit', () => {
 
 test('channel descriptors retain provider-neutral fields and capability discovery', () => {
   const [plugin] = decodeChannelPlugins([{
-    type: 'discord',
-    displayName: 'Discord',
+    type: 'cloak',
+    displayName: 'Cloak',
     capabilityNames: ['authentication', 'inboundText', 'inboundGroupMessages'],
     configurationFields: [
       { key: 'token', label: 'Bot token', kind: 'secret', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 4096 },
     ],
     bindingPresentation: {
-      helpText: 'Use Discord IDs, not names.',
+      helpText: 'Use Cloak IDs, not names.',
       discoverTopology: false,
       displayName: { label: 'Harness display name', helpText: 'Local label.', placeholder: 'Support', required: true },
-      allowedUsers: { label: 'Discord user IDs', helpText: 'One user ID per line.', placeholder: null, required: false },
+      allowedUsers: { label: 'Cloak user IDs', helpText: 'One user ID per line.', placeholder: null, required: false },
       direct: null,
       group: {
-        label: 'Server channel', helpText: 'One Discord server channel.',
-        conversationId: { label: 'Channel ID', helpText: 'Discord channel ID.', placeholder: null, required: true },
-        scopeId: { label: 'Server ID', helpText: 'Discord server ID.', placeholder: null, required: true },
+        label: 'Server channel', helpText: 'One Cloak server channel.',
+        conversationId: { label: 'Channel ID', helpText: 'Cloak channel ID.', placeholder: null, required: true },
+        scopeId: { label: 'Server ID', helpText: 'Cloak server ID.', placeholder: null, required: true },
         threadId: null,
         subconversations: { label: 'Forum', helpText: 'One conversation per post.' },
       },
@@ -87,7 +87,7 @@ test('channel descriptors retain provider-neutral fields and capability discover
 
 test('accounts expose no credential material and enforce authentication readiness', () => {
   const [account] = decodeChannelAccounts([{
-    id: 'account', name: 'Community bot', type: 'discord', configuration: {},
+    id: 'account', name: 'Community bot', type: 'cloak', configuration: {},
     authenticationState: 'unconfigured', authenticationDisplayName: null,
     voiceFollowTargetUserId: null,
     enabled: false, revision: 0, createdAt: timestamp, updatedAt: timestamp,
@@ -153,7 +153,7 @@ test('allowed users use exact opaque IDs, optional labels, and default deny', ()
 
 test('bindings retain exact scope, conversation, thread, agent, and user routing', () => {
   const [binding] = decodeChannelBindings([{
-    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'discord',
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
     agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model',
     reasoningEffort: 'high',
