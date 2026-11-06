@@ -101,6 +101,37 @@ internal static class ClaudeCodeProtocol
         return new { type = "image", data, mimeType = type };
     }
 
+    internal static readonly JsonDocumentOptions FrameOptions = new() { MaxDepth = 64 };
+
+    /// <summary>
+    /// Whether a complete native frame is a <c>user</c> frame (the <c>--verbose</c> tool-result echo, tens of MiB for an
+    /// image), decided without building and cloning a document. True only when the whole frame is valid JSON under the
+    /// same reader rules as the document parse (<see cref="FrameOptions"/>) and its type is the string <c>user</c>, which
+    /// is what that parse would conclude. Anything else, a malformed frame included, is false: the caller then parses the
+    /// frame as a document, which reports its own failure.
+    /// </summary>
+    internal static bool IsUserEcho(ReadOnlySpan<byte> frame)
+    {
+        try
+        {
+            var reader = new Utf8JsonReader(frame, new JsonReaderOptions { MaxDepth = FrameOptions.MaxDepth });
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
+            var user = false;
+            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+            {
+                var type = reader.ValueTextEquals("type"u8);
+                reader.Read();
+                if (!type) { reader.Skip(); continue; }
+                // Claude Code writes the type first, so any other frame stops here. A repeated type has
+                // to be "user" as well, so the answer cannot depend on which of them a document returns.
+                if (reader.TokenType != JsonTokenType.String || !reader.ValueTextEquals("user"u8)) return false;
+                user = true;
+            }
+            return user && reader.TokenType == JsonTokenType.EndObject && !reader.Read();
+        }
+        catch (JsonException) { return false; }
+    }
+
     internal static string String(JsonElement value, string name, int maximum) =>
         value.ValueKind == JsonValueKind.Object && value.TryGetProperty(name, out var item)
             ? ScalarString(item, maximum) : throw Failure("missing native field");
