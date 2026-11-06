@@ -68,8 +68,8 @@ const MAX_BINDING_THREAD_DISCOVERY_PAGES = 100
 const BINDING_VISIBILITY_RETRY_DELAYS_MS = Object.freeze([1_000, 5_000, 30_000])
 const MAX_VOICE_TARGETS = 100
 const MAX_DISCONNECT_RECOVERY_MS = 60 * 60_000
-const MAX_DISCONNECT_RECOVERY_CALLS = 10
-const DISCONNECT_RECOVERY_PAGE_SIZE = 100
+// Wire pages per recovery across the account's targets: at most 1,000 rows.
+const MAX_DISCONNECT_RECOVERY_PAGES = 40
 // SDK 0.7.1 pageHistory still uses strictly-newer timestamp cursors, including for
 // Message cursors, and internally advances after 25-row wire batches. Neither
 // a full SDK page nor a shorter internally-paged result proves tied rows were
@@ -1375,51 +1375,32 @@ export async function recoverDisconnectWindow(
   if (windowStart !== disconnectedAt) warnings.push(
     'Cloak disconnect recovery was limited to the most recent hour; older messages may have been missed.')
   let recovered = 0
-  let calls = 0
-  let returnedRows = 0
+  let pages = 0
   let failedTargets = 0
   let firstFailure = null
   let stalledTargets = 0
-  const timestampBoundaryTargets = new Set()
+  // Each target's history cursor, as a forum post's: one wire page per read, so a millisecond that a page boundary
+  // splits is read to its end, once.
   const pending = eligible.map((target) => ({
-    target, cursor: windowStart - 1,
+    target, cursor: historyCursor(windowStart - 1),
   }))
-  while (pending.length > 0 && calls < MAX_DISCONNECT_RECOVERY_CALLS
-      && returnedRows < MAX_DISCONNECT_RECOVERY_CALLS
-        * DISCONNECT_RECOVERY_PAGE_SIZE) {
+  while (pending.length > 0 && pages < MAX_DISCONNECT_RECOVERY_PAGES) {
     if (!shouldContinue()) return null
     const state = pending.shift()
     const { target } = state
-    const options = {
-      after: new Date(state.cursor), limit: DISCONNECT_RECOVERY_PAGE_SIZE,
-      ...(target.threadId === null ? {} : { threadId: target.threadId }),
-    }
-    calls++
+    pages++
     try {
-      const messages = await activeClient.fetchMessages(
-        target.scopeId, target.conversationId, options)
+      const page = await readHistoryPage(activeClient, target, state.cursor,
+        target.threadId === null ? {} : { threadId: target.threadId }, 'disconnect recovery history')
       if (!shouldContinue()) return null
-      if (!Array.isArray(messages)
-          || messages.length > DISCONNECT_RECOVERY_PAGE_SIZE)
-        throw new Error('Cloak returned invalid disconnect recovery history.')
-      returnedRows += messages.length
       for (const message of selectDisconnectRecoveryMessages(
-        messages, windowStart, reconnectedAt)) {
+        page.messages, windowStart, reconnectedAt)) {
         if (ingest(message, true)) recovered++
       }
-      const timestamps = messages.map((message) =>
-        message?.createdAt instanceof Date ? message.createdAt.getTime() : NaN)
-        .filter(Number.isFinite).sort((left, right) => left - right)
-      const firstBoundary = timestamps[HISTORY_WIRE_PAGE_SIZE - 1]
-      if (firstBoundary >= windowStart && firstBoundary <= reconnectedAt)
-        timestampBoundaryTargets.add(target)
-      const newest = timestamps.length === 0
-        ? state.cursor : Math.max(...timestamps)
-      if (messages.length === DISCONNECT_RECOVERY_PAGE_SIZE
-          && newest < reconnectedAt) {
-        if (newest <= state.cursor) stalledTargets++
-        else pending.push({ target, cursor: newest })
-      }
+      // A millisecond with a whole page of rows cannot be passed: it fails closed, as an incomplete recovery.
+      if (page.stalled) stalledTargets++
+      else if (!page.complete && page.cursor.at <= reconnectedAt)
+        pending.push({ target, cursor: page.cursor })
     } catch (reason) {
       failedTargets++
       firstFailure ??= safeError(reason).slice(0, 200)
@@ -1431,11 +1412,8 @@ export async function recoverDisconnectWindow(
       + `messages may have been missed. First failure: ${firstFailure}`)
   if (stalledTargets > 0) warnings.push(
     `Cloak disconnect recovery could not advance ${stalledTargets} configured target cursor(s); messages may have been missed.`)
-  if (timestampBoundaryTargets.size > 0) warnings.push(
-    `Cloak disconnect recovery crossed timestamp-only history page boundaries for ${timestampBoundaryTargets.size} configured target(s); `
-      + 'additional messages sharing a boundary timestamp may have been missed.')
   if (pending.length > 0) warnings.push(
-    'Cloak disconnect recovery reached the account-wide limit of 10 history reads/1,000 rows; messages may remain.')
+    'Cloak disconnect recovery reached the account-wide limit of 40 history pages/1,000 rows; messages may remain.')
   const complete = warnings.length === 0
   return {
     complete, recovered,
@@ -3418,17 +3396,33 @@ export function resolveThreadParent(msg, activeClient) {
   return validString(parentId) ? { ...msg, threadParentId: parentId } : msg
 }
 
-// A forum post's history cursor, { at, seen }: every row older than `at` was read, and of the rows at `at` (a
-// millisecond that more rows can share than one page holds) those named in `seen`, or all of them when `seen` is null.
-// History is read oldest first and strictly after a time, so the next page is read after the time through which every
-// row was read (just before `at` while `seen` names some of its rows) and skips `seen`.
-export const forumHistoryCursor = (at) => ({ at, seen: null })
+// A history cursor (a forum post's, or a disconnect recovery target's), { at, seen }: every row older than `at` was
+// read, and of the rows at `at` (a millisecond that more rows can share than one page holds) those named in `seen`, or
+// all of them when `seen` is null. History is read oldest first and strictly after a time, so the next page is read
+// after the time through which every row was read (just before `at` while `seen` names some of its rows) and skips `seen`.
+export const historyCursor = (at) => ({ at, seen: null })
 const historyReadThrough = (cursor) => cursor.seen === null ? cursor.at : cursor.at - 1
 const historyCursorCovers = (cursor, at, messageId) =>
   at < cursor.at || at === cursor.at && (cursor.seen === null || cursor.seen.has(messageId))
 
+// One wire page of a target's history after `cursor` (see HISTORY_WIRE_PAGE_SIZE; `scope` names a thread or post):
+// its unread rows in page order and the cursor after them. A short page is `complete`: nothing after the cursor
+// remains, the rest of its millisecond included. A full page of rows already read is `stalled`: one millisecond holds
+// a whole page, which no time cursor can pass.
+async function readHistoryPage(activeClient, target, cursor, scope, label) {
+  const messages = await activeClient.fetchMessages(target.scopeId, target.conversationId, {
+    after: new Date(historyReadThrough(cursor)), limit: HISTORY_WIRE_PAGE_SIZE, ...scope,
+  })
+  if (!Array.isArray(messages) || messages.length > HISTORY_WIRE_PAGE_SIZE)
+    throw new Error(`Cloak returned invalid ${label}.`)
+  const batch = historyRecoveryBatch(messages, cursor)
+  const complete = messages.length < HISTORY_WIRE_PAGE_SIZE
+  return { messages: batch.messages, complete, stalled: !complete && batch.messages.length === 0,
+    cursor: complete ? historyCursor(batch.cursor.at) : batch.cursor }
+}
+
 // The rows of one history page not yet read after `cursor`, oldest first, and the cursor after them.
-export function forumRecoveryBatch(messages, cursor) {
+export function historyRecoveryBatch(messages, cursor) {
   if (!Array.isArray(messages) || !Number.isFinite(cursor?.at)) return { messages: [], cursor }
   const selected = []
   let { at, seen } = cursor
@@ -3634,7 +3628,7 @@ export async function recoverForumTarget(activeClient, target, pollStartedAt, {
     const activeAt = forumPostActivityAt(post)
     if (activeAt === null) continue
     const previous = target.postCursors.get(post.postId)
-      ?? forumHistoryCursor(target.scanFloor)
+      ?? historyCursor(target.scanFloor)
     // A post whose newest activity is the cursor's own millisecond is read again only while
     // rows of that millisecond may remain.
     if (activeAt < previous.at || activeAt === previous.at && previous.seen === null) continue
@@ -3658,37 +3652,26 @@ export async function recoverForumTarget(activeClient, target, pollStartedAt, {
     let historyComplete = false
     for (let historyPage = 0;
       historyPage < maximumHistoryPages; historyPage++) {
-      // One wire page each, so this loop owns the cursor (see HISTORY_WIRE_PAGE_SIZE).
-      const messages = await activeClient.fetchMessages(
-        target.scopeId, target.conversationId, {
-          after: new Date(historyReadThrough(cursor)), limit: HISTORY_WIRE_PAGE_SIZE, postId: post.postId,
-        })
-      if (!isCurrent()) return null
-      if (!Array.isArray(messages) || messages.length > HISTORY_WIRE_PAGE_SIZE)
-        throw new Error('Cloak returned invalid forum history.')
       // Advance only through rows actually observed. Post metadata can
       // commit before its history row, and `after` returns the oldest
       // bounded page first; never jump directly to lastActiveAt.
-      const batch = forumRecoveryBatch(messages, cursor)
-      for (const message of batch.messages) {
+      const page = await readHistoryPage(activeClient, target, cursor, { postId: post.postId }, 'forum history')
+      if (!isCurrent()) return null
+      for (const message of page.messages) {
         if (alreadySeen(message.messageId)) continue
         if (ingest({ ...message, postId: post.postId,
           forumChannelId: target.conversationId })) recovered++
       }
-      if (messages.length < HISTORY_WIRE_PAGE_SIZE) {
-        // A short page is everything after the cursor, including the rest of its millisecond.
-        cursor = forumHistoryCursor(batch.cursor.at)
+      if (page.stalled) throw new Error('Cloak forum history recovery did not advance its cursor.')
+      cursor = page.cursor
+      if (page.complete) {
         historyComplete = true
         break
       }
-      // A full page that is all rows already read (one millisecond holding a whole page) cannot be passed.
-      if (batch.messages.length === 0)
-        throw new Error('Cloak forum history recovery did not advance its cursor.')
-      cursor = batch.cursor
     }
     if (historyComplete) {
       target.postCursors.set(post.postId, starterObservedAt !== null && starterObservedAt > cursor.at
-        ? forumHistoryCursor(starterObservedAt) : cursor)
+        ? historyCursor(starterObservedAt) : cursor)
     } else {
       // Every full page advanced the cursor past `previous`. Rows after it, and the rest of its
       // millisecond, are read on the next pass, oldest first, so none is skipped or repeated.
