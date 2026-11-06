@@ -32,10 +32,8 @@ internal sealed class CodexProviderAdapter(
     ICodexAuthenticationScopeStore authenticationScope,
     ICodexAccountService? accountService = null) :
     IProviderTurnExecutor,
-    IProviderHealthCapability,
     IProviderModelCatalogCapability,
     IProviderNativeContinuationCapability,
-    IProviderAuthenticationCapability,
     INativeAccountOperations
 {
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
@@ -83,24 +81,6 @@ internal sealed class CodexProviderAdapter(
         // Native continuation owns reasoning replay; video is not a native input.
         return new(matches.Length == 0 || matches[0].InputModalities!.Contains("image", StringComparer.Ordinal),
             false, ProviderReasoningReplayPolicy.Unknown);
-    }
-
-    public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
-        ProviderConfig provider,
-        CancellationToken cancellationToken)
-    {
-        if (accountService is null)
-            throw new InvalidOperationException("Codex account capability is unavailable.");
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(provider.RequestTimeout);
-        var account = await CodexFailureBoundary.InvokeAsync(
-            () => accountService.ReadAccountAsync(timeout.Token),
-            "Codex authentication status is unavailable.", cancellationToken);
-        return new(
-            account.IsAuthenticated(),
-            account.Type,
-            account.Email,
-            account.PlanType);
     }
 
     public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
@@ -200,17 +180,6 @@ internal sealed class CodexProviderAdapter(
         try { await accounts.EraseAccountAsync(cancellationToken); }
         catch (CodexLoginCapacityException exception) { throw new ProviderAuthenticationCapacityException(exception); }
         catch (CodexDiagnosticCapacityException exception) { throw new ProviderAuthenticationCapacityException(exception); }
-    }
-
-    public async Task<ProviderHealthStatus> GetHealthAsync(
-        ProviderConfig provider,
-        CancellationToken cancellationToken)
-    {
-        if (accountService is null)
-            throw new InvalidOperationException("Codex account capability is unavailable.");
-        var health = await CodexProviderHealthProbe.ProbeAsync(
-            provider, accountService, cancellationToken);
-        return new(health.State);
     }
 
     public async Task<string> GetContinuationScopeAsync(

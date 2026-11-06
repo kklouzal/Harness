@@ -89,6 +89,10 @@ internal static class ProviderThinkingProfiles
         string[] Efforts, string SourceUri, ProviderReasoningReplayPolicy ReplayPolicy,
         bool ReasoningWithTools);
 
+    // Templates whose fingerprint selects behavior beyond the definition below.
+    private const string GptOssTemplateSha256 = "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146";
+    private const string Qwen38FlashNextTemplateSha256 = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
+
     // Hashes are SHA-256 of exact UTF-8 template text, including its whitespace.
     // Sources are pinned official model releases. Arbitrary effort interpolation
     // (notably gpt-oss) cannot extend the model's documented effort contract.
@@ -102,11 +106,11 @@ internal static class ProviderThinkingProfiles
             "enable_thinking", [],
             "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/chat_template.jinja",
             ProviderReasoningReplayPolicy.CurrentUserTurn, true),
-        new Definition("c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+        new Definition(Qwen38FlashNextTemplateSha256,
             "enable_thinking", ["low", "medium", "xhigh"],
             "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/de4b8e4d43b917e7706784d8bb445c9af86a3540/chat_template.jinja",
             ProviderReasoningReplayPolicy.Preserve, true),
-        new Definition("a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146",
+        new Definition(GptOssTemplateSha256,
             null, ["low", "medium", "high"],
             "https://huggingface.co/openai/gpt-oss-20b/resolve/6cee5e81ee83917806bbde320786a8fb61efebee/README.md",
             ProviderReasoningReplayPolicy.ToolTurns, true),
@@ -141,7 +145,7 @@ internal static class ProviderThinkingProfiles
             ReplayPolicy = definition.ReplayPolicy,
             SupportsReasoningWithTools = definition.ReasoningWithTools,
             SupportsTools = true,
-            RequiresNativeHarmonyReplay = definition.Hash == "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146"
+            RequiresNativeHarmonyReplay = definition.Hash == GptOssTemplateSha256
         };
     }
 
@@ -249,7 +253,7 @@ internal static class ProviderThinkingProfiles
             // TensorFold 0.6.1's explicit coerce_effort contract maps these
             // previously advertised aliases to Qwen3.8's canonical tiers. They
             // remain accepted for persisted requests but are not menu choices.
-            if (profile.TemplateSha256 == "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041")
+            if (profile.TemplateSha256 == Qwen38FlashNextTemplateSha256)
                 profile = profile with
                 {
                     ReasoningEffortAliases = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -280,7 +284,7 @@ internal static class ProviderThinkingProfiles
             // Harmony generation builds its native preamble instead of using
             // the HF template used by /tokenize. The pinned GPT-OSS template
             // identifies this protocol; a family/model-name guess does not.
-            if (profile.TemplateSha256 == "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146")
+            if (profile.TemplateSha256 == GptOssTemplateSha256)
                 profile = profile with { SupportsExactChatCounting = false };
         }
         return profile;

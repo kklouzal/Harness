@@ -13,13 +13,13 @@ internal interface ICodexAuthenticationScopeStore
     Task<CodexAuthenticationInspectionLease> AcquireDiagnosticInspectionAsync(CancellationToken cancellationToken = default);
 }
 
-// The private, single-server Codex home has one Harness metadata owner. No CLI
-// credential files are read or changed here. A durable pending marker precedes
+// An owner's private Codex home has one Harness metadata owner: that owner's
+// native worker, the only process that runs Codex (sign-in included), so its
+// state is read once and then kept. No CLI credential files are read or changed here. A durable pending marker precedes
 // native login, so interruption between native persistence and our success
 // commit cannot attach an earlier account's continuation after a restart.
 internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : ICodexAuthenticationScopeStore
 {
-    private const int MaximumBytes = NativeAuthenticationScopeFile.MaximumBytes;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly NativeAuthenticationScopeFile _file = new(settings.HomePath, "Codex");
     private State? _state;
@@ -95,7 +95,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
         try
         {
             if (_diagnosticInspection) throw new CodexDiagnosticCapacityException();
-            var state = await LoadAsync(cancellationToken);
+            var state = Load();
             if (state.Pending is not null || _activeAttempt is not null)
                 throw new CodexAppServerProtocolException("Codex authentication scope is unsettled; complete a new sign-in before native execution.");
             checked { _users++; }
@@ -120,7 +120,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            var state = await LoadAsync(cancellationToken);
+            var state = Load();
             if (_users != 0 || _activeAttempt is not null) throw new CodexLoginCapacityException();
             if (state.Generation == long.MaxValue)
                 throw new CodexAppServerProtocolException("Codex authentication generation is exhausted.");
@@ -153,25 +153,15 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
         finally { _gate.Release(); }
     }
 
-    private async Task<State> LoadAsync(CancellationToken cancellationToken)
+    private State Load()
     {
         ThrowIfFailed();
         if (_state is not null) return _state;
         try
         {
             if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Persistent Codex authentication requires the supported Linux server.");
-            await using var stream = _file.OpenRead();
-            if (stream.Length > MaximumBytes) throw new JsonException("Scope metadata exceeds its bound.");
-            var bytes = new byte[MaximumBytes + 1];
-            var length = 0;
-            while (length < bytes.Length)
-            {
-                var read = await stream.ReadAsync(bytes.AsMemory(length), cancellationToken);
-                if (read == 0) break;
-                length += read;
-            }
-            if (length > MaximumBytes) throw new JsonException("Scope metadata exceeds its bound.");
-            using var document = JsonDocument.Parse(bytes.AsMemory(0, length), new JsonDocumentOptions
+            if (_file.ReadBounded() is not { } bytes) return _state = new(0, null);
+            using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions
             {
                 AllowDuplicateProperties = false,
                 MaxDepth = 2
@@ -195,8 +185,6 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
             }
             return _state = new(number, pendingId);
         }
-        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
-        { return _state = new(0, null); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
         {
             _failure = exception;

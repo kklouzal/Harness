@@ -284,7 +284,7 @@ public sealed partial class MemoryStorePostgreSqlTests
         foreach (var owner in new[] { fixture.OwnerA, fixture.OwnerB })
         {
             await using var scope = await OwnerDb.BeginAsync(InstanceScope.ConnectionString!, owner, CancellationToken.None);
-            Assert.False(await EmbeddingIndexProfile.LockCurrentAsync(scope.Connection, scope.Transaction, owner, before, CancellationToken.None));
+            Assert.False(await EmbeddingIndexProfile.LockCurrentAsync(scope.Connection, scope.Transaction, before, CancellationToken.None));
         }
         // Neither owner's old vectors are compared with the new space.
         Assert.Empty(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "private", 10, CancellationToken.None));

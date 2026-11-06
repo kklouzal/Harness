@@ -1105,7 +1105,7 @@ internal sealed partial class MemoryMaintenanceStore
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, run.OwnerUserId, providerFingerprint, cancellationToken))
+        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, providerFingerprint, cancellationToken))
             throw new ConsolidationProjectionChangedException();
         await using (var guard = new NpgsqlCommand("""
             SELECT id,revision FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent
@@ -1536,7 +1536,7 @@ internal sealed partial class MemoryMaintenanceStore
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, run.OwnerUserId, fingerprint, cancellationToken))
+        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, fingerprint, cancellationToken))
             throw new ConsolidationProjectionChangedException();
         var expected = pages.ToDictionary(page => page.PageId);
         await using (var sources = new NpgsqlCommand("""

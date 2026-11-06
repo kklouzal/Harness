@@ -60,7 +60,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             try
             {
                 return await NativeAsync(settings, provider, request, deadline, sessionId,
-                    native => native.ExecuteAsync(provider, request, sessionId, deadline.Token));
+                    native => native.ExecuteAsync(request, sessionId, deadline.Token));
             }
             finally { if (_contained.IsEmpty) _sessions.TryRemove(key, out _); }
         }, cancellationToken);
@@ -369,7 +369,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             return response;
         }
 
-        internal async Task<HarnessTurnResult> ExecuteAsync(ProviderConfig provider, HarnessTurnRequest request,
+        internal async Task<HarnessTurnResult> ExecuteAsync(HarnessTurnRequest request,
             string sessionId, CancellationToken token)
         {
             try

@@ -195,7 +195,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    internal async Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken)
+    public async Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT id, owner_user_id, name, type, base_url, model, request_timeout_seconds,
@@ -212,7 +212,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     }
 
     /// <summary>The owner's private preference if it has one, otherwise the instance default. A disabled choice is returned as it is: its consumers report it unavailable.</summary>
-    internal async Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    public async Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
@@ -229,7 +229,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
     }
 
-    internal async Task<ProviderConfig?> GetInstanceDefaultChatAsync(CancellationToken cancellationToken)
+    public async Task<ProviderConfig?> GetInstanceDefaultChatAsync(CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
@@ -245,43 +245,40 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
     }
 
-    Task<ProviderConfig?> IProviderRegistryReader.GetInstanceDefaultChatAsync(CancellationToken cancellationToken) =>
-        GetInstanceDefaultChatAsync(cancellationToken);
-
-    internal Task<ProviderConfig?> GetDefaultCompactionAsync(
+    public Task<ProviderConfig?> GetDefaultCompactionAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultCompactionSelector, ownerUserId, cancellationToken);
 
-    internal Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultSkillLearningSelector, ownerUserId, cancellationToken);
 
-    internal Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
+    public Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultGoalLedgerSelector, ownerUserId, cancellationToken);
 
-    internal Task<ProviderConfig?> GetDefaultEmbeddingAsync(
+    public Task<ProviderConfig?> GetDefaultEmbeddingAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultEmbeddingSelector, ownerUserId, cancellationToken);
 
-    internal Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(
+    public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultMemoryCuratorSelector, ownerUserId, cancellationToken);
 
-    internal Task<ProviderConfig?> GetDefaultSpeechToTextAsync(
+    public Task<ProviderConfig?> GetDefaultSpeechToTextAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultSpeechToTextSelector, ownerUserId, cancellationToken);
 
-    internal Task<ProviderConfig?> GetDefaultTextToSpeechAsync(
+    public Task<ProviderConfig?> GetDefaultTextToSpeechAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultTextToSpeechSelector, ownerUserId, cancellationToken);
 
-    internal Task<ProviderConfig?> GetDefaultImageGenerationAsync(
+    public Task<ProviderConfig?> GetDefaultImageGenerationAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultImageGenerationSelector, ownerUserId, cancellationToken);
@@ -307,46 +304,6 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ProviderConfig.Read(reader) : null;
     }
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetAsync(
-        Guid ownerUserId,
-        Guid providerId,
-        CancellationToken cancellationToken) => GetAsync(ownerUserId, providerId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultChatAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => GetDefaultChatAsync(ownerUserId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultCompactionAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => GetDefaultCompactionAsync(ownerUserId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken)
-        => GetDefaultSkillLearningAsync(ownerUserId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultGoalLedgerAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => GetDefaultGoalLedgerAsync(ownerUserId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultMemoryCuratorAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => GetDefaultMemoryCuratorAsync(ownerUserId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultSpeechToTextAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => GetDefaultSpeechToTextAsync(ownerUserId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultTextToSpeechAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => GetDefaultTextToSpeechAsync(ownerUserId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultImageGenerationAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => GetDefaultImageGenerationAsync(ownerUserId, cancellationToken);
-
-    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultEmbeddingAsync(
-        Guid ownerUserId,
-        CancellationToken cancellationToken) => GetDefaultEmbeddingAsync(ownerUserId, cancellationToken);
 
     /// <summary>
     /// The one import of the deployment's provider configuration, into shared instance rows, from the migration job

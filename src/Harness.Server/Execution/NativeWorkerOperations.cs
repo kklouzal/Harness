@@ -426,17 +426,32 @@ internal sealed class NativeTurnSession : IAsyncDisposable
     internal async Task<bool> SteerAsync(NativeSteerRequest request, CancellationToken cancellationToken)
     {
         var instruction = new RunSteeringInstruction(request.Content);
+        var offered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        // Registered before the write, so CompleteAsync, which closes the channel first, awaits every report of an offered one.
         var outcome = ReportAsync();
         lock (_steeringOutcomes) _steeringOutcomes.Add(outcome);
-        try { await _steering.Writer.WriteAsync(instruction, cancellationToken); return true; }
+        try
+        {
+            await _steering.Writer.WriteAsync(instruction, cancellationToken);
+            offered.SetResult(true);
+            return true;
+        }
         catch (System.Threading.Channels.ChannelClosedException)
         {
-            instruction.Close();
+            offered.SetResult(false);
             return false;
         }
+        catch
+        {
+            offered.SetResult(false);
+            throw;
+        }
 
+        // Only an offered instruction gets a frame. A refused or abandoned one is answered by this request's own outcome,
+        // and the server has already settled it: a frame naming it would be one the server never expects.
         async Task ReportAsync()
         {
+            if (!await offered.Task) return;
             var delivered = await instruction.Delivery;
             await EventAsync(next => new(next, NativeFrameTypes.Steering, Flag: delivered, Id: request.Id));
         }

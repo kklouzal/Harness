@@ -1291,7 +1291,7 @@ internal sealed partial class MemoryStore
             lease.Parameters.AddWithValue("lease_id", job.LeaseId);
             if (await lease.ExecuteScalarAsync(cancellationToken) is not Guid) return;
         }
-        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, source.OwnerUserId, provider.Fingerprint, cancellationToken)) return;
+        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, provider.Fingerprint, cancellationToken)) return;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("memory_id", Guid.NewGuid());
         command.Parameters.AddWithValue("owner_user_id", source.OwnerUserId);

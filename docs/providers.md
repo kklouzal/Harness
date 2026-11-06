@@ -566,16 +566,18 @@ flag. The native CLI owns subscription authentication, token refresh and its pri
 persistent account/session state. This provider does not extract subscription OAuth
 credentials for a generic Anthropic HTTP adapter.
 
-Choose **Claude Code** in Provider settings and connect or reconnect its account.
-Open the native HTTPS sign-in link, complete sign-in in your browser, and paste the
-complete authorization code into the temporary password field. Harness forwards it
-only to the owned native login process. The browser and server do not save it in
-provider configuration, application storage or logs. Removing a provider keeps the
-workspace's shared native account; all Claude Code provider configurations use that
-same account. Cancel waits for native termination, and uncertain cleanup prevents a
-replacement writer. Pending login expires after 15 minutes. The private state volume
-is mounted into the server and its initialization container, never the execution
-sidecar or web container.
+Connect or reconnect the account in Account → Providers. Open the native HTTPS
+sign-in link, complete sign-in in your browser, and paste the complete authorization
+code into the temporary password field. Harness forwards it only to the owned native
+login process, which runs in the owner's [Claude sign-in Pod](execution.md#claude-sign-in-pod).
+The browser and server do not save it in provider configuration, application storage
+or logs. Removing a provider keeps the owner's native account; all of that owner's
+Claude Code provider configurations use that same account. Cancel waits for native
+termination, and uncertain cleanup prevents a replacement writer. Pending login
+expires after 15 minutes. The account's private state lives in the owner's native
+home. Only the native-worker container of that owner's Pods mounts it; the server
+mounts the parent directory to create and remove homes, and the execution sidecar and
+web container never see it.
 
 Cancellation ends the sign-in interaction; it does not promise credential rollback.
 The native CLI may publish credentials before a cancelled, expired or failed outcome.
@@ -583,8 +585,12 @@ Harness refreshes the actual account after every settled outcome. If publication
 possible without verified success, the account can still appear connected while its
 execution scope remains unresolved. Complete a new sign-in before resuming execution
 or an earlier continuation. Successful managed sign-in advances the scope even when
-the email is unchanged. Manual native authentication outside Harness requires service
-quiescence and restart; it bypasses managed admission and scope tracking.
+the email is unchanged. Manual native authentication outside Harness bypasses managed
+admission and scope tracking; it requires the owner's Pods to be stopped first. A new
+worker process never resumes an earlier process's native session: Claude's continuation
+scope includes the worker process, because native account status does not prove a unique
+account and organization, so the first turn after a Pod restart rebuilds the session from
+the stored conversation.
 
 The provider uses the selected model's native catalog entry to advertise effort
 choices. Different models can expose different lists or no selectable effort;

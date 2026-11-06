@@ -31,7 +31,7 @@ internal sealed partial class MemoryMaintenanceStore
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         if (!await LockLeaseAsync(connection, transaction, run, token)) return false;
-        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, run.OwnerUserId, fingerprint, token))
+        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, fingerprint, token))
             throw new ConsolidationProjectionChangedException();
         var expected = proofs.ToDictionary(proof => proof.PageId);
         var matched = 0;

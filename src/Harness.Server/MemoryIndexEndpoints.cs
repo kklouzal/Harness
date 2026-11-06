@@ -223,7 +223,7 @@ internal sealed partial class MemoryStore
                 || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(hash,
                     System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(source.Content)))))
                 return IndexRetryResult.Conflict;
-            if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, owner, fingerprint, token))
+            if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, fingerprint, token))
                 return IndexRetryResult.Conflict;
             await using var remove = new NpgsqlCommand("DELETE FROM agent_memories WHERE source_message_id=ANY(@ready)", connection, transaction);
             remove.Parameters.AddWithValue("ready", NpgsqlDbType.Array | NpgsqlDbType.Uuid, readyIds);
