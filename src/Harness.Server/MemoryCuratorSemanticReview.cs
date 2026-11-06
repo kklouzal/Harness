@@ -164,9 +164,9 @@ internal static class MemoryCuratorSemanticReview
             { MaxDepth = 8, AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
             var root = document.RootElement;
             MemoryWikiValidation.ValidateModelText(root);
-            if (!HasProperties(root, ["assessment"])) throw InvalidResponse();
+            if (!MemoryCuratorWorker.HasExactProperties(root, ["assessment"])) throw InvalidResponse();
             var assessment = root.GetProperty("assessment");
-            if (!HasProperties(assessment, ["approved", "issues"])
+            if (!MemoryCuratorWorker.HasExactProperties(assessment, ["approved", "issues"])
                 || assessment.GetProperty("approved").ValueKind is not (JsonValueKind.True or JsonValueKind.False)
                 || assessment.GetProperty("issues").ValueKind != JsonValueKind.Array)
                 throw InvalidResponse();
@@ -179,7 +179,7 @@ internal static class MemoryCuratorSemanticReview
             var issues = new List<Issue>(reportedIssues.GetArrayLength());
             foreach (var issue in reportedIssues.EnumerateArray())
             {
-                if (!HasProperties(issue, ["operationIndex", "code"])
+                if (!MemoryCuratorWorker.HasExactProperties(issue, ["operationIndex", "code"])
                     || issue.GetProperty("operationIndex").ValueKind != JsonValueKind.Number
                     || !issue.GetProperty("operationIndex").TryGetInt32(out var index)
                     || index < 0 || index >= operationCount
@@ -200,15 +200,6 @@ internal static class MemoryCuratorSemanticReview
     internal static string FeedbackFor(string code) => FeedbackByCode.TryGetValue(code, out var feedback)
         ? feedback
         : throw new ArgumentException("Unknown semantic review issue code.", nameof(code));
-
-    private static bool HasProperties(JsonElement value, string[] expected)
-    {
-        if (value.ValueKind != JsonValueKind.Object) return false;
-        var names = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var property in value.EnumerateObject())
-            if (!names.Add(property.Name) || !expected.Contains(property.Name, StringComparer.Ordinal)) return false;
-        return names.Count == expected.Length;
-    }
 
     private static void ValidateOperationCount(int operationCount)
     {

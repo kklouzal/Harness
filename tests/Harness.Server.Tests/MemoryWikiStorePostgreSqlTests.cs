@@ -725,7 +725,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.All(claims, item => Assert.NotEqual(Guid.Empty, item.LeaseId));
 
             var staleClaims = claims.Select(item => item with { LeaseId = Guid.NewGuid() }).ToArray();
-            Assert.False(await queue.RetryBatchAsync(staleClaims, "stale worker"));
+            Assert.False(await queue.RetryOrFailBatchAsync(staleClaims, "stale worker", MemoryCuratorWorker.MaxAttempts));
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync();
@@ -736,7 +736,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 Assert.Equal(2L, await count.ExecuteScalarAsync());
             }
 
-            Assert.True(await queue.RetryBatchAsync(claims, "retry"));
+            Assert.True(await queue.RetryOrFailBatchAsync(claims, "retry", MemoryCuratorWorker.MaxAttempts));
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync();
@@ -978,11 +978,11 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.Single(claims.Select(item => item.LeaseId).Distinct());
 
             var stale = claims.Select(item => item with { LeaseId = Guid.NewGuid() }).ToArray();
-            Assert.False(await queue.RetryBatchAsync(stale, "stale"));
+            Assert.False(await queue.RetryOrFailBatchAsync(stale, "stale", MemoryCuratorWorker.MaxAttempts));
             Assert.Equal(2L, await CandidateCount(connectionString,
                 claims.Select(item => item.Id).ToArray(), "processing"));
-            Assert.True(await queue.RetryBatchAsync(claims, "retry"));
-            Assert.False(await queue.RetryBatchAsync(claims, "replay"));
+            Assert.True(await queue.RetryOrFailBatchAsync(claims, "retry", MemoryCuratorWorker.MaxAttempts));
+            Assert.False(await queue.RetryOrFailBatchAsync(claims, "replay", MemoryCuratorWorker.MaxAttempts));
             await MakeAvailable(connectionString, claims.Select(item => item.Id).ToArray());
 
             var retryClaims = await queue.ClaimBatchAsync(10);

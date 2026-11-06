@@ -316,7 +316,7 @@ internal sealed class MemoryCuratorWorker(
                 remainingRepairs = repaired ? 0 : 1,
                 existingPages = context.Select(page => page.Payload),
                 existingMemories = memories,
-                existingLint = context.SelectMany(page => MemoryWikiEditorial.Inspect(page.Path, page.Payload.Title, page.Payload.Markdown).Issues).Take(24)
+                existingLint = context.SelectMany(page => MemoryWikiEditorial.Inspect(page.Path, page.Payload.Markdown).Issues).Take(24)
             };
             var source = JsonSerializer.Serialize(sourcePayload, MemoryWikiEditorial.Json);
             var content = await CompleteAsync(providerAdapters, provider, source, token, history,
@@ -916,7 +916,8 @@ internal sealed class MemoryCuratorWorker(
         }
     }
 
-    private static bool HasExactProperties(JsonElement element, string[] names)
+    // An object with exactly these property names, each once. Shared by every memory decision parser.
+    internal static bool HasExactProperties(JsonElement element, IReadOnlyList<string> names)
     {
         if (element.ValueKind != JsonValueKind.Object) return false;
         var expected = names.ToHashSet(StringComparer.Ordinal);
