@@ -24,6 +24,7 @@ import {
   cloakAttachmentKind,
   cloakCardProjection,
   compactForumRecoveryState,
+  recoverForumTarget,
   consumeVoiceFrames,
   createBindingRuntime,
   createForumPollingRuntime,
@@ -1920,6 +1921,84 @@ test('forum recovery compacts cursors outside the overlap without replaying old 
   assert.equal(target.postCursors.get('future'), 130)
   assert.equal(target.postCursors.get('reactivated') ?? target.scanFloor, 110)
   assert.throws(() => compactForumRecoveryState({}, [], 110), /Invalid Cloak/)
+})
+
+// A forum whose posts are listed newest first and whose history pages return the oldest rows after
+// `after`, as Cloak's do. Each post's messages are one millisecond apart from `start`.
+function recoveryForum(posts) {
+  const histories = new Map(posts.map(({ postId, start, count }) => [postId,
+    Array.from({ length: count }, (_, index) => ({
+      messageId: `${postId}-${index + 1}`, createdAt: new Date(start + index),
+    }))]))
+  return {
+    fetchForumPosts: async () => ({
+      posts: posts.map(({ postId, start, count, ...rest }) => ({
+        postId, lastActiveAt: new Date(start + count - 1), ...rest,
+      })),
+      hasMore: false,
+    }),
+    fetchMessages: async (_scope, _forum, { after, limit, postId }) =>
+      histories.get(postId).filter((message) => message.createdAt > after).slice(0, limit),
+  }
+}
+
+function recoveryTarget() {
+  return { scopeId: 'server', conversationId: 'forum', scanFloor: 0,
+    postCursors: new Map(), starterIds: new Set() }
+}
+
+test('forum recovery past a post\'s page bound keeps the cursor reached and finishes on later polls', async () => {
+  const client = recoveryForum([
+    { postId: 'big', start: 1001, count: 450 },
+    { postId: 'small', start: 501, count: 3 },
+  ])
+  const target = recoveryTarget()
+  const ingested = []
+  const options = {
+    alreadySeen: (messageId) => ingested.includes(messageId),
+    ingest: (message) => { ingested.push(message.messageId); return true },
+    maximumHistoryPages: 2,
+  }
+  const pollStartedAt = 1_000_000
+  // The first poll reads the big post's first two pages and still recovers the older post.
+  assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt, options),
+    { postCount: 2, recovered: 203 })
+  assert.equal(target.postCursors.get('big'), 1200)
+  // The floor may not pass the unfinished post, or the next listing would skip it.
+  assert.equal(target.scanFloor, 1200)
+  assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt + 2_000, options),
+    { postCount: 2, recovered: 200 })
+  assert.equal(target.scanFloor, 1400)
+  assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt + 4_000, options),
+    { postCount: 2, recovered: 50 })
+  assert.equal(target.scanFloor, pollStartedAt + 4_000 - 60_000)
+  assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt + 6_000, options),
+    { postCount: 2, recovered: 0 })
+  // Every message once, each post's in order.
+  assert.deepEqual(ingested.filter((id) => id.startsWith('big-')),
+    Array.from({ length: 450 }, (_, index) => `big-${index + 1}`))
+  assert.deepEqual(ingested.filter((id) => id.startsWith('small-')), ['small-1', 'small-2', 'small-3'])
+})
+
+test('forum recovery still fails the forum closed on transient errors and malformed starters', async () => {
+  const options = { alreadySeen: () => false, ingest: () => true, maximumHistoryPages: 2 }
+  const failures = [
+    [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
+      fetchMessages: async () => null }, /invalid forum history/],
+    [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
+      fetchMessages: async () => Array.from({ length: 100 }, (_, index) => ({
+        messageId: `stale-${index}`, createdAt: new Date(0) })) }, /did not advance its cursor/],
+    [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
+      fetchMessages: async () => { throw new Error('network down') } }, /network down/],
+    [recoveryForum([{ postId: 'post', start: 10, count: 1, serverId: 'server',
+      forumChannelId: 'forum', starterMessageId: 'starter', starterContent: 'hello', authorId: '' }]),
+    /invalid forum starter message/],
+  ]
+  for (const [client, error] of failures) {
+    const target = recoveryTarget()
+    await assert.rejects(() => recoverForumTarget(client, target, 1_000_000, options), error)
+    assert.equal(target.scanFloor, 0)
+  }
 })
 
 test('activity history recovery scopes thread and forum-post targets to their parents', () => {

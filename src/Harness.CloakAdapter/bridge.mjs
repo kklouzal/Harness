@@ -3600,6 +3600,8 @@ export async function findForumPost(
 // One recovery pass over a forum target: lists posts active since the scan floor, ingests each
 // one's starter and the history after its cursor, then compacts the target's state. Returns null
 // when isCurrent() turns false (the runtime was replaced); errors propagate and leave the floor.
+// A post with more history than maximumHistoryPages keeps the cursor it reached and continues on
+// the next pass, so a long backlog finishes over several polls instead of failing every poll.
 export async function recoverForumTarget(activeClient, target, pollStartedAt, {
   isCurrent = () => true, alreadySeen, ingest,
   maximumHistoryPages = MAX_FORUM_HISTORY_RECOVERY_PAGES,
@@ -3609,6 +3611,7 @@ export async function recoverForumTarget(activeClient, target, pollStartedAt, {
       || !Number.isSafeInteger(maximumHistoryPages) || maximumHistoryPages < 1)
     throw new Error('Invalid Cloak forum recovery pass.')
   let recovered = 0
+  let unfinishedCursor = Number.POSITIVE_INFINITY
   const posts = await fetchForumRecoveryPosts(
     activeClient, target.scopeId, target.conversationId, target.scanFloor)
   if (!isCurrent()) return null
@@ -3664,17 +3667,20 @@ export async function recoverForumTarget(activeClient, target, pollStartedAt, {
         throw new Error('Cloak forum history recovery did not advance its cursor.')
       historyCursor = batch.newest
     }
-    if (!historyComplete) {
-      const error = new Error(
-        'Cloak forum history recovery exceeded its bounded page limit.')
-      error.retryable = false
-      throw error
+    if (historyComplete) {
+      target.postCursors.set(post.postId, Math.max(historyCursor, starterObservedAt))
+    } else {
+      // Every full page advanced the cursor, so it is past `previous`. Rows after it are
+      // read on the next pass, oldest first, so none is skipped.
+      target.postCursors.set(post.postId, historyCursor)
+      unfinishedCursor = Math.min(unfinishedCursor, historyCursor)
     }
-    target.postCursors.set(post.postId,
-      Math.max(historyCursor, starterObservedAt))
   }
   if (!isCurrent()) return null
-  compactForumRecoveryState(target, posts, pollStartedAt - FORUM_POLL_OVERLAP_MS)
+  // The floor stays at or below an unfinished post's cursor: that post's activity is newer, so
+  // the next listing still returns it and compaction keeps its cursor.
+  compactForumRecoveryState(target, posts,
+    Math.min(pollStartedAt - FORUM_POLL_OVERLAP_MS, unfinishedCursor))
   return { postCount: posts.length, recovered }
 }
 
