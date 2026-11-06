@@ -27,6 +27,7 @@ internal static class WorkspaceFileSystem
     private const ushort OwnerExecute = 0x40;
     private const uint StatxUid = 0x0008;
     private const uint StatxModificationTime = 0x0040;
+    private const uint StatxMountId = 0x1000;
     private const ushort FileTypeMask = 0xf000;
     private const ushort RegularFileType = 0x8000;
     private const int ErrorNotPermitted = 1;
@@ -250,41 +251,52 @@ internal static class WorkspaceFileSystem
         catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return null; }
     }
 
+    internal const string RetirementDirectoryName = ".harness-retirements";
+
     // Service-owned retirement storage is outside every GUID agent workspace.
     // Refuse an existing directory with different ownership/permissions rather
     // than adopting or changing it. Each component is resolved on an owned fd.
     internal static DirectoryHandle OpenRetirementDestination(string root, Guid attachmentId, string fileName)
     {
         RequireLinux();
-        var current = OpenWorkspace(root);
+        using var workspace = OpenWorkspace(root);
+        return OpenRetirementDirectory(workspace, attachmentId, fileName, privateMode: true);
+    }
+
+    private static DirectoryHandle OpenRetirementDirectory(SafeFileHandle root, Guid attachmentId, string fileName,
+        bool privateMode)
+    {
+        SafeFileHandle? current = null;
         try
         {
-            foreach (var component in new[] { ".harness-retirements", attachmentId.ToString("D") })
+            foreach (var component in new[] { RetirementDirectoryName, attachmentId.ToString("D") })
             {
-                if (MkdirAt(current, component, 0x1c0) != 0)
+                var parent = current ?? root;
+                if (MkdirAt(parent, component, 0x1c0) != 0)
                 {
                     var error = Marshal.GetLastPInvokeError();
                     if (error != ErrorAlreadyExists)
                         throw NativeIOException("Could not create private attachment retirement directory", error);
                 }
-                var next = OpenAt2Handle(current, component, OPath | ODirectory | OCloexec, 0);
+                var next = OpenAt2Handle(parent, component, OPath | ODirectory | OCloexec, 0);
                 try
                 {
                     const uint requested = StatxType | StatxMode | StatxUid;
                     if (Statx(next, "", AtEmptyPath, requested, out var metadata) != 0)
                         throw NativeIOException("Could not inspect private attachment retirement directory");
-                    if ((metadata.Mask & requested) != requested
-                        || (metadata.Mode & FileTypeMask) != 0x4000
-                        || (metadata.Mode & 0x0fff) != 0x1c0 || metadata.Uid != GetEffectiveUserId())
+                    if ((metadata.Mask & StatxType) == 0 || (metadata.Mode & FileTypeMask) != 0x4000)
+                        throw new IOException("Attachment retirement directory must be a directory.");
+                    if (privateMode && ((metadata.Mask & requested) != requested
+                        || (metadata.Mode & 0x0fff) != 0x1c0 || metadata.Uid != GetEffectiveUserId()))
                         throw new IOException("Attachment retirement directory must be service-owned mode 0700.");
                 }
                 catch { next.Dispose(); throw; }
-                current.Dispose();
+                current?.Dispose();
                 current = next;
             }
-            return new DirectoryHandle(current, fileName);
+            return new DirectoryHandle(current!, fileName);
         }
-        catch { current.Dispose(); throw; }
+        catch { current?.Dispose(); throw; }
     }
 
     // Publication staging. A prepared file is published by renameat2 from its source name, so
@@ -509,6 +521,24 @@ internal static class WorkspaceFileSystem
         {
             try { return OpenExistingDirectory(name); }
             catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return null; }
+        }
+
+        // A remote project's retirement quarantine, opened on its worktrees directory (the share). A share's
+        // modes and owners are the mount's (SMB dir_mode, uid) or the server's mapping (NFS squashing), so they
+        // prove nothing; like the publication staging beside it, it is private because no sandbox policy grants
+        // worktrees/ itself. No link is followed and no mount crossed below this directory.
+        internal DirectoryHandle OpenShareRetirementDestination(Guid attachmentId, string fileName) =>
+            OpenRetirementDirectory(_handle, attachmentId, fileName, privateMode: false);
+
+        // The mount this directory is on. renameat2 never moves an entry between mounts (EXDEV), even of one
+        // filesystem, so equal mount IDs are what a rename between two directories needs.
+        internal ulong MountId()
+        {
+            if (Statx(_handle, "", AtEmptyPath, StatxMountId, out var metadata) != 0)
+                throw NativeIOException("Could not inspect the mount of a workspace directory");
+            if ((metadata.Mask & StatxMountId) == 0)
+                throw new IOException("The kernel did not report the mount of a workspace directory.");
+            return metadata.MountId;
         }
 
         // The caller keeps this descriptor alive through lazy enumeration. The
@@ -822,7 +852,8 @@ internal static class WorkspaceFileSystem
         }
 
         // Atomic ownership capture. No overwrite, symlink following or EXDEV
-        // fallback; a new original name after this move is never ours to delete.
+        // fallback (the caller picks a destination on the source's mount); a new
+        // original name after this move is never ours to delete.
         internal bool TryMoveTo(DirectoryHandle destination)
         {
             if (RenameAt2(_handle, FileName, destination._handle, destination.FileName, RenameNoReplace) == 0)
@@ -1027,6 +1058,7 @@ internal static class WorkspaceFileSystem
         [FieldOffset(40)] internal ulong Size;
         [FieldOffset(48)] internal ulong Blocks;
         [FieldOffset(112)] internal long ModificationSeconds; // stx_mtime.tv_sec
+        [FieldOffset(144)] internal ulong MountId; // stx_mnt_id (STATX_MNT_ID, Linux 5.8)
     }
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

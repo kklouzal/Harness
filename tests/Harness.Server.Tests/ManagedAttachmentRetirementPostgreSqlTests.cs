@@ -647,7 +647,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         Assert.Equal(1L, (await fixture.Store.GetStatusAsync(fixture.Copy.OwnerUserId)).BlockedManagedCopyRetirements);
         File.SetUnixFileMode(privateRoot.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         // An operator preserves/inspects the original then captures it safely.
-        // The exhausted unowned nonce never authorizes automatic public retry.
+        // Exhausted automatic attempts never retry on their own.
         using (var destination = WorkspaceFileSystem.OpenRetirementDestination(fixture.Root.FullName, fixture.Copy.Id, fixture.Copy.FileName))
         using (var source = WorkspaceFileSystem.OpenParent(fixture.AgentWorkspace, fixture.Copy.WorkspacePath, false))
             Assert.True(source.TryMoveTo(destination));
@@ -656,6 +656,34 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         Assert.Equal(8, await fixture.ScalarAsync<int>("SELECT automatic_attempts FROM managed_attachment_retirements WHERE attachment_id=@id"));
         Assert.False(File.Exists(fixture.SourcePath));
         Assert.Equal(0L, (await fixture.Store.GetStatusAsync(fixture.Copy.OwnerUserId)).PendingManagedCopyRetirements);
+    }
+
+    // A capture intent is never released, so a definite failure before the original is touched (here an unusable private
+    // directory; for a remote project's copy it was a quarantine on another mount) must leave none behind: once corrected, the next
+    // automatic attempt captures and finishes instead of blocking the copy as capture_unconfirmed for good.
+    [PostgreSqlFact]
+    public async Task AFailureBeforeTheCaptureIntentLeavesNoneSoALaterAttemptFinishes()
+    {
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Native attachment retirement requires Linux openat2/renameat2.");
+        await using var fixture = await Fixture.CreateAsync(project: Guid.NewGuid());
+        await fixture.RetireAsync();
+        var privateRoot = Directory.CreateDirectory(Path.Combine(fixture.Root.FullName, ".harness-retirements"));
+        File.SetUnixFileMode(privateRoot.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.GroupRead);
+        var failed = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
+            fixture.ConnectionString, fixture.Roots, fixture.Copy, explicitReconciliation: false, CancellationToken.None));
+        Assert.Equal("cleanup_unavailable", failed.ErrorCode);
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT capture_attempt_id IS NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
+        Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(fixture.SourcePath));
+
+        File.SetUnixFileMode(privateRoot.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        await fixture.ExecuteAsync("UPDATE managed_attachment_retirements SET available_at=clock_timestamp()-interval '1 second' WHERE attachment_id=@id");
+        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Roots, fixture.Copy,
+            explicitReconciliation: false, CancellationToken.None));
+        Assert.False(File.Exists(fixture.SourcePath));
+        Assert.False(File.Exists(fixture.QuarantinePath));
+        Assert.Equal(2, await fixture.ScalarAsync<int>("SELECT automatic_attempts FROM managed_attachment_retirements WHERE attachment_id=@id"));
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
     }
 
     [PostgreSqlFact]

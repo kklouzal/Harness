@@ -111,7 +111,7 @@ The first reserved-headroom and summary-target values can be seeded from the dep
 
 ## Container paths and toolchain
 
-`Workspaces:RootPath` is the managed root: each owner's tree is `users/<owner>` beneath it, and `.harness-retirements` stays directly in it, outside every owner's tree. The server creates an owner's tree only when `.harness-backing` exists in the root and `users` is provisioned, so an unmounted store is unavailable rather than empty.
+`Workspaces:RootPath` is the managed root: each owner's tree is `users/<owner>` beneath it, and `.harness-retirements` stays directly in it, outside every owner's tree (a remote project's copies are retired on its share instead, see [Media](media.md#retiring-staged-copies)). The server creates an owner's tree only when `.harness-backing` exists in the root and `users` is provisioned, so an unmounted store is unavailable rather than empty.
 
 `Execution:*` configures owner Pods ([Owner Pods](execution.md#owner-pods)). With `Execution:Namespace` absent, as under Compose, execution reports unsupported. Otherwise `Node`, `ExecutionImage`, `NativeImage`, `HostWorkspaceRoot`, `HostNativeRoot`, `HostControlRoot`, `HostToolsRoot`, `ServerNativeRoot` and `ServerControlRoot` are required; `MaximumActivePods` (6), `MaximumSignInPods` (2), `IdleTimeoutSeconds` (600), `StartupDeadlineSeconds` (120) and `TerminationGraceSeconds` (60) are optional. Host paths are what Pods mount, the others what the server sees. A `ServerControlRoot` that would make any control socket's complete path longer than 107 bytes stops the server at start: there is no other transport.
 
