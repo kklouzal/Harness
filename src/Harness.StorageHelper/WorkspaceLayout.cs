@@ -105,7 +105,7 @@ internal static class WorkspaceLayout
             throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.MountConflict, 409,
                 "The project mount point changed while it was being prepared; refusing to mount.");
         // The unmounted mount point is root-owned mode 0000: while the share is absent, the
-        // server and sidecar (uid 1654) get EACCES there instead of silently writing local files.
+        // server and execution containers (uid 1654) get EACCES there instead of silently writing local files.
         Native.SetOwnerAndMode(point, options.GuardUserId, options.GuardGroupId, (uint)options.GuardMode);
     }
 

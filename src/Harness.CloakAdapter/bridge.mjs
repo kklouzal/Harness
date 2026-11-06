@@ -3597,6 +3597,93 @@ export async function findForumPost(
     (posts, hasMore) => posts.find((post) => post?.postId === postId) ?? (hasMore ? undefined : null))
 }
 
+// One recovery pass over a forum target: lists posts active since the scan floor, ingests each
+// one's starter and the history after its cursor, then compacts the target's state. Returns null
+// when isCurrent() turns false (the runtime was replaced); errors propagate and leave the floor.
+// A post with more history than maximumHistoryPages keeps the cursor it reached and continues on
+// the next pass, so a long backlog finishes over several polls instead of failing every poll.
+export async function recoverForumTarget(activeClient, target, pollStartedAt, {
+  isCurrent = () => true, alreadySeen, ingest,
+  maximumHistoryPages = MAX_FORUM_HISTORY_RECOVERY_PAGES,
+} = {}) {
+  if (!Number.isFinite(pollStartedAt) || typeof alreadySeen !== 'function'
+      || typeof ingest !== 'function' || typeof isCurrent !== 'function'
+      || !Number.isSafeInteger(maximumHistoryPages) || maximumHistoryPages < 1)
+    throw new Error('Invalid Cloak forum recovery pass.')
+  let recovered = 0
+  let unfinishedCursor = Number.POSITIVE_INFINITY
+  const posts = await fetchForumRecoveryPosts(
+    activeClient, target.scopeId, target.conversationId, target.scanFloor)
+  if (!isCurrent()) return null
+  for (const post of posts) {
+    if (!isCurrent()) return null
+    const activeAt = forumPostActivityAt(post)
+    if (activeAt === null) continue
+    const previous = target.postCursors.get(post.postId)
+      ?? target.scanFloor
+    if (activeAt <= previous) continue
+    let starterObservedAt = previous
+    if (!target.starterIds.has(post.postId)) {
+      const starter = forumStarterMessage(post, activeClient)
+      const starterAt = starter?.createdAt instanceof Date
+        ? starter.createdAt.getTime() : NaN
+      if (starter === null || !Number.isFinite(starterAt)
+          || starterAt <= previous) {
+        if (post.starterContent != null) target.starterIds.add(post.postId)
+      } else {
+        const alreadyObserved = alreadySeen(starter.messageId)
+        const accepted = alreadyObserved || ingest(starter)
+        target.starterIds.add(post.postId)
+        starterObservedAt = Math.max(starterObservedAt, starterAt)
+        if (!alreadyObserved && accepted) recovered++
+      }
+    }
+    let historyCursor = previous
+    let historyComplete = false
+    for (let historyPage = 0;
+      historyPage < maximumHistoryPages; historyPage++) {
+      const messages = await activeClient.fetchMessages(
+        target.scopeId, target.conversationId, {
+          after: new Date(historyCursor), limit: 100, postId: post.postId,
+        })
+      if (!isCurrent()) return null
+      if (!Array.isArray(messages) || messages.length > 100)
+        throw new Error('Cloak returned invalid forum history.')
+      // Advance only through rows actually observed. Post metadata can
+      // commit before its history row, and `after` returns the oldest
+      // bounded page first; never jump directly to lastActiveAt.
+      const batch = forumRecoveryBatch(messages, historyCursor)
+      for (const message of batch.messages) {
+        if (alreadySeen(message.messageId)) continue
+        if (ingest({ ...message, postId: post.postId,
+          forumChannelId: target.conversationId })) recovered++
+      }
+      if (messages.length < 100) {
+        historyCursor = batch.newest
+        historyComplete = true
+        break
+      }
+      if (batch.newest <= historyCursor)
+        throw new Error('Cloak forum history recovery did not advance its cursor.')
+      historyCursor = batch.newest
+    }
+    if (historyComplete) {
+      target.postCursors.set(post.postId, Math.max(historyCursor, starterObservedAt))
+    } else {
+      // Every full page advanced the cursor, so it is past `previous`. Rows after it are
+      // read on the next pass, oldest first, so none is skipped.
+      target.postCursors.set(post.postId, historyCursor)
+      unfinishedCursor = Math.min(unfinishedCursor, historyCursor)
+    }
+  }
+  if (!isCurrent()) return null
+  // The floor stays at or below an unfinished post's cursor: that post's activity is newer, so
+  // the next listing still returns it and compaction keeps its cursor.
+  compactForumRecoveryState(target, posts,
+    Math.min(pollStartedAt - FORUM_POLL_OVERLAP_MS, unfinishedCursor))
+  return { postCount: posts.length, recovered }
+}
+
 export function compactForumRecoveryState(target, posts, nextScanFloor) {
   if (!(target?.postCursors instanceof Map) || !(target?.starterIds instanceof Set)
       || !Number.isFinite(target.scanFloor) || !Array.isArray(posts)
@@ -6589,80 +6676,18 @@ async function start(raw) {
     if (stopping || !isCurrent()) return
       for (const target of forumTargets.values()) {
         if (!isCurrent()) return
-        let recovered = 0
         try {
-          const pollStartedAt = Date.now()
-          const posts = await fetchForumRecoveryPosts(
-            activeClient, target.scopeId, target.conversationId, target.scanFloor)
-          if (!isCurrent()) return
-          for (const post of posts) {
-            if (!isCurrent()) return
-            const activeAt = forumPostActivityAt(post)
-            if (activeAt === null) continue
-            const previous = target.postCursors.get(post.postId)
-              ?? target.scanFloor
-            if (activeAt <= previous) continue
-            let starterObservedAt = previous
-            if (!target.starterIds.has(post.postId)) {
-              const starter = forumStarterMessage(post, activeClient)
-              const starterAt = starter?.createdAt instanceof Date
-                ? starter.createdAt.getTime() : NaN
-              if (starter === null || !Number.isFinite(starterAt)
-                  || starterAt <= previous) {
-                if (post.starterContent != null) target.starterIds.add(post.postId)
-              } else {
-                const alreadyObserved = recentMessages.has(starter.messageId)
-                const accepted = alreadyObserved || ingestMessage(starter, true)
-                target.starterIds.add(post.postId)
-                starterObservedAt = Math.max(starterObservedAt, starterAt)
-                if (!alreadyObserved && accepted) recovered++
-              }
-            }
-            let historyCursor = previous
-            let historyComplete = false
-            for (let historyPage = 0;
-              historyPage < MAX_FORUM_HISTORY_RECOVERY_PAGES; historyPage++) {
-              const messages = await activeClient.fetchMessages(
-                target.scopeId, target.conversationId, {
-                  after: new Date(historyCursor), limit: 100, postId: post.postId,
-                })
-              if (!isCurrent()) return
-              if (!Array.isArray(messages) || messages.length > 100)
-                throw new Error('Cloak returned invalid forum history.')
-              // Advance only through rows actually observed. Post metadata can
-              // commit before its history row, and `after` returns the oldest
-              // bounded page first; never jump directly to lastActiveAt.
-              const batch = forumRecoveryBatch(messages, historyCursor)
-              for (const message of batch.messages) {
-                if (recentMessages.has(message.messageId)) continue
-                if (ingestMessage({ ...message, postId: post.postId,
-                  forumChannelId: target.conversationId }, true)) recovered++
-              }
-              if (messages.length < 100) {
-                historyCursor = batch.newest
-                historyComplete = true
-                break
-              }
-              if (batch.newest <= historyCursor)
-                throw new Error('Cloak forum history recovery did not advance its cursor.')
-              historyCursor = batch.newest
-            }
-            if (!historyComplete) {
-              const error = new Error(
-                'Cloak forum history recovery exceeded its bounded page limit.')
-              error.retryable = false
-              throw error
-            }
-            target.postCursors.set(post.postId,
-              Math.max(historyCursor, starterObservedAt))
-          }
-          if (!isCurrent()) return
-          compactForumRecoveryState(
-            target, posts, pollStartedAt - FORUM_POLL_OVERLAP_MS)
+          const pass = await recoverForumTarget(activeClient, target, Date.now(), {
+            isCurrent,
+            alreadySeen: (messageId) => recentMessages.has(messageId),
+            ingest: (message) => ingestMessage(message, true),
+          })
+          if (pass === null) return
+          const { postCount, recovered } = pass
           if (!target.reported || target.lastError !== null || recovered > 0) emit({
             type: 'forum_poll', scopeId: target.scopeId,
             conversationId: target.conversationId,
-            postCount: posts.length, recoveredCount: recovered,
+            postCount, recoveredCount: recovered,
           })
           target.reported = true
           target.lastError = null

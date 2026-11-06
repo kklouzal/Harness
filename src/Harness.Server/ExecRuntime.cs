@@ -22,7 +22,7 @@ internal interface IExecRuntime
         throw new NotSupportedException("Runtime does not implement fenced background execution; no command was sent.");
     Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token) =>
         throw new NotSupportedException("Runtime does not implement sandboxed git execution; no command was sent.");
-    // One compression attempt in the sidecar, under its own launcher root (companion specification 16.3).
+    // One compression attempt in the owner's execution container, under its own launcher root (companion specification 16.3).
     Task<MediaCompressionOutcome> CompressMediaAsync(MediaCompressionAttempt attempt, CancellationToken token) =>
         throw new NotSupportedException("Runtime does not implement media compression; nothing was run.");
     // Optional metadata; older/test runtimes must not substitute host resources.
@@ -464,7 +464,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             InteractiveRetention.Window), RuntimeResponseGrace, cancellationToken);
     }
 
-    // GitRunnerClient validates requests before transport; the sidecar
+    // GitRunnerClient validates requests before transport; the execution runtime
     // validates them again at its own boundary.
     public async Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token)
     {

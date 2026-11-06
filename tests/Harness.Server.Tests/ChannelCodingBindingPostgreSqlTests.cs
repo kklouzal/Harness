@@ -559,8 +559,8 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         internal const string Type = "test-coding-channel";
         internal static readonly byte[] AttachmentBytes = "crash log\n"u8.ToArray();
 
-        public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Stream destination,
-            CancellationToken cancellationToken) => destination.WriteAsync(AttachmentBytes, cancellationToken).AsTask();
+        public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Func<long, Stream> openDestination,
+            CancellationToken cancellationToken) => openDestination(AttachmentBytes.Length).WriteAsync(AttachmentBytes, cancellationToken).AsTask();
 
         public ChannelPluginDescriptor Descriptor { get; } = new(
             Type,

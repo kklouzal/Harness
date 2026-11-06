@@ -1,7 +1,7 @@
 /// <summary>
 /// One execution root per conversation: the agent workspace, or the coding conversation's project
 /// worktree. Every server-side derivation of "where this conversation's tools and commands run"
-/// goes through <see cref="ExecutionRootResolver"/>, and the sidecar maps the same
+/// goes through <see cref="ExecutionRootResolver"/>, and the execution runtime maps the same
 /// <see cref="ExecRootDescriptor"/> to the same layout (<see cref="ExecutionRootLayout"/>), so the
 /// server never sends raw filesystem paths across the execution boundary.
 /// </summary>
@@ -277,7 +277,7 @@ internal sealed record ExecRootDescriptor(
     internal static ExecRootDescriptor Project(Guid ownerUserId, Guid agentId, Guid projectId) =>
         new(ProjectKind, agentId, projectId) { OwnerUserId = ownerUserId };
 
-    /// <summary>Strict boundary validation; the sidecar never trusts the server's shape.</summary>
+    /// <summary>Strict boundary validation; the execution runtime never trusts the server's shape.</summary>
     internal static void Validate(ExecRootDescriptor? root, bool allowAgent, bool allowWorktree, bool allowProject)
     {
         if (root is null) throw new ArgumentException("Execution root descriptor is required.");

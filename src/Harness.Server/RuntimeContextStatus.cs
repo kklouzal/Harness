@@ -54,7 +54,7 @@ internal sealed class RuntimeContextStatusService(
             || exception is OperationCanceledException && deadline.IsCancellationRequested)
         {
             // Optional diagnostic failure is explicitly unknown, never a fabricated budget.
-            // Cache failures too so an unavailable sidecar does not delay every conversation.
+            // Cache failures too so an unavailable execution runtime does not delay every conversation.
             return ExecutionResourceBudget.Unknown;
         }
     }

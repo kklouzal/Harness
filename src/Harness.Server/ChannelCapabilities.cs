@@ -207,10 +207,13 @@ internal sealed record ChannelAttachmentUpload(
 
 internal interface IChannelInboundAttachmentsCapability
 {
+    // The adapter calls openDestination once, with the file's exact byte length, before writing exactly that many
+    // bytes to the stream it returns, so the caller can hold the file in one buffer of its size. The caller owns
+    // the stream; the adapter does not use it after the returned task completes.
     Task DownloadAsync(
         ChannelAccountContext account,
         ChannelAttachmentReference attachment,
-        Stream destination,
+        Func<long, Stream> openDestination,
         CancellationToken cancellationToken);
 }
 

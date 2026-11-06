@@ -1,7 +1,7 @@
 using System.Net.Sockets;
 
-// HTTP to a local control service listening on a Unix domain socket (the execution
-// runtime sidecar, the storage-mount helper). Every connection goes to the socket;
+// HTTP to a local control service listening on a Unix domain socket (an owner Pod's
+// execution runtime, the storage-mount helper). Every connection goes to the socket;
 // the request URI's host is only a label.
 internal static class UnixSocketHttp
 {

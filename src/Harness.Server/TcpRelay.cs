@@ -8,7 +8,7 @@ using Microsoft.AspNetCore.Http.Features;
 
 /// <summary>
 /// A raw TCP connection made from the owner's execution Pod (docs/design/ssh-implementation.md section 2), so the
-/// cluster's network policy decides what it may reach. The sidecar dials and pumps bytes; it never sees what the
+/// cluster's network policy decides what it may reach. The execution runtime dials and pumps bytes; it never sees what the
 /// bytes mean. The server reaches it over the generation's control socket with an HTTP/1.1 Upgrade.
 /// </summary>
 internal static partial class TcpRelay
@@ -42,7 +42,7 @@ internal static partial class TcpRelay
     [GeneratedRegex(@"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$")]
     private static partial Regex HostName();
 
-    // ---- Sidecar side ----
+    // ---- Execution-runtime side ----
 
     private static int _open;
 
@@ -188,7 +188,7 @@ internal static partial class TcpRelay
 
     /// <summary>
     /// Opens a relay on the generation's control socket. Returns the connected stream after <c>101</c>, or the
-    /// sidecar's failure. The head is read byte by byte so no byte of the relayed stream is consumed with it.
+    /// execution runtime's failure. The head is read byte by byte so no byte of the relayed stream is consumed with it.
     /// </summary>
     internal static async Task<(Stream? Stream, Failure? Failure)> OpenAsync(string socketPath, string authorization,
         string host, int port, TimeSpan connectTimeout, CancellationToken cancellationToken)
@@ -200,7 +200,7 @@ internal static partial class TcpRelay
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            // The sidecar answers after its own connect deadline; the grace covers the control round trip.
+            // The execution runtime answers after its own connect deadline; the grace covers the control round trip.
             deadline.CancelAfter(connectTimeout + TimeSpan.FromSeconds(10));
             await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), deadline.Token);
             var stream = new NetworkStream(socket, ownsSocket: true);

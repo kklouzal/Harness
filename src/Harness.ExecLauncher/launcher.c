@@ -90,7 +90,7 @@ static pid_t interactive_owner = -1;
 static pid_t proof_owner = -1;
 static int proof_fd = -1;
 
-// Sandbox policy (project worktree and project-setup roots). The sidecar builds
+// Sandbox policy (project worktree and project-setup roots). The execution runtime builds
 // it from a root descriptor; it arrives as a counted argv block parsed before
 // the mode and workspace, so every entry is its own NUL-terminated argv string
 // and can never be confused with the command or git arguments. No inherited
@@ -114,7 +114,7 @@ static int network_denied = 0;
 // --media-scratch: compressing hostile media (companion specification 16.3). The workspace is one
 // per-job directory, <root>/.harness-media/jobs/<uuid>, outside every agent root, and the only
 // writable place the command can reach; network is denied, and address space and file size are
-// bounded here because the sidecar's CPU and memory are shared with agent commands. Tools are
+// bounded here because the execution container's CPU and memory are shared with agent commands. Tools are
 // read-only, and there is no /tmp, /var, /proc or /sys.
 static int media_mode = 0;
 #define MEDIA_ROOT_DIRECTORY ".harness-media/jobs/"
@@ -571,7 +571,7 @@ static void exec_command(const char *command_text)
 }
 
 // arguments[0] is replaced by the fixed git path; the rest are passed verbatim
-// (no shell). stdin/stdout/stderr and the sidecar-built environment are inherited.
+// (no shell). stdin/stdout/stderr and the runtime-built environment are inherited.
 static void exec_git(char **arguments)
 {
     umask(002);

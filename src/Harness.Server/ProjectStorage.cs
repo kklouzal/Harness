@@ -275,7 +275,7 @@ internal sealed class ProjectStorage(
     /// One monitor pass over every remote project: mount what is not mounted (with backoff),
     /// mark unresponsive shares offline, and force-detach a share that stayed silent for
     /// <see cref="ProjectStorageSettings.StallAbortAfter"/>, which fails its in-flight operations
-    /// instead of leaving server and sidecar threads blocked.
+    /// instead of leaving server and execution-container threads blocked.
     /// </summary>
     internal async Task MonitorAsync(IReadOnlyList<RemoteProject> projects, CancellationToken cancellationToken)
     {

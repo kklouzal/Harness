@@ -125,7 +125,7 @@ internal sealed record ExecSandboxPolicy(
         && path[1..].Split('/').All(segment => segment is not ("" or "." or ".."));
 }
 
-/// <summary>A sidecar-prepared root: where commands start, and the policy that confines them.</summary>
+/// <summary>A root the execution runtime prepared: where commands start, and the policy that confines them.</summary>
 internal sealed record PreparedSandboxRoot(
     ExecRootDescriptor Descriptor,
     string WorkingDirectory,
@@ -135,7 +135,7 @@ internal sealed record PreparedSandboxRoot(
     string? GitWorkTree);
 
 /// <summary>
-/// Sidecar mapping from a validated <see cref="ExecRootDescriptor"/> to its directories and policy
+/// The execution runtime's mapping from a validated <see cref="ExecRootDescriptor"/> to its directories and policy
 /// (PHASE2-DESIGN D2 "Sandbox policy"). IDs map deterministically through
 /// <see cref="ExecutionRootLayout"/>; every directory is opened on owned descriptors with symbolic
 /// links refused, and the runtime directories a policy names are created before the launcher

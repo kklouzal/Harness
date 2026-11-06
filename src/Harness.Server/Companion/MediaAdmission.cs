@@ -239,7 +239,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         }
     }
 
-    // The server and the sidecar run as one UID, and no agent command can reach beside the workspaces.
+    // The server and the execution containers run as one UID, and no agent command can reach beside the workspaces.
     private static void CreatePrivateDirectory(string directory)
     {
         Directory.CreateDirectory(directory);

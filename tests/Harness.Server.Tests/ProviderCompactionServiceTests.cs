@@ -11,7 +11,7 @@ public sealed class ProviderCompactionServiceTests
     [Fact]
     public async Task ExplicitMaintenanceOwnerSelectsItsProviderRatherThanAmbientIdentity()
     {
-        var ambient = Guid.NewGuid(); var owner = Guid.NewGuid(); var settings = Settings();
+        var owner = Guid.NewGuid(); var settings = Settings();
         var provider = new ProviderConfig(Guid.NewGuid(), owner, "Owned compactor", ProviderTypes.LlamaCpp,
             settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0,
             ConfigurationJson: ThinkingTestConfiguration.Boolean);
@@ -937,7 +937,6 @@ public sealed class ProviderCompactionServiceTests
 
     private static ProviderAdapterCatalog CreateCatalog(RecordingFactory factory)
     {
-        var settings = Settings();
         var contextService = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());

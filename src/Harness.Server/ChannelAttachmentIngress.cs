@@ -116,17 +116,34 @@ internal sealed class ChannelAttachmentIngressService(
     }
 
     /// <summary>
-    /// One file's downloaded bytes, bounded by the media ceiling. They stay in the download buffer: copying them out
-    /// would hold the file twice, which at the ceiling is another 256 MiB beside the one the memory gate counts.
+    /// One file's downloaded bytes, bounded by the media ceiling. The adapter states the length first, so they land
+    /// in one buffer of exactly that size, which the memory gate's lease covers; a growing buffer would end at the
+    /// next power of two (256 MiB for a 129 MiB file, 384 MiB live at its last grow). They stay in that buffer:
+    /// copying them out would hold the file twice.
     /// </summary>
     internal static async Task<ReadOnlyMemory<byte>> DownloadAsync(IChannelInboundAttachmentsCapability capability,
         ChannelAccountContext account, ChannelAttachmentReference reference, CancellationToken cancellationToken)
     {
-        var buffer = new MemoryStream();
-        await using (var bounded = new AttachmentWriteStream(
-                         buffer, AttachmentLimits.MediaCeilingBytes,
-                         static () => new ChannelAttachmentTooLargeException("A channel attachment exceeds the per-file size limit.")))
-            await capability.DownloadAsync(account, reference, bounded, cancellationToken);
+        MemoryStream? buffer = null;
+        AttachmentWriteStream? bounded = null;
+        long stated = 0;
+        try
+        {
+            await capability.DownloadAsync(account, reference, length =>
+            {
+                if (buffer is not null) throw new InvalidOperationException("A channel download opened its destination twice.");
+                ArgumentOutOfRangeException.ThrowIfNegative(length);
+                if (length > AttachmentLimits.MediaCeilingBytes)
+                    throw new ChannelAttachmentTooLargeException("A channel attachment exceeds the per-file size limit.", length);
+                stated = length;
+                buffer = new MemoryStream(checked((int)length));
+                return bounded = new AttachmentWriteStream(buffer, length,
+                    static () => new InvalidOperationException("A channel download wrote more than the length it stated."));
+            }, cancellationToken);
+        }
+        finally { bounded?.Dispose(); }
+        if (buffer is null || buffer.Length != stated)
+            throw new InvalidOperationException("A channel download did not write the length it stated.");
         return buffer.GetBuffer().AsMemory(0, checked((int)buffer.Length));
     }
 

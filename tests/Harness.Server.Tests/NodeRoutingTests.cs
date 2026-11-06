@@ -164,7 +164,7 @@ public sealed class NodeRoutingTests
         Assert.Contains("shell", remaining);
         Assert.False(NodeTools.TrySplit("""{"command":"ls","node":7}""", true, out _, out _, out var error));
         Assert.Contains("'node'", error);
-        Assert.True(NodeTools.TrySplit("not json", true, out remaining, out node, out _));
+        Assert.True(NodeTools.TrySplit("not json", true, out remaining, out _, out _));
         Assert.Equal("not json", remaining);
     }
 

@@ -3617,12 +3617,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
         public async Task DownloadAsync(
             ChannelAccountContext account,
             ChannelAttachmentReference attachment,
-            Stream destination,
+            Func<long, Stream> openDestination,
             CancellationToken cancellationToken)
         {
             DownloadCount++;
             if (BeforeDownload is not null) await BeforeDownload(cancellationToken);
-            await destination.WriteAsync(Bytes, cancellationToken);
+            await openDestination(Bytes.Length).WriteAsync(Bytes, cancellationToken);
         }
     }
 

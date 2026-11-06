@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 
 /// <summary>
-/// The sidecar side of compression (specification 16.3). It takes numbers and enumerated names only, and
+/// The execution container's side of compression (specification 16.3). It takes numbers and enumerated names only, and
 /// builds the ffmpeg argv here, so a job can never name a path. The launcher's media root confines the
 /// process to one job directory, with no network and bounded memory.
 /// </summary>

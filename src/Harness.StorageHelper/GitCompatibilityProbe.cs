@@ -17,7 +17,7 @@ internal sealed record GitCompatibilityObservations(
 /// <summary>
 /// Probes a mounted share for the behaviour git depends on. It runs as the workspace user
 /// (uid/gid 1654) in a child process the helper starts through <c>setpriv</c>, so a stalled share
-/// blocks only that killable child, and results reflect what git in the sidecar will see.
+/// blocks only that killable child, and results reflect what git in an execution container will see.
 /// The probe works in a fresh hidden directory at the share root and removes it afterwards.
 ///
 /// The share's server is the User's, and the child sees every owner's tree: a link or referral it answers for any name would

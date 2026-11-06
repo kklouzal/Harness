@@ -221,11 +221,11 @@ internal sealed class CloakRuntimeControl(
     internal Task DownloadAttachmentAsync(
         Guid accountId,
         ChannelAttachmentReference attachment,
-        Stream destination,
+        Func<long, Stream> openDestination,
         CancellationToken cancellationToken) =>
         services.GetRequiredService<CloakRuntimeHost>()
             .DownloadAttachmentAsync(
-                accountId, attachment, destination, cancellationToken);
+                accountId, attachment, openDestination, cancellationToken);
 
     internal Task<CloakChannelResolution> ResolveChannelAsync(
         Guid accountId,
@@ -789,13 +789,13 @@ internal sealed class CloakRuntimeHost(
     internal async Task DownloadAttachmentAsync(
         Guid accountId,
         ChannelAttachmentReference attachment,
-        Stream destination,
+        Func<long, Stream> openDestination,
         CancellationToken cancellationToken)
     {
         var process = await ReadReadyProcessAsync(accountId, cancellationToken)
             ?? throw new ChannelAttachmentUnavailableException(
                 "The Cloak account is not connected.", retryable: true);
-        await process.DownloadAttachmentAsync(attachment, destination, cancellationToken);
+        await process.DownloadAttachmentAsync(attachment, openDestination, cancellationToken);
     }
 
     internal async Task<CloakChannelResolution> ResolveChannelAsync(

@@ -6,7 +6,7 @@ using NpgsqlTypes;
 /// Background device jobs (specification 4.2 and 17.4). A device job is an ordinary <c>exec_jobs</c> row
 /// carrying <c>device_id</c> and <c>device_job_id</c>, so <c>exec_status</c>, <c>exec_history</c>, wakes and
 /// <c>steer_on_complete</c> read it as usual, with its output in the usual log files on Harness. It has no
-/// sidecar slot or Landlock domain: its row is settled from the start, which keeps it out of the sidecar's
+/// execution-container slot or Landlock domain: its row is settled from the start, which keeps it out of the execution container's
 /// capacity accounting, and only the device's own 4-job limit applies. An interactive device session is
 /// the same row with its terminal size: it lists with its run's sessions, ends with its run as a Harness
 /// session does, wakes nobody unless its device was lost, and stops at the same retained-output limit.
@@ -386,7 +386,7 @@ internal sealed class DeviceJobSupervisor(
         return parent.OpenOrAppendFile(parent.FileName);
     }
 
-    // The same terminal transition and wake as a sidecar job, so a cancelled job stays cancelled.
+    // The same terminal transition and wake as an execution-container job, so a cancelled job stays cancelled.
     private async Task CompleteAsync(Guid jobId, Guid ownerId, Guid conversationId, string commandText, string status, int? exitCode, string? error,
         long stdoutBytes, long stderrBytes, CancellationToken token)
     {
