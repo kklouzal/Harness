@@ -13,7 +13,7 @@ public sealed class GoalLedgerTokenBudgetTests
             Guid.NewGuid(), index + 2, "progress", new string('x', 1000), null, false, 1)).ToArray();
         var state = new PersistentGoalState(1, 82, null, "Continue work",
             [new(Guid.NewGuid(), 1, null, "Complete authorized work", "active", 1, details, [])]);
-        var ledger = PersistentGoalProjection.Create(Guid.NewGuid(), state, 0);
+        var ledger = PersistentGoalProjection.Create(Guid.NewGuid(), state, false);
         var budget = GoalLedgerStore.DefaultInputBudget(ledger, state, []);
         Assert.InRange(budget, 65_537, GoalLedgerSettings.MaxObserverInputBytes - 1);
         var prompt = GoalLedgerObserver.CreatePrompt(ledger, [], persistentState: state);

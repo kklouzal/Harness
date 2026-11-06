@@ -56,7 +56,7 @@ public sealed class GoalGuidanceTests
     public void MissingWholeNodeIsNotCancellationButCanonicalTerminalStateCanBeDelivered()
     {
         var before = Ledger();
-        var bounded = before with { Goals = [], HistoryAvailable = true, OmittedGoalCount = 1 };
+        var bounded = before with { Goals = [], HistoryAvailable = true };
         Assert.Null(GoalGuidance.Compare(before, bounded));
         var known = Assert.IsType<GoalGuidanceChange>(GoalGuidance.Compare(before, bounded, [new(Node, "cancelled")]));
         Assert.True(known.Critical);
@@ -245,8 +245,7 @@ public sealed class GoalGuidanceTests
             Goals = [other],
             PrimaryGoalId = otherId,
             Focus = "Verify another part",
-            HistoryAvailable = true,
-            OmittedGoalCount = 1
+            HistoryAvailable = true
         };
         var notice = Assert.IsType<GoalGuidanceChange>(GoalGuidance.Compare(before, bounded));
         Assert.Contains("g3", notice.Content);

@@ -19,7 +19,7 @@ internal static class GoalGuidance
         "Current explicit user instructions and actual execution evidence take precedence. " +
         "Only the identified values supersede older guidance. Continue the authorized task without acknowledging this notice or repeating completed actions.";
 
-    internal static string Snapshot(GoalLedger ledger) => GoalLedgerContract.Render(ledger, 0) + "\n" + Instruction
+    internal static string Snapshot(GoalLedger ledger) => GoalLedgerContract.Render(ledger) + "\n" + Instruction
         + (ledger.HistoryAvailable ? " A bounded view may omit older goals; omission does not imply cancellation or completion." : "");
 
     internal static GoalGuidanceChange? Compare(GoalLedger? previous, GoalLedger current,
