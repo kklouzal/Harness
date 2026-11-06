@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  compareRunOrder, historyFloorAfterRead, historyListPath, readHistoryWindowStart, withinHistoryWindow, HISTORY_WINDOW_ITEMS,
+  compareRunOrder, historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, readHistoryWindowStart, withinHistoryWindow,
+  HISTORY_WINDOW_ITEMS,
 } from './historyWindow.ts'
 
 const run = (id: string, createdAt: string, status = 'succeeded') => ({ id, createdAt, status })
@@ -61,4 +62,31 @@ test('a snapshot contributes only rows of the held window', () => {
   assert.deepEqual(kept.runs.map((row) => row.id), ['r6', 'r1'])
   assert.deepEqual(kept.toolExecutions.map((row) => row.id), ['t5'])
   assert.equal(withinHistoryWindow(null, rows, []), rows)
+})
+
+test('a snapshot applied before any read sets the window its rows fill', () => {
+  const runs = [run('r1', '2026-01-01T00:00:01Z'), run('r2', '2026-01-01T00:00:02Z'), run('r3', '2026-01-01T00:00:03Z'),
+    run('r4', '2026-01-01T00:00:04Z')]
+  const complete = { messagesComplete: true, reasoningComplete: true, runsComplete: true, toolsComplete: true }
+  const rows = {
+    messages: [{ runId: 'r3' }, { runId: null }, { runId: 'r4' }],
+    reasoningMessages: [{ runId: 'r1' }],
+    runs,
+    toolExecutions: [{ runId: 'r2' }, { runId: 'r4' }, { runId: 'r0' }],
+  }
+  // All rows listed (compactions are paged on their own): the whole history.
+  assert.equal(historyFloorOfSnapshot({ ...rows, coverage: complete }), null)
+  // A partial list holds every row from its oldest listed row's run on; the window starts where all partial lists do.
+  assert.deepEqual(historyFloorOfSnapshot({ ...rows, coverage: { ...complete, messagesComplete: false } }),
+    { runId: 'r3', createdAt: '2026-01-01T00:00:03Z' })
+  // A row of a run the snapshot does not list cannot be placed.
+  assert.deepEqual(historyFloorOfSnapshot({ ...rows, coverage: { ...complete, toolsComplete: false } }),
+    { runId: 'r2', createdAt: '2026-01-01T00:00:02Z' })
+  assert.deepEqual(historyFloorOfSnapshot({ ...rows, coverage: { ...complete, toolsComplete: false, reasoningComplete: false,
+    messagesComplete: false } }), { runId: 'r3', createdAt: '2026-01-01T00:00:03Z' })
+  assert.deepEqual(historyFloorOfSnapshot({ ...rows, coverage: { ...complete, runsComplete: false } }),
+    { runId: 'r1', createdAt: '2026-01-01T00:00:01Z' })
+  // Without coverage, or without a run to start at, the snapshot cannot say.
+  assert.equal(historyFloorOfSnapshot(rows), undefined)
+  assert.equal(historyFloorOfSnapshot({ ...rows, runs: [], coverage: { ...complete, messagesComplete: false } }), undefined)
 })

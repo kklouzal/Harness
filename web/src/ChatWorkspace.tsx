@@ -18,7 +18,7 @@ import {
   type PartialAssistant,
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
-import { historyFloorAfterRead, historyListPath, readHistoryWindowStart, withinHistoryWindow, type HistoryFloor, type HistoryList } from './historyWindow.ts'
+import { historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, readHistoryWindowStart, withinHistoryWindow, type HistoryFloor, type HistoryList } from './historyWindow.ts'
 import { compareTimestamps } from './timestampOrder.ts'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
@@ -993,6 +993,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     historyFloorRef.current = undefined
     setHasOlderHistory(false)
     olderHistoryRef.current = null
+    // A reload observes the conversation again: until then its cleared rows prove nothing (a pending question's
+    // receipt, execution contexts and staged uploads wait for them).
+    setSettledConversationId(null)
     setMaintenanceFailures([])
     setHasEarlierCompactions(false)
     setGoalLedger(null)
@@ -1089,6 +1092,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         })
       }
       const membershipNeedsRead = membershipAuthoritative && snapshotNeedsHistoryReconciliation(conversationRowsRef.current, snapshot)
+      // Applied before any read has set the window (the first read failed), the snapshot sets it: a read of the newest
+      // window could otherwise leave out rows it holds, which that read would then remove though they still exist.
+      if (historyFloorRef.current === undefined) {
+        const floor = historyFloorOfSnapshot(snapshot)
+        if (floor !== undefined) {
+          historyFloorRef.current = floor
+          setHasOlderHistory(floor !== null)
+        }
+      }
       // Only rows of the held window: every later read of it must still cover all it holds.
       const held = withinHistoryWindow(historyFloorRef.current ?? null, snapshot, conversationRowsRef.current.runs)
       setMessages((current) => mergeOrdered(current, held.messages))
@@ -1419,8 +1431,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         if (isCurrentLifecycle()) {
           const floor = historyFloorAfterRead(loadedWindowStart, loadedRuns)
           // A first read sets the window; a later one covered the held window, which an older window's read may have
-          // extended meanwhile.
-          if (floorAtStart === undefined) {
+          // extended meanwhile. A snapshot that set the window during a first read leaves this read's rows another
+          // window's: the held one is read again instead.
+          const windowSetMeanwhile = floorAtStart === undefined && historyFloorRef.current !== undefined
+          if (windowSetMeanwhile) historyReadRequested = true
+          else if (floorAtStart === undefined) {
             historyFloorRef.current = floor
             setHasOlderHistory(floor !== null)
           }
@@ -1438,10 +1453,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             compactionSnapshotRef.current?.items ?? null, compactionSnapshotRef.current?.complete)
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
-          setMessages(current => reconcileReadMembership(mergeOrdered(current, loadedMessages), current, loadedMessages, messageVersions))
-          setReasoningMessages(current => reconcileReadMembership(mergeReasoningMessages(current, loadedReasoning), current, loadedReasoning, reasoningVersions))
-          setRuns(current => reconcileReadMembership(reconcileRuns(current, loadedRuns), current, loadedRuns, runVersions))
-          setToolExecutions(current => reconcileReadMembership(reconcileToolExecutions(current, loadedTools), current, loadedTools, toolVersions))
+          if (!windowSetMeanwhile) {
+            setMessages(current => reconcileReadMembership(mergeOrdered(current, loadedMessages), current, loadedMessages, messageVersions))
+            setReasoningMessages(current => reconcileReadMembership(mergeReasoningMessages(current, loadedReasoning), current, loadedReasoning, reasoningVersions))
+            setRuns(current => reconcileReadMembership(reconcileRuns(current, loadedRuns), current, loadedRuns, runVersions))
+            setToolExecutions(current => reconcileReadMembership(reconcileToolExecutions(current, loadedTools), current, loadedTools, toolVersions))
+          }
           setCompactions(nextCompactions)
           if (!loadedRest) {
             compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.boundary?.id ?? null,

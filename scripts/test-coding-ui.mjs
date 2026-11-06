@@ -1214,6 +1214,17 @@ try {
     await check('a reloaded conversation names its pending rewind’s checkpoint and scope', async () => {
       await page.locator('.rewind-notice', { hasText: /^Files rewound to checkpoint #3 \(1 file restored\)\. The transcript is kept/ }).waitFor()
     })
+    await check('reloading the conversation finds its pending question in the reloaded history, without reading its receipt', async () => {
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
+      // An invalid live response offers the reload; the reload clears the rows and reads the history again.
+      assert.ok(await page.evaluate((match) => window.__emit(match, 'conversation-state', null), `/conversations/${c2}/events`))
+      await page.getByRole('button', { name: 'Reload conversation', exact: true }).click()
+      await page.getByRole('button', { name: 'Reload conversation', exact: true }).waitFor({ state: 'detached' })
+      await emitState(c2, agentB)
+      await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
+      assert.deepEqual(state.requests.filter((request) => request.path.endsWith('/pending-question')), [])
+    })
     await check('Switch to Build on the Plan-mode question switches the mode and answers the question', async () => {
       const card = page.getByRole('article', { name: 'Assistant question' })
       await card.getByText(/Switch to Build mode so I can make the change/).waitFor()

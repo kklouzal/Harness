@@ -824,6 +824,7 @@ internal sealed class CloakBridgeLauncher(
     CloakCredentialStore credentials,
     CloakSpoolOwnership spools,
     Lazy<ChannelNativeCommandSet> nativeCommands,
+    MediaMemoryGate memory,
     ILogger<CloakBridgeLauncher> logger) : ICloakBridgeLauncher, IAsyncDisposable
 {
     private const int MaximumProcesses = 16;
@@ -1047,7 +1048,7 @@ internal sealed class CloakBridgeLauncher(
             if (!process.Start())
                 throw new ChannelAuthenticationUnavailableException(
                     "The Cloak adapter bridge could not be started.");
-            bridgeProcess = new(process, mediaRoot, onEvent, logger, reservation.Proof,
+            bridgeProcess = new(process, mediaRoot, onEvent, logger, reservation.Proof, memory,
                 onReleased: () => ReleaseReservation(reservationId, account.Id),
                 onCleanupHeld: () => { lock (_ownershipGate) reservation.CleanupHeld = true; });
             lock (_ownershipGate) reservation.Process = bridgeProcess;
@@ -1164,6 +1165,7 @@ internal sealed partial class CloakBridgeProcess(
     Func<JsonElement, Task> onEvent,
     ILogger logger,
     CloakSettlementFile settlement,
+    MediaMemoryGate memory,
     Action? onReleased = null,
     Action? onCleanupHeld = null) : IAsyncDisposable
 {
@@ -1315,6 +1317,15 @@ internal sealed partial class CloakBridgeProcess(
                 logger.LogWarning(
                     "Cloak delivery {DeliveryId} omits {Count} attachment(s) over the Cloak limits ({Reasons}); its text names them",
                     delivery.Id, skipped.Count, string.Join(",", skipped.Select(item => item.Reason).Distinct()));
+            // The bridge holds every included file in memory, and encrypts each, until the send completes, beside a
+            // download it may be running on its own queue: the server-wide media budget counts both (downloads are
+            // counted by ChannelAttachmentIngressService). Waiting stays short of the outbox lease; nothing is sent yet.
+            var includedBytes = included.Sum(attachment => attachment.ByteLength);
+            using var mediaLease = includedBytes == 0 ? null
+                : await memory.AcquireAsync(includedBytes, MediaMemoryGate.ChannelSendWait, cancellationToken);
+            if (includedBytes > 0 && mediaLease is null)
+                return new(ChannelSendOutcome.Retryable,
+                    "The server has too much media in memory to send these attachments now; this delivery was not dispatched.");
             foreach (var attachment in included)
             {
                 var path = Path.Combine(mediaRoot, $"{Guid.NewGuid():N}.outbound");

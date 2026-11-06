@@ -18,6 +18,8 @@ internal sealed class MediaMemoryGate(long budgetBytes = MediaMemoryGate.Default
     internal static readonly TimeSpan ToolWait = TimeSpan.FromSeconds(30);
     // No one is watching a channel message, and it retries; a bound still keeps it from waiting forever.
     internal static readonly TimeSpan BackgroundWait = TimeSpan.FromMinutes(5);
+    // A channel send then waits up to 2 minutes for its outcome, inside its outbox row's 3-minute lease.
+    internal static readonly TimeSpan ChannelSendWait = TimeSpan.FromSeconds(30);
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
     private readonly object _lock = new();

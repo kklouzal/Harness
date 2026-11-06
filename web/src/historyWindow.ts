@@ -52,6 +52,37 @@ export function historyFloorAfterRead(fromRunId: string | null, runs: readonly R
   return { runId: run.id, createdAt: run.createdAt }
 }
 
+type SnapshotWindow = {
+  messages: { runId: string | null }[]; reasoningMessages: { runId: string }[]; runs: RunKey[]; toolExecutions: { runId: string }[]
+  coverage?: { messagesComplete: boolean; reasoningComplete: boolean; runsComplete: boolean; toolsComplete: boolean }
+}
+
+/** The window a live snapshot sets when it is applied before any read has set one (the first read failed, or a view that
+ * reads only for a partial snapshot): the whole history when the snapshot lists all its rows, else from the newest run
+ * at which each partial list still holds every row (its oldest listed row's run). What the snapshot puts in that window
+ * is its newest rows, and every later read of the window covers them. Undefined when the snapshot cannot say. */
+export function historyFloorOfSnapshot(snapshot: SnapshotWindow): HistoryFloor | undefined {
+  const coverage = snapshot.coverage
+  if (coverage === undefined) return undefined
+  if (coverage.messagesComplete && coverage.reasoningComplete && coverage.runsComplete && coverage.toolsComplete) return null
+  const runs = new Map(snapshot.runs.map((run) => [run.id, run]))
+  const oldest = (keys: Iterable<RunKey | undefined>) => {
+    let found: RunKey | undefined
+    for (const key of keys) if (key !== undefined && (found === undefined || compareRunOrder(key, found) < 0)) found = key
+    return found
+  }
+  const oldestOf = (rows: { runId: string | null }[]) => oldest(rows.map((row) => row.runId === null ? undefined : runs.get(row.runId)))
+  const starts = [
+    coverage.messagesComplete ? undefined : oldestOf(snapshot.messages),
+    coverage.reasoningComplete ? undefined : oldestOf(snapshot.reasoningMessages),
+    coverage.toolsComplete ? undefined : oldestOf(snapshot.toolExecutions),
+    coverage.runsComplete ? undefined : oldest(snapshot.runs),
+  ]
+  let floor: RunKey | undefined
+  for (const start of starts) if (start !== undefined && (floor === undefined || compareRunOrder(start, floor) > 0)) floor = start
+  return floor === undefined ? undefined : { runId: floor.id, createdAt: floor.createdAt }
+}
+
 type WindowRows<M, R, U, T> = { messages: M[]; reasoningMessages: R[]; runs: U[]; toolExecutions: T[] }
 
 /** The rows of a live snapshot that belong to the held window, so that every later read of the window still covers

@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
 import { readFile } from 'node:fs/promises'
-import { ChannelType, CloakActionError, CloakRestError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
+import { ChannelType, Client, CloakActionError, CloakRestError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
 import { selectThreadRecoveryMessages } from './thread-recovery.mjs'
 import {
   classifySendError,
@@ -47,6 +47,7 @@ import {
   findForumPost,
   findThread,
   inspectBindingThreads,
+  forumHistoryCursor,
   forumRecoveryBatch,
   forumPostActivityAt,
   forumStarterMessage,
@@ -673,11 +674,11 @@ test('new forum targets start now while same-process reconfiguration retains cat
   // refresh after an in-process reconnect must retain that exact state so the
   // next successful poll can consume only rows newer than the observed floor.
   target.lastError = 'transient poll failure'
-  target.postCursors.set('post', 1_100)
+  target.postCursors.set('post', forumHistoryCursor(1_100))
   assert.equal(reconcileForumTargets(targets, command, 9_000).has(key), true)
   assert.equal(targets.get(key), target)
   assert.equal(target.scanFloor, 1_000)
-  assert.equal(target.postCursors.get('post'), 1_100)
+  assert.deepEqual(target.postCursors.get('post'), forumHistoryCursor(1_100))
   assert.equal(target.lastError, 'transient poll failure')
   assert.deepEqual(forumRecoveryBatch([
     { messageId: 'old', createdAt: new Date(1_100) },
@@ -1773,15 +1774,24 @@ test('forum polling advances only through history rows actually observed', () =>
   const previous = Date.parse('2026-09-01T00:00:00Z')
   const first = { messageId: 'first', createdAt: new Date(previous + 1) }
   const second = { messageId: 'second', createdAt: new Date(previous + 2) }
+  const tied = { messageId: 'tied', createdAt: new Date(previous + 2) }
   const batch = forumRecoveryBatch([
     { messageId: 'old', createdAt: new Date(previous) },
     first,
     { messageId: 'invalid', createdAt: null },
+    { messageId: '', createdAt: new Date(previous + 2) },
     second,
-  ], previous)
+  ], forumHistoryCursor(previous))
   assert.deepEqual(batch.messages, [first, second])
-  assert.equal(batch.newest, previous + 2)
-  assert.deepEqual(forumRecoveryBatch([], previous), { messages: [], newest: previous })
+  // The cursor names the rows read at its millisecond, which more rows may share.
+  assert.deepEqual(batch.cursor, { at: previous + 2, seen: new Set(['second']) })
+  // The next page starts at that millisecond again: only its unread rows are new.
+  const next = forumRecoveryBatch([second, tied], batch.cursor)
+  assert.deepEqual(next.messages, [tied])
+  assert.deepEqual(next.cursor, { at: previous + 2, seen: new Set(['second', 'tied']) })
+  assert.deepEqual(batch.cursor.seen, new Set(['second']))
+  assert.deepEqual(forumRecoveryBatch([], forumHistoryCursor(previous)),
+    { messages: [], cursor: forumHistoryCursor(previous) })
   assert.equal(forumPostActivityAt({ lastActiveAt: null,
     createdAt: new Date(previous + 3) }), previous + 3)
   assert.equal(forumPostActivityAt({ lastActiveAt: null, createdAt: null }), null)
@@ -1905,7 +1915,7 @@ test('forum recovery compacts cursors outside the overlap without replaying old 
   const target = {
     scanFloor: 100,
     postCursors: new Map([
-      ['stale', 90], ['lagging-active', 90], ['future', 130],
+      ['stale', forumHistoryCursor(90)], ['lagging-active', forumHistoryCursor(90)], ['future', forumHistoryCursor(130)],
     ]),
     starterIds: new Set(['stale', 'lagging-active', 'future', 'orphan']),
   }
@@ -1917,28 +1927,40 @@ test('forum recovery compacts cursors outside the overlap without replaying old 
   assert.equal(target.postCursors.has('stale'), false)
   assert.equal(target.starterIds.has('stale'), false)
   assert.equal(target.starterIds.has('orphan'), false)
-  assert.equal(target.postCursors.get('lagging-active'), 90)
-  assert.equal(target.postCursors.get('future'), 130)
-  assert.equal(target.postCursors.get('reactivated') ?? target.scanFloor, 110)
+  assert.deepEqual(target.postCursors.get('lagging-active'), forumHistoryCursor(90))
+  assert.deepEqual(target.postCursors.get('future'), forumHistoryCursor(130))
+  assert.equal(target.postCursors.get('reactivated')?.at ?? target.scanFloor, 110)
   assert.throws(() => compactForumRecoveryState({}, [], 110), /Invalid Cloak/)
 })
 
-// A forum whose posts are listed newest first and whose history pages return the oldest rows after
-// `after`, as Cloak's do. Each post's messages are one millisecond apart from `start`.
+// A forum whose posts are listed newest first. History is read through the pinned SDK's own paging loop
+// (Client.pageHistory, which fetchMessages runs) over a wire that answers as Cloak's does: the oldest 25 rows strictly
+// after a millisecond. `times` gives each post's message times; by default one millisecond apart from `start`.
+const HISTORY_WIRE_ROWS = 25
 function recoveryForum(posts) {
-  const histories = new Map(posts.map(({ postId, start, count }) => [postId,
-    Array.from({ length: count }, (_, index) => ({
-      messageId: `${postId}-${index + 1}`, createdAt: new Date(start + index),
+  const histories = new Map(posts.map(({ postId, start, count, times }) => [postId,
+    (times ?? Array.from({ length: count }, (_, index) => start + index)).map((at, index) => ({
+      messageId: `${postId}-${index + 1}`, createdAt: new Date(at),
     }))]))
+  const wireReads = []
   return {
+    wireReads,
     fetchForumPosts: async () => ({
-      posts: posts.map(({ postId, start, count, ...rest }) => ({
-        postId, lastActiveAt: new Date(start + count - 1), ...rest,
+      posts: posts.map(({ postId, start, count, times, ...rest }) => ({
+        postId, lastActiveAt: new Date(times?.at(-1) ?? start + count - 1), ...rest,
       })),
       hasMore: false,
     }),
-    fetchMessages: async (_scope, _forum, { after, limit, postId }) =>
-      histories.get(postId).filter((message) => message.createdAt > after).slice(0, limit),
+    fetchMessages: (_scope, _forum, options) => Client.prototype.pageHistory.call({
+      enqueue: (action) => action(),
+      transport: { request: async ([op, after, direction]) => {
+        assert.equal(op, Op.REQUEST_MORE_MESSAGES_FROM_CHANNEL)
+        assert.equal(direction, 2)
+        wireReads.push(after)
+        return histories.get(options.postId)
+          .filter((message) => message.createdAt.getTime() > after).slice(0, HISTORY_WIRE_ROWS)
+      } },
+    }, async () => (page) => page, Math.max(1, options.limit ?? 50), options, null),
   }
 }
 
@@ -1947,37 +1969,82 @@ function recoveryTarget() {
     postCursors: new Map(), starterIds: new Set() }
 }
 
+function recoveryOptions(maximumHistoryPages) {
+  const ingested = []
+  return { ingested, alreadySeen: (messageId) => ingested.includes(messageId),
+    ingest: (message) => { ingested.push(message.messageId); return true }, maximumHistoryPages }
+}
+
 test('forum recovery past a post\'s page bound keeps the cursor reached and finishes on later polls', async () => {
   const client = recoveryForum([
-    { postId: 'big', start: 1001, count: 450 },
+    { postId: 'big', start: 1001, count: 120 },
     { postId: 'small', start: 501, count: 3 },
   ])
   const target = recoveryTarget()
-  const ingested = []
-  const options = {
-    alreadySeen: (messageId) => ingested.includes(messageId),
-    ingest: (message) => { ingested.push(message.messageId); return true },
-    maximumHistoryPages: 2,
-  }
+  const options = recoveryOptions(2)
+  const { ingested } = options
   const pollStartedAt = 1_000_000
-  // The first poll reads the big post's first two pages and still recovers the older post.
+  // The first poll reads the big post's first two pages (25 rows, then 24 after the one at the
+  // page boundary's millisecond) and still recovers the older post.
   assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt, options),
-    { postCount: 2, recovered: 203 })
-  assert.equal(target.postCursors.get('big'), 1200)
-  // The floor may not pass the unfinished post, or the next listing would skip it.
-  assert.equal(target.scanFloor, 1200)
+    { postCount: 2, recovered: 52 })
+  assert.deepEqual(target.postCursors.get('big'), { at: 1049, seen: new Set(['big-49']) })
+  // The floor may not pass the unfinished post's unread rows, or the next listing would skip it.
+  assert.equal(target.scanFloor, 1048)
   assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt + 2_000, options),
-    { postCount: 2, recovered: 200 })
-  assert.equal(target.scanFloor, 1400)
+    { postCount: 2, recovered: 48 })
+  assert.equal(target.scanFloor, 1096)
   assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt + 4_000, options),
-    { postCount: 2, recovered: 50 })
+    { postCount: 2, recovered: 23 })
+  // Finished: the target's floor covers the post again.
+  assert.equal(target.postCursors.has('big'), false)
   assert.equal(target.scanFloor, pollStartedAt + 4_000 - 60_000)
   assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt + 6_000, options),
     { postCount: 2, recovered: 0 })
   // Every message once, each post's in order.
   assert.deepEqual(ingested.filter((id) => id.startsWith('big-')),
-    Array.from({ length: 450 }, (_, index) => `big-${index + 1}`))
+    Array.from({ length: 120 }, (_, index) => `big-${index + 1}`))
   assert.deepEqual(ingested.filter((id) => id.startsWith('small-')), ['small-1', 'small-2', 'small-3'])
+})
+
+// Cloak's history cursor is a millisecond, and rows can share one. Ten rows of one millisecond straddle the first
+// 25-row wire page: the rest of them must still be read, once.
+const tiedHistory = [...Array.from({ length: 20 }, (_, index) => 1001 + index), ...Array(10).fill(1021)]
+test('forum recovery reads every row of a millisecond that a history page boundary splits', async () => {
+  const client = recoveryForum([{ postId: 'post', times: tiedHistory }])
+  const target = recoveryTarget()
+  const options = recoveryOptions(10)
+  assert.deepEqual(await recoverForumTarget(client, target, 1_000_000, options), { postCount: 1, recovered: 30 })
+  assert.deepEqual(options.ingested, Array.from({ length: 30 }, (_, index) => `post-${index + 1}`))
+  // The second page starts at the boundary's millisecond again.
+  assert.deepEqual(client.wireReads, [0, 1020])
+  assert.equal(target.scanFloor, 1_000_000 - 60_000)
+  assert.deepEqual(await recoverForumTarget(client, target, 1_002_000, options), { postCount: 1, recovered: 0 })
+  assert.equal(options.ingested.length, 30)
+})
+
+test('forum recovery that stops inside a millisecond finishes it on the next poll', async () => {
+  const client = recoveryForum([{ postId: 'post', times: tiedHistory }])
+  const target = recoveryTarget()
+  const options = recoveryOptions(1)
+  assert.deepEqual(await recoverForumTarget(client, target, 1_000_000, options), { postCount: 1, recovered: 25 })
+  assert.deepEqual(target.postCursors.get('post'),
+    { at: 1021, seen: new Set(['post-21', 'post-22', 'post-23', 'post-24', 'post-25']) })
+  // The post's newest activity is that millisecond: it is still listed and read.
+  assert.equal(target.scanFloor, 1020)
+  assert.deepEqual(await recoverForumTarget(client, target, 1_002_000, options), { postCount: 1, recovered: 5 })
+  assert.deepEqual(options.ingested, Array.from({ length: 30 }, (_, index) => `post-${index + 1}`))
+  assert.deepEqual(await recoverForumTarget(client, target, 1_004_000, options), { postCount: 1, recovered: 0 })
+})
+
+// A millisecond holding a whole wire page cannot be passed by any time cursor: fail closed, as for a cursor that does
+// not advance, rather than skip its rest.
+test('forum recovery fails closed on a millisecond that fills a whole history page', async () => {
+  const client = recoveryForum([{ postId: 'post', times: Array(30).fill(1001) }])
+  const target = recoveryTarget()
+  const options = recoveryOptions(10)
+  await assert.rejects(() => recoverForumTarget(client, target, 1_000_000, options), /did not advance its cursor/)
+  assert.equal(target.scanFloor, 0)
 })
 
 test('forum recovery still fails the forum closed on transient errors and malformed starters', async () => {
@@ -1986,8 +2053,11 @@ test('forum recovery still fails the forum closed on transient errors and malfor
     [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
       fetchMessages: async () => null }, /invalid forum history/],
     [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
-      fetchMessages: async () => Array.from({ length: 100 }, (_, index) => ({
+      fetchMessages: async () => Array.from({ length: 25 }, (_, index) => ({
         messageId: `stale-${index}`, createdAt: new Date(0) })) }, /did not advance its cursor/],
+    [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
+      fetchMessages: async () => Array.from({ length: 26 }, (_, index) => ({
+        messageId: `extra-${index}`, createdAt: new Date(20 + index) })) }, /invalid forum history/],
     [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
       fetchMessages: async () => { throw new Error('network down') } }, /network down/],
     [recoveryForum([{ postId: 'post', start: 10, count: 1, serverId: 'server',

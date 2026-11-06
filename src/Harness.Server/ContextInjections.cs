@@ -356,7 +356,10 @@ internal static class ContextInjectionStore
     internal static async Task<Page?> ReadAsync(string connectionString, Guid ownerUserId, Guid conversationId, long after,
         CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        // One snapshot for the statements: the spans' last-page test must see the rows the page returns, or an injection
+        // committed between them would end the record with a last page that carries no spans.
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken,
+            System.Data.IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);

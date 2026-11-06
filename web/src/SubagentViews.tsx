@@ -16,7 +16,7 @@ import type { ConversationCompaction, ConversationState, MaintenanceFailure, Mes
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
-import { historyFloorAfterRead, historyListPath, readHistoryWindowStart, withinHistoryWindow, type HistoryFloor, type HistoryList } from './historyWindow.ts'
+import { historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, readHistoryWindowStart, withinHistoryWindow, type HistoryFloor, type HistoryList } from './historyWindow.ts'
 import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
@@ -242,6 +242,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         if (stopped) return
         const floor = historyFloorAfterRead(fromRunId, runs)
         if (floorAtStart === undefined) {
+          // A snapshot set the window meanwhile: these rows are another window's, so read the held one instead.
+          if (floorRef.current !== undefined) { historyRequested = true; return }
           floorRef.current = floor
           setHasOlderHistory(floor !== null)
         }
@@ -318,6 +320,15 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           if (!isConversationState(parsed, conversationId)) { stop('Live updates for this subagent returned an invalid response and were stopped.'); return }
           const snapshot = parsed as ConversationState
           const membershipChanged = snapshotNeedsHistoryReconciliation(childRef.current, snapshot)
+          // The first snapshot sets the window (ChatWorkspace's applySnapshot): this view reads only for a partial one, and
+          // a read of the newest window could leave out rows the snapshot put here, which it would then remove.
+          if (floorRef.current === undefined) {
+            const floor = historyFloorOfSnapshot(snapshot)
+            if (floor !== undefined) {
+              floorRef.current = floor
+              setHasOlderHistory(floor !== null)
+            }
+          }
           const held = withinHistoryWindow(floorRef.current ?? null, snapshot, childRef.current.runs)
           setChild(current => ({
             messages: mergeOrdered(current.messages, held.messages),

@@ -87,6 +87,14 @@ const liveWindow = (data) => ({ conversationId: data.conversationId, agentId, me
   reasoningMessages: [], toolExecutions: data.tools.slice(-100).map(({ stdout, stderr, ...row }) => ({ ...row, stdoutBytes: stdout.length, stderrBytes: 0 })),
   execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null,
   coverage: { messagesComplete: false, reasoningComplete: true, runsComplete: false, toolsComplete: false, compactionsComplete: true, historyComplete: false } })
+// The same snapshot of a conversation it lists whole (at most 25 runs of 5 items).
+const completeWindow = (data) => {
+  assert.ok(data.messages.length <= 50 && data.tools.length <= 100 && data.runs.length <= 100)
+  return { ...liveWindow(data), coverage: { messagesComplete: true, reasoningComplete: true, runsComplete: true, toolsComplete: true,
+    compactionsComplete: true, historyComplete: true } }
+}
+// More runs of the same conversation, as it grows while a view holds it.
+const grow = (data, prefix, runCount) => Object.assign(data, history(data.conversationId, prefix, runCount))
 
 const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
   interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
@@ -164,35 +172,46 @@ try {
   server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
-  // The production App on a 60-run conversation (300 items): its newest window is 40 runs, the next older one the rest.
+  // The production App on one conversation; `failWindowStarts` window-start reads fail before the server answers again.
+  async function openApp(data, title, { failWindowStarts = 0 } = {}) {
+    const conversationId = data.conversationId
+    const conversation = { id: conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
+      providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null }
+    const app = await openPage(async (url) => {
+      const p = url.pathname, prefix = `/api/conversations/${conversationId}/`
+      if (p === '/api/agents') return { json: [{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }] }
+      if (p === `/api/agents/${agentId}/conversations`) return { json: [conversation] }
+      if (p.startsWith(prefix)) {
+        const tail = p.slice(prefix.length)
+        if (['history-window', ...lists].includes(tail)) app.state.reads.push({ conversationId, tail, search: url.searchParams })
+        if (tail === 'history-window' && failWindowStarts > 0) {
+          failWindowStarts--
+          return { status: 503, json: { error: 'Fixture history outage.' } }
+        }
+        const window = historyRoute(data, tail, url)
+        if (window) return window
+        if (tail === 'execution-scopes') return { json: { selectionRequired: false, scopes: [] } }
+        if (tail === 'context-estimate') return { status: 503, json: { error: 'No estimate' } }
+        return { json: [] }
+      }
+      if (p === '/api/providers') return { json: [{ ...provider, scope: 'instance' }] }
+      if (p === '/api/admin/providers') return { json: { providers: [provider], unavailableDefaultRoles: [] } }
+      if (p === '/api/provider-plugins') return { json: [{ type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health'],
+        supportedPurposes: ['chat'], configurationFields: [] }] }
+      if (p === '/api/runtime-settings') return { json: settings }
+      if (p === '/api/me') return { json: { id: owner, displayName: 'Fixture user' } }
+      if (p === '/api/providers/provider-a/models') return { json: { providerId: 'provider-a', providerType: 'tensorfold', availability: 'available',
+        error: null, models: [{ id: 'fixture-model', name: null, displayName: null, description: null, contextMaximum: 8192,
+          supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] } }
+      return null
+    })
+    return app
+  }
+
+  // A 60-run conversation (300 items): its newest window is 40 runs, the next older one the rest.
   const conversationId = '22222222-2222-4222-8222-222222222222'
   const data = history(conversationId, 'aaaaaaa', 60, { failed: [3] })
-  const conversation = { id: conversationId, ownerUserId: owner, agentId, title: 'Long conversation', providerId: 'provider-a',
-    providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null }
-  const app = await openPage(async (url) => {
-    const p = url.pathname, prefix = `/api/conversations/${conversationId}/`
-    if (p === '/api/agents') return { json: [{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }] }
-    if (p === `/api/agents/${agentId}/conversations`) return { json: [conversation] }
-    if (p.startsWith(prefix)) {
-      const tail = p.slice(prefix.length)
-      if (['history-window', ...lists].includes(tail)) app.state.reads.push({ conversationId, tail, search: url.searchParams })
-      const window = historyRoute(data, tail, url)
-      if (window) return window
-      if (tail === 'execution-scopes') return { json: { selectionRequired: false, scopes: [] } }
-      if (tail === 'context-estimate') return { status: 503, json: { error: 'No estimate' } }
-      return { json: [] }
-    }
-    if (p === '/api/providers') return { json: [{ ...provider, scope: 'instance' }] }
-    if (p === '/api/admin/providers') return { json: { providers: [provider], unavailableDefaultRoles: [] } }
-    if (p === '/api/provider-plugins') return { json: [{ type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health'],
-      supportedPurposes: ['chat'], configurationFields: [] }] }
-    if (p === '/api/runtime-settings') return { json: settings }
-    if (p === '/api/me') return { json: { id: owner, displayName: 'Fixture user' } }
-    if (p === '/api/providers/provider-a/models') return { json: { providerId: 'provider-a', providerType: 'tensorfold', availability: 'available',
-      error: null, models: [{ id: 'fixture-model', name: null, displayName: null, description: null, contextMaximum: 8192,
-        supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] } }
-    return null
-  })
+  const app = await openApp(data, 'Long conversation')
   const { page } = app
   const transcript = page.locator('.messages')
   const shown = (text) => transcript.getByText(text, { exact: true })
@@ -256,8 +275,31 @@ try {
   assert.deepEqual(app.state.errors, [])
   await page.close()
 
+  await check('after a failed first read, a complete live snapshot is the held window: a later repair removes none of its rows', async () => {
+    const small = history('33333333-3333-4333-8333-333333333333', 'ddddddd', 25)
+    const view = await openApp(small, 'Short conversation', { failWindowStarts: 1 })
+    const shownHere = (text) => view.page.locator('.messages').getByText(text, { exact: true })
+    await view.page.goto(view.origin)
+    await view.page.getByText(/Full conversation history could not be loaded/).waitFor()
+    await view.emit('conversation-state', completeWindow(small))
+    await shownHere('Reply 1').waitFor()
+    // The conversation grows past one window before the next read.
+    grow(small, 'ddddddd', 45)
+    const start = view.state.reads.length
+    await view.emit('conversation-history-invalidated', { conversationId: small.conversationId })
+    await shownHere('Reply 45').waitFor()
+    await view.idle()
+    assert.equal(await shownHere('Reply 1').count(), 1, 'a row the server did not delete stays')
+    const reads = historyReads(view.state, small.conversationId, start)
+    assert.deepEqual(reads.map((read) => read.tail).sort(), [...lists].sort(), 'the whole held history, no window start')
+    assert.ok(reads.every((read) => read.from === null && read.before === null))
+    assert.equal(await view.page.getByRole('button', { name: 'Load older history', exact: true }).count(), 0)
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+
   // A subagent's transcript holds a window too, and its coalesced repair runs after the read before it has committed.
-  async function child(prefix, runs) {
+  async function child(prefix, runs, snapshot = liveWindow) {
     const childId = id(prefix, 0)
     const childData = history(childId, prefix, runs)
     const held = []
@@ -276,7 +318,7 @@ try {
     })
     await view.page.goto(`${view.origin}/${name}?child=${childId}`)
     await view.page.waitForFunction(() => window.ready)
-    await view.emit('conversation-state', liveWindow(childData))
+    await view.emit('conversation-state', snapshot(childData))
     return { ...view, childId, childData, held, control, region: view.page.getByRole('region', { name: 'Subagent transcript' }) }
   }
 
@@ -285,10 +327,12 @@ try {
     const shownIn = (text) => view.region.getByText(text, { exact: true })
     await shownIn('Reply 60').waitFor()
     await view.idle()
-    const floorRun = view.childData.runs[20].id
+    // Its first snapshot sets the window: from run 36, where its newest 50 messages start (its tools reach run 27).
+    const floorRun = view.childData.runs[35].id
     const opened = historyReads(view.state, view.childId)
     for (const list of lists) assert.deepEqual(opened.filter((read) => read.tail === list).map(({ from }) => from), [floorRun], list)
-    assert.equal(await shownIn('Reply 20').count(), 0)
+    assert.equal(await shownIn('Reply 36').count(), 1)
+    assert.equal(await shownIn('Reply 35').count(), 0)
     await view.region.getByRole('button', { name: 'Load older history', exact: true }).click()
     await shownIn('Reply 1').waitFor()
     assert.equal(await view.region.getByRole('button', { name: 'Load older history', exact: true }).count(), 0)
@@ -316,6 +360,22 @@ try {
     await shownIn('Reply 2').waitFor({ state: 'detached' })
     await view.idle()
     assert.equal(view.state.reads.filter((read) => read.tail === 'messages').length, start + 1, 'exactly one follow-up read')
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+  await check('a subagent opened on a complete snapshot keeps every row through a repair after it outgrew one window', async () => {
+    const view = await child('eeeeeee', 25, completeWindow)
+    const shownIn = (text) => view.region.getByText(text, { exact: true })
+    await shownIn('Reply 1').waitFor()
+    await view.idle()
+    assert.deepEqual(historyReads(view.state, view.childId), [], 'a complete snapshot needs no read')
+    grow(view.childData, 'eeeeeee', 45)
+    await view.emit('conversation-history-invalidated', { conversationId: view.childId })
+    await shownIn('Reply 45').waitFor()
+    await view.idle()
+    assert.equal(await shownIn('Reply 1').count(), 1, 'a row the server did not delete stays')
+    assert.ok(historyReads(view.state, view.childId).every((read) => read.tail !== 'history-window' && read.from === null))
+    assert.equal(await view.region.getByRole('button', { name: 'Load older history', exact: true }).count(), 0)
     assert.deepEqual(view.state.errors, [])
     await view.page.close()
   })

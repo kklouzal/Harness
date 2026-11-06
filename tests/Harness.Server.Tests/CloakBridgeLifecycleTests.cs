@@ -295,7 +295,7 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         }
     }
 
-    private CloakBridgeProcess StartFakeBridge(string root, string script, Func<JsonElement, Task> onEvent)
+    private CloakBridgeProcess StartFakeBridge(string root, string script, Func<JsonElement, Task> onEvent, MediaMemoryGate? memory = null)
     {
         var proof = new CloakSettlementFile(root);
         proof.Initialize();
@@ -312,7 +312,7 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         start.ArgumentList.Add("--eval");
         start.ArgumentList.Add(script);
         var process = Process.Start(start) ?? throw new InvalidOperationException("Fake bridge did not start.");
-        var bridge = new CloakBridgeProcess(process, root, onEvent, NullLogger.Instance, proof);
+        var bridge = new CloakBridgeProcess(process, root, onEvent, NullLogger.Instance, proof, memory ?? new MediaMemoryGate());
         try
         {
             bridge.WaitSupervisorReadyAsync(CancellationToken.None).GetAwaiter().GetResult();
@@ -324,6 +324,69 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
             try { bridge.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
             catch (Exception cleanup) { throw new AggregateException("Fixture startup and owned native cleanup failed.", primary, cleanup); }
             throw;
+        }
+    }
+
+    // The bridge holds a send's files in memory until the send completes, beside a download on its own queue, so the
+    // send's included bytes count against the server's one media budget from before dispatch to its outcome. A send that
+    // cannot get its turn is not dispatched and stays retryable.
+    [Fact]
+    public async Task AttachmentSendsHoldTheirBytesInTheServerMediaBudgetUntilTheirOutcome()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-media-budget-").FullName;
+        var dispatched = System.Threading.Channels.Channel.CreateUnbounded<Guid>();
+        const string script = """
+            const readline=require('node:readline');const emit=x=>process.stdout.write(JSON.stringify(x)+'\n');let pending=null;
+            readline.createInterface({input:process.stdin}).on('line',line=>{
+              const c=JSON.parse(line);if(c.type==='stop')process.exit(0);
+              if(c.type==='send'){pending=c;emit({type:'test_dispatched',deliveryId:c.deliveryId});}
+              if(c.type==='forum_targets'&&pending){
+                emit({type:'send_result',deliveryId:pending.deliveryId,outcome:'sent',externalMessageId:'accepted'});pending=null;}
+            });
+            """;
+        // No waiting room: a send that does not fit now is refused at once.
+        var memory = new MediaMemoryGate(budgetBytes: 100, maximumWaiters: 0);
+        var bridge = StartFakeBridge(root, script, value =>
+        {
+            if (value.GetProperty("type").GetString() == "test_dispatched") dispatched.Writer.TryWrite(value.GetProperty("deliveryId").GetGuid());
+            return Task.CompletedTask;
+        }, memory);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            ChannelDelivery Delivery(int bytes) => new(Guid.NewGuid(), "group", new("server", "channel", null), null, null, "attached",
+                Attachments: [new("file.bin", "file", "application/octet-stream", bytes,
+                    _ => Task.FromResult<Stream>(new MemoryStream(new byte[bytes], writable: false)))]);
+
+            using (var download = await memory.AcquireAsync(95, TimeSpan.Zero, deadline.Token))
+            {
+                Assert.NotNull(download);
+                var refused = await bridge.SendAsync(Delivery(10), deadline.Token);
+                Assert.Equal(ChannelSendOutcome.Retryable, refused.Outcome);
+                Assert.False(dispatched.Reader.TryRead(out _));
+                Assert.Empty(Directory.EnumerateFiles(root, "*.outbound"));
+                Assert.Equal(95, memory.HeldBytes);
+            }
+
+            var delivery = Delivery(10);
+            var send = bridge.SendAsync(delivery, deadline.Token);
+            Assert.Equal(delivery.Id, await dispatched.Reader.ReadAsync(deadline.Token));
+            Assert.Equal(10, memory.HeldBytes);
+            await bridge.SetForumTargetsAsync([], deadline.Token);
+            Assert.Equal(ChannelSendOutcome.Sent, (await send).Outcome);
+            Assert.Equal(0, memory.HeldBytes);
+            // Text alone holds nothing.
+            var textDelivery = new ChannelDelivery(Guid.NewGuid(), "group", new("server", "channel", null), null, null, "text");
+            var text = bridge.SendAsync(textDelivery, deadline.Token);
+            Assert.Equal(textDelivery.Id, await dispatched.Reader.ReadAsync(deadline.Token));
+            await bridge.SetForumTargetsAsync([], deadline.Token);
+            Assert.Equal(0, memory.HeldBytes);
+            Assert.Equal(ChannelSendOutcome.Sent, (await text.WaitAsync(deadline.Token)).Outcome);
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            Directory.Delete(root, recursive: true);
         }
     }
 
@@ -500,7 +563,7 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
                     case "send_result": receipt.TrySetResult(); break;
                 }
                 return Task.CompletedTask;
-            }, NullLogger.Instance, proof);
+            }, NullLogger.Instance, proof, new MediaMemoryGate());
             await bridge.WaitSupervisorReadyAsync(deadline.Token);
             bridge.StartReading();
             var bytes = Encoding.UTF8.GetBytes("attachment survives caller cancellation");
