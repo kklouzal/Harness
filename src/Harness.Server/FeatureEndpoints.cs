@@ -1298,8 +1298,7 @@ internal static class FeatureEndpoints
         await using var ownerDb = await OwnerDb.BeginAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await cronJobStore.LockScheduleForMutationAsync(
-            connection, transaction, cancellationToken);
+        await cronJobStore.LockScheduleForMutationAsync(ownerDb, cancellationToken);
         // Channel mutations lock a binding before its agent/conversation. Preserve that
         // order here so agent deletion cannot deadlock a concurrent rotation.
         await using (var command = new NpgsqlCommand(lockBindingsSql, connection, transaction))

@@ -499,10 +499,18 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 sources.Add(new(reader.GetInt32(2) switch { 0 => "message", 1 => "tool", _ => "job" }, reader.GetGuid(0), reader.GetDateTime(1), ""));
         }
         var descriptors = sources;
+        // Nothing new in this scope: no job can be frozen, so the carried sources need not be
+        // re-read and re-hashed. Only the check time (and a finished history pass) is recorded.
+        if (descriptors.Count == 0)
+        {
+            await MarkCheckedAsync(connection, transaction, scope, historical && through == DateTime.MaxValue, token);
+            await transaction.CommitAsync(token);
+            return new(null, true);
+        }
         // The nearest preceding user request explains this same-scope work without
         // importing today's goal ledger into historical evidence. It remains original,
         // source-linked evidence and follows the normal typed-provenance projection.
-        if (descriptors.Count > 0 && descriptors[0].Kind != "job")
+        if (descriptors[0].Kind != "job")
         {
             await using var setup = new NpgsqlCommand($"""
                 SELECT id,COALESCE(goal_ledger_changed_at,created_at) FROM messages
@@ -582,14 +590,18 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             insert.Parameters.AddWithValue("kind", sources[^1].Kind switch { "message" => 0, "tool" => 1, _ => 2 }); insert.Parameters.AddWithValue("source", sources[^1].Id);
             await insert.ExecuteNonQueryAsync(token);
         }
-        await using (var checkedCommand = new NpgsqlCommand("UPDATE skill_learning_scopes SET last_checked_at=clock_timestamp(),history_after_at=CASE WHEN @finished THEN 'infinity'::timestamptz ELSE history_after_at END WHERE scope_id=@scope", connection, transaction))
-        {
-            checkedCommand.Parameters.AddWithValue("scope", scope);
-            checkedCommand.Parameters.AddWithValue("finished", historical && sources.Count == 0 && through == DateTime.MaxValue);
-            await checkedCommand.ExecuteNonQueryAsync(token);
-        }
+        await MarkCheckedAsync(connection, transaction, scope, historical && sources.Count == 0 && through == DateTime.MaxValue, token);
         await transaction.CommitAsync(token);
         return new(sources.Count == 0 ? null : new(jobId, owner, agent, conversation, scope, epoch, "discovery", 0, state, mode), true);
+    }
+
+    private static async Task MarkCheckedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid scope,
+        bool historyFinished, CancellationToken token)
+    {
+        await using var checkedCommand = new NpgsqlCommand("UPDATE skill_learning_scopes SET last_checked_at=clock_timestamp(),history_after_at=CASE WHEN @finished THEN 'infinity'::timestamptz ELSE history_after_at END WHERE scope_id=@scope", connection, transaction);
+        checkedCommand.Parameters.AddWithValue("scope", scope);
+        checkedCommand.Parameters.AddWithValue("finished", historyFinished);
+        await checkedCommand.ExecuteNonQueryAsync(token);
     }
 
     private static SkillLearningEvidence InitialEvidence(SkillLearningSource source, string content, string origin) => new(
