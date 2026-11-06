@@ -657,6 +657,79 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         }
     }
 
+    // A steer the worker does not answer within the control deadline is not a lost turn: the worker may still have offered it,
+    // so its steering frame settles it. Before, the deadline's cancellation escaped the steering lane and replaced the turn's result.
+    [Fact]
+    public async Task ASteerTheWorkerDoesNotAnswerInTimeLeavesTheTurnAndItsLateOutcomeStands()
+    {
+        var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
+        var steerId = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var steerAbandoned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            var id = await steerId.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await steerAbandoned.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await turn.WriteAsync(new NativeFrame(turn.NextSeq(), NativeFrameTypes.Steering, Flag: true, Id: id));
+            await turn.TerminalAsync(Done);
+        }, steer: async context =>
+        {
+            var request = await JsonSerializer.DeserializeAsync<NativeSteerRequest>(context.Request.Body, NativeBridgeJson.Options, context.RequestAborted);
+            steerId.TrySetResult(request!.Id);
+            try { await Task.Delay(Timeout.InfiniteTimeSpan, context.RequestAborted); }
+            catch (OperationCanceledException) { steerAbandoned.TrySetResult(); }
+        }, control: TimeSpan.FromMilliseconds(300));
+        var steering = new SingleSteering("Change course.");
+
+        var result = await worker.Client.ExecuteTurnAsync(TurnCall(provider), provider,
+            new([HarnessMessage.User("Hello")], provider.Model, Steering: steering), Token).WaitAsync(TimeSpan.FromSeconds(30), Token);
+
+        Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
+        Assert.True(await steering.Instruction.Delivery.WaitAsync(TimeSpan.FromSeconds(5), Token));
+    }
+
+    // A steer refused because the turn is ending was never offered: the request's own refusal answers it, so the worker
+    // sends no steering frame naming it, which the server would read as a broken contract.
+    [Fact]
+    public async Task ASteerRefusedAsTheTurnEndsIsNeverReportedOnTheStream()
+    {
+        var stream = new MemoryStream();
+        var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
+        var session = new NativeTurnSession(stream, Token, TimeSpan.FromHours(1));
+        _ = session.BuildRequest(MinimalStart(provider) with { Callbacks = new(false, false, false, false, false, false, false, false, true, false) }, "/managed");
+        await session.CompleteAsync(Done.ToResult(), null);
+
+        Assert.False(await session.SteerAsync(new(Guid.NewGuid(), "Too late."), Token));
+        await Task.Delay(300, Token);
+
+        var frames = Encoding.UTF8.GetString(stream.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => JsonSerializer.Deserialize<NativeFrame>(line, NativeBridgeJson.Options)!).ToArray();
+        Assert.Equal(NativeFrameTypes.Terminal, Assert.Single(frames).Type);
+        await session.DisposeAsync();
+    }
+
+    // Output a worker streams must be text: a textless delta is a broken contract, not a null handed to the run.
+    [Theory]
+    [InlineData(NativeFrameTypes.Content)]
+    [InlineData(NativeFrameTypes.Reasoning)]
+    public async Task ATextlessDeltaBreaksTheContract(string type)
+    {
+        var provider = Provider(ProviderTypes.Codex, Guid.NewGuid());
+        await using var worker = await ScriptedWorker.StartAsync(async turn =>
+        {
+            await turn.WriteAsync(new NativeFrame(turn.NextSeq(), type));
+            await turn.TerminalAsync(Done);
+            await turn.HoldOpenAsync();
+        });
+        var deltas = new List<string?>();
+        var request = new HarnessTurnRequest([HarnessMessage.User("Hello")], provider.Model,
+            ContentDeltaCallback: delta => { deltas.Add(delta); return ValueTask.CompletedTask; },
+            ReasoningDeltaCallback: delta => { deltas.Add(delta); return ValueTask.CompletedTask; });
+
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            worker.Client.ExecuteTurnAsync(TurnCall(provider), provider, request, Token).WaitAsync(TimeSpan.FromSeconds(30), Token));
+        Assert.Empty(deltas);
+    }
+
     [Fact]
     public async Task ReleasingAStreamFailureKeepsItsCategoryAcrossTheBridge()
     {
@@ -1767,7 +1840,8 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             _directory = directory;
         }
 
-        internal static async Task<ScriptedWorker> StartAsync(Func<ScriptedTurn, Task> script, TimeSpan? silence = null)
+        internal static async Task<ScriptedWorker> StartAsync(Func<ScriptedTurn, Task> script, TimeSpan? silence = null,
+            Func<HttpContext, Task>? steer = null, TimeSpan? control = null)
         {
             var directory = Directory.CreateTempSubdirectory("hnw-s-").FullName;
             var socket = Path.Combine(directory, "w.sock");
@@ -1818,6 +1892,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
                 await replies.Writer.WriteAsync(reply!);
                 context.Response.StatusCode = StatusCodes.Status204NoContent;
             });
+            if (steer is not null) app.MapPost("/v1/turns/{operation:guid}/steer", (HttpContext context, Guid operation) => steer(context));
             app.MapPost("/v1/turns/{operation:guid}/cancel", (HttpContext context, Guid operation) =>
             {
                 cancelled.TrySetResult();
@@ -1825,7 +1900,7 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
                 return Task.CompletedTask;
             });
             await app.StartAsync();
-            var client = new NativeWorkerClient(socket, tokenPath, silence);
+            var client = new NativeWorkerClient(socket, tokenPath, silence, control);
             await client.HandshakeAsync(instance, owner, generation, "pod", TestContext.Current.CancellationToken);
             return new(app, client, directory);
         }

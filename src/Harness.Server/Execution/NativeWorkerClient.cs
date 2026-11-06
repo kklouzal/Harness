@@ -15,10 +15,14 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
     /// <summary>How long a turn's stream may stay silent before it counts as lost.</summary>
     internal TimeSpan StreamSilence { get; }
 
-    internal NativeWorkerClient(string socketPath, string tokenPath, TimeSpan? streamSilence = null)
+    /// <summary>How long a control call or a turn's reply, steer or cancel may take before the worker counts as unresponsive.</summary>
+    internal TimeSpan ControlRequest { get; }
+
+    internal NativeWorkerClient(string socketPath, string tokenPath, TimeSpan? streamSilence = null, TimeSpan? controlRequest = null)
     {
         _tokenPath = tokenPath;
         StreamSilence = streamSilence ?? NativeBridgeLimits.StreamSilence;
+        ControlRequest = controlRequest ?? NativeBridgeLimits.ControlRequest;
         _client = new HttpClient(UnixSocketHttp.Handler(socketPath))
         {
             BaseAddress = new Uri("http://harness-native-worker/"),
@@ -38,7 +42,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
     {
         await AuthorizeAsync(cancellationToken);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(NativeBridgeLimits.ControlRequest);
+        deadline.CancelAfter(ControlRequest);
         using var request = new HttpRequestMessage(HttpMethod.Post, "v1/handshake")
         {
             Content = Json(new NativeHandshakeRequest(instanceId, owner, generation, podUid, ProtocolVersion, role))
@@ -76,7 +80,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
     private async Task<TResult> CallAsync<TResult>(string path, NativeCall? call, object? body, int maximumReply, CancellationToken cancellationToken, TimeSpan? timeout = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(timeout ?? NativeBridgeLimits.ControlRequest);
+        deadline.CancelAfter(timeout ?? ControlRequest);
         try
         {
             using var message = Message(HttpMethod.Post, path, call, body is null ? null : Json(body));
@@ -143,7 +147,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
     public async Task<NativeWorkerState> GetStateAsync(CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(NativeBridgeLimits.ControlRequest);
+        deadline.CancelAfter(ControlRequest);
         using var message = Message(HttpMethod.Get, "v1/state", null);
         using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         await RequireSuccessAsync(response, deadline.Token);
@@ -167,7 +171,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
 
     public Task<NativeLoginCompletion> PollLoginAsync(NativeCall call, string loginId, TimeSpan wait, CancellationToken cancellationToken) =>
         CallAsync<NativeLoginCompletion>("v1/auth/poll", call, new NativeLoginPoll(loginId, (int)wait.TotalMilliseconds), NativeBridgeLimits.MaxControlBytes,
-            cancellationToken, wait + NativeBridgeLimits.ControlRequest);
+            cancellationToken, wait + ControlRequest);
 
     public Task<NativeLoginCompletion> CancelLoginAsync(NativeCall call, string loginId, CancellationToken cancellationToken) =>
         CallAsync<NativeLoginCompletion>("v1/auth/cancel", call, new NativeLoginTarget(loginId), NativeBridgeLimits.MaxControlBytes, cancellationToken);
@@ -178,7 +182,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
     public async Task AbandonLoginsAsync(CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(NativeBridgeLimits.ControlRequest);
+        deadline.CancelAfter(ControlRequest);
         using var message = Message(HttpMethod.Post, "v1/auth/abandon", null);
         using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         await RequireSuccessAsync(response, deadline.Token);
@@ -207,8 +211,8 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
         CallAsync<HarnessProviderModelSupport>("v1/catalog/model-support", call, new NativeSnapshotRequest(provider), NativeBridgeLimits.MaxCatalogBytes, cancellationToken, BridgeDeadline(provider));
 
     // The worker applies the provider's own deadline; this only catches a worker that stopped answering.
-    private static TimeSpan BridgeDeadline(NativeProviderSnapshot provider) =>
-        TimeSpan.FromMilliseconds(provider.RequestTimeoutMilliseconds) + NativeBridgeLimits.ControlRequest;
+    private TimeSpan BridgeDeadline(NativeProviderSnapshot provider) =>
+        TimeSpan.FromMilliseconds(provider.RequestTimeoutMilliseconds) + ControlRequest;
 
     public Task<HarnessTurnResult> ExecuteTurnAsync(NativeCall call, ProviderConfig provider, HarnessTurnRequest request, CancellationToken cancellationToken) =>
         new NativeTurnPump(this, call, provider, request, cancellationToken).RunAsync();
@@ -235,7 +239,7 @@ internal sealed class NativeWorkerClient : INativeWorkerClient, IDisposable
     internal async Task PostTurnAsync(NativeCall call, string verb, object? body, CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(NativeBridgeLimits.ControlRequest);
+        deadline.CancelAfter(ControlRequest);
         using var message = Message(HttpMethod.Post, $"v1/turns/{call.OperationId:D}/{verb}", call, body is null ? null : Json(body));
         using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         await RequireSuccessAsync(response, deadline.Token);
@@ -500,14 +504,16 @@ internal sealed class NativeTurnPump
         switch (frame.Type)
         {
             case NativeFrameTypes.Content when _request.ContentDeltaCallback is { } content:
-                ProviderResultContract.AccumulateStreamingDelta(ref _contentBytes, Text(frame), HarnessProviderLimits.MaxAssistantContentBytes, "assistant output");
-                lock (_partialGate) _partialContent.Append(frame.Text);
-                await EventAsync(() => content(frame.Text!));
+                var contentDelta = frame.Text ?? throw Violation("A content frame carried no text.");
+                ProviderResultContract.AccumulateStreamingDelta(ref _contentBytes, contentDelta, HarnessProviderLimits.MaxAssistantContentBytes, "assistant output");
+                lock (_partialGate) _partialContent.Append(contentDelta);
+                await EventAsync(() => content(contentDelta));
                 break;
             case NativeFrameTypes.Reasoning when _request.ReasoningDeltaCallback is { } reasoning:
-                ProviderResultContract.AccumulateStreamingDelta(ref _reasoningBytes, Text(frame), HarnessProviderLimits.MaxReasoningContentBytes, "reasoning output");
-                lock (_partialGate) _partialReasoning.Append(frame.Text);
-                await EventAsync(() => reasoning(frame.Text!));
+                var reasoningDelta = frame.Text ?? throw Violation("A reasoning frame carried no text.");
+                ProviderResultContract.AccumulateStreamingDelta(ref _reasoningBytes, reasoningDelta, HarnessProviderLimits.MaxReasoningContentBytes, "reasoning output");
+                lock (_partialGate) _partialReasoning.Append(reasoningDelta);
+                await EventAsync(() => reasoning(reasoningDelta));
                 break;
             case NativeFrameTypes.ToolStarted when _request.ToolCallStartedCallback is { } started:
                 var start = frame.Call ?? throw Violation("A tool-start frame named no call.");
@@ -708,8 +714,15 @@ internal sealed class NativeTurnPump
                 var id = Guid.NewGuid();
                 lock (_steered) _steered.Add(id, instruction);
                 try { await _worker.PostTurnAsync(_call, "steer", new NativeSteerRequest(id, instruction.Content), _steeringStop.Token); }
+                catch (Exception exception) when (exception is IOException or HttpRequestException or System.Net.Sockets.SocketException
+                    || exception is OperationCanceledException && !_steeringStop.IsCancellationRequested)
+                {
+                    // Lost, or not answered within the control deadline: the worker may still have offered it. Its steering
+                    // frame settles it, or the turn's end closes it. A lost bridge ends the turn through the read loop.
+                }
                 catch (Exception exception) when (exception is not OperationCanceledException)
                 {
+                    // The worker answered with a refusal: it never offered this instruction and sends no frame for it.
                     lock (_steered) _steered.Remove(id);
                     instruction.Reject(exception);
                 }
