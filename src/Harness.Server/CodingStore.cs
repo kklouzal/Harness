@@ -753,7 +753,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             // meanwhile is found by the second check, which leaves the project in place.
             await using (var claim = await BeginAsync(ownerUserId, cancellationToken))
             {
-                if (!await LockDeletableProjectAsync(claim.Connection, claim.Transaction, ownerUserId, projectId, cancellationToken)) return false;
+                try
+                {
+                    if (!await LockDeletableProjectAsync(claim.Connection, claim.Transaction, ownerUserId, projectId, cancellationToken)) return false;
+                }
+                catch (CodingConflictException)
+                {
+                    // Refused before anything was unmounted: a mark an interrupted deletion left goes too, or the
+                    // project would stay hidden from the storage monitor, maintenance and new conversations.
+                    await claim.DisposeAsync();
+                    await ReleaseProjectDeletionAsync(ownerUserId, projectId);
+                    throw;
+                }
                 await using var mark = new NpgsqlCommand(
                     "UPDATE projects SET deletion_claimed_at = clock_timestamp() WHERE id = @id AND owner_user_id = @owner;",
                     claim.Connection, claim.Transaction);
@@ -1297,9 +1308,10 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     /// <summary>
     /// Locks the conversation row (<c>FOR UPDATE</c>, the lock turn admission holds while it reads
-    /// pending rewinds) and refuses while the conversation has active work. User rewinds and redo
-    /// run their git work and their row change under this lock, so a rewind is either visible to an
-    /// admission or created after it, never applied half-way.
+    /// pending rewinds) and refuses while the conversation has active work. User rewinds, redo and
+    /// edits claim the conversation under this lock (<see cref="ClaimGitOperationAsync"/>) and run their
+    /// git work after it commits; admission refuses a claimed conversation, so a rewind is either visible
+    /// to an admission or created after it, never applied half-way.
     /// </summary>
     internal static async Task LockIdleConversationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid conversationId, string operation, CancellationToken cancellationToken)
@@ -1542,8 +1554,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     /// <summary>
     /// After a restart nothing works on the owner's trees, so marks a crash left can be settled: claims
-    /// are released, a worktree being cleaned is usable again (its content is rebuildable), and rows left
-    /// mid-removal, mid-rename or mid-deletion are returned for the maintenance pass to finish.
+    /// are released and a worktree being cleaned is usable again (its content is rebuildable). Rows left
+    /// mid-removal, mid-rename or mid-deletion are left for the maintenance pass to finish.
     /// </summary>
     internal async Task ReleaseInterruptedClaimsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {

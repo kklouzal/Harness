@@ -1552,6 +1552,21 @@ public sealed class CodingProjectsPostgreSqlTests
             due.Parameters.AddWithValue("project", project);
             await due.ExecuteNonQueryAsync(Token);
         }
+        // A stopped environment is not claimed for: its due tasks stay due and untouched (no tree walk, no
+        // deferral) until the environment runs again.
+        var owners = (TestOwnerRuntimes)harness.Factory.Services.GetRequiredService<IOwnerRuntimes>();
+        owners.Stopped = true;
+        Assert.False(await maintenance.RunOneAsync(Token, project));
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var untouched = new NpgsqlCommand(
+                "SELECT count(*) FROM coding_maintenance WHERE project_id = @project AND (due_at > @now OR lease_id IS NOT NULL)", connection);
+            untouched.Parameters.AddWithValue("now", now);
+            untouched.Parameters.AddWithValue("project", project);
+            Assert.Equal(0L, await untouched.ExecuteScalarAsync(Token));
+        }
+        owners.Stopped = false;
         var ran = 0;
         while (ran < 50 && await maintenance.RunOneAsync(Token, project)) ran++;
         Assert.True(ran >= 5);

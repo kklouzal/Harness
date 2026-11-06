@@ -23,7 +23,7 @@ internal sealed record CodingStorageMeasurement(
 /// injected clock.
 /// </summary>
 internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings workspaces, TimeProvider timeProvider,
-    ILogger<CodingMaintenance> logger, ProjectDiagnosticsScheduler? diagnostics = null)
+    IOwnerRuntimes owners, ILogger<CodingMaintenance> logger, ProjectDiagnosticsScheduler? diagnostics = null)
 {
     internal static readonly TimeSpan RetentionAfterAbandon = TimeSpan.FromDays(30);
     internal static readonly TimeSpan IdleBeforeReclaim = TimeSpan.FromDays(14);
@@ -54,13 +54,17 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
     /// <summary>
     /// Runs one due task; false when none is due. <paramref name="project"/> limits the claim to one
     /// project (tests on a shared database); the worker claims across active owners in rotation.
+    /// Every task works through git in the owner's environment, which maintenance never starts, so an
+    /// owner whose environment is stopped is not claimed for at all: its due tasks wait, untouched
+    /// (no tree walk, no worktree claim, no deferral), until the environment runs again.
     /// </summary>
     internal async Task<bool> RunOneAsync(CancellationToken cancellationToken, Guid? project = null)
     {
         var now = timeProvider.GetUtcNow().UtcDateTime;
         var lease = Guid.NewGuid();
         if (await _rotation.ClaimFirstAsync<TaskClaim>(Store.ConnectionString,
-                (owner, token) => ClaimTaskAsync(owner, lease, now, project, token), cancellationToken) is not { } claim)
+                (owner, token) => owners.TryRunning(owner) is null ? Task.FromResult<TaskClaim?>(null) : ClaimTaskAsync(owner, lease, now, project, token),
+                cancellationToken) is not { } claim)
             return false;
         var (ownerUserId, projectId, task) = claim;
         object? result = null;
@@ -209,7 +213,10 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             // worktree is claimed for removal only while nothing works in it (turn, background
             // command, subagent, terminal, or a run whose settlement and turn commit are still
             // pending). A later turn is refused cleanly by the claim, so no uncommitted work is
-            // deleted under a running turn; the git work below holds no database lock.
+            // deleted under a running turn; the git work below holds no database lock. The conversation's git
+            // lane is held as for reclaim, so a worktree creation already under way (EnsureWorktreeAsync) finishes
+            // first and one starting later sees the claim, and neither writes its state over the removal's.
+            using var lane = await service.EnterGitLaneAsync(branch.ConversationId, cancellationToken);
             if (!await Store.ClaimWorktreeAsync(ownerUserId, branch.ConversationId, "removing", "TRUE", _ => { },
                     () => service.IsSettling(branch.ConversationId), cancellationToken))
                 continue;
@@ -554,21 +561,28 @@ internal sealed class CodingMaintenanceWorker(CodingMaintenance maintenance, Cod
     private static readonly TimeSpan IdleInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan FailureInterval = TimeSpan.FromMinutes(5);
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    // Once per start, before the host starts the server (hosted services start first): the marks a crash left
+    // (git claims, worktrees mid-clean) are released before any request of this lifetime can claim, so a claim a
+    // request makes is never released under it; then credential files whose project row is gone.
+    public override async Task StartAsync(CancellationToken cancellationToken)
     {
-        await readiness.WaitAsync(stoppingToken);
-        // Once per start: credential files whose project row is gone, and the marks a crash left.
         try
         {
-            await coding.RemoveOrphanedStorageCredentialsAsync(stoppingToken);
-            foreach (var owner in await AccountDirectory.AllOwnersAsync(coding.Store.ConnectionString, stoppingToken))
-                await coding.Store.ReleaseInterruptedClaimsAsync(owner, stoppingToken);
+            await readiness.WaitAsync(cancellationToken);
+            foreach (var owner in await AccountDirectory.AllOwnersAsync(coding.Store.ConnectionString, cancellationToken))
+                await coding.Store.ReleaseInterruptedClaimsAsync(owner, cancellationToken);
+            await coding.RemoveOrphanedStorageCredentialsAsync(cancellationToken);
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception)
         {
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Orphaned project storage credentials or interrupted coding claims could not be settled");
         }
+        await base.StartAsync(cancellationToken);
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
         while (!stoppingToken.IsCancellationRequested)
         {
             var delay = IdleInterval;

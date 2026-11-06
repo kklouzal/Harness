@@ -48,15 +48,15 @@ internal sealed record CodingProjectCreated(CodingProject Project, ProjectImport
 
 internal sealed record CodingConversationCreated(CodingBranch Branch, string? WorktreeError);
 
+/// <summary>A claimed edit-and-resend: where the files return to, and the conversation's claim.</summary>
+internal sealed record CodingEditClaim(Guid RestorePoint, Guid Claim);
+
 /// <summary>
 /// One in-process lane per coding conversation: Harness git operations on a worktree are
 /// serialized, and snapshot requests that queue behind an in-flight capture are coalesced into
 /// the next capture (D3: one snapshot in flight per conversation; git runs share the foreground
 /// slots). Entries exist only while used.
 /// </summary>
-/// <summary>A claimed edit-and-resend: where the files return to, and the conversation's claim.</summary>
-internal sealed record CodingEditClaim(Guid RestorePoint, Guid Claim);
-
 internal sealed class CodingConversationGates
 {
     private readonly Dictionary<Guid, Entry> _entries = [];
@@ -684,9 +684,16 @@ internal sealed class CodingService(
             start = checkpoint.CommitSha;
         }
         else
-            start = await engine.ResolveAsync(ExecRootDescriptor.Project(project.OwnerUserId, agent, project.Id), $"refs/heads/{project.DefaultBranch}",
+        {
+            // A default-branch rename holds the project's git lane while git renames the branch: wait for it (or
+            // finish one a crash left), then resolve the name it left rather than the one read before it.
+            await FinishInterruptedRenameAsync(ownerUserId, project.Id, cancellationToken);
+            var defaultBranch = (await Store.GetProjectAsync(ownerUserId, project.Id, cancellationToken))?.DefaultBranch
+                                ?? throw new KeyNotFoundException("The project was not found.");
+            start = await engine.ResolveAsync(ExecRootDescriptor.Project(project.OwnerUserId, agent, project.Id), $"refs/heads/{defaultBranch}",
                         cancellationToken)
-                    ?? throw new InvalidOperationException($"The project's {project.DefaultBranch} branch is missing.");
+                    ?? throw new InvalidOperationException($"The project's {defaultBranch} branch is missing.");
+        }
         var branch = await Store.InsertConversationAsync(ownerUserId, project, agent, title, start, forkFromCheckpointId,
             cancellationToken);
         try
