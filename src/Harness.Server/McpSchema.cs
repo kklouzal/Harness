@@ -1,5 +1,3 @@
-using Npgsql;
-
 /// <summary>
 /// MCP storage (docs/mcp.md#storage). Instance configuration, with no owner and no row-level security
 /// because it holds no private content: the server registry, every tool a server has advertised with
@@ -227,7 +225,7 @@ internal static class McpSchema
         END $mcp_runs$;
         """;
 
-    // After the conversion: these name columns only the instance shape has.
+    // Reapplied by every migration after the module schemas, whose tables these read (DatabaseInitializer.MigrateAsync).
     internal const string RoutinesSql = """
         -- Among present servers a name is the tool prefix; a retired one frees it.
         CREATE UNIQUE INDEX IF NOT EXISTS mcp_servers_name_key ON mcp_servers(name) WHERE retired_at IS NULL;
@@ -297,14 +295,4 @@ internal static class McpSchema
         CREATE CONSTRAINT TRIGGER harness_mcp_materialize_selection_trigger AFTER INSERT ON conversations
             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION harness_mcp_materialize_selection();
         """;
-}
-
-/// <summary>The MCP routines every migration reapplies (RoutinesSql), once the tables exist.</summary>
-internal static class McpScopeMigration
-{
-    internal static async Task ApplyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
-    {
-        await using var routines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction);
-        await routines.ExecuteNonQueryAsync(cancellationToken);
-    }
 }

@@ -3746,7 +3746,9 @@ internal sealed class DatabaseInitializer(
         await RemoteRoots.MigrateAsync(connection, transaction, cancellationToken);
         await CommandTemplateStore.MigrateAsync(connection, transaction, cancellationToken);
         await ProviderScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
-        await McpScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
+        // The MCP routines read tables other module schemas create, so they follow them.
+        await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
+            await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
         await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (
