@@ -3631,12 +3631,26 @@ internal sealed class DatabaseInitializer(
     // database without a version record but with tables predates versioning; a newer one belongs to a newer build.
     private static async Task RequireMigratableAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("""
-            SELECT CASE WHEN to_regclass('harness_schema_version') IS NOT NULL THEN (SELECT version FROM harness_schema_version)
-                        WHEN to_regclass('conversations') IS NULL THEN 0 END
-            """, connection, transaction);
-        var found = await command.ExecuteScalarAsync(cancellationToken);
-        if (found is int version && (version == 0 || version is >= OldestMigratableSchemaVersion and <= SchemaVersion)) return;
+        // In the schema this migration creates in (the first on the search path), not one later on it. Two statements: a
+        // query naming a table that exists nowhere fails when it is planned, whatever the branch.
+        bool versioned, populated;
+        await using (var probe = new NpgsqlCommand("""
+            SELECT to_regclass(format('%I.harness_schema_version', current_schema())) IS NOT NULL,
+                   to_regclass(format('%I.conversations', current_schema())) IS NOT NULL
+            """, connection, transaction))
+        await using (var reader = await probe.ExecuteReaderAsync(cancellationToken))
+        {
+            await reader.ReadAsync(cancellationToken);
+            (versioned, populated) = (reader.GetBoolean(0), reader.GetBoolean(1));
+        }
+        if (!versioned && !populated) return; // Fresh.
+        object? found = null;
+        if (versioned)
+        {
+            await using var read = new NpgsqlCommand("SELECT version FROM harness_schema_version", connection, transaction);
+            found = await read.ExecuteScalarAsync(cancellationToken);
+        }
+        if (found is int version && version is >= OldestMigratableSchemaVersion and <= SchemaVersion) return;
         throw new InvalidOperationException(found is int newer && newer > SchemaVersion
             ? $"The database schema version is {newer}, newer than this build's {SchemaVersion}; nothing was migrated."
             : $"The database schema version is {(found is int older ? older : "absent")}, older than {OldestMigratableSchemaVersion}, "
