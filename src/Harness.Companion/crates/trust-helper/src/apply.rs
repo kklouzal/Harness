@@ -482,6 +482,8 @@ mod platform {
     /// What this code creates belongs to Administrators, whether an elevated person or SYSTEM runs it:
     /// otherwise a local policy decides, and it may name the person's own account.
     const MACHINE_OWNER: &str = "O:BA";
+    /// The ledger lock: the machine's, with SYSTEM and Administrators only.
+    const LOCK_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
     /// Entries in the ledger's directory: the ledger, its lock, the spool and a crashed run's
     /// temporary files. Many more were not made here.
     const MAX_DATA_ENTRIES: usize = 64;
@@ -642,11 +644,20 @@ mod platform {
     }
 
     /// The lock is made with the machine as its owner. One that someone else made could be held open
-    /// by them for good, so it is refused.
+    /// by them for good, so it is refused. A read handle is enough to take a file lock, and the folder
+    /// gives Users read, so the lock grants nobody else anything: set when it is made, and again on one
+    /// an earlier build made with the folder's permissions.
     pub fn open_lock(path: &Path) -> Result<std::fs::File, String> {
-        let descriptor = Descriptor::new(MACHINE_OWNER)?;
-        let handle = open_entry(path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, Some(&descriptor)).map_err(|e| format!("ledger lock: {e}"))?;
+        let descriptor = Descriptor::new(LOCK_SDDL)?;
+        let handle = open_entry(path, GENERIC_READ | GENERIC_WRITE | WRITE_DAC, OPEN_ALWAYS, Some(&descriptor)).map_err(|e| format!("ledger lock: {e}"))?;
         check_machine_entry(path, &handle)?;
+        // SAFETY: the handle is valid and the DACL points into `descriptor`, alive for the call.
+        let status = unsafe {
+            SetSecurityInfo(handle.as_raw_handle() as HANDLE, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), descriptor.dacl()?, std::ptr::null())
+        };
+        if status != ERROR_SUCCESS {
+            return Err(format!("permissions of {}: error {status}", path.display()));
+        }
         Ok(std::fs::File::from(handle))
     }
 
@@ -829,10 +840,15 @@ mod windows_tests {
         assert!(text.contains("D:P"), "not protected: {text}");
         // Windows may store an inheritable ACE as two (this folder, and inherit-only), so each is judged by itself.
         let dacl = &text[text.find("D:").unwrap()..];
-        for ace in dacl.split('(').skip(1).map(|ace| ace.trim_end_matches(')').split(';').collect::<Vec<_>>()) {
+        let aces: Vec<Vec<&str>> = dacl.split('(').skip(1).map(|ace| ace.trim_end_matches(')').split(';').collect()).collect();
+        for ace in &aces {
             let (rights, trustee) = (ace[2], ace[5]);
             let allowed = ace[0] == "A" && (["SY", "BA"].contains(&trustee) || (trustee == "BU" && ["GR", "FR", "0x1200a9", "0x120089"].contains(&rights)));
             assert!(allowed, "SYSTEM, Administrators and read for Users only: {text}");
+        }
+        // And the machine keeps its access to the folder itself (an ACE that is not inherit-only).
+        for trustee in ["SY", "BA"] {
+            assert!(aces.iter().any(|ace| ace[5] == trustee && !ace[1].contains("IO")), "{trustee} has no access to the folder: {text}");
         }
     }
 
@@ -864,6 +880,24 @@ mod windows_tests {
         give_to_this_user(&lock);
         let error = platform::open_lock(&lock).unwrap_err();
         assert!(error.contains("planted"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Users may read the folder, and a read handle can take the lock, so the lock itself grants them nothing; one an
+    // earlier build made with the folder's permissions is narrowed when next opened.
+    #[test]
+    fn the_ledger_lock_grants_users_nothing() {
+        let dir = tempdir("lock");
+        let data = dir.join("Harness Companion");
+        ensure_machine_directory(&data).unwrap();
+        let lock = data.join("trust-ledger.lock");
+        drop(platform::open_lock(&lock).unwrap());
+        assert!(!sddl(&lock).contains(";BU)"), "{}", sddl(&lock));
+        let status = Command::new("icacls").arg(&lock).args(["/inheritance:e"]).output().unwrap();
+        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stdout));
+        assert!(sddl(&lock).contains(";BU)"), "{}", sddl(&lock));
+        drop(platform::open_lock(&lock).unwrap());
+        assert!(!sddl(&lock).contains(";BU)"), "{}", sddl(&lock));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
