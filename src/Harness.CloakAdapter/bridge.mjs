@@ -3990,6 +3990,18 @@ export function questionTextContent(fields) {
   return answer
 }
 
+// The free-text answer form of a question card's custom-response button.
+async function showCustomResponseModal(interaction, customId) {
+  const questionId = customId.slice('harness:q:custom:'.length)
+  if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
+  await interaction.showModal({
+    title: 'Custom response',
+    customId: `harness:q:modal:${questionId}`,
+    inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
+      required: true, minLength: 1, maxLength: 4_000 }],
+  })
+}
+
 export function questionInteractionAllowed(interaction, ownCard = null) {
   if (!interaction || !validString(interaction.userId)) return false
   // Harness questions are responses to an inbound turn. The own-message echo
@@ -6379,14 +6391,7 @@ async function start(raw) {
       let ownCard = ownQuestionCards.get(interaction.messageId)
       let acknowledged = false
       if (!ownCard && customButton) {
-        const questionId = customId.slice('harness:q:custom:'.length)
-        if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
-        await interaction.showModal({
-          title: 'Custom response',
-          customId: `harness:q:modal:${questionId}`,
-          inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
-            required: true, minLength: 1, maxLength: 4_000 }],
-        })
+        await showCustomResponseModal(interaction, customId)
         void recoverQuestionCard(interaction)
         return
       }
@@ -6404,14 +6409,7 @@ async function start(raw) {
         return
       }
       if (customButton) {
-        const questionId = customId.slice('harness:q:custom:'.length)
-        if (!validString(questionId, 50)) throw inboundError('Invalid question interaction.')
-        await interaction.showModal({
-          title: 'Custom response',
-          customId: `harness:q:modal:${questionId}`,
-          inputs: [{ customId: 'answer', label: 'Your response', style: 'paragraph',
-            required: true, minLength: 1, maxLength: 4_000 }],
-        })
+        await showCustomResponseModal(interaction, customId)
         return
       }
       let content = null
