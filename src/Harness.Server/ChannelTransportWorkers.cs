@@ -1052,7 +1052,7 @@ internal sealed class ChannelInboxWorker(
                 Content = (commandTurn?.Content ?? receipt.Content!) + (attachmentNote is null ? "" : "\n\n" + attachmentNote)
             }, senderLabel, replyLabel),
             $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
-            cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model);
+            cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model, channelSourceEventId: receipt.Id);
         if (outcome.Status == ConversationTurnAdmissionStatus.Busy && commandTurn is null
             && receipt.ChannelMode == "text"
             && attachmentIds.Count == 0 && receipt.Attachments.Count == 0 && receipt.QuestionId is null

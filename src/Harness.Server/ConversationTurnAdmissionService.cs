@@ -150,7 +150,8 @@ internal sealed class ConversationTurnAdmissionService(
         Guid? expectedQuestionId = null,
         Guid? resumeRunId = null,
         CommandModelSelection? modelSelection = null,
-        PendingConversationRewind? editRewind = null)
+        PendingConversationRewind? editRewind = null,
+        Guid? channelSourceEventId = null)
     {
         if (expectedQuestionId is not null && resumeRunId is not null)
             return new(ConversationTurnAdmissionStatus.RequestConflict);
@@ -366,19 +367,22 @@ internal sealed class ConversationTurnAdmissionService(
                 return new(ConversationTurnAdmissionStatus.WakePending);
         }
 
+        // A channel turn admits only its own event's files; any other turn only files staged in the web composer.
+        var attachmentSource = channelSourceEventId is null ? AttachmentProvenance.WebStaged : "source_channel_event_id=@source_event";
         if (attachments.Length > 0)
         {
-            const string attachmentSql = """
+            var attachmentSql = $"""
                 SELECT byte_length
                 FROM message_attachments
                 WHERE owner_user_id=@owner_user_id
                   AND conversation_id=@conversation_id
                   AND message_id IS NULL
-                  AND source_tool_execution_id IS NULL
+                  AND {attachmentSource}
                   AND id = ANY(@attachment_ids)
                 FOR UPDATE;
                 """;
             await using var command = new NpgsqlCommand(attachmentSql, connection, transaction);
+            command.Parameters.Add("source_event", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)channelSourceEventId ?? DBNull.Value;
             command.Parameters.AddWithValue("owner_user_id", ownerUserId);
             command.Parameters.AddWithValue("conversation_id", conversationId);
             command.Parameters.AddWithValue("attachment_ids", attachments);
@@ -421,7 +425,7 @@ internal sealed class ConversationTurnAdmissionService(
         }
         if (attachments.Length > 0)
         {
-            const string attachSql = """
+            var attachSql = $"""
                 UPDATE message_attachments attachment
                 SET message_id=@message_id, ordinal=ordered.ordinal - 1,
                     attached_at=clock_timestamp()
@@ -430,9 +434,10 @@ internal sealed class ConversationTurnAdmissionService(
                   AND attachment.owner_user_id=@owner_user_id
                   AND attachment.conversation_id=@conversation_id
                   AND attachment.message_id IS NULL
-                  AND attachment.source_tool_execution_id IS NULL;
+                  AND {attachmentSource};
                 """;
             await using var attach = new NpgsqlCommand(attachSql, connection, transaction);
+            attach.Parameters.Add("source_event", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)channelSourceEventId ?? DBNull.Value;
             attach.Parameters.AddWithValue("message_id", messageId);
             attach.Parameters.AddWithValue("owner_user_id", ownerUserId);
             attach.Parameters.AddWithValue("conversation_id", conversationId);

@@ -144,13 +144,13 @@ internal static class AttachmentEndpoints
         Guid conversationId, IConfiguration configuration, CurrentIdentity identity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        const string sql = $"""
             SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);
             SELECT id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'), workspace_relative_path, created_at
             FROM message_attachments
             WHERE owner_user_id=@owner AND conversation_id=@conversation
-              AND message_id IS NULL AND source_tool_execution_id IS NULL
+              AND message_id IS NULL AND {AttachmentProvenance.WebStaged}
             ORDER BY created_at, id;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);

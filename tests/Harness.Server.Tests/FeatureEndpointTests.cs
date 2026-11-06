@@ -155,6 +155,61 @@ public sealed class FeatureEndpointTests
         }
     }
 
+    // Channel files wait in the same table: one not yet admitted, or detached by a channel edit, keeps its native ID. It is
+    // not the web composer's to list, count against its turn, attach or delete.
+    [PostgreSqlFact]
+    public async Task StagedFileSurfacesLeaveChannelFilesAlone()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attachments-channel-{Guid.NewGuid():N}", "Attachment Owner"));
+        var workspace = Path.Combine(Path.GetTempPath(), $"harness-attachments-{Guid.NewGuid():N}");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, workspace);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var channelIds = new List<Guid>();
+            for (var index = 0; index < AttachmentLimits.MaxFilesPerTurn; index++)
+                channelIds.Add((await UploadAttachment(client, conversation.Id, $"channel-{index}.txt", "text/plain",
+                    "from a channel"u8.ToArray())).Id);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand(
+                    "UPDATE message_attachments SET native_source_attachment_id='native-'||id WHERE id=ANY(@ids)", connection);
+                command.Parameters.AddWithValue("ids", channelIds.ToArray());
+                Assert.Equal(channelIds.Count, await command.ExecuteNonQueryAsync());
+            }
+
+            // A full turn of channel files does not count against the composer's own.
+            var web = await UploadAttachment(client, conversation.Id, "web.txt", "text/plain", "from the web"u8.ToArray());
+            var listed = await client.GetFromJsonAsync<AttachmentResponse[]>($"/api/conversations/{conversation.Id}/attachments");
+            Assert.Equal(web.Id, Assert.Single(listed!).Id);
+            using (var delete = await client.DeleteAsync($"/api/conversations/{conversation.Id}/attachments/{channelIds[0]}"))
+                Assert.Equal(HttpStatusCode.NotFound, delete.StatusCode);
+            using (var attach = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
+                new { content = "", requestId = "channel-file", attachmentIds = new[] { channelIds[0] } }))
+                Assert.Equal(HttpStatusCode.Conflict, attach.StatusCode);
+            using (var admitted = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
+                new { content = "", requestId = "web-file", attachmentIds = new[] { web.Id } }))
+                Assert.Equal(HttpStatusCode.Accepted, admitted.StatusCode);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand(
+                    "SELECT count(*) FROM message_attachments WHERE id=ANY(@ids) AND message_id IS NULL", connection);
+                command.Parameters.AddWithValue("ids", channelIds.ToArray());
+                Assert.Equal((long)channelIds.Count, await command.ExecuteScalarAsync());
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task StagingEnforcesTurnQuotaAndExplicitDeleteRemovesManagedCopy()
     {

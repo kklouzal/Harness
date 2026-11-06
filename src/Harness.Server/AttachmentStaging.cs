@@ -44,11 +44,11 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             WHERE id=@conversation AND owner_user_id=@owner
             FOR UPDATE;
             """;
-        const string stagedSql = """
+        const string stagedSql = $"""
             SELECT count(*), COALESCE(sum(byte_length), 0)
             FROM message_attachments
             WHERE owner_user_id=@owner AND conversation_id=@conversation
-              AND message_id IS NULL AND source_tool_execution_id IS NULL;
+              AND message_id IS NULL AND {AttachmentProvenance.WebStaged};
             """;
         async Task<bool> WithinTurnLimitAsync(NpgsqlConnection connection, NpgsqlTransaction transaction)
         {
@@ -200,7 +200,7 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             SELECT {ManagedAttachmentRetirements.Columns}
             FROM message_attachments
             WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
-              AND message_id IS NULL AND source_tool_execution_id IS NULL
+              AND message_id IS NULL AND {AttachmentProvenance.WebStaged}
             FOR UPDATE;
             """;
         ManagedAttachmentRetirement? copy;
