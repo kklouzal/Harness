@@ -395,14 +395,33 @@ internal sealed record SshCapture(string Text, long TotalBytes, bool Truncated)
         {
             lock (_lock)
             {
-                var head = Encoding.UTF8.GetString(_head.GetBuffer(), 0, (int)_head.Length);
-                if (_total <= _head.Length) return new(head, _total, false);
+                var head = _head.GetBuffer().AsSpan(0, (int)_head.Length);
+                if (_total <= head.Length) return new(Encoding.UTF8.GetString(head), _total, false);
                 var tailBytes = _tail.SelectMany(chunk => chunk).ToArray();
                 if (tailBytes.Length > _tailBudget) tailBytes = tailBytes[^_tailBudget..];
-                var omitted = _total - _head.Length - tailBytes.Length;
-                if (omitted <= 0) return new(head + Encoding.UTF8.GetString(tailBytes), _total, false);
-                return new($"{head}\n[... {omitted} bytes omitted ...]\n{Encoding.UTF8.GetString(tailBytes)}", _total, true);
+                var omitted = _total - head.Length - tailBytes.Length;
+                if (omitted <= 0) return new(Encoding.UTF8.GetString([.. head, .. tailBytes]), _total, false);
+                // Both cuts move to a character boundary, so a character split by them is omitted whole rather than
+                // shown as U+FFFD; its bytes count as omitted.
+                var keptHead = head[..CompletePrefixLength(head)];
+                var tail = tailBytes.AsSpan();
+                for (var skipped = 0; skipped < 3 && !tail.IsEmpty && (tail[0] & 0xC0) == 0x80; skipped++) tail = tail[1..];
+                omitted += head.Length - keptHead.Length + tailBytes.Length - tail.Length;
+                return new($"{Encoding.UTF8.GetString(keptHead)}\n[... {omitted} bytes omitted ...]\n{Encoding.UTF8.GetString(tail)}", _total, true);
             }
+        }
+
+        // Without a UTF-8 sequence that the last bytes start but do not finish.
+        private static int CompletePrefixLength(ReadOnlySpan<byte> bytes)
+        {
+            for (var back = 1; back <= Math.Min(3, bytes.Length); back++)
+            {
+                var value = bytes[^back];
+                if ((value & 0xC0) == 0x80) continue;
+                var length = value >= 0xF0 ? 4 : value >= 0xE0 ? 3 : value >= 0xC0 ? 2 : 1;
+                return length > back ? bytes.Length - back : bytes.Length;
+            }
+            return bytes.Length;
         }
     }
 }

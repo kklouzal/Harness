@@ -55,9 +55,9 @@ internal static class DeviceTerminals
         return sessions;
     }
 
-    private static async Task<Row?> GetAsync(string? connectionString, Guid ownerId, Guid conversationId, Guid runId, Guid sessionId, CancellationToken token)
+    private static async Task<Row?> GetAsync(string connectionString, Guid ownerId, Guid conversationId, Guid runId, Guid sessionId, CancellationToken token)
     {
-        await using var scope = await OwnerDb.ScopeAsync(ConfigurationValue.Required(connectionString, "ConnectionStrings:Postgres"), ownerId, token);
+        await using var scope = await OwnerDb.ScopeAsync(connectionString, ownerId, token);
         var connection = scope.Connection;
         await using var command = new NpgsqlCommand($"""
             SELECT {Columns} FROM exec_jobs job
@@ -71,7 +71,7 @@ internal static class DeviceTerminals
         return await reader.ReadAsync(token) ? Read(reader) : null;
     }
 
-    internal static async Task<bool> IsDeviceSessionAsync(string? connectionString, Guid ownerId, Guid conversationId, Guid runId, Guid sessionId, CancellationToken token) =>
+    internal static async Task<bool> IsDeviceSessionAsync(string connectionString, Guid ownerId, Guid conversationId, Guid runId, Guid sessionId, CancellationToken token) =>
         await GetAsync(connectionString, ownerId, conversationId, runId, sessionId, token) is not null;
 
     /// <summary>One frame's worth from the log. The caller holds the position; a character split across reads waits for the rest.</summary>
@@ -120,7 +120,7 @@ internal static class DeviceTerminals
     }
 
     internal static async Task StreamAsync(HttpContext context, IHostApplicationLifetime lifetime, ExecutionRootResolver roots, ILogger logger,
-        string? connectionString, Guid ownerId, Guid agentId, Guid conversationId, Guid runId, Guid sessionId, long offset)
+        string connectionString, Guid ownerId, Guid agentId, Guid conversationId, Guid runId, Guid sessionId, long offset)
     {
         var workspace = (await roots.ResolveAsync(ownerId, agentId, conversationId, context.RequestAborted)).ServerPath;
         var first = await GetAsync(connectionString, ownerId, conversationId, runId, sessionId, context.RequestAborted);
