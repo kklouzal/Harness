@@ -993,6 +993,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     historyFloorRef.current = undefined
     setHasOlderHistory(false)
     olderHistoryRef.current = null
+    // A reload observes the conversation again: until then its cleared rows prove nothing (a pending question's
+    // receipt, execution contexts and staged uploads wait for them).
+    setSettledConversationId(null)
     setMaintenanceFailures([])
     setHasEarlierCompactions(false)
     setGoalLedger(null)
