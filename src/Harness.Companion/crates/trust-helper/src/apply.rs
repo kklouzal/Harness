@@ -827,7 +827,13 @@ mod windows_tests {
         let text = sddl(path);
         assert!(text.starts_with("O:BA"), "{text}");
         assert!(text.contains("D:P"), "not protected: {text}");
-        assert_eq!(text.matches("(A;").count(), 3, "SYSTEM, Administrators and read for Users only: {text}");
+        // Windows may store an inheritable ACE as two (this folder, and inherit-only), so each is judged by itself.
+        let dacl = &text[text.find("D:").unwrap()..];
+        for ace in dacl.split('(').skip(1).map(|ace| ace.trim_end_matches(')').split(';').collect::<Vec<_>>()) {
+            let (rights, trustee) = (ace[2], ace[5]);
+            let allowed = ace[0] == "A" && (["SY", "BA"].contains(&trustee) || (trustee == "BU" && ["GR", "FR", "0x1200a9", "0x120089"].contains(&rights)));
+            assert!(allowed, "SYSTEM, Administrators and read for Users only: {text}");
+        }
     }
 
     #[test]
