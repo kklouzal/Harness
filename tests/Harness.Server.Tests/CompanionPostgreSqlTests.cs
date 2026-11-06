@@ -1634,31 +1634,6 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
         Assert.Equal(before, await instances.GetInstanceAsync(Token));
     }
 
-    private const string OwnerKeyedInstanceTable = """
-        DROP TABLE companion_instances;
-        CREATE TABLE companion_instances (
-            owner_user_id uuid PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
-            instance_id uuid NOT NULL UNIQUE,
-            managed_hostname text CHECK (char_length(managed_hostname) BETWEEN 1 AND 253),
-            companion_hostname text CHECK (char_length(companion_hostname) BETWEEN 1 AND 253),
-            companion_previous_hostname text CHECK (char_length(companion_previous_hostname) BETWEEN 1 AND 253),
-            companion_hostname_changed_at timestamptz,
-            trust_generation integer NOT NULL DEFAULT 1 CHECK (trust_generation BETWEEN 1 AND 9),
-            transition_phase text NOT NULL DEFAULT 'stable'
-                CHECK (transition_phase IN ('stable', 'staging', 'cutover', 'cleanup', 'blocked')),
-            transition_generation integer CHECK (transition_generation BETWEEN 2 AND 9),
-            transition_started_at timestamptz,
-            transition_cutover_at timestamptz,
-            transition_failure text CHECK (char_length(transition_failure) <= 2000),
-            cutover_attempt_started_at timestamptz,
-            cutover_web_revision bigint,
-            cutover_companion_revision bigint,
-            cutover_retry_at timestamptz,
-            trust_document text CHECK (octet_length(trust_document) <= 1048576),
-            updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
-        );
-        """;
-
     private static async Task SqlAsync(Fixture fixture, string sql, params (string Name, object Value)[] parameters)
     {
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -1666,94 +1641,5 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
         await using var command = new NpgsqlCommand(sql, connection);
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
         await command.ExecuteNonQueryAsync(Token);
-    }
-
-    private static Task MigrateAsync(Fixture fixture) => DatabaseInitializer.MigrateAsync(
-        PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"), Token);
-
-    // The record from before accounts keeps everything it knew, in place, and a repeat changes nothing.
-    [PostgreSqlFact]
-    public async Task AnOwnerKeyedInstanceRecordBecomesTheInstancesInPlace()
-    {
-        await using var fixture = await Fixture.CreateAsync(schema);
-        var instance = Guid.NewGuid();
-        var started = new DateTimeOffset(2026, 10, 1, 12, 0, 0, TimeSpan.Zero);
-        await SqlAsync(fixture, OwnerKeyedInstanceTable + """
-            INSERT INTO companion_instances (owner_user_id, instance_id, managed_hostname, companion_hostname, companion_previous_hostname,
-                companion_hostname_changed_at, trust_generation, transition_phase, transition_generation, transition_started_at, transition_cutover_at,
-                transition_failure, cutover_attempt_started_at, cutover_web_revision, cutover_companion_revision, cutover_retry_at, trust_document)
-            VALUES (@owner, @instance, 'harness.example.test', 'new.example.test', 'old.example.test', @at, 3, 'blocked', 4, @at, @at, 'waiting', @at, 7, 8, @at, '{"trust":true}');
-            """, ("owner", fixture.Owner.Id), ("instance", instance), ("at", started));
-        var expected = new CompanionInstance(instance, "harness.example.test", "new.example.test", "old.example.test", started, 3, "blocked", 4, started, started,
-            "waiting", started, 7, 8, started, """{"trust":true}""");
-
-        await MigrateAsync(fixture);
-        var store = new CompanionInstanceStore(new ConfigurationBuilder().AddInMemoryCollection(
-            [new KeyValuePair<string, string?>("ConnectionStrings:Postgres", fixture.ConnectionString)]).Build(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<CompanionInstanceStore>.Instance);
-        Assert.Equal(expected, await store.GetInstanceAsync(Token));
-        Assert.False(await HasColumnAsync(fixture, "companion_instances", "owner_user_id"));
-
-        await MigrateAsync(fixture);
-        Assert.Equal(expected, await store.GetInstanceAsync(Token));
-        Assert.Equal(instance, await Scalar<Guid>(fixture, "SELECT instance_id FROM harness_instance"));
-        Assert.False(await HasColumnAsync(fixture, "companion_instances", "instance_id"));
-        var second = await Assert.ThrowsAsync<PostgresException>(() =>
-            SqlAsync(fixture, "INSERT INTO companion_instances DEFAULT VALUES"));
-        Assert.Equal(PostgresErrorCodes.UniqueViolation, second.SqlState);
-        var notSingleton = await Assert.ThrowsAsync<PostgresException>(() =>
-            SqlAsync(fixture, "INSERT INTO companion_instances (singleton) VALUES (FALSE)"));
-        Assert.Equal(PostgresErrorCodes.CheckViolation, notSingleton.SqlState);
-
-        await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.Owner.Id);
-        Assert.Equal(expected, await store.GetInstanceAsync(Token));
-    }
-
-    // Spec 4.1: one instance UUID. A row already converted but still holding its own gives it to harness_instance.
-    [PostgreSqlFact]
-    public async Task AnInstanceRowsOwnUuidBecomesTheInstancesOneUuid()
-    {
-        await using var fixture = await Fixture.CreateAsync(schema);
-        var established = Guid.NewGuid();
-        Assert.NotEqual(established, await Scalar<Guid>(fixture, "SELECT instance_id FROM harness_instance"));
-        await SqlAsync(fixture, "ALTER TABLE companion_instances ADD COLUMN instance_id uuid; UPDATE companion_instances SET instance_id=@id;", ("id", established));
-        await MigrateAsync(fixture);
-        Assert.Equal(established, await Scalar<Guid>(fixture, "SELECT instance_id FROM harness_instance"));
-        Assert.False(await HasColumnAsync(fixture, "companion_instances", "instance_id"));
-        Assert.Equal(1L, await Scalar<long>(fixture, "SELECT count(*) FROM companion_instances"));
-        var instances = fixture.Factory.Services.GetRequiredService<CompanionInstanceStore>();
-        Assert.Equal(established, (await instances.GetInstanceAsync(Token)).InstanceId);
-    }
-
-    // Two instance identities need a person's decision: the migration stops with its explanation and leaves
-    // both as they were, and it works once the operator has chosen.
-    [PostgreSqlFact]
-    public async Task MoreThanOneOwnerKeyedInstanceRecordIsRefusedUntilAnOperatorChooses()
-    {
-        await using var fixture = await Fixture.CreateAsync(schema);
-        var other = await fixture.AddOwnerAsync();
-        var kept = Guid.NewGuid();
-        await SqlAsync(fixture, OwnerKeyedInstanceTable + """
-            INSERT INTO companion_instances (owner_user_id, instance_id, managed_hostname) VALUES (@first, @kept, 'kept.example.test'), (@second, @dropped, 'dropped.example.test');
-            """, ("first", fixture.Owner.Id), ("second", other.User.Id), ("kept", kept), ("dropped", Guid.NewGuid()));
-        try
-        {
-            var refused = await Assert.ThrowsAsync<PostgresException>(() => MigrateAsync(fixture));
-            Assert.Contains("2 owner-keyed rows", refused.MessageText, StringComparison.Ordinal);
-            Assert.Contains("delete the other rows", refused.Hint, StringComparison.Ordinal);
-            Assert.True(await HasColumnAsync(fixture, "companion_instances", "owner_user_id"));
-            Assert.Equal(2L, await Scalar<long>(fixture, "SELECT count(*) FROM companion_instances"));
-
-            await SqlAsync(fixture, "DELETE FROM companion_instances WHERE instance_id <> @kept", ("kept", kept));
-            await MigrateAsync(fixture);
-            Assert.Equal(kept, await Scalar<Guid>(fixture, "SELECT instance_id FROM harness_instance"));
-            Assert.Equal("kept.example.test", await Scalar<string>(fixture, "SELECT managed_hostname FROM companion_instances"));
-        }
-        finally
-        {
-            // Whatever failed above, the next test in this schema needs a table it can migrate.
-            await SqlAsync(fixture, "DELETE FROM companion_instances");
-            await MigrateAsync(fixture);
-        }
     }
 }

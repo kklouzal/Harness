@@ -92,8 +92,6 @@ internal static class McpSchema
             consumed_at timestamptz,
             CHECK (expires_at > created_at AND expires_at <= created_at + interval '10 minutes')
         );
-        ALTER TABLE mcp_oauth_flows DROP COLUMN IF EXISTS expected_issuer, DROP COLUMN IF EXISTS resource,
-            DROP COLUMN IF EXISTS redirect_uri;
         CREATE INDEX IF NOT EXISTS mcp_oauth_flows_server_idx ON mcp_oauth_flows(server_id);
 
         -- A server's request for user input during one tool call (docs/mcp.md#elicitation): form
@@ -301,101 +299,12 @@ internal static class McpSchema
         """;
 }
 
-/// <summary>
-/// The one conversion from per-owner MCP rows to instance configuration: servers, credentials, tools and
-/// prompts keep their identifiers and ciphertext (credential binding data names the server, not an owner),
-/// the owner becomes attribution, and selections and elicitations stay with their owner. It refuses,
-/// changing nothing, when historical owners hold configuration that would have to be chosen between
-/// (spec 19.1). Sign-in flows are dropped: each lived in its process's memory, which has ended.
-/// </summary>
+/// <summary>The MCP routines every migration reapplies (RoutinesSql), once the tables exist.</summary>
 internal static class McpScopeMigration
 {
-    internal const string ConversionSql = """
-        DO $scope$
-        DECLARE item record;
-        BEGIN
-            FOR item IN SELECT conrelid::regclass AS relation, conname FROM pg_constraint
-                WHERE contype='f' AND ((confrelid='mcp_servers'::regclass AND cardinality(conkey)=2)
-                    OR conrelid='mcp_conversation_tools'::regclass)
-            LOOP
-                EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.relation, item.conname);
-            END LOOP;
-        END $scope$;
-        ALTER TABLE mcp_servers
-            DROP CONSTRAINT mcp_servers_owner_name_key,
-            DROP CONSTRAINT mcp_servers_id_owner_key,
-            ADD COLUMN created_by_user_id uuid,
-            ADD COLUMN enabled boolean NOT NULL DEFAULT true,
-            ADD COLUMN credential_generation bigint NOT NULL DEFAULT 1 CHECK (credential_generation > 0),
-            ADD COLUMN retired_at timestamptz;
-        UPDATE mcp_servers SET created_by_user_id=owner_user_id;
-        ALTER TABLE mcp_servers DROP COLUMN owner_user_id;
-        ALTER TABLE mcp_credentials DROP COLUMN owner_user_id,
-            ADD FOREIGN KEY (server_id) REFERENCES mcp_servers(id) ON DELETE CASCADE;
-        DELETE FROM mcp_oauth_flows;
-        ALTER TABLE mcp_oauth_flows DROP COLUMN owner_user_id,
-            ADD COLUMN initiated_by_user_id uuid NOT NULL,
-            ADD COLUMN initiating_session_id uuid NOT NULL,
-            ADD COLUMN configuration_revision bigint NOT NULL,
-            ADD COLUMN credential_generation bigint NOT NULL,
-            ADD FOREIGN KEY (server_id) REFERENCES mcp_servers(id) ON DELETE CASCADE;
-        ALTER TABLE mcp_elicitations ADD FOREIGN KEY (server_id) REFERENCES mcp_servers(id);
-        ALTER TABLE mcp_server_tools DROP COLUMN owner_user_id,
-            ADD COLUMN approved_at timestamptz DEFAULT clock_timestamp(),
-            ADD FOREIGN KEY (server_id) REFERENCES mcp_servers(id) ON DELETE CASCADE;
-        ALTER TABLE mcp_server_prompts DROP COLUMN owner_user_id,
-            ADD FOREIGN KEY (server_id) REFERENCES mcp_servers(id) ON DELETE CASCADE;
-        ALTER TABLE mcp_conversation_servers
-            ADD CONSTRAINT mcp_conversation_servers_owner_key UNIQUE (conversation_id, server_id, owner_user_id),
-            ADD FOREIGN KEY (server_id) REFERENCES mcp_servers(id);
-        ALTER TABLE mcp_conversation_tools
-            ADD FOREIGN KEY (conversation_id, server_id, owner_user_id)
-                REFERENCES mcp_conversation_servers(conversation_id, server_id, owner_user_id) ON DELETE CASCADE,
-            ADD FOREIGN KEY (server_id, tool_name) REFERENCES mcp_server_tools(server_id, tool_name);
-        """;
-
     internal static async Task ApplyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
     {
-        bool perOwner;
-        await using (var shape = new NpgsqlCommand("""
-            SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='mcp_servers'::regclass AND attname='owner_user_id' AND NOT attisdropped)
-            """, connection, transaction))
-            perOwner = await shape.ExecuteScalarAsync(cancellationToken) is true;
-        if (perOwner)
-        {
-            var conflicts = await FindConflictsAsync(connection, transaction, cancellationToken);
-            if (conflicts.Count > 0) throw new InstanceScopeConflictException(conflicts);
-            await using var convert = new NpgsqlCommand(ConversionSql, connection, transaction);
-            await convert.ExecuteNonQueryAsync(cancellationToken);
-        }
         await using var routines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction);
         await routines.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    // A server's name is its tool and command prefix, so two accounts' servers of one name cannot both be
-    // shared; names derived from different prefixes can still meet, and every index below becomes instance-wide.
-    private static async Task<IReadOnlyList<string>> FindConflictsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand("""
-            SELECT 'MCP server name "' || name || '" is configured by ' || count(*) || ' accounts ('
-                || string_agg(owner_user_id::text, ', ' ORDER BY owner_user_id) || ')'
-            FROM mcp_servers GROUP BY name HAVING count(*) > 1
-            UNION ALL
-            SELECT 'MCP tool name "' || harness_name || '" is advertised by ' || count(DISTINCT owner_user_id) || ' accounts ('
-                || string_agg(DISTINCT owner_user_id::text, ', ') || ')'
-            FROM mcp_server_tools WHERE removed_at IS NULL AND schema_error IS NULL
-            GROUP BY harness_name HAVING count(DISTINCT owner_user_id) > 1
-            UNION ALL
-            SELECT 'MCP prompt command "' || command_name || '" is offered by ' || count(DISTINCT owner_user_id) || ' accounts ('
-                || string_agg(DISTINCT owner_user_id::text, ', ') || ')'
-            FROM mcp_server_prompts WHERE removed_at IS NULL AND command_error IS NULL
-            GROUP BY command_name HAVING count(DISTINCT owner_user_id) > 1
-            ORDER BY 1
-            """, connection, transaction);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        var conflicts = new List<string>();
-        while (await reader.ReadAsync(cancellationToken)) conflicts.Add(reader.GetString(0));
-        return conflicts;
     }
 }

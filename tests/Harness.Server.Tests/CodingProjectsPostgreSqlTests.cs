@@ -603,8 +603,8 @@ public sealed class CodingProjectsPostgreSqlTests
             await connection.OpenAsync(Token);
             await using var seed = new NpgsqlCommand("""
                 INSERT INTO cron_jobs(id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds,
-                    max_run_duration_seconds, isolated, one_shot, schedule_offset_seconds, next_run_at)
-                VALUES (@job, @owner, @agent, @conversation, 'Scheduled check', 3600, 600, FALSE, FALSE, 0,
+                    max_run_duration_seconds, isolated, one_shot, next_run_at)
+                VALUES (@job, @owner, @agent, @conversation, 'Scheduled check', 3600, 600, FALSE, FALSE,
                     clock_timestamp() - interval '30 years');
                 """, connection);
             seed.Parameters.AddWithValue("job", job);

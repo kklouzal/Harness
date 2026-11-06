@@ -125,7 +125,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task VoiceNameSchemaFreshAndLegacyUpgradeKeepFalseDefaultAndVoiceOnlyInvariant()
+    public async Task VoiceNameSchemaKeepsFalseDefaultAndVoiceOnlyInvariant()
     {
         var baseConnection = PostgreSqlFactAttribute.ConnectionString!;
         var schema = $"voice_name_schema_{Guid.NewGuid():N}";
@@ -178,13 +178,6 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 seed.Parameters.AddWithValue("model", provider.Model);
                 await seed.ExecuteNonQueryAsync();
             }
-            await AssertVoiceNameColumnAsync(connection);
-            Assert.False(await ReadStoredVoiceNameAsync(connection, voiceId));
-            Assert.False(await ReadStoredVoiceNameAsync(connection, textId));
-            await using (var legacy = new NpgsqlCommand(
-                "ALTER TABLE channel_bindings DROP COLUMN require_agent_name CASCADE", connection))
-                await legacy.ExecuteNonQueryAsync();
-            await TestDatabase.InitializeAsync(configuration);
             await AssertVoiceNameColumnAsync(connection);
             Assert.False(await ReadStoredVoiceNameAsync(connection, voiceId));
             Assert.False(await ReadStoredVoiceNameAsync(connection, textId));

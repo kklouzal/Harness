@@ -755,8 +755,8 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
                 VALUES (gen_random_uuid(), @owner, @device, 'file.read', sha256('x'::bytea), 'completed', clock_timestamp());
             UPDATE conversations SET default_node_id=@device WHERE id=@conversation;
             INSERT INTO conversation_node_state (conversation_id, owner_user_id, device_id, working_directory) VALUES (@conversation, @owner, @device, '/home');
-            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, schedule_offset_seconds, next_run_at, node_id)
-                VALUES (gen_random_uuid(), @owner, @agent, @conversation, 'Private prompt', 3600, 60, 0, clock_timestamp()+interval '1 hour', @device);
+            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, next_run_at, node_id)
+                VALUES (gen_random_uuid(), @owner, @agent, @conversation, 'Private prompt', 3600, 60, clock_timestamp()+interval '1 hour', @device);
             INSERT INTO providers (id, owner_user_id, name, type, model, request_timeout_seconds, enabled, display_order)
                 VALUES (@native, @owner, 'My Codex', 'codex', 'm', 60, TRUE, 0);
             INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id) VALUES (@owner, @native);
@@ -1124,10 +1124,10 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         var future = Guid.NewGuid();
         var (device, enrollment, generation, wake) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await rig.ExecAsync("""
-            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, schedule_offset_seconds, next_run_at, one_shot) VALUES
-                (@due, @bob, @bob_agent, @bob_conversation, 'p', 3600, 60, 0, clock_timestamp()-interval '90 minutes', FALSE),
-                (@one, @bob, @bob_agent, (SELECT conversation_id FROM runs WHERE id=@bob_queued), 'p', 3600, 60, 0, clock_timestamp()-interval '5 minutes', TRUE),
-                (@future, @alice, @alice_agent, @alice_conversation, 'p', 3600, 60, 0, clock_timestamp()+interval '30 minutes', FALSE);
+            INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds, next_run_at, one_shot) VALUES
+                (@due, @bob, @bob_agent, @bob_conversation, 'p', 3600, 60, clock_timestamp()-interval '90 minutes', FALSE),
+                (@one, @bob, @bob_agent, (SELECT conversation_id FROM runs WHERE id=@bob_queued), 'p', 3600, 60, clock_timestamp()-interval '5 minutes', TRUE),
+                (@future, @alice, @alice_agent, @alice_conversation, 'p', 3600, 60, clock_timestamp()+interval '30 minutes', FALSE);
             INSERT INTO account_invitations (id, user_id, secret_hash, purpose, expires_at) VALUES (gen_random_uuid(), @bob, sha256(gen_random_uuid()::text::bytea), 'operator_recovery', clock_timestamp()+interval '1 hour');
             INSERT INTO user_execution_runtimes (owner_user_id, state, generation, pod_name, pod_uid, last_activity_at, revision)
                 VALUES (@alice, 'ready', @generation, 'harness-owner-x', 'uid', clock_timestamp(), 1);

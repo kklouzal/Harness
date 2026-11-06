@@ -166,11 +166,11 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             INSERT INTO cron_jobs (
                 id, owner_user_id, agent_id, conversation_id, prompt,
                 interval_seconds, max_run_duration_seconds, isolated, one_shot,
-                schedule_offset_seconds, next_run_at, node_id)
+                next_run_at, node_id)
             VALUES (
                 @id, @owner_user_id, @agent_id, @conversation_id, @prompt,
                 @interval_seconds, @max_run_duration_seconds, @isolated, @one_shot,
-                0, @next_run_at, CASE WHEN @node_set THEN @node_id END);
+                @next_run_at, CASE WHEN @node_set THEN @node_id END);
             """, connection, transaction))
         {
             AddDefinitionParameters(command, ownerUserId, agentId, conversationId, input);

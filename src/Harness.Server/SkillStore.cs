@@ -28,8 +28,6 @@ internal sealed class SkillStore
             FOREIGN KEY(agent_id,owner_user_id) REFERENCES agents(id,owner_user_id) ON DELETE CASCADE,
             UNIQUE(owner_user_id,agent_id,source_key)
         );
-        DROP INDEX IF EXISTS skills_activity_idx;
-        DROP INDEX IF EXISTS skills_retention_idx;
         CREATE INDEX IF NOT EXISTS skills_activity_retention_idx ON skills((GREATEST(last_used_at,activated_at)),id);
         CREATE TABLE IF NOT EXISTS skill_source_tombstones (
             owner_user_id uuid NOT NULL,agent_id uuid NOT NULL,evidence_key text NOT NULL,
@@ -52,7 +50,6 @@ internal sealed class SkillStore
                     REFERENCES skill_revisions(skill_id,revision) DEFERRABLE INITIALLY DEFERRED;
             END IF;
         END $migration$;
-        DROP INDEX IF EXISTS skill_revisions_evidence_hash_idx;
         ALTER TABLE skill_revisions ADD COLUMN IF NOT EXISTS superseded_at timestamptz;
         ALTER TABLE skill_revisions ALTER COLUMN document DROP NOT NULL;
         ALTER TABLE skill_revisions ALTER COLUMN body DROP NOT NULL;
@@ -65,7 +62,6 @@ internal sealed class SkillStore
                     OR (body IS NULL AND document IS NULL AND search_vector IS NULL));
             END IF;
         END $migration$;
-        DROP INDEX IF EXISTS skill_revisions_superseded_idx;
         CREATE INDEX IF NOT EXISTS skill_revisions_payload_expiry_idx ON skill_revisions(superseded_at,skill_id,revision)
             WHERE superseded_at IS NOT NULL AND body IS NOT NULL;
         CREATE TABLE IF NOT EXISTS skill_revision_tombstones (
@@ -102,9 +98,7 @@ internal sealed class SkillStore
                 END IF;
             END LOOP;
         END $global_library$;
-        DROP INDEX IF EXISTS skills_owner_agent_idx;
         CREATE INDEX IF NOT EXISTS skills_library_idx ON skills(owner_user_id,id);
-        DROP INDEX IF EXISTS skill_revision_tombstones_proof_idx;
         CREATE INDEX IF NOT EXISTS skill_revision_tombstones_library_proof_idx ON skill_revision_tombstones(owner_user_id,evidence_key,content_hash);
 
         CREATE INDEX IF NOT EXISTS skill_revisions_content_hash_idx ON skill_revisions(content_hash,skill_id);
@@ -122,12 +116,9 @@ internal sealed class SkillStore
             receipt text NOT NULL CHECK(octet_length(receipt) BETWEEN 1 AND 300),
             PRIMARY KEY(skill_id,receipt)
         );
-        ALTER TABLE skill_revision_sources DROP CONSTRAINT IF EXISTS skill_revision_sources_kind_check;
-        ALTER TABLE skill_revision_sources ADD CONSTRAINT skill_revision_sources_kind_check CHECK(kind IN ('message','tool','job'));
         ALTER TABLE skill_use_receipts ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT clock_timestamp();
         ALTER TABLE skill_use_receipts ADD COLUMN IF NOT EXISTS run_id uuid REFERENCES runs(id) ON DELETE CASCADE;
         CREATE INDEX IF NOT EXISTS skill_use_receipts_age_idx ON skill_use_receipts(created_at,skill_id);
-        DROP FUNCTION IF EXISTS skill_retaining_scopes(uuid,uuid,uuid);
         CREATE OR REPLACE FUNCTION skill_retaining_scopes(p_owner uuid,p_skill uuid)
         RETURNS TABLE(scope_id uuid) LANGUAGE plpgsql STABLE AS $function$
         BEGIN

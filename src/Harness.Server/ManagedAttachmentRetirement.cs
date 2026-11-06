@@ -213,13 +213,16 @@ internal static class ManagedAttachmentRetirements
             END IF;
             ALTER TABLE managed_attachment_retirements DROP CONSTRAINT __harness_retirement_path_old;
         END $retirement_path$;
-        CREATE INDEX IF NOT EXISTS managed_attachment_retirements_due_idx
-            ON managed_attachment_retirements(available_at,created_at,attachment_id)
+        -- Retention visits one owner at a time (StorageGovernance), so both of its indexes lead with the owner.
+        DROP INDEX IF EXISTS managed_attachment_retirements_due_idx;
+        DROP INDEX IF EXISTS managed_attachment_retirements_completed_idx;
+        CREATE INDEX IF NOT EXISTS managed_attachment_retirements_owner_due_idx
+            ON managed_attachment_retirements(owner_user_id,available_at,created_at,attachment_id)
             WHERE completed_at IS NULL AND automatic_attempts<8 AND (last_error_code IS NULL OR last_error_code NOT IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed'));
         CREATE INDEX IF NOT EXISTS managed_attachment_retirements_owner_idx
             ON managed_attachment_retirements(owner_user_id,conversation_id,attachment_id);
-        CREATE INDEX IF NOT EXISTS managed_attachment_retirements_completed_idx
-            ON managed_attachment_retirements(completed_at,attachment_id) WHERE completed_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS managed_attachment_retirements_owner_completed_idx
+            ON managed_attachment_retirements(owner_user_id,completed_at,attachment_id) WHERE completed_at IS NOT NULL;
         CREATE OR REPLACE FUNCTION harness_preserve_attachment_retirement_identity()
         RETURNS trigger LANGUAGE plpgsql AS $retirement$
         BEGIN

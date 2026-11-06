@@ -178,8 +178,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         await rig.SqlAsync("DELETE FROM channel_bindings WHERE id=@binding", ("binding", binding));
         var conversationRun = await InsertQueuedRunAsync(rig.Fixture, "Cron");
         await rig.SqlAsync("""
-            INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,isolated,one_shot,schedule_offset_seconds,next_run_at,node_id)
-            VALUES(gen_random_uuid(),@owner,@agent,@conversation,'p',3600,60,FALSE,FALSE,0,clock_timestamp()+interval '1 day',@device);
+            INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,isolated,one_shot,next_run_at,node_id)
+            VALUES(gen_random_uuid(),@owner,@agent,@conversation,'p',3600,60,FALSE,FALSE,clock_timestamp()+interval '1 day',@device);
             """);
         var cron = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         Assert.Equal(conversationRun, cron.Id);

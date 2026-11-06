@@ -70,7 +70,6 @@ internal sealed class StorageGovernanceStore
             AND consolidation.consolidation_complete
             AND consolidation.target_revision IS NOT NULL
             AND consolidation.skipped_count=0
-            AND consolidation.cursor_path IS NULL
             AND NOT EXISTS (
               SELECT 1 FROM agent_memory_wiki_pages newer_page
               WHERE newer_page.owner_user_id=consolidation.owner_user_id
@@ -601,12 +600,12 @@ internal sealed class StorageGovernanceStore
                         AND (newer.created_at, newer.id) > (candidate.created_at, candidate.id)))
                   AND NOT (candidate.kind='consolidate' AND candidate.status='succeeded'
                       AND candidate.consolidation_complete AND candidate.target_revision IS NOT NULL
-                      AND candidate.skipped_count=0 AND candidate.cursor_path IS NULL
+                      AND candidate.skipped_count=0
                       AND NOT EXISTS (SELECT 1 FROM memory_maintenance_runs newer
                           WHERE newer.owner_user_id=candidate.owner_user_id AND newer.agent_id=candidate.agent_id
                             AND newer.kind='consolidate' AND newer.status='succeeded'
                             AND newer.consolidation_complete AND newer.target_revision IS NOT NULL
-                            AND newer.skipped_count=0 AND newer.cursor_path IS NULL
+                            AND newer.skipped_count=0
                             AND (newer.created_at, newer.id) > (candidate.created_at, candidate.id)))
                 ORDER BY candidate.completed_at, candidate.id
                 FOR UPDATE SKIP LOCKED

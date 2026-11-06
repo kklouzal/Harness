@@ -5,20 +5,9 @@ internal sealed class DatabaseInitializer(
     DatabaseInitializationReadiness readiness,
     ILogger<DatabaseInitializer> logger) : IHostedService
 {
-    internal const string LegacyToolOutputPreviewMarker =
-        "\n[legacy inline preview truncated to 65536 UTF-8 bytes]";
-
+    // Added before the module schemas, where every schema has had it; ProviderScopeMigration owns its key.
     internal const string SkillLearningProviderMigrationSql = """
-        -- Seed the formerly shared selection exactly once. Explicit clearing must survive restarts.
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='provider_defaults'::regclass
-                AND attname='default_skill_learning_provider_id' AND NOT attisdropped) THEN
-                ALTER TABLE provider_defaults ADD COLUMN default_skill_learning_provider_id uuid;
-                UPDATE provider_defaults SET default_skill_learning_provider_id=default_goal_ledger_provider_id;
-            END IF;
-        END
-        $migration$;
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_skill_learning_provider_id uuid;
         """;
 
     private static readonly string AgentPromptBytesSql =
@@ -74,71 +63,9 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS device_capture_retention_days integer NOT NULL DEFAULT 7
             CONSTRAINT runtime_settings_device_capture_retention_check CHECK (device_capture_retention_days BETWEEN 1 AND 365);
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS skill_learning_prompt_caching boolean NOT NULL DEFAULT TRUE;
-        ALTER TABLE runtime_settings ALTER COLUMN goal_ledger_prompt_caching SET DEFAULT TRUE;
-        ALTER TABLE runtime_settings ALTER COLUMN compaction_prompt_caching SET DEFAULT TRUE;
-        ALTER TABLE runtime_settings ALTER COLUMN memory_prompt_caching SET DEFAULT TRUE;
-        ALTER TABLE runtime_settings ALTER COLUMN skill_learning_prompt_caching SET DEFAULT TRUE;
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS prompt_caching_semantics_version smallint NOT NULL DEFAULT 0;
-        UPDATE runtime_settings
-        SET goal_ledger_prompt_caching = TRUE,
-            compaction_prompt_caching = TRUE,
-            memory_prompt_caching = TRUE,
-            skill_learning_prompt_caching = TRUE,
-            prompt_caching_semantics_version = 1,
-            revision = revision + 1,
-            updated_at = clock_timestamp()
-        WHERE prompt_caching_semantics_version = 0;
-        ALTER TABLE runtime_settings ALTER COLUMN prompt_caching_semantics_version SET DEFAULT 1;
+        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS prompt_caching_semantics_version smallint NOT NULL DEFAULT 1;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_max_tokens integer NOT NULL DEFAULT 16384
             CONSTRAINT runtime_settings_goal_ledger_max_tokens_check CHECK (goal_ledger_max_tokens BETWEEN 1 AND 131072);
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer;
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer;
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS interactive_session_limit integer;
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS archive_summary_target_characters integer;
-        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS recent_summary_target_characters integer;
-        UPDATE runtime_settings
-        SET foreground_exec_timeout_seconds = COALESCE(foreground_exec_timeout_seconds, 900),
-            background_exec_timeout_seconds = COALESCE(background_exec_timeout_seconds, 3600),
-            interactive_session_limit = COALESCE(interactive_session_limit, 3),
-            archive_summary_target_characters = COALESCE(
-                archive_summary_target_characters, @default_archive_summary_target_characters),
-            recent_summary_target_characters = COALESCE(
-                recent_summary_target_characters, @default_recent_summary_target_characters)
-        WHERE foreground_exec_timeout_seconds IS NULL
-           OR background_exec_timeout_seconds IS NULL
-           OR interactive_session_limit IS NULL
-           OR archive_summary_target_characters IS NULL
-           OR recent_summary_target_characters IS NULL;
-        ALTER TABLE runtime_settings ALTER COLUMN foreground_exec_timeout_seconds SET DEFAULT 900;
-        ALTER TABLE runtime_settings ALTER COLUMN foreground_exec_timeout_seconds SET NOT NULL;
-        ALTER TABLE runtime_settings ALTER COLUMN background_exec_timeout_seconds SET DEFAULT 3600;
-        ALTER TABLE runtime_settings ALTER COLUMN background_exec_timeout_seconds SET NOT NULL;
-        ALTER TABLE runtime_settings ALTER COLUMN interactive_session_limit SET DEFAULT 3;
-        ALTER TABLE runtime_settings ALTER COLUMN interactive_session_limit SET NOT NULL;
-        ALTER TABLE runtime_settings ALTER COLUMN archive_summary_target_characters SET DEFAULT 4096;
-        ALTER TABLE runtime_settings ALTER COLUMN archive_summary_target_characters SET NOT NULL;
-        ALTER TABLE runtime_settings ALTER COLUMN recent_summary_target_characters SET DEFAULT 8192;
-        ALTER TABLE runtime_settings ALTER COLUMN recent_summary_target_characters SET NOT NULL;
-        DO $$ BEGIN
-            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_foreground_exec_timeout_check
-                CHECK (foreground_exec_timeout_seconds BETWEEN 1 AND 86400);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_background_exec_timeout_check
-                CHECK (background_exec_timeout_seconds BETWEEN 1 AND 604800);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_interactive_session_limit_check
-                CHECK (interactive_session_limit BETWEEN 1 AND 8);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_archive_summary_target_characters_check
-                CHECK (archive_summary_target_characters BETWEEN 512 AND 32768);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_recent_summary_target_characters_check
-                CHECK (recent_summary_target_characters BETWEEN 512 AND 32768);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $$ BEGIN
             ALTER TABLE runtime_settings ADD CONSTRAINT runtime_settings_summary_target_order_check
                 CHECK (recent_summary_target_characters >= archive_summary_target_characters);
@@ -170,22 +97,15 @@ internal sealed class DatabaseInitializer(
             enabled boolean NOT NULL DEFAULT TRUE,
             display_order integer NOT NULL CHECK (display_order >= 0),
             embedding_dimensions integer CHECK (embedding_dimensions BETWEEN 1 AND 4096),
-            configuration jsonb NOT NULL DEFAULT '{}'::jsonb
+            configuration jsonb NOT NULL DEFAULT '{}'::jsonb,
+            CONSTRAINT providers_transport_check CHECK (
+                base_url IS NULL OR (base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000))
         );
 
-        ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_dimensions integer;
-        ALTER TABLE providers ADD COLUMN IF NOT EXISTS configuration jsonb NOT NULL DEFAULT '{}'::jsonb;
         -- Advanced only by EmbeddingSpaceGuard when the served embedding space changes
         -- behind an unchanged record; part of the embedding index fingerprint once nonzero.
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_space_generation integer NOT NULL DEFAULT 0
             CHECK (embedding_space_generation >= 0);
-        ALTER TABLE providers ALTER COLUMN base_url DROP NOT NULL;
-        UPDATE providers
-        SET configuration = jsonb_strip_nulls(jsonb_build_object(
-            'baseUrl', base_url,
-            'embeddingDimensions', embedding_dimensions))
-        WHERE configuration = '{}'::jsonb
-          AND (base_url IS NOT NULL OR embedding_dimensions IS NOT NULL);
         DO $migration$
         DECLARE
             actual record;
@@ -237,126 +157,6 @@ internal sealed class DatabaseInitializer(
                 jsonb_typeof(configuration) = 'object'
                 AND octet_length(configuration::text) <= 65536);
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $migration$
-        DECLARE
-            constraint_name text;
-            actual record;
-            expected record;
-        BEGIN
-            FOR constraint_name IN
-                SELECT conname FROM pg_constraint
-                WHERE conrelid = 'providers'::regclass
-                  AND contype = 'c'
-                  AND conname <> 'providers_type_check'
-                  AND pg_get_constraintdef(oid) LIKE '%type%llama.cpp%'
-            LOOP
-                EXECUTE format('ALTER TABLE providers DROP CONSTRAINT %I', constraint_name);
-            END LOOP;
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'providers'::regclass
-                  AND conname = '__harness_expected_providers_type_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on providers';
-            END IF;
-
-            ALTER TABLE providers
-                ADD CONSTRAINT __harness_expected_providers_type_check
-                CHECK (type = btrim(type) AND char_length(type) BETWEEN 1 AND 100)
-                NOT VALID;
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual FROM pg_constraint
-            WHERE conrelid = 'providers'::regclass
-              AND conname = 'providers_type_check';
-            SELECT contype, conkey, conbin
-            INTO STRICT expected FROM pg_constraint
-            WHERE conrelid = 'providers'::regclass
-              AND conname = '__harness_expected_providers_type_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE providers DROP CONSTRAINT __harness_expected_providers_type_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE providers VALIDATE CONSTRAINT providers_type_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE providers DROP CONSTRAINT providers_type_check;
-                END IF;
-                ALTER TABLE providers
-                    RENAME CONSTRAINT __harness_expected_providers_type_check
-                    TO providers_type_check;
-                ALTER TABLE providers VALIDATE CONSTRAINT providers_type_check;
-            END IF;
-        END
-        $migration$;
-        DO $migration$
-        DECLARE
-            constraint_name text;
-            actual record;
-            expected record;
-        BEGIN
-            FOR constraint_name IN
-                SELECT conname FROM pg_constraint
-                WHERE conrelid = 'providers'::regclass AND contype = 'c'
-                  AND conname <> 'providers_transport_check'
-                  AND pg_get_constraintdef(oid, true) =
-                      'CHECK (base_url = btrim(base_url) AND char_length(base_url) >= 1 AND char_length(base_url) <= 2000)'
-            LOOP
-                EXECUTE format('ALTER TABLE providers DROP CONSTRAINT %I', constraint_name);
-            END LOOP;
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'providers'::regclass
-                  AND conname = '__harness_expected_providers_transport_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on providers';
-            END IF;
-
-            ALTER TABLE providers
-                ADD CONSTRAINT __harness_expected_providers_transport_check CHECK (
-                    base_url IS NULL OR
-                    (base_url = btrim(base_url)
-                     AND char_length(base_url) BETWEEN 1 AND 2000)) NOT VALID;
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual FROM pg_constraint
-            WHERE conrelid = 'providers'::regclass
-              AND conname = 'providers_transport_check';
-            SELECT contype, conkey, conbin
-            INTO STRICT expected FROM pg_constraint
-            WHERE conrelid = 'providers'::regclass
-              AND conname = '__harness_expected_providers_transport_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE providers DROP CONSTRAINT __harness_expected_providers_transport_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE providers VALIDATE CONSTRAINT providers_transport_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE providers DROP CONSTRAINT providers_transport_check;
-                END IF;
-                ALTER TABLE providers
-                    RENAME CONSTRAINT __harness_expected_providers_transport_check
-                    TO providers_transport_check;
-                ALTER TABLE providers VALIDATE CONSTRAINT providers_transport_check;
-            END IF;
-        END
-        $migration$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'providers'::regclass AND conname = 'providers_embedding_dimensions_check') THEN
-                ALTER TABLE providers ADD CONSTRAINT providers_embedding_dimensions_check
-                    CHECK (embedding_dimensions IS NULL OR embedding_dimensions BETWEEN 1 AND 4096);
-            END IF;
-        END
-        $migration$;
-
         CREATE INDEX IF NOT EXISTS providers_owner_order_idx
             ON providers (owner_user_id, display_order, id);
 
@@ -375,13 +175,6 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT provider_defaults_scope_key UNIQUE NULLS NOT DISTINCT (owner_user_id)
         );
 
-        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_goal_ledger_provider_id uuid;
-        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_memory_curator_provider_id uuid;
-        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_embedding_provider_id uuid;
-        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_speech_to_text_provider_id uuid;
-        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_text_to_speech_provider_id uuid;
-        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_image_generation_provider_id uuid;
-
         -- One row for the instance: the deployment's provider configuration is imported once, whatever accounts come later.
         CREATE TABLE IF NOT EXISTS provider_registry_imports (
             singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
@@ -392,25 +185,6 @@ internal sealed class DatabaseInitializer(
             imported_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
-        ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS chat_imported boolean;
-        ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS goal_ledger_imported boolean;
-        ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS compaction_imported boolean;
-        ALTER TABLE provider_registry_imports ADD COLUMN IF NOT EXISTS embedding_imported boolean;
-        -- Rows created by the original all-or-nothing importer represent a completed
-        -- snapshot of every legacy section, including sections which were absent.
-        UPDATE provider_registry_imports
-        SET chat_imported = COALESCE(chat_imported, TRUE),
-            compaction_imported = COALESCE(compaction_imported, TRUE),
-            embedding_imported = COALESCE(embedding_imported, TRUE),
-            goal_ledger_imported = COALESCE(goal_ledger_imported, FALSE);
-        ALTER TABLE provider_registry_imports ALTER COLUMN chat_imported SET NOT NULL;
-        ALTER TABLE provider_registry_imports ALTER COLUMN chat_imported SET DEFAULT FALSE;
-        ALTER TABLE provider_registry_imports ALTER COLUMN goal_ledger_imported SET NOT NULL;
-        ALTER TABLE provider_registry_imports ALTER COLUMN goal_ledger_imported SET DEFAULT FALSE;
-        ALTER TABLE provider_registry_imports ALTER COLUMN compaction_imported SET NOT NULL;
-        ALTER TABLE provider_registry_imports ALTER COLUMN compaction_imported SET DEFAULT FALSE;
-        ALTER TABLE provider_registry_imports ALTER COLUMN embedding_imported SET NOT NULL;
-        ALTER TABLE provider_registry_imports ALTER COLUMN embedding_imported SET DEFAULT FALSE;
 
         CREATE TABLE IF NOT EXISTS agents (
             id uuid PRIMARY KEY,
@@ -433,7 +207,6 @@ internal sealed class DatabaseInitializer(
                 ALTER TABLE agents ADD CONSTRAINT agents_system_prompt_bytes_check
                     CHECK (octet_length(system_prompt) <= {{AgentPromptBytesSql}});
             END IF;
-            ALTER TABLE agents DROP CONSTRAINT IF EXISTS agents_system_prompt_check;
         END
         $migration$;
 
@@ -470,7 +243,7 @@ internal sealed class DatabaseInitializer(
 
         CREATE TABLE IF NOT EXISTS memory_write_candidates (
             id uuid PRIMARY KEY,
-            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            owner_user_id uuid NOT NULL,
             agent_id uuid NOT NULL,
             action text NOT NULL DEFAULT 'remember'
                 CHECK (action IN ('remember', 'revise', 'forget')),
@@ -492,270 +265,33 @@ internal sealed class DatabaseInitializer(
             last_error text CHECK (last_error IS NULL OR char_length(last_error) <= 1000),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            FOREIGN KEY (agent_id, owner_user_id)
-                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
-            UNIQUE (id, owner_user_id, agent_id),
-            CHECK (updated_at >= created_at),
-            CHECK ((status = 'processing') = (locked_at IS NOT NULL)),
-            CHECK ((status = 'processing') = (lease_id IS NOT NULL))
+            CONSTRAINT memory_write_candidates_owner_fkey
+                FOREIGN KEY (owner_user_id) REFERENCES users (id) ON DELETE CASCADE,
+            CONSTRAINT memory_write_candidates_agent_fkey
+                FOREIGN KEY (agent_id, owner_user_id) REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
+            CONSTRAINT memory_write_candidates_scope_key UNIQUE (id, owner_user_id, agent_id),
+            CONSTRAINT memory_write_candidates_updated_check CHECK (updated_at >= created_at),
+            CONSTRAINT memory_write_candidates_locked_state_check CHECK ((status = 'processing') = (locked_at IS NOT NULL)),
+            CONSTRAINT memory_write_candidates_lease_state_check CHECK ((status = 'processing') = (lease_id IS NOT NULL)),
+            CONSTRAINT memory_write_candidates_evidence_check
+                CHECK ((origin = 'explicit' AND cardinality(evidence_message_ids) = 0)
+                    OR (origin = 'dream' AND cardinality(evidence_message_ids) > 0))
         );
 
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS owner_user_id uuid;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS agent_id uuid;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS action text;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS content text;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS content_hash bytea;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS origin text;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS effective_at timestamp with time zone;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS evidence_message_ids uuid[];
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_maintenance_run_id uuid;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS status text;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS attempts integer;
-        -- Constant default: metadata-only on upgrade, no table rewrite.
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS unavailable_attempts integer NOT NULL DEFAULT 0;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS available_at timestamp with time zone;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS locked_at timestamp with time zone;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS lease_id uuid;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS last_error text;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS created_at timestamp with time zone;
-        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS updated_at timestamp with time zone;
-
-        -- Replace legacy active-content indexes that used a bytea expression or
-        -- deduplicated dreamed work across independent transcript pages.
-        DO $migration$
-        BEGIN
-            IF EXISTS (
-                SELECT 1
-                FROM pg_index candidate_index
-                WHERE candidate_index.indexrelid = to_regclass('memory_write_candidates_active_content_idx')
-                  AND (candidate_index.indexprs IS NOT NULL
-                    OR pg_get_expr(candidate_index.indpred, candidate_index.indrelid)
-                        NOT ILIKE '%explicit%'
-                    OR NOT EXISTS (
-                      SELECT 1
-                      FROM unnest(candidate_index.indkey) AS indexed_column(attnum)
-                      JOIN pg_attribute attribute
-                        ON attribute.attrelid = candidate_index.indrelid
-                       AND attribute.attnum = indexed_column.attnum
-                      WHERE attribute.attname = 'origin'))
-            ) THEN
-                DROP INDEX memory_write_candidates_active_content_idx;
-            END IF;
-        END
-        $migration$;
-
-        UPDATE memory_write_candidates
-        SET content_hash = sha256(convert_to(content, 'UTF8'))
-        WHERE content_hash IS NULL;
-        UPDATE memory_write_candidates SET action = 'remember' WHERE action IS NULL;
-        UPDATE memory_write_candidates SET origin = 'explicit' WHERE origin IS NULL;
-        UPDATE memory_write_candidates SET effective_at = COALESCE(created_at, clock_timestamp())
-        WHERE effective_at IS NULL;
-        UPDATE memory_write_candidates SET evidence_message_ids = ARRAY[]::uuid[]
-        WHERE evidence_message_ids IS NULL;
-        UPDATE memory_write_candidates SET status = 'pending' WHERE status IS NULL;
-        UPDATE memory_write_candidates SET attempts = 0 WHERE attempts IS NULL;
-        UPDATE memory_write_candidates SET available_at = clock_timestamp() WHERE available_at IS NULL;
-        UPDATE memory_write_candidates SET created_at = clock_timestamp() WHERE created_at IS NULL;
-        UPDATE memory_write_candidates SET updated_at = created_at WHERE updated_at IS NULL;
-        UPDATE memory_write_candidates
-        SET lease_id = gen_random_uuid()
-        WHERE status = 'processing' AND lease_id IS NULL;
-        UPDATE memory_write_candidates
-        SET locked_at = clock_timestamp()
-        WHERE status = 'processing' AND locked_at IS NULL;
-        UPDATE memory_write_candidates
-        SET locked_at = NULL, lease_id = NULL
-        WHERE status <> 'processing';
-
-        ALTER TABLE memory_write_candidates ALTER COLUMN owner_user_id SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN agent_id SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN action SET DEFAULT 'remember';
-        ALTER TABLE memory_write_candidates ALTER COLUMN action SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN content SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN content_hash SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN origin SET DEFAULT 'explicit';
-        ALTER TABLE memory_write_candidates ALTER COLUMN origin SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN effective_at SET DEFAULT clock_timestamp();
-        ALTER TABLE memory_write_candidates ALTER COLUMN effective_at SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN evidence_message_ids SET DEFAULT ARRAY[]::uuid[];
-        ALTER TABLE memory_write_candidates ALTER COLUMN evidence_message_ids SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN status SET DEFAULT 'pending';
-        ALTER TABLE memory_write_candidates ALTER COLUMN status SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN attempts SET DEFAULT 0;
-        ALTER TABLE memory_write_candidates ALTER COLUMN attempts SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN available_at SET DEFAULT clock_timestamp();
-        ALTER TABLE memory_write_candidates ALTER COLUMN available_at SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN created_at SET DEFAULT clock_timestamp();
-        ALTER TABLE memory_write_candidates ALTER COLUMN created_at SET NOT NULL;
-        ALTER TABLE memory_write_candidates ALTER COLUMN updated_at SET DEFAULT clock_timestamp();
-        ALTER TABLE memory_write_candidates ALTER COLUMN updated_at SET NOT NULL;
-        DO $$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'memory_write_candidates'::regclass
-                  AND conname = 'memory_write_candidates_lease_state_check') THEN
-                ALTER TABLE memory_write_candidates
-                    ADD CONSTRAINT memory_write_candidates_lease_state_check
-                    CHECK ((status = 'processing') = (lease_id IS NOT NULL));
-            END IF;
-        END $$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_owner_fkey') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_owner_fkey
-                    FOREIGN KEY (owner_user_id) REFERENCES users (id) ON DELETE CASCADE;
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_agent_fkey') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_agent_fkey
-                    FOREIGN KEY (agent_id, owner_user_id) REFERENCES agents (id, owner_user_id) ON DELETE CASCADE;
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_scope_key') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_scope_key
-                    UNIQUE (id, owner_user_id, agent_id);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_content_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_content_check
-                    CHECK (content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_action_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_action_check
-                    CHECK (action IN ('remember', 'revise', 'forget'));
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_origin_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_origin_check
-                    CHECK (origin IN ('explicit', 'dream'));
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_evidence_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_evidence_check
-                    CHECK ((origin = 'explicit' AND cardinality(evidence_message_ids) = 0)
-                        OR (origin = 'dream' AND cardinality(evidence_message_ids) > 0));
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_content_hash_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_content_hash_check
-                    CHECK (octet_length(content_hash) = 32);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_attempts_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_attempts_check CHECK (attempts >= 0);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_unavailable_attempts_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_unavailable_attempts_check CHECK (unavailable_attempts >= 0);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_last_error_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_last_error_check CHECK (last_error IS NULL OR char_length(last_error) <= 1000);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_updated_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_updated_check CHECK (updated_at >= created_at);
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_locked_state_check') THEN
-                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_locked_state_check CHECK ((status = 'processing') = (locked_at IS NOT NULL));
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'memory_write_candidates'::regclass
-                  AND conname = '__harness_expected_memory_write_candidates_content_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on memory_write_candidates';
-            END IF;
-
-            ALTER TABLE memory_write_candidates
-                ADD CONSTRAINT __harness_expected_memory_write_candidates_content_check
-                CHECK (content = btrim(content) AND char_length(content) BETWEEN 1 AND 32768) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'memory_write_candidates'::regclass
-              AND conname = 'memory_write_candidates_content_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'memory_write_candidates'::regclass
-              AND conname = '__harness_expected_memory_write_candidates_content_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE memory_write_candidates
-                    DROP CONSTRAINT __harness_expected_memory_write_candidates_content_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE memory_write_candidates
-                        VALIDATE CONSTRAINT memory_write_candidates_content_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE memory_write_candidates
-                        DROP CONSTRAINT memory_write_candidates_content_check;
-                END IF;
-                ALTER TABLE memory_write_candidates
-                    RENAME CONSTRAINT __harness_expected_memory_write_candidates_content_check
-                    TO memory_write_candidates_content_check;
-                ALTER TABLE memory_write_candidates
-                    VALIDATE CONSTRAINT memory_write_candidates_content_check;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE constraint_name text;
-        BEGIN
-            SELECT conname INTO constraint_name
-            FROM pg_constraint
-            WHERE conrelid = 'memory_write_candidates'::regclass
-              AND contype = 'c'
-              AND pg_get_constraintdef(oid) LIKE '%status%pending%processing%'
-              AND pg_get_constraintdef(oid) NOT LIKE '%failed%'
-            LIMIT 1;
-            IF constraint_name IS NOT NULL THEN
-                EXECUTE format('ALTER TABLE memory_write_candidates DROP CONSTRAINT %I', constraint_name);
-            END IF;
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'memory_write_candidates'::regclass
-                  AND conname = 'memory_write_candidates_status_check'
-                  AND pg_get_constraintdef(oid) NOT LIKE '%curated%') THEN
-                ALTER TABLE memory_write_candidates
-                    DROP CONSTRAINT memory_write_candidates_status_check;
-            END IF;
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'memory_write_candidates'::regclass
-                  AND conname = 'memory_write_candidates_status_check') THEN
-                ALTER TABLE memory_write_candidates
-                    ADD CONSTRAINT memory_write_candidates_status_check
-                    CHECK (status IN ('pending', 'processing', 'curated', 'failed'));
-            END IF;
-        END
-        $migration$;
-
+        -- Schema 4: until now every schema also carried an unnamed copy of six of the constraints above (a second
+        -- unique index, two more foreign-key checks per write).
+        ALTER TABLE memory_write_candidates
+            DROP CONSTRAINT IF EXISTS memory_write_candidates_owner_user_id_fkey,
+            DROP CONSTRAINT IF EXISTS memory_write_candidates_agent_id_owner_user_id_fkey,
+            DROP CONSTRAINT IF EXISTS memory_write_candidates_id_owner_user_id_agent_id_key,
+            DROP CONSTRAINT IF EXISTS memory_write_candidates_check,
+            DROP CONSTRAINT IF EXISTS memory_write_candidates_check1,
+            DROP CONSTRAINT IF EXISTS memory_write_candidates_check2;
         CREATE INDEX IF NOT EXISTS memory_write_candidates_available_idx
             ON memory_write_candidates (available_at, created_at, id)
             WHERE status = 'pending';
         CREATE INDEX IF NOT EXISTS memory_write_candidates_scope_idx
             ON memory_write_candidates (owner_user_id, agent_id, created_at, id);
-
-        -- Keep the oldest active exact duplicate; terminal/deleted work does not block a new candidate.
-        WITH ranked_duplicates AS (
-            SELECT id, row_number() OVER (
-                PARTITION BY owner_user_id, agent_id, origin, action, content
-                ORDER BY created_at, id) AS duplicate_rank
-            FROM memory_write_candidates
-            WHERE status IN ('pending', 'processing') AND origin='explicit'
-        )
-        DELETE FROM memory_write_candidates queued
-        USING ranked_duplicates duplicate
-        WHERE queued.id = duplicate.id AND duplicate.duplicate_rank > 1;
 
         CREATE UNIQUE INDEX IF NOT EXISTS memory_write_candidates_active_content_idx
             ON memory_write_candidates (
@@ -786,78 +322,15 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS provider_continuation_fingerprint text;
         DO $migration$
         BEGIN
-            IF EXISTS (
-                SELECT 1 FROM information_schema.columns
-                WHERE table_schema = current_schema()
-                  AND table_name = 'conversations'
-                  AND column_name = 'codex_thread_id') THEN
-                EXECUTE 'UPDATE conversations
-                    SET provider_continuation_id = codex_thread_id
-                    WHERE provider_continuation_id IS NULL
-                      AND codex_thread_id IS NOT NULL';
-            END IF;
-        END
-        $migration$;
-        UPDATE conversations
-        SET provider_continuation_fingerprint = repeat('0', 64)
-        WHERE provider_continuation_id IS NOT NULL
-          AND provider_continuation_fingerprint IS NULL;
-        DROP TRIGGER IF EXISTS sync_legacy_conversation_continuation_trigger ON conversations;
-        DROP FUNCTION IF EXISTS sync_legacy_conversation_continuation();
-        ALTER TABLE conversations DROP CONSTRAINT IF EXISTS conversations_codex_thread_id_check;
-        ALTER TABLE conversations DROP CONSTRAINT IF EXISTS __harness_expected_conversations_codex_thread_id_check;
-        ALTER TABLE conversations DROP COLUMN IF EXISTS codex_thread_id;
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
+            IF NOT EXISTS (
                 SELECT 1 FROM pg_constraint
                 WHERE conrelid = 'conversations'::regclass
-                  AND conname = '__harness_expected_conversations_provider_continuation_id_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on conversations';
-            END IF;
-
-            ALTER TABLE conversations
-                ADD CONSTRAINT __harness_expected_conversations_provider_continuation_id_check CHECK (
-                    provider_continuation_id IS NULL OR
-                    (provider_continuation_id = btrim(provider_continuation_id)
-                     AND char_length(provider_continuation_id) BETWEEN 1 AND 500)) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'conversations'::regclass
-              AND conname = 'conversations_provider_continuation_id_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'conversations'::regclass
-              AND conname = '__harness_expected_conversations_provider_continuation_id_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
+                  AND conname = 'conversations_provider_continuation_id_check') THEN
                 ALTER TABLE conversations
-                    DROP CONSTRAINT __harness_expected_conversations_provider_continuation_id_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE conversations
-                        VALIDATE CONSTRAINT conversations_provider_continuation_id_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE conversations
-                        DROP CONSTRAINT conversations_provider_continuation_id_check;
-                END IF;
-                ALTER TABLE conversations
-                    RENAME CONSTRAINT __harness_expected_conversations_provider_continuation_id_check
-                    TO conversations_provider_continuation_id_check;
-                ALTER TABLE conversations
-                    VALIDATE CONSTRAINT conversations_provider_continuation_id_check;
+                    ADD CONSTRAINT conversations_provider_continuation_id_check CHECK (
+                        provider_continuation_id IS NULL OR
+                        (provider_continuation_id = btrim(provider_continuation_id)
+                         AND char_length(provider_continuation_id) BETWEEN 1 AND 500));
             END IF;
         END
         $migration$;
@@ -910,106 +383,6 @@ internal sealed class DatabaseInitializer(
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'messages'::regclass
-                  AND conname = '__harness_expected_messages_role_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on messages';
-            END IF;
-
-            ALTER TABLE messages
-                ADD CONSTRAINT __harness_expected_messages_role_check
-                CHECK (role IN ('user', 'assistant')) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'messages'::regclass
-              AND conname = 'messages_role_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'messages'::regclass
-              AND conname = '__harness_expected_messages_role_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE messages
-                    DROP CONSTRAINT __harness_expected_messages_role_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE messages VALIDATE CONSTRAINT messages_role_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE messages DROP CONSTRAINT messages_role_check;
-                END IF;
-                ALTER TABLE messages
-                    RENAME CONSTRAINT __harness_expected_messages_role_check
-                    TO messages_role_check;
-                ALTER TABLE messages VALIDATE CONSTRAINT messages_role_check;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'messages'::regclass
-                  AND conname = '__harness_expected_messages_content_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on messages';
-            END IF;
-
-            ALTER TABLE messages
-                ADD CONSTRAINT __harness_expected_messages_content_check
-                CHECK (btrim(content) <> '' AND octet_length(content) <= 1048576) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'messages'::regclass
-              AND conname = 'messages_content_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'messages'::regclass
-              AND conname = '__harness_expected_messages_content_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE messages
-                    DROP CONSTRAINT __harness_expected_messages_content_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE messages VALIDATE CONSTRAINT messages_content_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE messages DROP CONSTRAINT messages_content_check;
-                END IF;
-                ALTER TABLE messages
-                    RENAME CONSTRAINT __harness_expected_messages_content_check
-                    TO messages_content_check;
-                ALTER TABLE messages VALIDATE CONSTRAINT messages_content_check;
-            END IF;
-        END
-        $migration$;
-
         CREATE INDEX IF NOT EXISTS messages_conversation_order_idx
             ON messages (conversation_id, created_at, id);
 
@@ -1030,56 +403,6 @@ internal sealed class DatabaseInitializer(
                 REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE
         );
 
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'runs'::regclass
-                  AND conname = '__harness_expected_runs_status_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on runs';
-            END IF;
-
-            ALTER TABLE runs
-                ADD CONSTRAINT __harness_expected_runs_status_check
-                CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'runs'::regclass
-              AND conname = 'runs_status_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'runs'::regclass
-              AND conname = '__harness_expected_runs_status_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE runs
-                    DROP CONSTRAINT __harness_expected_runs_status_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE runs VALIDATE CONSTRAINT runs_status_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE runs DROP CONSTRAINT runs_status_check;
-                END IF;
-                ALTER TABLE runs
-                    RENAME CONSTRAINT __harness_expected_runs_status_check
-                    TO runs_status_check;
-                ALTER TABLE runs VALIDATE CONSTRAINT runs_status_check;
-            END IF;
-        END
-        $migration$;
-
         CREATE INDEX IF NOT EXISTS runs_owner_conversation_order_idx
             ON runs (owner_user_id, conversation_id, created_at, id);
 
@@ -1087,7 +410,6 @@ internal sealed class DatabaseInitializer(
             ON runs (created_at, id)
             WHERE status = 'queued';
 
-        ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_id text;
         -- Canonical user messages can acquire steering/wake content after admission.
         -- Keep request identity independent of that mutable transcript. Legacy rows
         -- stay null because their original content cannot be safely reconstructed.
@@ -1110,10 +432,8 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_name text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_type text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_base_url text;
-        ALTER TABLE runs ALTER COLUMN provider_base_url DROP NOT NULL;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_model text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_configuration jsonb DEFAULT '{}'::jsonb;
-        ALTER TABLE runs ALTER COLUMN provider_configuration DROP NOT NULL;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_reasoning_effort text;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS provider_continuation_id text;
@@ -1124,112 +444,19 @@ internal sealed class DatabaseInitializer(
         -- Web/cron turns visible outside their own conversation surface.
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS channel_origin_event_id uuid;
         DO $migration$
-        DECLARE
-            has_thread_id boolean;
-            has_turn_id boolean;
         BEGIN
-            SELECT EXISTS (
-                SELECT 1 FROM information_schema.columns
-                WHERE table_schema = current_schema()
-                  AND table_name = 'runs'
-                  AND column_name = 'codex_thread_id')
-            INTO has_thread_id;
-            SELECT EXISTS (
-                SELECT 1 FROM information_schema.columns
-                WHERE table_schema = current_schema()
-                  AND table_name = 'runs'
-                  AND column_name = 'codex_turn_id')
-            INTO has_turn_id;
-
-            IF has_thread_id AND has_turn_id THEN
-                EXECUTE 'UPDATE runs
-                    SET provider_continuation_id = COALESCE(
-                            provider_continuation_id, codex_thread_id),
-                        provider_native_turn_id = COALESCE(
-                            provider_native_turn_id, codex_turn_id)';
-            ELSIF has_thread_id THEN
-                EXECUTE 'UPDATE runs
-                    SET provider_continuation_id = COALESCE(
-                        provider_continuation_id, codex_thread_id)';
-            ELSIF has_turn_id THEN
-                EXECUTE 'UPDATE runs
-                    SET provider_native_turn_id = COALESCE(
-                        provider_native_turn_id, codex_turn_id)';
-            END IF;
-        END
-        $migration$;
-        DROP TRIGGER IF EXISTS sync_legacy_run_native_ids_trigger ON runs;
-        DROP FUNCTION IF EXISTS sync_legacy_run_native_ids();
-        ALTER TABLE runs DROP CONSTRAINT IF EXISTS runs_codex_native_ids_check;
-        ALTER TABLE runs DROP CONSTRAINT IF EXISTS __harness_expected_runs_codex_native_ids_check;
-        ALTER TABLE runs DROP COLUMN IF EXISTS codex_thread_id;
-        ALTER TABLE runs DROP COLUMN IF EXISTS codex_turn_id;
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'runs'::regclass
-                  AND conname = '__harness_expected_runs_provider_native_ids_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on runs';
-            END IF;
-
-            ALTER TABLE runs
-                ADD CONSTRAINT __harness_expected_runs_provider_native_ids_check CHECK (
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_provider_native_ids_check') THEN
+                ALTER TABLE runs ADD CONSTRAINT runs_provider_native_ids_check CHECK (
                     (provider_continuation_id IS NULL OR
                      (provider_continuation_id = btrim(provider_continuation_id)
                       AND char_length(provider_continuation_id) BETWEEN 1 AND 500))
                     AND
                     (provider_native_turn_id IS NULL OR
                      (provider_native_turn_id = btrim(provider_native_turn_id)
-                      AND char_length(provider_native_turn_id) BETWEEN 1 AND 500))) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'runs'::regclass
-              AND conname = 'runs_provider_native_ids_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'runs'::regclass
-              AND conname = '__harness_expected_runs_provider_native_ids_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE runs
-                    DROP CONSTRAINT __harness_expected_runs_provider_native_ids_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_native_ids_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE runs DROP CONSTRAINT runs_provider_native_ids_check;
-                END IF;
-                ALTER TABLE runs
-                    RENAME CONSTRAINT __harness_expected_runs_provider_native_ids_check
-                    TO runs_provider_native_ids_check;
-                ALTER TABLE runs VALIDATE CONSTRAINT runs_provider_native_ids_check;
+                      AND char_length(provider_native_turn_id) BETWEEN 1 AND 500)));
             END IF;
         END
         $migration$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_request_id_check') THEN
-                ALTER TABLE runs ADD CONSTRAINT runs_request_id_check CHECK (
-                    request_id IS NULL OR (
-                        request_id = btrim(request_id) AND char_length(request_id) BETWEEN 1 AND 200));
-            END IF;
-        END
-        $migration$;
-        -- Run provider IDs identify immutable execution snapshots, not live registry entries.
-        ALTER TABLE runs DROP CONSTRAINT IF EXISTS runs_provider_fkey;
         DO $migration$
         DECLARE
             actual record;
@@ -1364,10 +591,9 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             conversation_id uuid NOT NULL,
-            kind text NOT NULL CHECK (kind IN ('exec_job','timer')),
+            kind text NOT NULL,
             source_id uuid NOT NULL,
-            content text NOT NULL CHECK (
-                content=btrim(content) AND char_length(content) BETWEEN 1 AND 2000),
+            content text NOT NULL,
             wake_at timestamp with time zone NOT NULL,
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             delivered_at timestamp with time zone,
@@ -1375,6 +601,7 @@ internal sealed class DatabaseInitializer(
                 delivery_kind IS NULL OR delivery_kind IN ('steer','boundary','turn','observed')),
             delivered_run_id uuid,
             channel_origin_event_id uuid,
+            steering_run_id uuid REFERENCES runs(id) ON DELETE SET NULL,
             FOREIGN KEY (conversation_id, owner_user_id)
                 REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE,
             UNIQUE (kind, source_id),
@@ -1382,25 +609,11 @@ internal sealed class DatabaseInitializer(
                     AND delivered_run_id IS NULL)
                    OR (delivered_at IS NOT NULL AND delivery_kind IS NOT NULL
                        AND delivered_run_id IS NOT NULL)),
-            CHECK (delivered_at IS NULL OR delivered_at >= created_at)
+            CHECK (delivered_at IS NULL OR delivered_at >= created_at),
+            CONSTRAINT conversation_wakes_kind_check CHECK (kind IN ('exec_job','timer','runtime','subagent')),
+            CONSTRAINT conversation_wakes_content_check CHECK (
+                content=btrim(content) AND char_length(content) BETWEEN 1 AND CASE WHEN kind='subagent' THEN 10000 ELSE 2000 END)
         );
-
-        ALTER TABLE conversation_wakes
-            ADD COLUMN IF NOT EXISTS channel_origin_event_id uuid;
-        ALTER TABLE conversation_wakes
-            ADD COLUMN IF NOT EXISTS steering_run_id uuid REFERENCES runs(id) ON DELETE SET NULL;
-        ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_kind_check;
-        ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_kind_check
-            CHECK (kind IN ('exec_job','timer','runtime','subagent'));
-        ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_content_check;
-        ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_content_check CHECK (
-            content=btrim(content) AND char_length(content) BETWEEN 1 AND CASE WHEN kind='subagent' THEN 10000 ELSE 2000 END);
-        ALTER TABLE conversation_wakes
-            DROP CONSTRAINT IF EXISTS conversation_wakes_delivery_kind_check;
-        ALTER TABLE conversation_wakes
-            ADD CONSTRAINT conversation_wakes_delivery_kind_check CHECK (
-                delivery_kind IS NULL
-                OR delivery_kind IN ('steer','boundary','turn','observed'));
 
         CREATE INDEX IF NOT EXISTS conversation_wakes_due_idx
             ON conversation_wakes (wake_at, created_at, id)
@@ -1474,8 +687,6 @@ internal sealed class DatabaseInitializer(
             isolated boolean NOT NULL DEFAULT false,
             one_shot boolean NOT NULL DEFAULT false,
             one_shot_run_id uuid,
-            schedule_offset_seconds integer NOT NULL CHECK (
-                schedule_offset_seconds BETWEEN 0 AND 86399),
             next_run_at timestamp with time zone NOT NULL,
             pending_due_at timestamp with time zone,
             revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
@@ -1493,19 +704,11 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS cron_jobs_owner_agent_created_idx
             ON cron_jobs (owner_user_id, agent_id, created_at, id);
 
-        CREATE INDEX IF NOT EXISTS cron_jobs_due_idx
-            ON cron_jobs (next_run_at, id);
+        -- Schema 4: the offset was always 0, and every schedule query leads with the owner, so the global due-time
+        -- index only cost a non-HOT update per fire.
+        ALTER TABLE cron_jobs DROP COLUMN IF EXISTS schedule_offset_seconds;
+        DROP INDEX IF EXISTS cron_jobs_due_idx;
 
-        ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS isolated boolean;
-        UPDATE cron_jobs SET isolated=false WHERE isolated IS NULL;
-        ALTER TABLE cron_jobs ALTER COLUMN isolated SET DEFAULT false;
-        ALTER TABLE cron_jobs ALTER COLUMN isolated SET NOT NULL;
-
-        ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS one_shot boolean;
-        ALTER TABLE cron_jobs ADD COLUMN IF NOT EXISTS one_shot_run_id uuid;
-        UPDATE cron_jobs SET one_shot=false WHERE one_shot IS NULL;
-        ALTER TABLE cron_jobs ALTER COLUMN one_shot SET DEFAULT false;
-        ALTER TABLE cron_jobs ALTER COLUMN one_shot SET NOT NULL;
         DO $$ BEGIN
             ALTER TABLE cron_jobs ADD CONSTRAINT cron_jobs_one_shot_run_check CHECK (
                 one_shot_run_id IS NULL OR one_shot);
@@ -1535,37 +738,10 @@ internal sealed class DatabaseInitializer(
                     AND timed_out_at >= cancellation_requested_at))
         );
 
-        ALTER TABLE cron_job_runs
-            ADD COLUMN IF NOT EXISTS cancellation_requested_at timestamp with time zone;
-        UPDATE cron_job_runs
-        SET cancellation_requested_at=timed_out_at
-        WHERE timed_out_at IS NOT NULL AND cancellation_requested_at IS NULL;
-        DO $$ BEGIN
-            ALTER TABLE cron_job_runs
-                ADD CONSTRAINT cron_job_runs_cancellation_requested_check CHECK (
-                    cancellation_requested_at IS NULL
-                    OR cancellation_requested_at >= created_at);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            ALTER TABLE cron_job_runs
-                ADD CONSTRAINT cron_job_runs_timeout_request_check CHECK (
-                    timed_out_at IS NULL OR (
-                        cancellation_requested_at IS NOT NULL
-                        AND timed_out_at >= cancellation_requested_at));
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
         CREATE INDEX IF NOT EXISTS cron_job_runs_job_created_idx
             ON cron_job_runs (cron_job_id, created_at DESC, run_id DESC);
 
-        ALTER TABLE messages ADD COLUMN IF NOT EXISTS owner_user_id uuid;
-
-        UPDATE messages m
-        SET owner_user_id = c.owner_user_id
-        FROM conversations c
-        WHERE c.id = m.conversation_id
-          AND m.owner_user_id IS NULL;
-
-        ALTER TABLE messages ALTER COLUMN owner_user_id SET NOT NULL;
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS owner_user_id uuid NOT NULL;
 
         DO $migration$
         BEGIN
@@ -1606,62 +782,6 @@ internal sealed class DatabaseInitializer(
                 REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE
         );
 
-        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS content_hash bytea;
-        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS embedding_provider text NOT NULL DEFAULT 'legacy';
-        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS index_version integer NOT NULL DEFAULT 1;
-        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS embedded_at timestamp with time zone NOT NULL DEFAULT clock_timestamp();
-        ALTER TABLE agent_memories ADD COLUMN IF NOT EXISTS updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp();
-
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'agent_memories'::regclass
-                  AND conname = '__harness_expected_agent_memories_content_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on agent_memories';
-            END IF;
-
-            ALTER TABLE agent_memories
-                ADD CONSTRAINT __harness_expected_agent_memories_content_check
-                CHECK (btrim(content) <> '' AND octet_length(content) <= 1048576) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'agent_memories'::regclass
-              AND conname = 'agent_memories_content_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'agent_memories'::regclass
-              AND conname = '__harness_expected_agent_memories_content_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE agent_memories
-                    DROP CONSTRAINT __harness_expected_agent_memories_content_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE agent_memories VALIDATE CONSTRAINT agent_memories_content_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE agent_memories DROP CONSTRAINT agent_memories_content_check;
-                END IF;
-                ALTER TABLE agent_memories
-                    RENAME CONSTRAINT __harness_expected_agent_memories_content_check
-                    TO agent_memories_content_check;
-                ALTER TABLE agent_memories VALIDATE CONSTRAINT agent_memories_content_check;
-            END IF;
-        END
-        $migration$;
-
         CREATE TABLE IF NOT EXISTS agent_memory_recall_suppressions (
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             agent_id uuid NOT NULL,
@@ -1676,7 +796,9 @@ internal sealed class DatabaseInitializer(
         CREATE TABLE IF NOT EXISTS memory_index_jobs (
             source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
             memory_id uuid,
-            attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            attempts bigint NOT NULL DEFAULT 0 CHECK (attempts >= 0)
+                CONSTRAINT memory_index_jobs_attempts_json_safe
+                CHECK (attempts BETWEEN 0 AND {{ProviderTelemetryContract.MaxJsonSafeInteger}}),
             available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             locked_at timestamp with time zone,
             lease_id uuid,
@@ -1684,8 +806,6 @@ internal sealed class DatabaseInitializer(
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
-        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS memory_id uuid;
-        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS lease_id uuid;
         ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS failure_attempts integer NOT NULL DEFAULT 0
             CHECK(failure_attempts BETWEEN 0 AND 8);
         ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS failure_kind text
@@ -1695,9 +815,6 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS quarantined_at timestamp with time zone;
         ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS provider_fingerprint bytea
             CHECK(provider_fingerprint IS NULL OR octet_length(provider_fingerprint)=32);
-        UPDATE memory_index_jobs SET lease_id=gen_random_uuid()
-        WHERE locked_at IS NOT NULL AND lease_id IS NULL;
-        UPDATE memory_index_jobs SET lease_id=NULL WHERE locked_at IS NULL;
         DO $$ BEGIN
             ALTER TABLE memory_index_jobs ADD CONSTRAINT memory_index_jobs_lease_check
                 CHECK ((locked_at IS NULL) = (lease_id IS NULL));
@@ -1706,7 +823,7 @@ internal sealed class DatabaseInitializer(
         -- A job belongs to its source message's owner. The column is that owner, derived whenever a write names the source
         -- or the owner (a message's owner never changes: its composite keys hold it to its conversation's), so each owner's
         -- claim reads only its own due jobs, in order, instead of walking every owner's backlog through messages.
-        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS owner_user_id uuid;
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS owner_user_id uuid NOT NULL;
         CREATE OR REPLACE FUNCTION harness_memory_index_job_owner() RETURNS trigger
             LANGUAGE plpgsql AS $owner$
         BEGIN
@@ -1723,15 +840,14 @@ internal sealed class DatabaseInitializer(
                 CREATE TRIGGER memory_index_jobs_owner BEFORE INSERT OR UPDATE OF source_message_id, owner_user_id ON memory_index_jobs
                     FOR EACH ROW EXECUTE FUNCTION harness_memory_index_job_owner();
             END IF;
-            IF NOT (SELECT attnotnull FROM pg_attribute WHERE attrelid = 'memory_index_jobs'::regclass AND attname = 'owner_user_id') THEN
-                UPDATE memory_index_jobs job SET owner_user_id = message.owner_user_id
-                FROM messages message WHERE message.id = job.source_message_id AND job.owner_user_id IS NULL;
-                ALTER TABLE memory_index_jobs ALTER COLUMN owner_user_id SET NOT NULL;
-            END IF;
         END $owner$;
-        DROP INDEX IF EXISTS memory_index_jobs_available_idx;
-        CREATE INDEX IF NOT EXISTS memory_index_jobs_owner_available_idx
-            ON memory_index_jobs (owner_user_id, available_at, created_at, source_message_id);
+        -- Schema 4: the claim reads only jobs that are not quarantined (an owner without an embedding provider
+        -- quarantines every new message), and the embedding guard only asks whether an owner has any job.
+        DROP INDEX IF EXISTS memory_index_jobs_owner_available_idx;
+        CREATE INDEX IF NOT EXISTS memory_index_jobs_owner_due_idx
+            ON memory_index_jobs (owner_user_id, available_at, created_at, source_message_id)
+            WHERE quarantined_at IS NULL;
+        CREATE INDEX IF NOT EXISTS memory_index_jobs_owner_idx ON memory_index_jobs (owner_user_id);
 
         CREATE OR REPLACE FUNCTION harness_enqueue_memory_index()
         RETURNS trigger
@@ -1818,49 +934,11 @@ internal sealed class DatabaseInitializer(
             CHECK (cumulative_completion_tokens >= 0);
 
         DO $migration$
-        DECLARE
-            actual record;
-            local_columns smallint[];
-            referenced_columns smallint[];
         BEGIN
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'conversation_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'owner_user_id')
-            ]::smallint[] INTO local_columns;
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'conversations'::regclass AND attname = 'id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'conversations'::regclass AND attname = 'owner_user_id')
-            ]::smallint[] INTO referenced_columns;
-
-            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
-                   confmatchtype, condeferrable, condeferred, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'messages'::regclass
-              AND conname = 'messages_owner_conversation_fkey';
-
-            IF actual.oid IS NOT NULL
-               AND (actual.contype <> 'f'
-                    OR actual.conkey <> local_columns
-                    OR actual.confrelid <> 'conversations'::regclass
-                    OR actual.confkey <> referenced_columns
-                    OR actual.confupdtype <> 'a'
-                    OR actual.confdeltype <> 'c'
-                    OR actual.confmatchtype <> 's'
-                    OR actual.condeferrable
-                    OR actual.condeferred) THEN
-                ALTER TABLE messages
-                    DROP CONSTRAINT messages_owner_conversation_fkey CASCADE;
-                actual.oid := NULL;
-            END IF;
-
-            IF actual.oid IS NULL THEN
-                ALTER TABLE messages
-                    ADD CONSTRAINT messages_owner_conversation_fkey
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'messages'::regclass AND conname = 'messages_owner_conversation_fkey') THEN
+                ALTER TABLE messages ADD CONSTRAINT messages_owner_conversation_fkey
                     FOREIGN KEY (conversation_id, owner_user_id)
                     REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE;
-            ELSIF NOT actual.convalidated THEN
-                ALTER TABLE messages VALIDATE CONSTRAINT messages_owner_conversation_fkey;
             END IF;
         END
         $migration$;
@@ -1880,100 +958,20 @@ internal sealed class DatabaseInitializer(
         $migration$;
 
         DO $migration$
-        DECLARE
-            actual record;
-            expected record;
         BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'messages'::regclass
-                  AND conname = '__harness_expected_messages_run_role_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on messages';
-            END IF;
-
-            ALTER TABLE messages
-                ADD CONSTRAINT __harness_expected_messages_run_role_check
-                CHECK (run_id IS NULL OR role IN ('user', 'assistant')) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'messages'::regclass
-              AND conname = 'messages_run_role_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'messages'::regclass
-              AND conname = '__harness_expected_messages_run_role_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE messages
-                    DROP CONSTRAINT __harness_expected_messages_run_role_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE messages VALIDATE CONSTRAINT messages_run_role_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE messages DROP CONSTRAINT messages_run_role_check;
-                END IF;
-                ALTER TABLE messages
-                    RENAME CONSTRAINT __harness_expected_messages_run_role_check
-                    TO messages_run_role_check;
-                ALTER TABLE messages VALIDATE CONSTRAINT messages_run_role_check;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'messages'::regclass AND conname = 'messages_run_role_check') THEN
+                ALTER TABLE messages ADD CONSTRAINT messages_run_role_check
+                    CHECK (run_id IS NULL OR role IN ('user', 'assistant'));
             END IF;
         END
         $migration$;
 
         DO $migration$
-        DECLARE
-            actual record;
-            local_columns smallint[];
-            referenced_columns smallint[];
         BEGIN
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'run_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'owner_user_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'messages'::regclass AND attname = 'conversation_id')
-            ]::smallint[] INTO local_columns;
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'owner_user_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'conversation_id')
-            ]::smallint[] INTO referenced_columns;
-
-            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
-                   confmatchtype, condeferrable, condeferred, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'messages'::regclass
-              AND conname = 'messages_run_identity_fkey';
-
-            IF actual.oid IS NOT NULL
-               AND (actual.contype <> 'f'
-                    OR actual.conkey <> local_columns
-                    OR actual.confrelid <> 'runs'::regclass
-                    OR actual.confkey <> referenced_columns
-                    OR actual.confupdtype <> 'a'
-                    OR actual.confdeltype <> 'c'
-                    OR actual.confmatchtype <> 's'
-                    OR actual.condeferrable
-                    OR actual.condeferred) THEN
-                ALTER TABLE messages DROP CONSTRAINT messages_run_identity_fkey;
-                actual.oid := NULL;
-            END IF;
-
-            IF actual.oid IS NULL THEN
-                ALTER TABLE messages
-                    ADD CONSTRAINT messages_run_identity_fkey
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'messages'::regclass AND conname = 'messages_run_identity_fkey') THEN
+                ALTER TABLE messages ADD CONSTRAINT messages_run_identity_fkey
                     FOREIGN KEY (run_id, owner_user_id, conversation_id)
                     REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE;
-            ELSIF NOT actual.convalidated THEN
-                ALTER TABLE messages VALIDATE CONSTRAINT messages_run_identity_fkey;
             END IF;
         END
         $migration$;
@@ -2009,382 +1007,6 @@ internal sealed class DatabaseInitializer(
                 REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
             CONSTRAINT reasoning_messages_run_id_run_sequence_key UNIQUE (run_id, run_sequence)
         );
-
-        DO $migration$
-        DECLARE
-            incompatible_columns text;
-        BEGIN
-            SELECT string_agg(expected.name, ', ' ORDER BY expected.name)
-            INTO incompatible_columns
-            FROM (VALUES
-                ('id', 'uuid'::regtype),
-                ('owner_user_id', 'uuid'::regtype),
-                ('conversation_id', 'uuid'::regtype),
-                ('run_id', 'uuid'::regtype),
-                ('run_sequence', 'integer'::regtype),
-                ('content', 'text'::regtype),
-                ('created_at', 'timestamp with time zone'::regtype)
-            ) expected(name, type_oid)
-            LEFT JOIN pg_attribute actual
-              ON actual.attrelid = 'reasoning_messages'::regclass
-             AND actual.attname = expected.name
-             AND NOT actual.attisdropped
-            WHERE actual.attnum IS NULL OR actual.atttypid <> expected.type_oid;
-
-            IF incompatible_columns IS NOT NULL THEN
-                RAISE EXCEPTION 'reasoning_messages has missing or incompatible canonical columns: %',
-                    incompatible_columns;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            canonical_names text[] := ARRAY[
-                'reasoning_messages_pkey',
-                'reasoning_messages_owner_user_fkey',
-                'reasoning_messages_owner_conversation_fkey',
-                'reasoning_messages_run_identity_fkey',
-                'reasoning_messages_run_sequence_check',
-                'reasoning_messages_content_check',
-                'reasoning_messages_run_id_run_sequence_key'
-            ];
-            conflicting_name text;
-        BEGIN
-            SELECT conname INTO conflicting_name
-            FROM pg_constraint
-            WHERE conname = ANY(canonical_names)
-              AND conrelid <> 'reasoning_messages'::regclass
-              AND connamespace = current_schema()::regnamespace
-            ORDER BY conname
-            LIMIT 1;
-
-            IF conflicting_name IS NOT NULL THEN
-                RAISE EXCEPTION 'reserved reasoning constraint name exists on another table: %',
-                    conflicting_name;
-            END IF;
-        END
-        $migration$;
-
-        ALTER TABLE reasoning_messages ALTER COLUMN id SET NOT NULL;
-        ALTER TABLE reasoning_messages ALTER COLUMN owner_user_id SET NOT NULL;
-        ALTER TABLE reasoning_messages ALTER COLUMN conversation_id SET NOT NULL;
-        ALTER TABLE reasoning_messages ALTER COLUMN run_id SET NOT NULL;
-        ALTER TABLE reasoning_messages ALTER COLUMN run_sequence SET NOT NULL;
-        ALTER TABLE reasoning_messages ALTER COLUMN content SET NOT NULL;
-        ALTER TABLE reasoning_messages ALTER COLUMN created_at SET NOT NULL;
-        ALTER TABLE reasoning_messages ALTER COLUMN created_at SET DEFAULT clock_timestamp();
-
-        DO $migration$
-        DECLARE
-            actual record;
-            id_column smallint;
-        BEGIN
-            SELECT attnum INTO STRICT id_column
-            FROM pg_attribute
-            WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'id';
-
-            SELECT oid, contype, conkey
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = 'reasoning_messages_pkey';
-
-            IF actual.oid IS NOT NULL
-               AND (actual.contype <> 'p' OR actual.conkey <> ARRAY[id_column]::smallint[]) THEN
-                ALTER TABLE reasoning_messages DROP CONSTRAINT reasoning_messages_pkey;
-                actual.oid := NULL;
-            END IF;
-
-            IF actual.oid IS NULL THEN
-                ALTER TABLE reasoning_messages
-                    ADD CONSTRAINT reasoning_messages_pkey PRIMARY KEY (id);
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            local_columns smallint[];
-            referenced_columns smallint[];
-        BEGIN
-            SELECT ARRAY[(SELECT attnum FROM pg_attribute
-                          WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'owner_user_id')]
-                ::smallint[] INTO local_columns;
-            SELECT ARRAY[(SELECT attnum FROM pg_attribute
-                          WHERE attrelid = 'users'::regclass AND attname = 'id')]
-                ::smallint[] INTO referenced_columns;
-
-            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
-                   confmatchtype, condeferrable, condeferred, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = 'reasoning_messages_owner_user_fkey';
-
-            IF actual.oid IS NOT NULL
-               AND (actual.contype <> 'f'
-                    OR actual.conkey <> local_columns
-                    OR actual.confrelid <> 'users'::regclass
-                    OR actual.confkey <> referenced_columns
-                    OR actual.confupdtype <> 'a'
-                    OR actual.confdeltype <> 'c'
-                    OR actual.confmatchtype <> 's'
-                    OR actual.condeferrable
-                    OR actual.condeferred) THEN
-                ALTER TABLE reasoning_messages
-                    DROP CONSTRAINT reasoning_messages_owner_user_fkey;
-                actual.oid := NULL;
-            END IF;
-
-            IF actual.oid IS NULL THEN
-                ALTER TABLE reasoning_messages
-                    ADD CONSTRAINT reasoning_messages_owner_user_fkey
-                    FOREIGN KEY (owner_user_id) REFERENCES users (id) ON DELETE CASCADE;
-            ELSIF NOT actual.convalidated THEN
-                ALTER TABLE reasoning_messages
-                    VALIDATE CONSTRAINT reasoning_messages_owner_user_fkey;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            local_columns smallint[];
-            referenced_columns smallint[];
-        BEGIN
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'conversation_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'owner_user_id')
-            ]::smallint[] INTO local_columns;
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'conversations'::regclass AND attname = 'id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'conversations'::regclass AND attname = 'owner_user_id')
-            ]::smallint[] INTO referenced_columns;
-
-            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
-                   confmatchtype, condeferrable, condeferred, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = 'reasoning_messages_owner_conversation_fkey';
-
-            IF actual.oid IS NOT NULL
-               AND (actual.contype <> 'f'
-                    OR actual.conkey <> local_columns
-                    OR actual.confrelid <> 'conversations'::regclass
-                    OR actual.confkey <> referenced_columns
-                    OR actual.confupdtype <> 'a'
-                    OR actual.confdeltype <> 'c'
-                    OR actual.confmatchtype <> 's'
-                    OR actual.condeferrable
-                    OR actual.condeferred) THEN
-                ALTER TABLE reasoning_messages
-                    DROP CONSTRAINT reasoning_messages_owner_conversation_fkey;
-                actual.oid := NULL;
-            END IF;
-
-            IF actual.oid IS NULL THEN
-                ALTER TABLE reasoning_messages
-                    ADD CONSTRAINT reasoning_messages_owner_conversation_fkey
-                    FOREIGN KEY (conversation_id, owner_user_id)
-                    REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE;
-            ELSIF NOT actual.convalidated THEN
-                ALTER TABLE reasoning_messages
-                    VALIDATE CONSTRAINT reasoning_messages_owner_conversation_fkey;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            local_columns smallint[];
-            referenced_columns smallint[];
-        BEGIN
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'run_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'owner_user_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'conversation_id')
-            ]::smallint[] INTO local_columns;
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'owner_user_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'runs'::regclass AND attname = 'conversation_id')
-            ]::smallint[] INTO referenced_columns;
-
-            SELECT oid, contype, conkey, confrelid, confkey, confupdtype, confdeltype,
-                   confmatchtype, condeferrable, condeferred, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = 'reasoning_messages_run_identity_fkey';
-
-            IF actual.oid IS NOT NULL
-               AND (actual.contype <> 'f'
-                    OR actual.conkey <> local_columns
-                    OR actual.confrelid <> 'runs'::regclass
-                    OR actual.confkey <> referenced_columns
-                    OR actual.confupdtype <> 'a'
-                    OR actual.confdeltype <> 'c'
-                    OR actual.confmatchtype <> 's'
-                    OR actual.condeferrable
-                    OR actual.condeferred) THEN
-                ALTER TABLE reasoning_messages
-                    DROP CONSTRAINT reasoning_messages_run_identity_fkey;
-                actual.oid := NULL;
-            END IF;
-
-            IF actual.oid IS NULL THEN
-                ALTER TABLE reasoning_messages
-                    ADD CONSTRAINT reasoning_messages_run_identity_fkey
-                    FOREIGN KEY (run_id, owner_user_id, conversation_id)
-                    REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE;
-            ELSIF NOT actual.convalidated THEN
-                ALTER TABLE reasoning_messages
-                    VALIDATE CONSTRAINT reasoning_messages_run_identity_fkey;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'reasoning_messages'::regclass
-                  AND conname = '__harness_expected_reasoning_run_sequence_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on reasoning_messages';
-            END IF;
-
-            ALTER TABLE reasoning_messages
-                ADD CONSTRAINT __harness_expected_reasoning_run_sequence_check
-                CHECK (run_sequence >= 0) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = 'reasoning_messages_run_sequence_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = '__harness_expected_reasoning_run_sequence_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE reasoning_messages
-                    DROP CONSTRAINT __harness_expected_reasoning_run_sequence_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE reasoning_messages
-                        VALIDATE CONSTRAINT reasoning_messages_run_sequence_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE reasoning_messages
-                        DROP CONSTRAINT reasoning_messages_run_sequence_check;
-                END IF;
-                ALTER TABLE reasoning_messages
-                    RENAME CONSTRAINT __harness_expected_reasoning_run_sequence_check
-                    TO reasoning_messages_run_sequence_check;
-                ALTER TABLE reasoning_messages
-                    VALIDATE CONSTRAINT reasoning_messages_run_sequence_check;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            expected record;
-        BEGIN
-            IF EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'reasoning_messages'::regclass
-                  AND conname = '__harness_expected_reasoning_content_check'
-            ) THEN
-                RAISE EXCEPTION 'reserved migration constraint already exists on reasoning_messages';
-            END IF;
-
-            ALTER TABLE reasoning_messages
-                ADD CONSTRAINT __harness_expected_reasoning_content_check
-                CHECK (octet_length(content) BETWEEN 1 AND 1048576) NOT VALID;
-
-            SELECT oid, contype, conkey, conbin, convalidated
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = 'reasoning_messages_content_check';
-
-            SELECT contype, conkey, conbin
-            INTO STRICT expected
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = '__harness_expected_reasoning_content_check';
-
-            IF actual.oid IS NOT NULL
-               AND actual.contype = expected.contype
-               AND actual.conkey = expected.conkey
-               AND actual.conbin = expected.conbin THEN
-                ALTER TABLE reasoning_messages
-                    DROP CONSTRAINT __harness_expected_reasoning_content_check;
-                IF NOT actual.convalidated THEN
-                    ALTER TABLE reasoning_messages
-                        VALIDATE CONSTRAINT reasoning_messages_content_check;
-                END IF;
-            ELSE
-                IF actual.oid IS NOT NULL THEN
-                    ALTER TABLE reasoning_messages
-                        DROP CONSTRAINT reasoning_messages_content_check;
-                END IF;
-                ALTER TABLE reasoning_messages
-                    RENAME CONSTRAINT __harness_expected_reasoning_content_check
-                    TO reasoning_messages_content_check;
-                ALTER TABLE reasoning_messages
-                    VALIDATE CONSTRAINT reasoning_messages_content_check;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            actual record;
-            key_columns smallint[];
-        BEGIN
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'run_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'run_sequence')
-            ]::smallint[] INTO key_columns;
-
-            SELECT oid, contype, conkey
-            INTO actual
-            FROM pg_constraint
-            WHERE conrelid = 'reasoning_messages'::regclass
-              AND conname = 'reasoning_messages_run_id_run_sequence_key';
-
-            IF actual.oid IS NOT NULL
-               AND (actual.contype <> 'u' OR actual.conkey <> key_columns) THEN
-                ALTER TABLE reasoning_messages
-                    DROP CONSTRAINT reasoning_messages_run_id_run_sequence_key;
-                actual.oid := NULL;
-            END IF;
-
-            IF actual.oid IS NULL THEN
-                ALTER TABLE reasoning_messages
-                    ADD CONSTRAINT reasoning_messages_run_id_run_sequence_key
-                    UNIQUE (run_id, run_sequence);
-            END IF;
-        END
-        $migration$;
 
         CREATE TABLE IF NOT EXISTS tool_executions (
             id uuid PRIMARY KEY,
@@ -2504,57 +1126,6 @@ internal sealed class DatabaseInitializer(
             UNIQUE (run_id, provider_call_id)
         );
 
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS run_sequence integer;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_turn_id uuid;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_tool_name text;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_arguments_json text;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_result_content text;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS assistant_message_id uuid;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_summary text;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_summarized_at timestamp with time zone;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_compacted_at timestamp with time zone;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS raw_payload_retired_at timestamp with time zone;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_received_tool_name text;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_received_arguments_json text;
-        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_correction_note text;
-        UPDATE tool_executions
-        SET provider_tool_name = CASE provider_tool_name
-            WHEN 'read_file' THEN 'file_read'
-            WHEN 'edit_file' THEN 'file_edit'
-            WHEN 'create_file' THEN 'file_create'
-        END
-        WHERE provider_tool_name IN ('read_file', 'edit_file', 'create_file');
-        UPDATE tool_executions
-        SET provider_pair_compacted_at = provider_pair_summarized_at
-        WHERE provider_pair_summary IS NOT NULL
-          AND provider_pair_summarized_at IS NOT NULL
-          AND provider_pair_compacted_at IS DISTINCT FROM provider_pair_summarized_at;
-
-        UPDATE tool_executions te
-        SET assistant_message_id = NULL
-        WHERE assistant_message_id IS NOT NULL
-          AND NOT EXISTS (
-              SELECT 1 FROM messages m
-              WHERE m.id = te.assistant_message_id
-                AND m.owner_user_id = te.owner_user_id
-                AND m.conversation_id = te.conversation_id
-                AND m.run_id = te.run_id
-                AND m.role = 'assistant');
-
-        DO $migration$
-        BEGIN
-            IF EXISTS (
-                SELECT 1
-                FROM pg_constraint
-                WHERE conrelid = 'tool_executions'::regclass
-                  AND conname = 'tool_executions_assistant_message_fkey'
-            ) THEN
-                ALTER TABLE tool_executions
-                    DROP CONSTRAINT tool_executions_assistant_message_fkey;
-            END IF;
-        END
-        $migration$;
-
         CREATE OR REPLACE FUNCTION harness_validate_tool_execution_assistant_message()
         RETURNS trigger
         LANGUAGE plpgsql
@@ -2579,328 +1150,8 @@ internal sealed class DatabaseInitializer(
         BEFORE INSERT OR UPDATE OF assistant_message_id, owner_user_id, conversation_id, run_id
         ON tool_executions
         FOR EACH ROW EXECUTE FUNCTION harness_validate_tool_execution_assistant_message();
-        UPDATE tool_executions
-        SET run_sequence = sequence
-        WHERE run_sequence IS NULL;
-        ALTER TABLE tool_executions ALTER COLUMN run_sequence SET NOT NULL;
-
-        ALTER TABLE tool_executions
-            ADD COLUMN IF NOT EXISTS requested_at timestamp with time zone;
-        UPDATE tool_executions
-        SET requested_at = started_at
-        WHERE requested_at IS NULL;
-        ALTER TABLE tool_executions
-            ALTER COLUMN requested_at SET DEFAULT clock_timestamp(),
-            ALTER COLUMN requested_at SET NOT NULL,
-            ALTER COLUMN started_at DROP NOT NULL,
-            ALTER COLUMN started_at DROP DEFAULT;
-
-        CREATE OR REPLACE FUNCTION pg_temp.harness_bound_legacy_tool_preview(
-            value text, marker text, max_bytes integer)
-        RETURNS text
-        LANGUAGE plpgsql
-        IMMUTABLE
-        STRICT
-        AS $function$
-        DECLARE
-            prefix_bytes integer := max_bytes - octet_length(marker);
-            low integer := 0;
-            high integer := LEAST(char_length(value), prefix_bytes);
-            middle integer;
-        BEGIN
-            IF octet_length(value) <= max_bytes THEN
-                RETURN value;
-            END IF;
-            IF prefix_bytes < 0 THEN
-                RAISE EXCEPTION 'legacy tool output marker exceeds preview limit';
-            END IF;
-
-            WHILE low < high LOOP
-                middle := (low + high + 1) / 2;
-                IF octet_length(left(value, middle)) <= prefix_bytes THEN
-                    low := middle;
-                ELSE
-                    high := middle - 1;
-                END IF;
-            END LOOP;
-            RETURN left(value, low) || marker;
-        END
-        $function$;
-
-        -- Before replacing the legacy character-count checks, retain the complete
-        -- provider-visible result when it only existed in stdout. stdout/stderr are
-        -- bounded previews in the current schema; provider_result_content is the
-        -- durable provider transcript and must never be shortened during this repair.
-        UPDATE tool_executions
-        SET provider_result_content = stdout
-        WHERE provider_result_content IS NULL
-          AND status NOT IN ('pending', 'running')
-          AND octet_length(stdout) > 65536;
-
-        UPDATE tool_executions
-        SET stdout = pg_temp.harness_bound_legacy_tool_preview(
-                stdout, @legacy_tool_output_preview_marker, 65536),
-            stderr = pg_temp.harness_bound_legacy_tool_preview(
-                stderr, @legacy_tool_output_preview_marker, 65536)
-        WHERE octet_length(stdout) > 65536
-           OR octet_length(stderr) > 65536;
-
-        CREATE TEMPORARY TABLE expected_tool_execution_checks (
-            sequence integer,
-            run_sequence integer,
-            provider_call_id text,
-            provider_tool_name text,
-            provider_arguments_json text,
-            provider_result_content text,
-            provider_pair_summary text,
-            provider_turn_id uuid,
-            assistant_message_id uuid,
-            provider_pair_summarized_at timestamp with time zone,
-            provider_pair_compacted_at timestamp with time zone,
-            raw_payload_retired_at timestamp with time zone,
-            provider_received_tool_name text,
-            provider_received_arguments_json text,
-            provider_correction_note text,
-            command text,
-            status text,
-            stdout text,
-            stderr text,
-            error text,
-            exit_code integer,
-            requested_at timestamp with time zone,
-            started_at timestamp with time zone,
-            completed_at timestamp with time zone,
-            CONSTRAINT tool_executions_sequence_check CHECK (sequence > 0),
-            CONSTRAINT tool_executions_run_sequence_check CHECK (run_sequence >= 0),
-            CONSTRAINT tool_executions_provider_call_id_check CHECK (
-                provider_call_id = btrim(provider_call_id)
-                AND char_length(provider_call_id) BETWEEN 1 AND 200),
-            CONSTRAINT tool_executions_provider_tool_name_check CHECK (
-                provider_tool_name IS NULL OR
-                (provider_tool_name = btrim(provider_tool_name)
-                 AND char_length(provider_tool_name) BETWEEN 1 AND 100)),
-            CONSTRAINT tool_executions_provider_arguments_json_check CHECK (
-                provider_arguments_json IS NULL OR
-                octet_length(provider_arguments_json) BETWEEN 1 AND 1048576),
-            CONSTRAINT tool_executions_provider_result_content_check CHECK (
-                provider_result_content IS NULL OR
-                octet_length(provider_result_content) BETWEEN 1 AND 1048576),
-            CONSTRAINT tool_executions_provider_pair_summary_check CHECK (
-                provider_pair_summary IS NULL OR
-                octet_length(provider_pair_summary) BETWEEN 1 AND 1048576),
-            CONSTRAINT tool_executions_command_check CHECK (
-                command IS NULL OR
-                (btrim(command) <> '' AND char_length(command) <= 16384)),
-            CONSTRAINT tool_executions_status_check CHECK (status IN (
-                'pending', 'running', 'succeeded', 'failed', 'timed_out',
-                'malformed_arguments', 'execution_failed')),
-            CONSTRAINT tool_executions_stdout_check CHECK (octet_length(stdout) <= 65536),
-            CONSTRAINT tool_executions_stderr_check CHECK (octet_length(stderr) <= 65536),
-            CONSTRAINT tool_executions_error_check CHECK (
-                error IS NULL OR char_length(error) <= 1000),
-            CONSTRAINT tool_executions_lifecycle_times_check CHECK (
-                (status = 'pending' AND started_at IS NULL AND completed_at IS NULL)
-                OR (status = 'running' AND started_at IS NOT NULL AND completed_at IS NULL)
-                OR (status NOT IN ('pending', 'running') AND completed_at IS NOT NULL
-                    AND completed_at >= COALESCE(started_at, requested_at))),
-            CONSTRAINT tool_executions_command_status_check CHECK (
-                (status = 'malformed_arguments') = (command IS NULL)),
-            CONSTRAINT tool_executions_exit_code_terminal_status_check
-                CHECK ((provider_tool_name IS NOT DISTINCT FROM 'exec_interactive' AND status = 'succeeded')
-                    OR ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL))),
-            CONSTRAINT tool_executions_succeeded_exit_zero_check
-                CHECK (status <> 'succeeded' OR provider_tool_name IS NOT DISTINCT FROM 'exec_interactive'
-                    OR exit_code = 0),
-            CONSTRAINT tool_executions_failed_exit_nonzero_check
-                CHECK (status <> 'failed' OR exit_code <> 0),
-            CONSTRAINT tool_executions_error_terminal_status_check CHECK (
-                (status IN ('malformed_arguments', 'execution_failed') AND error IS NOT NULL)
-                OR status = 'timed_out'
-                OR (status NOT IN ('malformed_arguments', 'execution_failed', 'timed_out')
-                    AND error IS NULL)),
-            CONSTRAINT tool_executions_provider_payload_check CHECK (
-                (provider_turn_id IS NULL
-                 AND provider_tool_name IS NULL
-                 AND provider_arguments_json IS NULL
-                 AND assistant_message_id IS NULL)
-                OR (provider_turn_id IS NOT NULL
-                    AND provider_tool_name IS NOT NULL
-                    AND (provider_arguments_json IS NOT NULL
-                         OR raw_payload_retired_at IS NOT NULL))),
-            CONSTRAINT tool_executions_provider_correction_check CHECK (
-                (provider_received_tool_name IS NULL
-                 OR (provider_received_tool_name = btrim(provider_received_tool_name)
-                     AND char_length(provider_received_tool_name) BETWEEN 1 AND 100
-                     AND provider_tool_name IS NOT NULL
-                     AND provider_received_tool_name <> provider_tool_name))
-                AND (provider_received_arguments_json IS NULL
-                     OR (octet_length(provider_received_arguments_json) BETWEEN 1 AND 1048576
-                         AND provider_arguments_json IS NOT NULL))
-                AND (provider_correction_note IS NULL
-                     OR char_length(provider_correction_note) BETWEEN 1 AND 1000)
-                AND ((provider_received_tool_name IS NULL AND provider_received_arguments_json IS NULL)
-                     OR status <> 'malformed_arguments')
-                AND (raw_payload_retired_at IS NOT NULL
-                     OR (provider_correction_note IS NULL)
-                        = (provider_received_tool_name IS NULL AND provider_received_arguments_json IS NULL))),
-            CONSTRAINT tool_executions_provider_result_lifecycle_check CHECK (
-                provider_result_content IS NULL
-                OR status NOT IN ('pending', 'running')),
-            CONSTRAINT tool_executions_provider_summary_lifecycle_check CHECK (
-                (provider_pair_summary IS NULL) = (provider_pair_summarized_at IS NULL)
-                AND (provider_pair_summary IS NULL) = (provider_pair_compacted_at IS NULL)
-                AND (provider_pair_compacted_at IS NULL
-                     OR provider_pair_summarized_at = provider_pair_compacted_at)
-                AND (raw_payload_retired_at IS NULL
-                     OR (provider_pair_summary IS NOT NULL
-                         AND provider_arguments_json IS NULL
-                         AND provider_result_content IS NULL
-                         AND raw_payload_retired_at >= provider_pair_compacted_at + interval '120 days')))
-        ) ON COMMIT DROP;
-
-        CREATE TEMPORARY TABLE legacy_tool_execution_checks (
-            command text,
-            status text,
-            started_at timestamp with time zone,
-            completed_at timestamp with time zone,
-            CONSTRAINT legacy_tool_executions_lifecycle_check CHECK (
-                (status = 'running') = (completed_at IS NULL)),
-            CONSTRAINT legacy_tool_executions_command_status_check CHECK (
-                (status = 'malformed_arguments') = (command IS NULL)),
-            CONSTRAINT legacy_tool_executions_completion_order_check CHECK (
-                status = 'running' OR completed_at >= started_at)
-        ) ON COMMIT DROP;
-
-        DO $migration$
-        DECLARE
-            expected record;
-            actual record;
-        BEGIN
-            FOR expected IN
-                SELECT conname, pg_get_constraintdef(oid, true) AS definition
-                FROM pg_constraint
-                WHERE conrelid = 'expected_tool_execution_checks'::regclass
-                  AND contype = 'c'
-                ORDER BY conname
-            LOOP
-                SELECT oid, pg_get_constraintdef(oid, true) AS definition, convalidated
-                INTO actual
-                FROM pg_constraint
-                WHERE conrelid = 'tool_executions'::regclass
-                  AND contype = 'c'
-                  AND conname = expected.conname;
-
-                IF actual.oid IS NULL OR
-                   regexp_replace(actual.definition, '[[:space:]]+', '', 'g') <>
-                   regexp_replace(expected.definition, '[[:space:]]+', '', 'g') THEN
-                    IF actual.oid IS NOT NULL THEN
-                        EXECUTE format(
-                            'ALTER TABLE tool_executions DROP CONSTRAINT %I', expected.conname);
-                    END IF;
-                    EXECUTE format(
-                        'ALTER TABLE tool_executions ADD CONSTRAINT %I %s',
-                        expected.conname, expected.definition);
-                ELSIF NOT actual.convalidated THEN
-                    EXECUTE format(
-                        'ALTER TABLE tool_executions VALIDATE CONSTRAINT %I', expected.conname);
-                END IF;
-            END LOOP;
-
-            FOR actual IN
-                SELECT candidate.conname
-                FROM pg_constraint candidate
-                WHERE candidate.conrelid = 'tool_executions'::regclass
-                  AND candidate.contype = 'c'
-                  AND candidate.conname IN (
-                      'tool_executions_check',
-                      'tool_executions_check1',
-                      'tool_executions_check2',
-                      'tool_executions_check3')
-                  AND EXISTS (
-                      SELECT 1
-                      FROM pg_constraint legacy
-                      WHERE legacy.conrelid = 'legacy_tool_execution_checks'::regclass
-                        AND legacy.contype = 'c'
-                        AND regexp_replace(
-                                pg_get_constraintdef(candidate.oid, true),
-                                '[[:space:]]+', '', 'g') =
-                            regexp_replace(
-                                pg_get_constraintdef(legacy.oid, true),
-                                '[[:space:]]+', '', 'g'))
-            LOOP
-                EXECUTE format(
-                    'ALTER TABLE tool_executions DROP CONSTRAINT %I', actual.conname);
-            END LOOP;
-        END
-        $migration$;
-
-        CREATE UNIQUE INDEX IF NOT EXISTS tool_executions_run_sequence_idx
-            ON tool_executions (run_id, run_sequence);
-
-        UPDATE messages
-        SET run_sequence = 0
-        WHERE run_id IS NOT NULL AND role = 'user' AND run_sequence IS NULL;
-
-        WITH legacy_final_assistants AS (
-            SELECT m.id, m.run_id
-            FROM messages m
-            INNER JOIN runs r ON r.id = m.run_id
-            WHERE m.role = 'assistant'
-              AND r.status = 'succeeded'
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM messages other
-                  WHERE other.run_id = m.run_id
-                    AND other.role = 'assistant'
-                    AND other.id <> m.id
-              )
-              AND m.run_sequence <= COALESCE((
-                  SELECT MAX(te.run_sequence)
-                  FROM tool_executions te
-                  WHERE te.run_id = m.run_id
-              ), -1)
-        )
-        UPDATE messages m
-        SET run_sequence = COALESCE((
-            SELECT MAX(te.run_sequence)
-            FROM tool_executions te
-            WHERE te.run_id = legacy.run_id
-        ), 0) + 1
-        FROM legacy_final_assistants legacy
-        WHERE m.id = legacy.id;
-
-        WITH unsequenced_assistants AS (
-            SELECT m.id, m.run_id, m.created_at
-            FROM messages m
-            WHERE m.role = 'assistant' AND m.run_sequence IS NULL
-        ),
-        assistant_bases AS (
-            SELECT candidates.run_id,
-                   GREATEST(
-                       COALESCE(MAX(te.run_sequence), 0),
-                       COALESCE(MAX(existing.run_sequence), 0)
-                   ) AS base_sequence
-            FROM (SELECT DISTINCT run_id FROM unsequenced_assistants) candidates
-            LEFT JOIN tool_executions te ON te.run_id = candidates.run_id
-            LEFT JOIN messages existing
-              ON existing.run_id = candidates.run_id
-             AND existing.role = 'assistant'
-             AND existing.run_sequence IS NOT NULL
-            GROUP BY candidates.run_id
-        ),
-        assistant_sequences AS (
-            SELECT candidate.id,
-                   base.base_sequence + ROW_NUMBER() OVER (
-                       PARTITION BY candidate.run_id
-                       ORDER BY candidate.created_at, candidate.id
-                   ) AS run_sequence
-            FROM unsequenced_assistants candidate
-            INNER JOIN assistant_bases base ON base.run_id = candidate.run_id
-        )
-        UPDATE messages m
-        SET run_sequence = sequence.run_sequence
-        FROM assistant_sequences sequence
-        WHERE m.id = sequence.id;
+        -- Schema 4: a second copy of the table's own UNIQUE (run_id, run_sequence) index.
+        DROP INDEX IF EXISTS tool_executions_run_sequence_idx;
 
         DO $migration$
         BEGIN
@@ -2925,7 +1176,7 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             conversation_id uuid NOT NULL,
-            run_id uuid NOT NULL UNIQUE,
+            run_id uuid,
             revision bigint NOT NULL CHECK (revision > 0),
             status text NOT NULL CHECK (status IN ('pending', 'succeeded', 'failed')),
             isolated boolean NOT NULL,
@@ -2968,21 +1219,19 @@ internal sealed class DatabaseInitializer(
             UNIQUE (conversation_id, revision)
         );
 
-        ALTER TABLE conversation_goal_ledger_updates ALTER COLUMN run_id DROP NOT NULL;
         ALTER TABLE conversation_goal_ledger_updates
             ADD COLUMN IF NOT EXISTS source_content_sha256 bytea;
-        ALTER TABLE conversation_goal_ledger_updates
-            DROP CONSTRAINT IF EXISTS conversation_goal_ledger_updates_run_id_key;
         CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_run_idx
             ON conversation_goal_ledger_updates (run_id);
         ALTER TABLE conversation_goal_ledger_updates
             ADD COLUMN IF NOT EXISTS observation_cursor jsonb,
-            ADD COLUMN IF NOT EXISTS base_revision bigint NOT NULL DEFAULT 0,
             ADD COLUMN IF NOT EXISTS evidence_version bigint NOT NULL DEFAULT 0,
             ADD COLUMN IF NOT EXISTS execution_scope_id uuid,
             ADD COLUMN IF NOT EXISTS base_progress_revision bigint NOT NULL DEFAULT 0,
             ADD COLUMN IF NOT EXISTS operations jsonb,
             ADD COLUMN IF NOT EXISTS rejected_proposals jsonb NOT NULL DEFAULT '[]'::jsonb;
+        -- Schema 4: written, never read.
+        ALTER TABLE conversation_goal_ledger_updates DROP COLUMN IF EXISTS base_revision;
         ALTER TABLE conversations
             ADD COLUMN IF NOT EXISTS goal_ledger_evidence_version bigint NOT NULL DEFAULT 0;
         ALTER TABLE messages
@@ -2992,7 +1241,6 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS messages_goal_ledger_observation_idx
             ON messages (conversation_id, (COALESCE(goal_ledger_changed_at,created_at)), id)
             WHERE role IN ('user','assistant');
-        DROP INDEX IF EXISTS tool_executions_goal_ledger_observation_idx;
 
         ALTER TABLE conversations ADD COLUMN IF NOT EXISTS goal_evidence_fence timestamptz;
         UPDATE conversations c SET goal_evidence_fence=(SELECT max((gl.observation_cursor->>'At')::timestamptz)
@@ -3118,18 +1366,14 @@ internal sealed class DatabaseInitializer(
             BEFORE UPDATE OF content ON messages FOR EACH ROW
             WHEN (OLD.content IS DISTINCT FROM NEW.content)
             EXECUTE FUNCTION invalidate_edited_goal_ledger_evidence();
-        ALTER TABLE conversation_goal_ledger_updates
-            DROP CONSTRAINT IF EXISTS conversation_goal_ledger_updates_provider_fkey;
 
-        CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_current_idx
-            ON conversation_goal_ledger_updates
-                (owner_user_id, conversation_id, status, isolated, revision DESC);
+        -- Schema 4: no query matches it (status before revision, isolated between them).
+        DROP INDEX IF EXISTS conversation_goal_ledger_updates_current_idx;
         -- The latest succeeded observation of a scope (GoalGuidanceStore, every guided turn).
         CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_scope_succeeded_idx
             ON conversation_goal_ledger_updates (execution_scope_id, revision DESC)
             WHERE status='succeeded';
 
-        DROP INDEX IF EXISTS tool_executions_owner_run_order_idx;
 
         CREATE TABLE IF NOT EXISTS conversation_compactions (
             id uuid PRIMARY KEY,
@@ -3184,61 +1428,13 @@ internal sealed class DatabaseInitializer(
             )
         );
 
-        ALTER TABLE conversation_compactions
-            DROP CONSTRAINT IF EXISTS conversation_compactions_cutoff_kind_check;
-        ALTER TABLE conversation_compactions
-            ADD CONSTRAINT conversation_compactions_cutoff_kind_check
-                CHECK (cutoff_kind IN ('ordinary_turn', 'run', 'provider_turn'));
-
-        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS recent_content text
-            CHECK (recent_content IS NULL OR char_length(recent_content) <= 100000);
-        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS is_context_reset boolean NOT NULL DEFAULT FALSE;
-        DROP TRIGGER IF EXISTS conversation_compactions_success_immutable
-            ON conversation_compactions;
-        UPDATE conversation_compactions
-        SET recent_content = ''
-        WHERE status = 'succeeded' AND recent_content IS NULL;
-        DO $$ BEGIN
-            ALTER TABLE conversation_compactions
-                ADD CONSTRAINT conversation_compactions_lifecycle_check CHECK (
-                    (status = 'pending' AND completed_at IS NULL AND content IS NULL AND recent_content IS NULL
-                        AND output_rendered_tokens IS NULL AND error IS NULL) OR
-                    (status = 'succeeded' AND completed_at IS NOT NULL AND content IS NOT NULL AND recent_content IS NOT NULL
-                        AND output_rendered_tokens IS NOT NULL AND error IS NULL) OR
-                    (status = 'failed' AND completed_at IS NOT NULL AND content IS NULL AND recent_content IS NULL
-                        AND output_rendered_tokens IS NULL AND error IS NOT NULL)
-                );
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_id uuid;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_name text;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_type text;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_base_url text;
-        ALTER TABLE conversation_compactions ALTER COLUMN provider_base_url DROP NOT NULL;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_model text;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_configuration jsonb DEFAULT '{}'::jsonb;
-        ALTER TABLE conversation_compactions ALTER COLUMN provider_configuration DROP NOT NULL;
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS provider_request_timeout_seconds integer;
-        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_tokens_before bigint
-            CHECK (context_tokens_before IS NULL OR context_tokens_before >= 0);
-        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_tokens_after bigint
-            CHECK (context_tokens_after IS NULL OR context_tokens_after >= 0);
-        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_maximum_tokens bigint
-            CHECK (context_maximum_tokens IS NULL OR context_maximum_tokens > 0);
-        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS protected_suffix_rendered_tokens bigint
-            CHECK (protected_suffix_rendered_tokens IS NULL OR protected_suffix_rendered_tokens >= 0);
-        DO $$ BEGIN
-            ALTER TABLE conversation_compactions
-                ADD CONSTRAINT conversation_compactions_context_reduction_check CHECK (
-                    context_tokens_after IS NULL OR
-                    (context_tokens_before IS NOT NULL AND context_tokens_after < context_tokens_before));
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS context_usage_unit text
-            NOT NULL DEFAULT 'tokens'
-            CHECK (context_usage_unit IN ('tokens', 'utf8_bytes'));
-        -- Historical snapshots survive removal of their live provider configuration.
-        ALTER TABLE conversation_compactions
-            DROP CONSTRAINT IF EXISTS conversation_compactions_provider_fkey;
         DO $migration$
         DECLARE
             actual record;
@@ -3441,7 +1637,6 @@ internal sealed class DatabaseInitializer(
         END
         $migration$;
 
-        DROP INDEX IF EXISTS conversations_active_compaction_idx;
 
         CREATE OR REPLACE FUNCTION harness_validate_active_compaction()
         RETURNS trigger
@@ -3481,8 +1676,7 @@ internal sealed class DatabaseInitializer(
             command text NOT NULL CHECK (btrim(command) <> '' AND char_length(command) <= 16384),
             timeout_policy text NOT NULL DEFAULT 'default'
                 CHECK (timeout_policy IN ('default', 'override', 'unlimited')),
-            timeout_seconds integer NOT NULL DEFAULT 3600
-                CHECK (timeout_seconds = -1 OR timeout_seconds BETWEEN 1 AND 604800),
+            timeout_seconds integer NOT NULL DEFAULT 3600,
             steer_on_complete boolean NOT NULL DEFAULT false,
             status text NOT NULL CHECK (status IN (
                 'queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled',
@@ -3500,6 +1694,10 @@ internal sealed class DatabaseInitializer(
                 REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
             FOREIGN KEY (originating_run_id, owner_user_id, conversation_id)
                 REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            CONSTRAINT exec_jobs_timeout_seconds_check
+                CHECK ((timeout_policy = 'unlimited' AND timeout_seconds = -1)
+                    OR (timeout_policy IN ('default', 'override')
+                        AND timeout_seconds BETWEEN 1 AND 604800)),
             CONSTRAINT exec_jobs_lifecycle_check CHECK (
                 (status = 'queued' AND started_at IS NULL AND completed_at IS NULL)
                 OR (status = 'running' AND started_at IS NOT NULL AND completed_at IS NULL)
@@ -3536,33 +1734,6 @@ internal sealed class DatabaseInitializer(
             WHERE learning_evidence_at IS NULL AND status NOT IN ('queued','running');
         CREATE INDEX IF NOT EXISTS exec_jobs_learning_retention_idx
             ON exec_jobs (learning_evidence_at, id) WHERE learning_evidence IS NOT NULL;
-        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS timeout_policy text;
-        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS timeout_seconds integer;
-        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS steer_on_complete boolean;
-        UPDATE exec_jobs SET timeout_policy = 'default' WHERE timeout_policy IS NULL;
-        UPDATE exec_jobs
-        SET timeout_seconds = COALESCE(
-            (SELECT background_exec_timeout_seconds
-             FROM runtime_settings
-             WHERE singleton = TRUE),
-            @default_background_exec_timeout_seconds)
-        WHERE timeout_seconds IS NULL;
-        ALTER TABLE exec_jobs ALTER COLUMN timeout_policy SET DEFAULT 'default';
-        ALTER TABLE exec_jobs ALTER COLUMN timeout_policy SET NOT NULL;
-        ALTER TABLE exec_jobs ALTER COLUMN timeout_seconds SET DEFAULT 3600;
-        ALTER TABLE exec_jobs ALTER COLUMN timeout_seconds SET NOT NULL;
-        UPDATE exec_jobs SET steer_on_complete = false WHERE steer_on_complete IS NULL;
-        ALTER TABLE exec_jobs ALTER COLUMN steer_on_complete SET DEFAULT false;
-        ALTER TABLE exec_jobs ALTER COLUMN steer_on_complete SET NOT NULL;
-        ALTER TABLE exec_jobs DROP CONSTRAINT IF EXISTS exec_jobs_timeout_policy_check;
-        ALTER TABLE exec_jobs ADD CONSTRAINT exec_jobs_timeout_policy_check
-            CHECK (timeout_policy IN ('default', 'override', 'unlimited'));
-        ALTER TABLE exec_jobs DROP CONSTRAINT IF EXISTS exec_jobs_timeout_seconds_check;
-        ALTER TABLE exec_jobs ADD CONSTRAINT exec_jobs_timeout_seconds_check
-            CHECK ((timeout_policy = 'unlimited' AND timeout_seconds = -1)
-                OR (timeout_policy IN ('default', 'override')
-                    AND timeout_seconds BETWEEN 1 AND 604800));
-
         CREATE INDEX IF NOT EXISTS exec_jobs_claim_idx
             ON exec_jobs (created_at, id) WHERE status = 'queued';
         CREATE INDEX IF NOT EXISTS exec_jobs_conversation_idx
@@ -3587,8 +1758,7 @@ internal sealed class DatabaseInitializer(
             status text NOT NULL DEFAULT 'pending'
                 CHECK (status IN ('pending', 'processing', 'succeeded', 'failed')),
             cutoff_at timestamp with time zone NOT NULL,
-            cursor_path text,
-            provider_calls integer NOT NULL DEFAULT 0 CHECK (provider_calls BETWEEN 0 AND 6),
+            provider_calls integer NOT NULL DEFAULT 0 CHECK (provider_calls >= 0),
             processed_count integer NOT NULL DEFAULT 0 CHECK (processed_count >= 0),
             skipped_count integer NOT NULL DEFAULT 0 CHECK (skipped_count >= 0),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
@@ -3602,15 +1772,14 @@ internal sealed class DatabaseInitializer(
             FOREIGN KEY (agent_id, owner_user_id)
                 REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
             UNIQUE (id, owner_user_id, agent_id),
-            CHECK (cursor_path IS NULL OR (cursor_path = btrim(cursor_path)
-                AND char_length(cursor_path) BETWEEN 1 AND 500)),
             CHECK ((status = 'processing') = (locked_at IS NOT NULL)),
             CHECK ((status = 'processing') = (lease_id IS NOT NULL)),
             CHECK ((status IN ('succeeded', 'failed')) = (completed_at IS NOT NULL)),
             CHECK (updated_at >= created_at)
         );
+        -- Schema 4: never written since consolidation_complete replaced it; the rows that had one are incomplete.
+        ALTER TABLE memory_maintenance_runs DROP COLUMN IF EXISTS cursor_path;
 
-        DROP INDEX IF EXISTS memory_maintenance_runs_active_idx;
         CREATE INDEX IF NOT EXISTS memory_maintenance_runs_claim_idx
             ON memory_maintenance_runs (available_at, created_at, id)
             WHERE status = 'pending';
@@ -3621,63 +1790,25 @@ internal sealed class DatabaseInitializer(
             ON memory_maintenance_runs (locked_at) WHERE status = 'processing';
 
         CREATE TABLE IF NOT EXISTS memory_dream_receipts (
-            source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+            source_message_id uuid NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             agent_id uuid NOT NULL,
             maintenance_run_id uuid NOT NULL,
             outcome text NOT NULL CHECK (outcome IN ('processed','unprocessable')),
             content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
-            projection_version integer NOT NULL DEFAULT 2 CHECK (projection_version >= 1),
+            projection_version integer NOT NULL DEFAULT 3 CHECK (projection_version >= 1),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
+            -- Dreaming's three stages each leave one receipt per message; stage two and three name their page.
+            stage smallint NOT NULL DEFAULT 1 CONSTRAINT memory_dream_receipts_stage_check CHECK (stage BETWEEN 1 AND 3),
+            page_id uuid,
+            PRIMARY KEY (source_message_id, stage),
+            CONSTRAINT memory_dream_receipts_stage_page_check CHECK (stage=1 OR page_id IS NOT NULL),
             FOREIGN KEY (agent_id, owner_user_id)
                 REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
             FOREIGN KEY (maintenance_run_id, owner_user_id, agent_id)
                 REFERENCES memory_maintenance_runs (id, owner_user_id, agent_id) ON DELETE CASCADE
         );
 
-        ALTER TABLE memory_dream_receipts ADD COLUMN IF NOT EXISTS content_hash bytea;
-        ALTER TABLE memory_dream_receipts
-            ADD COLUMN IF NOT EXISTS projection_version integer NOT NULL DEFAULT 1;
-        UPDATE memory_dream_receipts receipt
-        SET content_hash = COALESCE(memory.content_hash,
-            sha256(convert_to(message.content, 'UTF8')))
-        FROM messages message
-        LEFT JOIN agent_memories memory ON memory.source_message_id = message.id
-        WHERE receipt.source_message_id = message.id
-          AND receipt.content_hash IS NULL;
-        -- A legacy receipt for a newly attachment-bearing message did not observe
-        -- the attachment projection. Re-dream it instead of certifying stale evidence.
-        DELETE FROM memory_dream_receipts WHERE content_hash IS NULL;
-        ALTER TABLE memory_dream_receipts ALTER COLUMN content_hash SET NOT NULL;
-        DO $$ BEGIN
-            ALTER TABLE memory_dream_receipts ADD CONSTRAINT memory_dream_receipts_content_hash_check
-                CHECK (octet_length(content_hash) = 32);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            ALTER TABLE memory_dream_receipts
-                ADD CONSTRAINT memory_dream_receipts_projection_version_check
-                CHECK (projection_version >= 1);
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-
-        -- Bind legacy dreamed candidates to their one unambiguous receipt
-        -- generation. Candidates whose evidence no longer exists stay auditable
-        -- but can never certify cleanup.
-        UPDATE memory_write_candidates candidate
-        SET dream_maintenance_run_id = resolved.maintenance_run_id
-        FROM (
-            SELECT candidate_source.id,
-                   (array_agg(DISTINCT receipt.maintenance_run_id))[1] AS maintenance_run_id
-            FROM memory_write_candidates candidate_source
-            JOIN memory_dream_receipts receipt
-              ON receipt.source_message_id = ANY(candidate_source.evidence_message_ids)
-            WHERE candidate_source.origin = 'dream'
-              AND candidate_source.dream_maintenance_run_id IS NULL
-            GROUP BY candidate_source.id
-            HAVING count(DISTINCT receipt.maintenance_run_id) = 1
-               AND count(DISTINCT receipt.source_message_id)
-                   = cardinality(candidate_source.evidence_message_ids)
-        ) resolved
-        WHERE candidate.id = resolved.id;
         DO $$ BEGIN
             ALTER TABLE memory_write_candidates
                 ADD CONSTRAINT memory_write_candidates_dream_run_fkey
@@ -3697,22 +1828,6 @@ internal sealed class DatabaseInitializer(
         CREATE UNIQUE INDEX IF NOT EXISTS conversations_id_owner_agent_idx
             ON conversations (id, owner_user_id, agent_id);
         ALTER TABLE memory_maintenance_runs ADD COLUMN IF NOT EXISTS conversation_id uuid;
-        DROP INDEX IF EXISTS memory_maintenance_runs_active_idx;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid='memory_maintenance_runs'::regclass
-                  AND conname='memory_maintenance_runs_provider_calls_check'
-                  AND pg_get_constraintdef(oid)='CHECK ((provider_calls >= 0))') THEN
-                ALTER TABLE memory_maintenance_runs
-                    DROP CONSTRAINT IF EXISTS memory_maintenance_runs_provider_calls_check;
-                ALTER TABLE memory_maintenance_runs
-                    ADD CONSTRAINT memory_maintenance_runs_provider_calls_check
-                    CHECK (provider_calls >= 0);
-            END IF;
-        END
-        $migration$;
         DO $$ BEGIN
             ALTER TABLE memory_maintenance_runs
                 ADD CONSTRAINT memory_maintenance_runs_conversation_fkey
@@ -3725,15 +1840,6 @@ internal sealed class DatabaseInitializer(
                 FOREIGN KEY (conversation_id, owner_user_id, agent_id)
                 REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE;
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        -- Message age, not conversation idleness, now admits transcript evidence.
-        ALTER TABLE memory_maintenance_runs
-            DROP CONSTRAINT IF EXISTS memory_maintenance_runs_dream_idle_tail_check;
-        ALTER TABLE memory_maintenance_runs DROP COLUMN IF EXISTS dream_idle_tail_eligible;
-        UPDATE memory_maintenance_runs
-        SET status='succeeded', completed_at=clock_timestamp(), locked_at=NULL,
-            lease_id=NULL, updated_at=clock_timestamp()
-        WHERE kind='dream' AND conversation_id IS NULL
-          AND status IN ('pending', 'processing');
         CREATE UNIQUE INDEX IF NOT EXISTS memory_maintenance_runs_active_dream_idx
             ON memory_maintenance_runs (owner_user_id, conversation_id)
             WHERE kind='dream' AND conversation_id IS NOT NULL
@@ -3766,58 +1872,7 @@ internal sealed class DatabaseInitializer(
         SELECT owner_user_id, id FROM agents
         ON CONFLICT (owner_user_id, agent_id) DO NOTHING;
 
-        ALTER TABLE agent_memory_wiki_pages ADD COLUMN IF NOT EXISTS revision bigint;
-        -- A prior startup may have been interrupted between adding and filling
-        -- the nullable column. Repair null or duplicate values above both the
-        -- durable state cursor and every retained page revision; moving a page
-        -- forward is conservative with respect to an already-frozen snapshot.
-        WITH ranked AS (
-            SELECT id, owner_user_id, agent_id, revision,
-                   row_number() OVER (
-                       PARTITION BY owner_user_id, agent_id, revision
-                       ORDER BY updated_at, path, id) AS duplicate_ordinal
-            FROM agent_memory_wiki_pages
-        ), repair AS (
-            SELECT ranked.id, ranked.owner_user_id, ranked.agent_id
-            FROM ranked
-            WHERE ranked.revision IS NULL OR ranked.duplicate_ordinal > 1
-        ), bases AS (
-            SELECT repair.owner_user_id, repair.agent_id,
-                   GREATEST(state.current_revision,
-                       COALESCE(max(page.revision), 0)) AS base_revision
-            FROM repair
-            JOIN agent_memory_wiki_state state
-              ON state.owner_user_id=repair.owner_user_id
-             AND state.agent_id=repair.agent_id
-            LEFT JOIN agent_memory_wiki_pages page
-              ON page.owner_user_id=repair.owner_user_id
-             AND page.agent_id=repair.agent_id
-            GROUP BY repair.owner_user_id, repair.agent_id, state.current_revision
-        ), numbered AS (
-            SELECT repair.id,
-                   bases.base_revision + row_number() OVER (
-                       PARTITION BY repair.owner_user_id, repair.agent_id
-                       ORDER BY page.updated_at, page.path, page.id) AS revision
-            FROM repair
-            JOIN bases USING (owner_user_id, agent_id)
-            JOIN agent_memory_wiki_pages page ON page.id=repair.id
-        )
-        UPDATE agent_memory_wiki_pages page
-        SET revision=numbered.revision
-        FROM numbered
-        WHERE page.id=numbered.id;
-        UPDATE agent_memory_wiki_state state
-        SET current_revision=GREATEST(state.current_revision, observed.maximum_revision),
-            updated_at=clock_timestamp()
-        FROM (
-            SELECT owner_user_id, agent_id, COALESCE(max(revision), 0) AS maximum_revision
-            FROM agent_memory_wiki_pages
-            GROUP BY owner_user_id, agent_id
-        ) observed
-        WHERE state.owner_user_id=observed.owner_user_id
-          AND state.agent_id=observed.agent_id;
-        ALTER TABLE agent_memory_wiki_pages ALTER COLUMN revision SET NOT NULL;
-        ALTER TABLE agent_memory_wiki_pages ALTER COLUMN revision SET DEFAULT 0;
+        ALTER TABLE agent_memory_wiki_pages ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
         DO $$ BEGIN
             ALTER TABLE agent_memory_wiki_pages
                 ADD CONSTRAINT agent_memory_wiki_pages_revision_check CHECK (revision > 0);
@@ -3855,8 +1910,8 @@ internal sealed class DatabaseInitializer(
         CREATE TRIGGER agent_memory_wiki_pages_revision_delete
             AFTER DELETE ON agent_memory_wiki_pages
             FOR EACH ROW EXECUTE FUNCTION harness_advance_wiki_revision();
-        CREATE INDEX IF NOT EXISTS agent_memory_wiki_pages_scope_revision_idx
-            ON agent_memory_wiki_pages (owner_user_id, agent_id, revision, id);
+        -- Schema 4: the unique (owner, agent, revision) index below serves every query it did.
+        DROP INDEX IF EXISTS agent_memory_wiki_pages_scope_revision_idx;
         CREATE UNIQUE INDEX IF NOT EXISTS agent_memory_wiki_pages_scope_revision_unique_idx
             ON agent_memory_wiki_pages (owner_user_id, agent_id, revision);
 
@@ -3882,22 +1937,6 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS failed_embedding_profile_fingerprint bytea
                 CHECK (failed_embedding_profile_fingerprint IS NULL
                     OR octet_length(failed_embedding_profile_fingerprint)=32);
-        -- Only legacy rows still have no target revision. Capture their old
-        -- end-of-scan marker before assigning the migrated snapshot revision;
-        -- later budget-ended runs deliberately remain incomplete across restarts.
-        UPDATE memory_maintenance_runs
-        SET consolidation_complete=(cursor_path IS NULL)
-        WHERE kind='consolidate' AND status='succeeded'
-          AND target_revision IS NULL;
-        UPDATE memory_maintenance_runs run
-        SET target_revision=state.current_revision,
-            target_page_count=(SELECT count(*) FROM agent_memory_wiki_pages page
-                WHERE page.owner_user_id=run.owner_user_id
-                  AND page.agent_id=run.agent_id)
-        FROM agent_memory_wiki_state state
-        WHERE run.kind='consolidate' AND run.target_revision IS NULL
-          AND state.owner_user_id=run.owner_user_id
-          AND state.agent_id=run.agent_id;
         DO $$ BEGIN
             ALTER TABLE memory_maintenance_runs
                 ADD CONSTRAINT memory_maintenance_runs_target_revision_check
@@ -3919,8 +1958,6 @@ internal sealed class DatabaseInitializer(
                 CHECK (database_pages >= 0 AND candidate_count >= 0
                     AND ambiguous_count >= 0 AND chunk_count >= 0);
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        ALTER TABLE memory_maintenance_runs
-            DROP CONSTRAINT IF EXISTS memory_maintenance_runs_consolidation_shape_check;
         -- This compact routing index is derived without a model call. Embeddings
         -- are optional and use the owner's existing provider-neutral embedding
         -- capability; full page content remains authoritative for every deletion.
@@ -3990,24 +2027,6 @@ internal sealed class DatabaseInitializer(
                 OR (current_stage=3 AND stage_one_completed_at IS NOT NULL
                     AND stage_two_completed_at IS NOT NULL))
         );
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint
-                WHERE conrelid='memory_dream_pages'::regclass
-                  AND conname='memory_dream_pages_stage_state_check') THEN
-                ALTER TABLE memory_dream_pages
-                    ADD CONSTRAINT memory_dream_pages_stage_state_check CHECK (
-                        (current_stage=1 AND stage_one_completed_at IS NULL
-                            AND stage_two_completed_at IS NULL
-                            AND stage_three_completed_at IS NULL)
-                        OR (current_stage=2 AND stage_one_completed_at IS NOT NULL
-                            AND stage_two_completed_at IS NULL
-                            AND stage_three_completed_at IS NULL)
-                        OR (current_stage=3 AND stage_one_completed_at IS NOT NULL
-                            AND stage_two_completed_at IS NOT NULL));
-            END IF;
-        END
-        $migration$;
         -- A chunk whose decision stayed invalid is halved for bounded retries.
         ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS stage_chunk_limit integer;
         DO $$ BEGIN
@@ -4044,77 +2063,7 @@ internal sealed class DatabaseInitializer(
             UNIQUE (page_id, source_message_id),
             UNIQUE (source_message_id)
         );
-        -- UNIQUE (source_message_id) already supplies the source lookup used by
-        -- scheduling and invalidation; do not maintain a duplicate index.
-        DROP INDEX IF EXISTS memory_dream_page_messages_source_idx;
 
-        ALTER TABLE memory_dream_receipts
-            ADD COLUMN IF NOT EXISTS stage smallint NOT NULL DEFAULT 1;
-        ALTER TABLE memory_dream_receipts ADD COLUMN IF NOT EXISTS page_id uuid;
-        -- The old implementation could mark an oversized message without ever
-        -- presenting it to the model. Deterministic segmentation now makes those
-        -- messages ordinary stage-one work instead of treating the skip as evidence.
-        DELETE FROM memory_dream_receipts WHERE outcome='skipped_oversized';
-        DO $migration$
-        BEGIN
-            -- 'unprocessable' records a single message the model reviewed but could
-            -- not decide validly. It never certifies semantic-index retirement.
-            IF EXISTS (SELECT 1 FROM pg_constraint
-                WHERE conrelid='memory_dream_receipts'::regclass
-                  AND conname='memory_dream_receipts_outcome_check'
-                  AND pg_get_constraintdef(oid) NOT ILIKE '%unprocessable%') THEN
-                ALTER TABLE memory_dream_receipts
-                    DROP CONSTRAINT memory_dream_receipts_outcome_check;
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint
-                WHERE conrelid='memory_dream_receipts'::regclass
-                  AND conname='memory_dream_receipts_outcome_check') THEN
-                ALTER TABLE memory_dream_receipts
-                    ADD CONSTRAINT memory_dream_receipts_outcome_check
-                    CHECK (outcome IN ('processed','unprocessable'));
-            END IF;
-        END
-        $migration$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1
-                FROM pg_constraint constraint_record
-                JOIN pg_attribute source_column
-                  ON source_column.attrelid=constraint_record.conrelid
-                 AND source_column.attnum=constraint_record.conkey[1]
-                JOIN pg_attribute stage_column
-                  ON stage_column.attrelid=constraint_record.conrelid
-                 AND stage_column.attnum=constraint_record.conkey[2]
-                WHERE constraint_record.conrelid='memory_dream_receipts'::regclass
-                  AND constraint_record.contype='p'
-                  AND cardinality(constraint_record.conkey)=2
-                  AND source_column.attname='source_message_id'
-                  AND stage_column.attname='stage') THEN
-                ALTER TABLE memory_dream_receipts
-                    DROP CONSTRAINT IF EXISTS memory_dream_receipts_pkey;
-                ALTER TABLE memory_dream_receipts
-                    ADD CONSTRAINT memory_dream_receipts_pkey
-                    PRIMARY KEY (source_message_id, stage);
-            END IF;
-        END
-        $migration$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid='memory_dream_receipts'::regclass
-                  AND conname='memory_dream_receipts_stage_check') THEN
-                ALTER TABLE memory_dream_receipts
-                    ADD CONSTRAINT memory_dream_receipts_stage_check
-                    CHECK (stage BETWEEN 1 AND 3);
-            END IF;
-        END
-        $migration$;
-        -- The scoped and membership foreign keys below both imply page
-        -- existence, so an additional page-only foreign key is redundant.
-        ALTER TABLE memory_dream_receipts
-            DROP CONSTRAINT IF EXISTS memory_dream_receipts_page_fkey;
         DO $$ BEGIN
             ALTER TABLE memory_dream_receipts
                 ADD CONSTRAINT memory_dream_receipts_page_scope_fkey
@@ -4129,17 +2078,6 @@ internal sealed class DatabaseInitializer(
                 REFERENCES memory_dream_page_messages (page_id, source_message_id)
                 ON DELETE CASCADE;
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint
-                WHERE conrelid='memory_dream_receipts'::regclass
-                  AND conname='memory_dream_receipts_stage_page_check') THEN
-                ALTER TABLE memory_dream_receipts
-                    ADD CONSTRAINT memory_dream_receipts_stage_page_check
-                    CHECK (stage=1 OR page_id IS NOT NULL);
-            END IF;
-        END
-        $migration$;
         CREATE INDEX IF NOT EXISTS memory_dream_receipts_stage_scope_idx
             ON memory_dream_receipts (
                 owner_user_id, agent_id, stage, created_at, source_message_id);
@@ -4283,19 +2221,11 @@ internal sealed class DatabaseInitializer(
             FOREIGN KEY (agent_id, owner_user_id)
                 REFERENCES agents (id, owner_user_id) ON DELETE CASCADE
         );
-        ALTER TABLE memory_index_retirements ADD COLUMN IF NOT EXISTS memory_id uuid;
-        -- Early builds did not retain the neutral memory ID. It cannot be
-        -- reconstructed after its vector row is gone, so give those legacy
-        -- tombstones a stable replacement while preserving all canonical data.
-        UPDATE memory_index_retirements SET memory_id=source_message_id
-        WHERE memory_id IS NULL;
-        ALTER TABLE memory_index_retirements ALTER COLUMN memory_id SET NOT NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS memory_index_retirements_memory_id_idx
             ON memory_index_retirements (memory_id);
         CREATE INDEX IF NOT EXISTS memory_index_retirements_scope_idx
             ON memory_index_retirements (owner_user_id, agent_id, retired_at, source_message_id);
 
-        {{ChannelRouteSchema.OwnerConversionSql}}
         -- External-channel configuration is deliberately separate from transport
         -- inbox/outbox state. A connection is instance configuration (spec 10.1); its
         -- creator is an audit attribute. Native identifiers are opaque, and display
@@ -4337,16 +2267,6 @@ internal sealed class DatabaseInitializer(
 
         CREATE INDEX IF NOT EXISTS channel_accounts_name_idx
             ON channel_accounts (name, id) WHERE retired_at IS NULL;
-
-        ALTER TABLE channel_accounts
-            ADD COLUMN IF NOT EXISTS voice_follow_target_user_id text;
-        DO $$ BEGIN
-            ALTER TABLE channel_accounts
-                ADD CONSTRAINT channel_accounts_voice_follow_target_user_id_check CHECK (
-                    voice_follow_target_user_id IS NULL OR (
-                        voice_follow_target_user_id = btrim(voice_follow_target_user_id)
-                        AND char_length(voice_follow_target_user_id) BETWEEN 1 AND 500));
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         CREATE TABLE IF NOT EXISTS channel_bindings (
             id uuid PRIMARY KEY,
@@ -4418,28 +2338,6 @@ internal sealed class DatabaseInitializer(
                     'owner_ineligible', 'connection_deleted', 'connection_identity_changed')));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_bindings
-            ADD COLUMN IF NOT EXISTS routing_mode text NOT NULL DEFAULT 'single';
-        DO $$ BEGIN
-            ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_routing_mode_check
-                CHECK (routing_mode IN ('single', 'subconversation'));
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        ALTER TABLE channel_bindings
-            ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
-        ALTER TABLE channel_bindings
-            ADD COLUMN IF NOT EXISTS require_agent_name boolean NOT NULL DEFAULT FALSE;
-        -- Multi-user channels (docs/channels.md#multi-user-channels): group bindings only.
-        ALTER TABLE channel_bindings
-            ADD COLUMN IF NOT EXISTS multi_user boolean NOT NULL DEFAULT FALSE;
-        DO $$ BEGIN
-            ALTER TABLE channel_bindings
-                ADD CONSTRAINT channel_bindings_multi_user_group_check CHECK (
-                    NOT multi_user OR conversation_kind = 'group');
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        ALTER TABLE channel_bindings
-            ADD COLUMN IF NOT EXISTS show_thinking boolean NOT NULL DEFAULT TRUE;
-        ALTER TABLE channel_bindings
-            ADD COLUMN IF NOT EXISTS show_token_usage boolean NOT NULL DEFAULT TRUE;
-        ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS native_available boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS native_availability_reason text;
@@ -4452,15 +2350,6 @@ internal sealed class DatabaseInitializer(
                     OR (NOT native_available
                         AND native_availability_reason IS NOT NULL
                         AND char_length(native_availability_reason) BETWEEN 1 AND 100));
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_channel_mode_check
-                CHECK (channel_mode IN ('text', 'voice'));
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $$ BEGIN
-            ALTER TABLE channel_bindings
-                ADD CONSTRAINT channel_bindings_require_agent_name_voice_check CHECK (
-                    NOT require_agent_name OR channel_mode = 'voice');
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $$ BEGIN
             ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_voice_shape_check
@@ -4673,15 +2562,6 @@ internal sealed class DatabaseInitializer(
         -- its optional single argument (content) before durable ingress.
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS payload_pruned_at timestamp with time zone;
-        ALTER TABLE channel_inbound_events
-            ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
-        DO $$ BEGIN
-            ALTER TABLE channel_inbound_events
-                ADD CONSTRAINT channel_inbound_events_channel_mode_check CHECK (
-                    channel_mode IN ('text', 'voice'));
-        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        ALTER TABLE channel_inbound_events
-            ADD COLUMN IF NOT EXISTS command_name text;
         -- The final kind and content checks are compiled on an empty copy of the table and compared
         -- with the installed, validated ones. Only a database without that exact pair (a fresh table,
         -- legacy kinds, an older definition) migrates; otherwise a restart does not revalidate every
@@ -4760,14 +2640,8 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS sender_label text;
         -- A label is a visible name, followed by the username when the two differ
-        -- (ChannelSenderLabel.MaximumLabelLength): the earlier 64-character bound is widened once.
+        -- (ChannelSenderLabel.MaximumLabelLength).
         DO $$ BEGIN
-            IF EXISTS (SELECT 1 FROM pg_constraint
-                WHERE conrelid='channel_inbound_events'::regclass
-                  AND conname='channel_inbound_events_sender_label_check'
-                  AND pg_get_constraintdef(oid) LIKE '%<= 64)%') THEN
-                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_sender_label_check;
-            END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_sender_label_check CHECK (
                     sender_label IS NULL OR char_length(sender_label) <= {{ChannelLabelLengthSql}});
@@ -4790,17 +2664,10 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS reply_label text;
         -- The replied-to author's username (ChannelSenderLabel.Named): a reply label is a visible
-        -- name followed by the username when the two differ, so the earlier 64-character bound
-        -- is widened once to ChannelSenderLabel.MaximumLabelLength.
+        -- name followed by the username when the two differ (ChannelSenderLabel.MaximumLabelLength).
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS native_reply_user_name text;
         DO $$ BEGIN
-            IF EXISTS (SELECT 1 FROM pg_constraint
-                WHERE conrelid='channel_inbound_events'::regclass
-                  AND conname='channel_inbound_events_reply_names_check'
-                  AND pg_get_constraintdef(oid) LIKE '%<= 64)%') THEN
-                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_reply_names_check;
-            END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_reply_names_check CHECK (
                     (native_reply_user_display_name IS NULL
@@ -4812,27 +2679,27 @@ internal sealed class DatabaseInitializer(
                     AND (reply_label IS NULL
                          OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= {{ChannelLabelLengthSql}}));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        ALTER TABLE channel_inbound_events
-            DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
-        ALTER TABLE channel_inbound_events
-            ADD CONSTRAINT channel_inbound_events_native_metadata_check CHECK (
-                jsonb_typeof(native_mentions)='array'
-                AND jsonb_array_length(native_mentions) <= 100
-                AND octet_length(native_mentions::text) <= 65536
-                AND jsonb_typeof(native_attachments)='array'
-                AND jsonb_array_length(native_attachments) <= 8
-                AND octet_length(native_attachments::text) <= 65536
-                AND ((native_reply_message_id IS NULL
-                      AND native_reply_user_id IS NULL
-                      AND native_reply_occurred_at IS NULL
-                      AND native_reply_content IS NULL)
-                     OR (kind='message'
-                         AND native_reply_message_id IS NOT NULL
-                         AND native_reply_user_id IS NOT NULL
-                         AND char_length(native_reply_message_id) BETWEEN 1 AND 500
-                         AND char_length(native_reply_user_id) BETWEEN 1 AND 500
-                         AND (native_reply_content IS NULL
-                              OR char_length(native_reply_content) BETWEEN 1 AND 4000))));
+        DO $$ BEGIN
+            ALTER TABLE channel_inbound_events
+                ADD CONSTRAINT channel_inbound_events_native_metadata_check CHECK (
+                    jsonb_typeof(native_mentions)='array'
+                    AND jsonb_array_length(native_mentions) <= 100
+                    AND octet_length(native_mentions::text) <= 65536
+                    AND jsonb_typeof(native_attachments)='array'
+                    AND jsonb_array_length(native_attachments) <= 8
+                    AND octet_length(native_attachments::text) <= 65536
+                    AND ((native_reply_message_id IS NULL
+                          AND native_reply_user_id IS NULL
+                          AND native_reply_occurred_at IS NULL
+                          AND native_reply_content IS NULL)
+                         OR (kind='message'
+                             AND native_reply_message_id IS NOT NULL
+                             AND native_reply_user_id IS NOT NULL
+                             AND char_length(native_reply_message_id) BETWEEN 1 AND 500
+                             AND char_length(native_reply_user_id) BETWEEN 1 AND 500
+                             AND (native_reply_content IS NULL
+                                  OR char_length(native_reply_content) BETWEEN 1 AND 4000))));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
 
         CREATE INDEX IF NOT EXISTS channel_inbound_events_work_idx
             ON channel_inbound_events (available_at, created_at, id)
@@ -4938,10 +2805,11 @@ internal sealed class DatabaseInitializer(
                 char_length(native_conversation_id) BETWEEN 1 AND 500),
             content text CHECK (
                 content IS NULL OR char_length(content) BETWEEN 1 AND 20000),
-            attachments jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (
+            attachments jsonb NOT NULL DEFAULT '[]'::jsonb CONSTRAINT channel_message_mutations_attachments_check CHECK (
                 jsonb_typeof(attachments)='array'
                 AND jsonb_array_length(attachments) <= 8
-                AND octet_length(attachments::text) <= 65536),
+                AND octet_length(attachments::text) <= 65536
+                AND (kind='edit' OR jsonb_array_length(attachments)=0)),
             source_event_id uuid REFERENCES channel_inbound_events (id)
                 ON DELETE SET NULL,
             run_id uuid,
@@ -4959,22 +2827,13 @@ internal sealed class DatabaseInitializer(
             CHECK (updated_at >= created_at)
         );
 
-        ALTER TABLE channel_message_mutations
-            ADD COLUMN IF NOT EXISTS attachments jsonb NOT NULL DEFAULT '[]'::jsonb;
-        ALTER TABLE channel_message_mutations
-            DROP CONSTRAINT IF EXISTS channel_message_mutations_attachments_check;
-        ALTER TABLE channel_message_mutations
-            ADD CONSTRAINT channel_message_mutations_attachments_check CHECK (
-                jsonb_typeof(attachments)='array'
-                AND jsonb_array_length(attachments) <= 8
-                AND octet_length(attachments::text) <= 65536
-                AND (kind='edit' OR jsonb_array_length(attachments)=0));
-
         CREATE INDEX IF NOT EXISTS channel_message_mutations_source_idx
             ON channel_message_mutations (source_event_id, created_at, id)
             WHERE source_event_id IS NOT NULL;
-        CREATE INDEX IF NOT EXISTS channel_message_mutations_cleanup_idx
-            ON channel_message_mutations (created_at, id)
+        -- Retention removes one owner's terminal mutations at a time (StorageGovernance).
+        DROP INDEX IF EXISTS channel_message_mutations_cleanup_idx;
+        CREATE INDEX IF NOT EXISTS channel_message_mutations_owner_cleanup_idx
+            ON channel_message_mutations (owner_user_id, created_at, id)
             WHERE status IN ('applied','ignored');
 
         -- A queued row means Core has committed the exact plaintext that should
@@ -4985,12 +2844,11 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             account_id uuid NOT NULL,
-            source_event_id uuid NOT NULL UNIQUE
+            source_event_id uuid NOT NULL
                 REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
             source_run_id uuid REFERENCES runs (id) ON DELETE CASCADE,
             source_message_id uuid REFERENCES messages (id) ON DELETE SET NULL,
-            source_run_sequence integer CHECK (
-                source_run_sequence IS NULL OR source_run_sequence >= 0),
+            source_run_sequence integer,
             conversation_kind text NOT NULL CHECK (
                 conversation_kind IN ('direct', 'group')),
             native_scope_id text,
@@ -5019,34 +2877,13 @@ internal sealed class DatabaseInitializer(
                 (conversation_kind = 'group' AND native_target_user_id IS NULL)
                 OR (conversation_kind = 'direct'
                     AND native_target_user_id IS NOT NULL)),
-            CHECK (updated_at >= created_at)
+            CONSTRAINT channel_outbox_source_run_sequence_check CHECK (
+                (source_run_sequence IS NULL OR source_run_sequence >= 0)
+                AND (source_run_sequence IS NULL OR source_run_id IS NOT NULL)
+                AND (source_message_id IS NULL
+                     OR source_run_sequence IS NOT NULL))
         );
 
-        -- Earlier channel-prep builds coupled group/direct topology to Discord-like
-        -- scope semantics. Scope is provider-native and optional in Core; adapters
-        -- validate their own requirements (Cloak groups still require a server ID).
-        ALTER TABLE channel_outbox
-            DROP CONSTRAINT IF EXISTS channel_outbox_check;
-        ALTER TABLE channel_outbox
-            ADD COLUMN IF NOT EXISTS external_message_id text;
-        ALTER TABLE channel_outbox
-            DROP CONSTRAINT IF EXISTS channel_outbox_status_check;
-        ALTER TABLE channel_outbox
-            ADD CONSTRAINT channel_outbox_status_check CHECK (
-                status IN ('queued', 'sending', 'sent', 'indeterminate', 'rejected', 'failed'));
-        ALTER TABLE channel_outbox
-            DROP CONSTRAINT IF EXISTS channel_outbox_external_message_id_check;
-        ALTER TABLE channel_outbox
-            ADD CONSTRAINT channel_outbox_external_message_id_check CHECK (
-                external_message_id IS NULL OR char_length(external_message_id) BETWEEN 1 AND 500);
-        ALTER TABLE channel_outbox
-            ADD COLUMN IF NOT EXISTS source_message_id uuid REFERENCES messages (id)
-                ON DELETE SET NULL;
-        ALTER TABLE channel_outbox
-            ADD COLUMN IF NOT EXISTS source_run_id uuid REFERENCES runs (id)
-                ON DELETE CASCADE;
-        ALTER TABLE channel_outbox
-            ADD COLUMN IF NOT EXISTS source_run_sequence integer;
         ALTER TABLE channel_outbox
             ADD COLUMN IF NOT EXISTS presentation jsonb;
         ALTER TABLE channel_outbox
@@ -5103,45 +2940,10 @@ internal sealed class DatabaseInitializer(
             END IF;
         END
         $migration$;
-        ALTER TABLE channel_outbox
-            DROP CONSTRAINT IF EXISTS channel_outbox_topology_check;
-        ALTER TABLE channel_outbox
-            ADD CONSTRAINT channel_outbox_topology_check CHECK (
-                (conversation_kind = 'group' AND native_target_user_id IS NULL)
-                OR (conversation_kind = 'direct'
-                    AND native_target_user_id IS NOT NULL));
-
-        UPDATE channel_outbox o
-        SET source_run_id=e.run_id
-        FROM channel_inbound_events e
-        WHERE e.id=o.source_event_id
-          AND e.kind='message' AND e.status='admitted'
-          AND e.run_id IS NOT NULL
-          AND o.source_run_id IS NULL;
-
-        UPDATE channel_outbox o
-        SET source_run_sequence=m.run_sequence
-        FROM messages m
-        WHERE m.id=o.source_message_id
-          AND m.run_id=o.source_run_id
-          AND o.source_run_sequence IS NULL;
-
-        ALTER TABLE channel_outbox
-            DROP CONSTRAINT IF EXISTS channel_outbox_source_run_sequence_check;
-        ALTER TABLE channel_outbox
-            ADD CONSTRAINT channel_outbox_source_run_sequence_check CHECK (
-                (source_run_sequence IS NULL OR source_run_sequence >= 0)
-                AND (source_run_sequence IS NULL OR source_run_id IS NOT NULL)
-                AND (source_message_id IS NULL
-                     OR source_run_sequence IS NOT NULL));
-
-        ALTER TABLE channel_outbox
-            DROP CONSTRAINT IF EXISTS channel_outbox_source_event_id_key;
         -- One reply per event; a run's origin event also carries its MCP requests for input.
         CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_event_reply_idx
             ON channel_outbox (source_event_id)
             WHERE source_run_id IS NULL AND source_elicitation_id IS NULL;
-        DROP INDEX IF EXISTS channel_outbox_source_event_notice_idx;
         CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_elicitation_idx
             ON channel_outbox (source_elicitation_id)
             WHERE source_elicitation_id IS NOT NULL;
@@ -5152,7 +2954,6 @@ internal sealed class DatabaseInitializer(
             ON channel_outbox (created_at, id)
             WHERE source_elicitation_id IS NOT NULL AND elicitation_retired_at IS NULL AND status = 'sent'
               AND presentation->>'kind' = 'question';
-        DROP INDEX IF EXISTS channel_outbox_source_run_idx;
         CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_run_sequence_idx
             ON channel_outbox (source_run_id, source_run_sequence)
             WHERE source_run_id IS NOT NULL AND source_run_sequence IS NOT NULL;
@@ -5249,7 +3050,7 @@ internal sealed class DatabaseInitializer(
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             account_id uuid NOT NULL,
             binding_id uuid NOT NULL,
-            source_event_id uuid NOT NULL UNIQUE
+            source_event_id uuid NOT NULL
                 REFERENCES channel_inbound_events (id) ON DELETE CASCADE,
             source_run_id uuid REFERENCES runs (id) ON DELETE CASCADE,
             native_scope_id text NOT NULL,
@@ -5268,21 +3069,10 @@ internal sealed class DatabaseInitializer(
             CHECK (completed_at IS NULL OR completed_at >= created_at)
         );
 
-        ALTER TABLE channel_voice_outbox
-            ADD COLUMN IF NOT EXISTS source_run_id uuid REFERENCES runs (id)
-                ON DELETE CASCADE;
         -- Immutable lineage copied from the source event at insert (ChannelRouteSchema). The
         -- binding is a soft reference: closing it fences a queued reply, it does not erase the row.
         ALTER TABLE channel_voice_outbox ADD COLUMN IF NOT EXISTS route_generation bigint;
         ALTER TABLE channel_voice_outbox ADD COLUMN IF NOT EXISTS connection_generation bigint;
-        UPDATE channel_voice_outbox o
-        SET source_run_id=e.run_id
-        FROM channel_inbound_events e
-        WHERE e.id=o.source_event_id
-          AND e.run_id IS NOT NULL
-          AND o.source_run_id IS NULL;
-        ALTER TABLE channel_voice_outbox
-            DROP CONSTRAINT IF EXISTS channel_voice_outbox_source_event_id_key;
         CREATE UNIQUE INDEX IF NOT EXISTS channel_voice_outbox_source_event_notice_idx
             ON channel_voice_outbox (source_event_id)
             WHERE source_run_id IS NULL;
@@ -5307,12 +3097,6 @@ internal sealed class DatabaseInitializer(
             UNIQUE (outbox_id, attempt_number),
             CHECK (completed_at IS NULL OR completed_at >= started_at)
         );
-
-        ALTER TABLE channel_delivery_attempts
-            DROP CONSTRAINT IF EXISTS channel_delivery_attempts_outcome_check;
-        ALTER TABLE channel_delivery_attempts
-            ADD CONSTRAINT channel_delivery_attempts_outcome_check CHECK (
-                outcome IN ('sending', 'sent', 'retryable', 'indeterminate', 'rejected', 'failed'));
 
         CREATE TABLE IF NOT EXISTS channel_account_runtime (
             account_id uuid PRIMARY KEY REFERENCES channel_accounts (id) ON DELETE CASCADE,
@@ -5356,18 +3140,13 @@ internal sealed class DatabaseInitializer(
             available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             lease_until timestamp with time zone,
             error text CHECK (error IS NULL OR char_length(error) <= 1000),
-            occurred_at timestamp with time zone,
+            occurred_at timestamp with time zone NOT NULL,
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             FOREIGN KEY (account_id) REFERENCES channel_accounts (id),
             UNIQUE (account_id, event_key),
             CHECK (updated_at >= created_at)
         );
-        UPDATE channel_topology_events
-        SET occurred_at=created_at
-        WHERE occurred_at IS NULL;
-        ALTER TABLE channel_topology_events
-            ALTER COLUMN occurred_at SET NOT NULL;
         DO $$ BEGIN
             ALTER TABLE channel_topology_events
                 ADD CONSTRAINT channel_topology_events_shape_check CHECK (
@@ -5406,34 +3185,6 @@ internal sealed class DatabaseInitializer(
             content bytea NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 26214400),
             sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32)
         );
-
-        -- Match the existing 25 MiB visual file contract for both media_view and
-        -- on-demand Cloak captures. Upgrade only the known prior size constraint;
-        -- an independently configured constraint is not silently replaced.
-        DO $$ BEGIN
-            IF EXISTS (SELECT 1 FROM pg_constraint
-                       WHERE conrelid='tool_media_previews'::regclass
-                         AND conname='tool_media_previews_content_check'
-                         AND pg_get_constraintdef(oid) =
-                             'CHECK (((octet_length(content) >= 1) AND (octet_length(content) <= 10485760)))') THEN
-                ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_content_check;
-                ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_content_check
-                    CHECK (octet_length(content) BETWEEN 1 AND 26214400);
-            END IF;
-        END $$;
-
-        DO $$ BEGIN
-            IF EXISTS (SELECT 1 FROM pg_constraint
-                       WHERE conrelid='tool_media_previews'::regclass
-                         AND conname='tool_media_previews_media_type_check'
-                         AND pg_get_constraintdef(oid) =
-                             $legacy_preview_types$CHECK ((media_type = ANY (ARRAY['image/png'::text, 'image/jpeg'::text, 'image/webp'::text, 'video/mp4'::text, 'video/x-matroska'::text])))$legacy_preview_types$) THEN
-                ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_media_type_check;
-                ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_media_type_check
-                    CHECK (media_type IN ('image/png', 'image/jpeg', 'image/webp',
-                        'video/mp4', 'video/x-matroska', 'audio/wav'));
-            END IF;
-        END $$;
 
         CREATE TABLE IF NOT EXISTS message_attachments (
             id uuid PRIMARY KEY,
@@ -5534,38 +3285,12 @@ internal sealed class DatabaseInitializer(
         CREATE TRIGGER message_attachments_within_ceiling
             BEFORE INSERT OR UPDATE OF byte_length ON message_attachments
             FOR EACH ROW EXECUTE FUNCTION harness_message_attachment_within_ceiling();
-        ALTER TABLE message_attachments
-            ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'file';
-        UPDATE message_attachments
-        SET kind = CASE
-            WHEN lower(split_part(media_type, ';', 1)) LIKE 'image/%'
-                 AND lower(split_part(media_type, ';', 1)) <> 'image/svg+xml' THEN 'image'
-            WHEN lower(split_part(media_type, ';', 1)) LIKE 'video/%' THEN 'video'
-            WHEN lower(split_part(media_type, ';', 1)) LIKE 'audio/%' THEN 'audio'
-            ELSE 'file'
-        END
-        WHERE kind = 'file' AND media_type IS NOT NULL
-          AND ((lower(split_part(media_type, ';', 1)) LIKE 'image/%'
-                AND lower(split_part(media_type, ';', 1)) <> 'image/svg+xml')
-               OR lower(split_part(media_type, ';', 1)) LIKE 'video/%'
-               OR lower(split_part(media_type, ';', 1)) LIKE 'audio/%');
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'message_attachments'::regclass
-                  AND conname = 'message_attachments_kind_check'
-            ) THEN
-                ALTER TABLE message_attachments
-                    ADD CONSTRAINT message_attachments_kind_check
-                    CHECK (kind IN ('file', 'image', 'video', 'audio'));
-            END IF;
-        END
-        $migration$;
         CREATE INDEX IF NOT EXISTS message_attachments_conversation_idx
             ON message_attachments (owner_user_id, conversation_id, created_at, id);
-        CREATE INDEX IF NOT EXISTS message_attachments_staged_cleanup_idx
-            ON message_attachments (created_at, id) WHERE message_id IS NULL;
+        -- Retention removes one owner's abandoned staged files at a time (StorageGovernance).
+        DROP INDEX IF EXISTS message_attachments_staged_cleanup_idx;
+        CREATE INDEX IF NOT EXISTS message_attachments_owner_staged_idx
+            ON message_attachments (owner_user_id, created_at, id) WHERE message_id IS NULL;
         DO $migration$
         BEGIN
             IF NOT EXISTS (
@@ -5626,17 +3351,6 @@ internal sealed class DatabaseInitializer(
             ON message_attachments (source_tool_execution_id)
             WHERE source_tool_execution_id IS NOT NULL;
 
-        -- Receipts created before attachment-aware dreaming only certified the
-        -- message body. Reprocess attached messages exactly once; receipts
-        -- written by the current projection survive later application restarts.
-        DELETE FROM memory_dream_receipts receipt
-        WHERE receipt.projection_version < 2
-          AND EXISTS (SELECT 1 FROM message_attachments attachment
-                      WHERE attachment.message_id = receipt.source_message_id);
-        UPDATE memory_dream_receipts
-        SET projection_version=2
-        WHERE projection_version < 2;
-        ALTER TABLE memory_dream_receipts ALTER COLUMN projection_version SET DEFAULT 2;
 
         CREATE OR REPLACE FUNCTION harness_enqueue_attachment_memory_index()
         RETURNS trigger
@@ -5741,126 +3455,6 @@ internal sealed class DatabaseInitializer(
             applied_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
-        -- Version 3 tightens malformed attachment-prefix decoding. Existing frozen
-        -- page membership prevents ordinary dreaming admission from revisiting old
-        -- evidence, so invalidate that derived state once, through the same page
-        -- deletion trigger used for source edits. No canonical content is deleted.
-        DO $migration$
-        BEGIN
-            INSERT INTO harness_schema_migrations(name)
-            VALUES ('2026-09-05-attachment-projection-v3')
-            ON CONFLICT (name) DO NOTHING;
-            IF FOUND THEN
-                -- No-attachment projection returns the identical message content.
-                -- Promote those unchanged indexes and whole-page/legacy receipts
-                -- without spending provider calls to rediscover the same evidence.
-                UPDATE agent_memories memory SET index_version=3
-                WHERE memory.index_version=2 AND NOT EXISTS (
-                    SELECT 1 FROM message_attachments attachment
-                    WHERE attachment.message_id=memory.source_message_id);
-                UPDATE memory_dream_receipts receipt SET projection_version=3
-                WHERE receipt.projection_version=2
-                  AND NOT EXISTS (SELECT 1 FROM message_attachments attachment
-                      WHERE attachment.message_id=receipt.source_message_id)
-                  AND (receipt.page_id IS NULL OR NOT EXISTS (
-                      SELECT 1 FROM memory_dream_page_messages item
-                      JOIN message_attachments attachment ON attachment.message_id=item.source_message_id
-                      WHERE item.page_id=receipt.page_id));
-                CREATE TEMP TABLE harness_projection_v3_sources ON COMMIT DROP AS
-                SELECT DISTINCT source_message_id FROM (
-                    SELECT item.source_message_id
-                    FROM memory_dream_page_messages item
-                    WHERE EXISTS (
-                        SELECT 1 FROM memory_dream_receipts receipt
-                        WHERE receipt.page_id=item.page_id AND receipt.projection_version < 3)
-                       OR (NOT EXISTS (
-                            SELECT 1 FROM memory_dream_receipts receipt
-                            WHERE receipt.page_id=item.page_id AND receipt.projection_version >= 3)
-                           AND EXISTS (
-                            SELECT 1 FROM memory_dream_page_messages sibling
-                            JOIN message_attachments attachment ON attachment.message_id=sibling.source_message_id
-                            WHERE sibling.page_id=item.page_id))
-                    UNION
-                    SELECT source_message_id FROM memory_dream_receipts WHERE projection_version < 3
-                    UNION
-                    SELECT retirement.source_message_id FROM memory_index_retirements retirement
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM memory_dream_receipts receipt
-                        WHERE receipt.source_message_id=retirement.source_message_id
-                          AND receipt.stage=3 AND receipt.projection_version >= 3)
-                ) stale;
-                -- Also recover legacy retirements lacking page membership. The
-                -- existing page trigger performs the same recovery for page siblings.
-                INSERT INTO memory_index_jobs(source_message_id, memory_id)
-                SELECT retirement.source_message_id, retirement.memory_id
-                FROM memory_index_retirements retirement
-                JOIN harness_projection_v3_sources stale USING(source_message_id)
-                ON CONFLICT (source_message_id) DO UPDATE
-                SET memory_id=COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
-                    available_at=clock_timestamp(), locked_at=NULL, lease_id=NULL,
-                    last_error=NULL, updated_at=clock_timestamp();
-                DELETE FROM memory_index_retirements retirement
-                USING harness_projection_v3_sources stale
-                WHERE retirement.source_message_id=stale.source_message_id;
-                DELETE FROM memory_dream_pages page
-                WHERE EXISTS (
-                    SELECT 1 FROM memory_dream_page_messages item
-                    JOIN harness_projection_v3_sources stale USING(source_message_id)
-                    WHERE item.page_id=page.id);
-                DELETE FROM memory_dream_receipts WHERE projection_version < 3;
-            END IF;
-        END
-        $migration$;
-        ALTER TABLE memory_dream_receipts ALTER COLUMN projection_version SET DEFAULT 3;
-
-        -- Conservatively recover the latest unanswered historical question. Internal
-        -- wake and cron turns do not count as human answers. The migration marker is
-        -- essential: a dismissed question must never be resurrected on a later restart.
-        WITH first_application AS (
-            INSERT INTO harness_schema_migrations (name)
-            VALUES ('2026-09-04-pending-user-question-backfill')
-            ON CONFLICT (name) DO NOTHING
-            RETURNING name
-        )
-        INSERT INTO pending_user_questions (
-            conversation_id, owner_user_id, run_id, tool_execution_id,
-            created_at, reminder_due_at, reminded_at)
-        SELECT DISTINCT ON (candidate.conversation_id)
-               candidate.conversation_id, candidate.owner_user_id, candidate.run_id,
-               candidate.tool_execution_id, candidate.created_at,
-               candidate.created_at + interval '900 seconds',
-               CASE WHEN candidate.created_at + interval '900 seconds' <= clock_timestamp()
-                    THEN candidate.created_at + interval '900 seconds' ELSE NULL END
-        FROM (
-            SELECT te.conversation_id, te.owner_user_id, te.run_id,
-                   te.id AS tool_execution_id,
-                   COALESCE(te.completed_at, te.requested_at) AS created_at,
-                   r.created_at AS run_created_at
-            FROM tool_executions te
-            JOIN runs r ON r.id=te.run_id AND r.owner_user_id=te.owner_user_id
-            CROSS JOIN first_application
-            WHERE te.provider_tool_name='ask_user'
-              AND te.status='succeeded' AND r.status='succeeded'
-        ) candidate
-        WHERE NOT EXISTS (
-            SELECT 1 FROM runs later
-            WHERE later.owner_user_id=candidate.owner_user_id
-              AND later.conversation_id=candidate.conversation_id
-              AND (later.created_at, later.id) > (candidate.run_created_at, candidate.run_id)
-              AND NOT EXISTS (SELECT 1 FROM conversation_wakes wake
-                              WHERE wake.delivered_run_id=later.id)
-              AND NOT EXISTS (SELECT 1 FROM cron_job_runs cron
-                              WHERE cron.run_id=later.id))
-          AND NOT EXISTS (
-              SELECT 1 FROM messages later_message
-              WHERE later_message.owner_user_id=candidate.owner_user_id
-                AND later_message.conversation_id=candidate.conversation_id
-                AND later_message.role='user' AND later_message.run_id IS NULL
-                AND later_message.created_at > candidate.created_at)
-        ORDER BY candidate.conversation_id, candidate.created_at DESC,
-                 candidate.tool_execution_id DESC
-        ON CONFLICT (conversation_id) DO NOTHING;
-
         CREATE TABLE IF NOT EXISTS user_notification_events (
             id bigserial PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -5883,21 +3477,6 @@ internal sealed class DatabaseInitializer(
             CHECK ((kind IN ('needs_input', 'needs_input_reminder')) =
                    (question_execution_id IS NOT NULL))
         );
-        DO $$ BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid='user_notification_events'::regclass
-                  AND conname='user_notification_events_question_execution_fkey'
-            ) THEN
-                ALTER TABLE user_notification_events
-                    ADD CONSTRAINT user_notification_events_question_execution_fkey
-                    FOREIGN KEY (
-                        question_execution_id, owner_user_id, conversation_id, run_id)
-                    REFERENCES tool_executions (
-                        id, owner_user_id, conversation_id, run_id)
-                    ON DELETE CASCADE;
-            END IF;
-        END $$;
         CREATE UNIQUE INDEX IF NOT EXISTS user_notification_events_run_kind_idx
             ON user_notification_events (run_id, kind) WHERE run_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS user_notification_events_publish_idx
@@ -5926,22 +3505,12 @@ internal sealed class DatabaseInitializer(
         -- current identity is routing metadata (a digest and an id, no content, no row-level security): the
         -- last account to subscribe a browser claims it, and each owner's rows deliver only under their own
         -- claim, so subscribing never touches another owner's private rows. Their superseded row is removed
-        -- in their own transaction. A database that predates claims has one row per endpoint.
+        -- in their own transaction.
         CREATE TABLE IF NOT EXISTS web_push_endpoint_claims (
             endpoint_sha256 bytea PRIMARY KEY CHECK (octet_length(endpoint_sha256)=32),
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
-        DO $push_claims$
-        BEGIN
-            IF to_regclass('web_push_subscriptions_endpoint_idx') IS NOT NULL THEN
-                INSERT INTO web_push_endpoint_claims (endpoint_sha256, owner_user_id)
-                SELECT sha256(convert_to(endpoint, 'UTF8')), owner_user_id FROM web_push_subscriptions
-                ON CONFLICT (endpoint_sha256) DO NOTHING;
-                DROP INDEX web_push_subscriptions_endpoint_idx;
-            END IF;
-        END
-        $push_claims$;
         CREATE OR REPLACE FUNCTION harness_web_push_release_claim() RETURNS trigger LANGUAGE plpgsql AS $push_release$
         BEGIN
             DELETE FROM web_push_endpoint_claims
@@ -6004,11 +3573,6 @@ internal sealed class DatabaseInitializer(
         CREATE TRIGGER runs_enqueue_user_notification
         AFTER UPDATE OF status ON runs
         FOR EACH ROW EXECUTE FUNCTION harness_enqueue_run_notification();
-
-        -- Transcript cursors fed only the retired Dream idle tail. Dropped last, after
-        -- every trigger function above was replaced without its projection note.
-        DROP FUNCTION IF EXISTS harness_note_dream_projection_change(uuid);
-        DROP TABLE IF EXISTS memory_dream_transcript_cursors;
         """;
 
     /// <summary>
@@ -6037,7 +3601,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 3;
+    internal const int SchemaVersion = 4;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -6096,8 +3660,6 @@ internal sealed class DatabaseInitializer(
         command.Parameters.AddWithValue(
             "default_recent_summary_target_characters",
             runtimeDefaults.RecentSummaryTargetCharacters);
-        command.Parameters.AddWithValue(
-            "legacy_tool_output_preview_marker", LegacyToolOutputPreviewMarker);
 
         await command.ExecuteNonQueryAsync(cancellationToken);
         await AccountSchema.ApplyAsync(connection, transaction, cancellationToken);

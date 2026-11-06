@@ -250,10 +250,8 @@ cannot be read cannot be judged, so such a project is treated the same way.
 
 The upgrade that introduced approvals made each existing remote project's exact location an approved
 root of its owner, once (`harness_schema_migrations` `2026-11-05-remote-roots-from-projects`), so
-existing projects kept working. Remote projects of two accounts on overlapping locations stop that
-migration with both projects named (spec 19.1): Harness cannot decide whose the files are, and
-approving both would keep the exposure. Delete or recreate one of each pair on its own location with
-the previous release, then migrate again.
+existing projects kept working. Schema version 4 no longer carries that step: every deployed database
+had already taken it.
 
 ## Projects integration
 

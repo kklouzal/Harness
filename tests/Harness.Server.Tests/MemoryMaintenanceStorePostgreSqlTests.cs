@@ -1843,18 +1843,17 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var run = new MemoryMaintenanceStore.MaintenanceRun(
                 currentId, owner.Id, agent, null,
                 MemoryMaintenanceStore.MaintenanceKind.Consolidate,
-                cutoffAt, null, 0, 0, 0, 0, leaseId,
+                cutoffAt, 0, 0, 0, 0, leaseId,
                 TargetRevision: 0, TargetPageCount: 12);
             Assert.True(await store.CompleteAsync(run));
 
             await using var verify = new NpgsqlCommand(
-                "SELECT consolidation_complete, cursor_path FROM memory_maintenance_runs WHERE id = @id;",
+                "SELECT consolidation_complete FROM memory_maintenance_runs WHERE id = @id;",
                 connection);
             verify.Parameters.AddWithValue("id", currentId);
             await using var verifyReader = await verify.ExecuteReaderAsync();
             Assert.True(await verifyReader.ReadAsync());
             Assert.True(verifyReader.GetBoolean(0));
-            Assert.True(verifyReader.IsDBNull(1));
         }
         finally
         {
@@ -2000,76 +1999,6 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(102L, verifyReader.GetInt64(0));
             Assert.Equal(101L, verifyReader.GetInt64(1));
             Assert.Equal(100L, verifyReader.GetInt64(2));
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task InitializationRepairsInterruptedWikiRevisionMigrationConservatively()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
-            connectionString, $"maintenance-revision-repair-{Guid.NewGuid():N}",
-            "Maintenance Revision Repair");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        var agent = Guid.NewGuid();
-        try
-        {
-            await InsertAgent(connectionString, owner.Id, agent);
-            var wiki = new MemoryWikiStore(connectionString);
-            await wiki.UpsertAsync(owner.Id, agent, "facts/one", "One", "Fact one");
-            await wiki.UpsertAsync(owner.Id, agent, "facts/two", "Two", "Fact two");
-
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var interrupt = new NpgsqlCommand("""
-                    DROP INDEX agent_memory_wiki_pages_scope_revision_unique_idx;
-                    DROP TRIGGER agent_memory_wiki_pages_revision_write
-                        ON agent_memory_wiki_pages;
-                    DROP TRIGGER agent_memory_wiki_pages_revision_delete
-                        ON agent_memory_wiki_pages;
-                    ALTER TABLE agent_memory_wiki_pages ALTER COLUMN revision DROP NOT NULL;
-                    UPDATE agent_memory_wiki_pages SET revision=1
-                    WHERE owner_user_id=@owner AND agent_id=@agent;
-                    INSERT INTO agent_memory_wiki_pages (
-                        id, owner_user_id, agent_id, path, title, markdown, revision)
-                    VALUES (gen_random_uuid(), @owner, @agent,
-                        'facts/interrupted', 'Interrupted', 'Interrupted fact', NULL);
-                    """, connection);
-                interrupt.Parameters.AddWithValue("owner", owner.Id);
-                interrupt.Parameters.AddWithValue("agent", agent);
-                await interrupt.ExecuteNonQueryAsync();
-            }
-
-            await DatabaseInitializer.MigrateAsync(configuration);
-
-            await using var verifyConnection = new NpgsqlConnection(connectionString);
-            await verifyConnection.OpenAsync();
-            await using var verify = new NpgsqlCommand("""
-                SELECT state.current_revision, count(*), count(DISTINCT page.revision),
-                       min(page.revision), max(page.revision),
-                       to_regclass('agent_memory_wiki_pages_scope_revision_unique_idx')
-                FROM agent_memory_wiki_state state
-                JOIN agent_memory_wiki_pages page
-                  ON page.owner_user_id=state.owner_user_id
-                 AND page.agent_id=state.agent_id
-                WHERE state.owner_user_id=@owner AND state.agent_id=@agent
-                GROUP BY state.current_revision;
-                """, verifyConnection);
-            verify.Parameters.AddWithValue("owner", owner.Id);
-            verify.Parameters.AddWithValue("agent", agent);
-            await using var reader = await verify.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.Equal(4L, reader.GetInt64(0));
-            Assert.Equal(3L, reader.GetInt64(1));
-            Assert.Equal(3L, reader.GetInt64(2));
-            Assert.Equal(1L, reader.GetInt64(3));
-            Assert.Equal(4L, reader.GetInt64(4));
-            Assert.False(reader.IsDBNull(5));
         }
         finally
         {
@@ -2405,70 +2334,6 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     reader.GetInt32(3), reader.GetInt32(4)));
             Assert.Equal((1L, 6, 6, 1), observations[smallAgent]);
             Assert.Equal((1L, 24, 24, 200), observations[largeAgent]);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task InitializationMigratesOnlyLegacyCompletedConsolidationRows()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
-            connectionString, $"maintenance-consolidation-migration-{Guid.NewGuid():N}",
-            "Maintenance Consolidation Migration");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        var agent = Guid.NewGuid();
-        var legacyRun = Guid.NewGuid();
-        var currentRun = Guid.NewGuid();
-        try
-        {
-            await InsertAgent(connectionString, owner.Id, agent);
-            var wiki = new MemoryWikiStore(connectionString);
-            var page = await wiki.UpsertAsync(
-                owner.Id, agent, "facts/page", "Page", "Durable fact");
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var seed = new NpgsqlCommand("""
-                    INSERT INTO memory_maintenance_runs (
-                        id, owner_user_id, agent_id, kind, status, cutoff_at,
-                        target_revision, target_page_count, consolidation_complete,
-                        completed_at)
-                    VALUES
-                      (@legacy, @owner, @agent, 'consolidate', 'succeeded',
-                       clock_timestamp() - interval '2 days', NULL, 0, FALSE,
-                       clock_timestamp() - interval '2 days'),
-                      (@current, @owner, @agent, 'consolidate', 'succeeded',
-                       clock_timestamp() - interval '1 day', @revision, 1, FALSE,
-                       clock_timestamp() - interval '1 day');
-                    """, connection);
-                seed.Parameters.AddWithValue("legacy", legacyRun);
-                seed.Parameters.AddWithValue("current", currentRun);
-                seed.Parameters.AddWithValue("owner", owner.Id);
-                seed.Parameters.AddWithValue("agent", agent);
-                seed.Parameters.AddWithValue("revision", page.Revision);
-                Assert.Equal(2, await seed.ExecuteNonQueryAsync());
-            }
-
-            await DatabaseInitializer.MigrateAsync(configuration);
-
-            await using var verifyConnection = new NpgsqlConnection(connectionString);
-            await verifyConnection.OpenAsync();
-            await using var verify = new NpgsqlCommand("""
-                SELECT id, target_revision, consolidation_complete
-                FROM memory_maintenance_runs WHERE id=ANY(@ids) ORDER BY id;
-                """, verifyConnection);
-            verify.Parameters.AddWithValue("ids", new[] { legacyRun, currentRun });
-            var results = new Dictionary<Guid, (long Revision, bool Complete)>();
-            await using var reader = await verify.ExecuteReaderAsync();
-            while (await reader.ReadAsync())
-                results.Add(reader.GetGuid(0), (
-                    reader.GetInt64(1), reader.GetBoolean(2)));
-            Assert.Equal((page.Revision, true), results[legacyRun]);
-            Assert.Equal((page.Revision, false), results[currentRun]);
         }
         finally
         {
