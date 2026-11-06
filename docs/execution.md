@@ -205,13 +205,19 @@ caller-owned without a reply deadline. Interactive actions allow their requested
 wait plus 20 seconds (a project terminal's start waits 0), browser actions 75+20 seconds, PTY reads their requested wait
 plus 5 seconds, and PTY lists 5 seconds. Scoped/startup closure allows 35 seconds,
 file cancellation 25 seconds, and fenced startup recovery 40 seconds, derived
-from the native 20-second join and bounded availability/receipt allowances.
+from the native 20-second join, its receipt and the state snapshot read first.
 An earlier caller deadline still wins. Expiry means the reply is unavailable,
 not that the action was unreceived or processes settled: mutating requests are
 never replayed, and existing scope cleanup or background lease quarantine applies.
+A request is sent at once, with no liveness poll first and no retry of a refused
+connection: a generation is admitted only after both components proved their
+identity over their sockets, and nothing restarts them, so a refusal means the
+generation ended (its work then follows [Owner Pods](#owner-pods)).
 
-The private control protocol is versioned (`ControlProtocolVersion`, currently 3:
-root descriptors on execute/interactive-start and the git runner). Interactive
+The private control protocol is versioned (`ControlProtocolVersion`, currently 4:
+root descriptors on execute/interactive-start and the git runner, and the
+[SSH](ssh.md#how-the-connection-is-made) TCP relay `GET /v1/tcp-relay`); a generation that proves
+another version is refused at connection. Interactive
 start requests may add `retention` and session listings report it; this is
 additive, and the server refuses project terminals from a runtime whose listing
 does not report `window` rather than running them with bounded retention. These private
