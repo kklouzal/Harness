@@ -5022,8 +5022,8 @@ internal sealed class DatabaseInitializer(
             CHECK (updated_at >= created_at)
         );
 
-        -- Earlier channel-prep builds coupled group/direct topology to Discord-like
-        -- scope semantics. Scope is provider-native and optional in Core; adapters
+        -- Earlier channel-prep builds coupled group/direct topology to Cloak's
+        -- server scope semantics. Scope is provider-native and optional in Core; adapters
         -- validate their own requirements (Cloak groups still require a server ID).
         ALTER TABLE channel_outbox
             DROP CONSTRAINT IF EXISTS channel_outbox_check;
