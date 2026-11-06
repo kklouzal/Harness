@@ -185,22 +185,28 @@ internal static class SystemDb
     }
 }
 
-/// <summary>
-/// Account enumeration for system work: schedulers visit each owner, then claim due work in that owner's
-/// transaction, so no query reads across owners. The directory holds identity and state, no content.
-/// </summary>
 internal static class HarnessInstance
 {
     /// <summary>The one instance UUID. No account selects or owns it.</summary>
     internal static async Task<Guid> ReadIdAsync(string connectionString, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
+        return await ReadIdAsync(connection, cancellationToken);
+    }
+
+    /// <summary>The same, on a <see cref="SystemDb"/> connection the caller goes on using.</summary>
+    internal static async Task<Guid> ReadIdAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
         await using var command = new NpgsqlCommand("SELECT instance_id FROM harness_instance", connection);
         return (Guid)(await command.ExecuteScalarAsync(cancellationToken)
             ?? throw new InvalidOperationException("The Harness instance record is missing."));
     }
 }
 
+/// <summary>
+/// Account enumeration for system work: schedulers visit each owner, then claim due work in that owner's
+/// transaction, so no query reads across owners. The directory holds identity and state, no content.
+/// </summary>
 internal static class AccountDirectory
 {
     /// <summary>Owners whose work may start: only active accounts.</summary>
