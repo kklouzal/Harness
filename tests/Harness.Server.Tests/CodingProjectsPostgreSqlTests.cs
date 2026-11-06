@@ -61,6 +61,32 @@ public sealed class CodingProjectsPostgreSqlTests
         return new() { Owner = owner, Factory = factory, Client = factory.CreateClient(), Root = root, Clock = clock };
     }
 
+    [PostgreSqlFact]
+    public async Task AProjectDirectoryLeftByAFailedDeletionIsSweptAtStart()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-orphan");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, _) = await ProjectWithConversationAsync(harness, agent);
+        var projectPath = harness.Service.ProjectPath(harness.Owner.Id, project);
+        Assert.True(Directory.Exists(projectPath));
+        // A deletion that committed its rows but could not remove the directory leaves this behind.
+        var orphan = Guid.NewGuid();
+        var orphanPath = harness.Service.ProjectPath(harness.Owner.Id, orphan);
+        Directory.CreateDirectory(Path.Combine(orphanPath, "repo.git", "objects"));
+        await File.WriteAllTextAsync(Path.Combine(orphanPath, "repo.git", "objects", "pack"), "left behind", Token);
+        File.SetAttributes(Path.Combine(orphanPath, "repo.git", "objects", "pack"), FileAttributes.ReadOnly);
+        // Names that are not project ids are not the sweep's.
+        var foreign = Path.Combine(Path.GetDirectoryName(projectPath)!, "not-a-project");
+        Directory.CreateDirectory(foreign);
+
+        Assert.Equal(1, await harness.Service.RemoveOrphanedProjectDirectoriesAsync(Token));
+        Assert.False(Directory.Exists(orphanPath));
+        Assert.True(Directory.Exists(projectPath));
+        Assert.True(Directory.Exists(foreign));
+        Assert.Equal(0, await harness.Service.RemoveOrphanedProjectDirectoriesAsync(Token));
+    }
+
     private static void SkipWithoutGit() =>
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
 
