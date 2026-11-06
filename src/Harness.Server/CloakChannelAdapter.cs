@@ -1347,6 +1347,11 @@ internal sealed partial class CloakBridgeProcess(
             if (includedBytes > 0 && mediaLease is null)
                 return new(ChannelSendOutcome.Retryable,
                     "The server has too much media in memory to send these attachments now; this delivery was not dispatched.");
+            // The bridge may have stopped while this send waited its turn, and its stop settles every send it holds as
+            // dispatched. This one was not.
+            lock (_gate)
+                if (_disposed || process.HasExited)
+                    return new(ChannelSendOutcome.Retryable, "The Cloak bridge stopped before dispatch.");
             foreach (var attachment in included)
             {
                 var path = Path.Combine(mediaRoot, $"{Guid.NewGuid():N}.outbound");
@@ -1458,11 +1463,16 @@ internal sealed partial class CloakBridgeProcess(
             return new(ChannelSendOutcome.Indeterminate,
                 "Cloak did not report a local send outcome before the timeout.");
         }
-        catch (OperationCanceledException) when (!callerCancellation.IsCancellationRequested && completion.Task.IsCompletedSuccessfully)
+        catch (OperationCanceledException) when (dispatchAttempted && !callerCancellation.IsCancellationRequested && completion.Task.IsCompletedSuccessfully)
         {
             // A local cleanup failure may close the bridge immediately after
             // its native receipt. Preserve that receipt, never replay the send.
             return await completion.Task;
+        }
+        catch (OperationCanceledException) when (!dispatchAttempted && !callerCancellation.IsCancellationRequested)
+        {
+            // The bridge closed before this send was dispatched, for example while it waited for the media budget.
+            return new(ChannelSendOutcome.Retryable, "The Cloak bridge stopped before dispatch.");
         }
         catch (Exception exception) when (
             !dispatchAttempted && !cancellationToken.IsCancellationRequested)

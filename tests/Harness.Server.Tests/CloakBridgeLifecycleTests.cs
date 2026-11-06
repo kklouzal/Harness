@@ -390,6 +390,62 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         }
     }
 
+    // A send waits up to 30 seconds for the media budget after the bridge took it among its pending sends, which a stopping
+    // bridge settles as dispatched. One that stops or exits during the wait sent nothing: the send stays retryable, never
+    // indeterminate (no retry) or failed.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ASendWaitingForTheMediaBudgetWhenTheBridgeStopsStaysRetryable(bool exits)
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-media-wait-").FullName;
+        var dispatched = System.Threading.Channels.Channel.CreateUnbounded<Guid>();
+        const string script = """
+            const readline=require('node:readline');const emit=x=>process.stdout.write(JSON.stringify(x)+'\n');
+            readline.createInterface({input:process.stdin}).on('line',line=>{
+              const c=JSON.parse(line);if(c.type==='stop'||c.type==='forum_targets')process.exit(0);
+              if(c.type==='send')emit({type:'test_dispatched',deliveryId:c.deliveryId});
+            });
+            """;
+        var memory = new MediaMemoryGate(budgetBytes: 100);
+        var bridge = StartFakeBridge(root, script, value =>
+        {
+            if (value.GetProperty("type").GetString() == "test_dispatched") dispatched.Writer.TryWrite(value.GetProperty("deliveryId").GetGuid());
+            return Task.CompletedTask;
+        }, memory);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var other = await memory.AcquireAsync(95, TimeSpan.Zero, deadline.Token);
+            Assert.NotNull(other);
+            // Everything before the wait is synchronous: this send is waiting once the call returns.
+            var send = bridge.SendAsync(new(Guid.NewGuid(), "group", new("server", "channel", null), null, null, "attached",
+                Attachments: [new("file.bin", "file", "application/octet-stream", 10,
+                    _ => Task.FromResult<Stream>(new MemoryStream(new byte[10], writable: false)))]), deadline.Token);
+            Assert.False(send.IsCompleted);
+            if (exits)
+            {
+                // The process ends on its own; its media turn comes afterwards.
+                await bridge.SetForumTargetsAsync([], deadline.Token);
+                while (!bridge.HasExited) await Task.Delay(20, deadline.Token);
+                other.Dispose();
+            }
+            else await bridge.DisposeAsync();
+            var result = await send.WaitAsync(deadline.Token);
+            Assert.Equal(ChannelSendOutcome.Retryable, result.Outcome);
+            Assert.Equal("The Cloak bridge stopped before dispatch.", result.Error);
+            Assert.False(dispatched.Reader.TryRead(out _));
+            Assert.Empty(Directory.EnumerateFiles(root, "*.outbound"));
+            other.Dispose();
+            Assert.Equal(0, memory.HeldBytes);
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task AcceptedSendReceiptSurvivesArtifactFailureAndCleanupRetryDoesNotReplayTheSend()
     {
