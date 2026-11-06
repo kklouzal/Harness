@@ -31,7 +31,7 @@ public sealed class StorageHelperTests : IDisposable
     {
         // As deployment provisioning and the server leave it: the marker, users, and this owner's directory.
         Directory.CreateDirectory(Path.Combine(Options.UsersDirectory, _owner.ToString("D")));
-        File.WriteAllText(Path.Combine(Options.WorkspaceRoot, WorkspaceLayout.BackingMarkerName), "");
+        File.WriteAllText(Path.Combine(Options.WorkspaceRoot, StoreLayout.BackingMarkerName), "");
         Directory.CreateDirectory(Path.Combine(_root, "credentials"));
         WorkspaceLayout.Secure(Options); // As the helper does at start.
         _credentials = new CredentialFiles(Path.Combine(_root, "credentials"), requireRootOwnedTmpfs: false);
@@ -284,7 +284,7 @@ public sealed class StorageHelperTests : IDisposable
     public void RetiringAnOwnerRefusesAnUnmountedStoreAndALink()
     {
         var owner = Path.Combine(Options.UsersDirectory, _owner.ToString("D"));
-        var marker = Path.Combine(Options.WorkspaceRoot, WorkspaceLayout.BackingMarkerName);
+        var marker = Path.Combine(Options.WorkspaceRoot, StoreLayout.BackingMarkerName);
         File.Delete(marker);
         Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, Assert.Throws<StorageOperationException>(() => Manager().RetireOwner(_owner)).Code);
         Assert.True(Directory.Exists(owner));
@@ -432,7 +432,7 @@ public sealed class StorageHelperTests : IDisposable
         // No marker means the store is not mounted here: refused, and nothing appears on the wrong disk.
         var second = Guid.NewGuid();
         Directory.CreateDirectory(Path.Combine(Options.UsersDirectory, second.ToString("D")));
-        File.Delete(Path.Combine(Options.WorkspaceRoot, WorkspaceLayout.BackingMarkerName));
+        File.Delete(Path.Combine(Options.WorkspaceRoot, StoreLayout.BackingMarkerName));
         var absent = await Assert.ThrowsAsync<StorageOperationException>(() =>
             manager.MountAsync(second, Guid.NewGuid(), NfsRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, absent.Code);
