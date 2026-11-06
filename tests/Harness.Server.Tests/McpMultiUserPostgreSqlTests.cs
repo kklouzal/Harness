@@ -331,10 +331,13 @@ public sealed class McpMultiUserPostgreSqlTests
         internal volatile bool Failing;
         /// <summary>The protocol version each connection pinned (null: it probed).</summary>
         internal System.Collections.Concurrent.ConcurrentQueue<string?> Pins { get; } = new();
+        /// <summary>Whether each connection was handed a list-change handler.</summary>
+        internal System.Collections.Concurrent.ConcurrentQueue<bool> Handlers { get; } = new();
 
         public Task<IMcpSession> ConnectAsync(McpConnectRequest request, CancellationToken token)
         {
             Pins.Enqueue(request.PinnedProtocolVersion);
+            Handlers.Enqueue(request.ListsChanged is not null);
             return Failing
                 ? throw new InvalidOperationException($"could not reach {request.Server.Url.AbsoluteUri} for this owner")
                 : inner.ConnectAsync(request, token);
@@ -440,7 +443,7 @@ public sealed class McpMultiUserPostgreSqlTests
         var connections = factory.Services.GetRequiredService<McpConnectionManager>();
         connector.Pins.Clear();
         Assert.False((await connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token)).IsError);
-        Assert.Equal([config.ProtocolEra], connector.Pins);
+        Assert.Equal(new[] { config.ProtocolEra }, connector.Pins);
 
         connector.Pins.Clear();
         await TestAsync(adminClient, id);
@@ -448,29 +451,38 @@ public sealed class McpMultiUserPostgreSqlTests
         Assert.All(connector.Pins, Assert.Null);
     }
 
-    // Only the instance's discovery session acts on list changes. An owner's consuming session must not open a 2026-07-28
-    // subscriptions/listen stream: each would hold one more connection to the server per owner for the session's lifetime.
+    // Only the instance's discovery session acts on list changes. An owner's consuming session is handed no list-change
+    // handler, so the adapter registers none and opens no 2026-07-28 subscriptions/listen stream: each would hold one more
+    // connection to the server per owner for the session's lifetime. (The reference server, stateless on 2026-07-28,
+    // announces no listChanged, so the stream itself is not observable here.)
     [PostgreSqlFact]
-    public async Task OwnersSessionsOpenNoListChangeStream()
+    public async Task OwnersSessionsTakeNoListChangeHandler()
     {
         var (admin, alice, bob) = (await AccountAsync("mcp-admin", AccountRoles.Administrator), await AccountAsync("mcp-alice", AccountRoles.User),
             await AccountAsync("mcp-bob", AccountRoles.User));
-        await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026);
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
         reference.Tools = [McpReferenceServer.Tool("echo")];
-        await using var factory = Host([admin, alice, bob]);
+        SwitchableFactory? connector = null;
+        await using var factory = Host([admin, alice, bob], services =>
+        {
+            services.RemoveAll<McpConnectionManager>();
+            services.AddSingleton(provider => new McpConnectionManager(provider.GetRequiredService<McpStore>(),
+                connector = new SwitchableFactory(provider.GetRequiredService<IMcpClientFactory>()), TimeProvider.System,
+                NullLogger<McpConnectionManager>.Instance, provider.GetRequiredService<McpOAuthSettings>(),
+                provider.GetRequiredService<McpOAuthRefreshGates>()));
+        });
         using var adminClient = ClientOf(factory, admin);
         var id = await ServerAsync(adminClient, reference.Url);
         await TestAsync(adminClient, id);
-        int Listens() => reference.Methods.Count(method => method == "subscriptions/listen");
-        for (var waited = 0; Listens() == 0 && waited < 100; waited++) await Task.Delay(100, Token);
-        Assert.Equal(1, Listens()); // the discovery session's
+        Assert.NotEmpty(connector!.Handlers);
+        Assert.All(connector.Handlers, Assert.True); // the discovery session's
 
+        connector.Handlers.Clear();
         var config = (await factory.Services.GetRequiredService<McpStore>().GetConfigAsync(id, Token))!;
         var connections = factory.Services.GetRequiredService<McpConnectionManager>();
         foreach (var owner in new[] { alice, bob })
             Assert.False((await connections.CallAsync(config, owner.Id, "echo", Echo, null, null, Token)).IsError);
-        await Task.Delay(TimeSpan.FromSeconds(1), Token); // a listen is sent in the background right after connecting
-        Assert.Equal(1, Listens());
+        Assert.Equal(new[] { false, false }, connector.Handlers);
     }
 
     // Spec 16.3 through the lifecycle's own settlement, so a missing call fails here. A session closed is one a later call has to open again.
