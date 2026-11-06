@@ -55,9 +55,9 @@ internal sealed record LanguageRuntimeLimits(int MaxSessions, long MemoryBudgetB
 internal sealed record LanguageStatusReply(IReadOnlyList<LanguageSessionStatus> Sessions, LanguageRuntimeLimits Limits);
 
 /// <summary>
-/// Execution-sidecar language-server control (<c>/v1/language/*</c>), behind the runtime's
+/// Execution-container language-server control (<c>/v1/language/*</c>), behind the runtime's
 /// bearer-token middleware like every control endpoint. Requests name an execution root by
-/// descriptor and a pack by id and exact version; the sidecar maps both to paths itself and
+/// descriptor and a pack by id and exact version; the execution container maps both to paths itself and
 /// verifies the pack against the published index. Domain outcomes (starting, timeout,
 /// unavailable, unsupported) are 200 replies with a status; malformed requests are 400.
 /// </summary>

@@ -255,6 +255,30 @@ public sealed class WebFetchServiceTests : IAsyncLifetime
         Assert.Equal(3, _server.Requests.Count);
     }
 
+    [Fact]
+    public async Task WallClockStepsNeitherExtendNorShortenTheCacheLifetime()
+    {
+        _server.Route("/clock", HttpFixture.Ok("text/plain", "page text"));
+        var clock = new WebSearchServiceTests.TestClock();
+        using var service = new WebFetchService(clock,
+            endpoint => endpoint.Address.Equals(IPAddress.Loopback) && endpoint.Port == _server.Port,
+            (_, _) => Task.FromResult(new[] { IPAddress.Loopback }));
+        var owner = Guid.NewGuid();
+        var first = await FetchAsync(service, Url("docs.test", "/clock"), owner: owner);
+        Assert.False(first.GetProperty("cached").GetBoolean());
+
+        // Forward an hour (an NTP or operator correction): the page is still within its 15 minutes.
+        clock.StepWallClock(TimeSpan.FromHours(1));
+        Assert.True((await FetchAsync(service, Url("docs.test", "/clock"), owner: owner)).GetProperty("cached").GetBoolean());
+        Assert.Single(_server.Requests);
+
+        // Back two hours, then 15 minutes elapse: the page has expired however the wall clock reads.
+        clock.StepWallClock(TimeSpan.FromHours(-2));
+        clock.Advance(WebFetchService.CacheLifetime);
+        Assert.False((await FetchAsync(service, Url("docs.test", "/clock"), owner: owner)).GetProperty("cached").GetBoolean());
+        Assert.Equal(2, _server.Requests.Count);
+    }
+
     // Only the fixture's exact loopback endpoint is admitted, and docs.test is its only name.
     internal static WebFetchService FixtureOnly(HttpFixture server) => new(TimeProvider.System,
         endpoint => endpoint.Address.Equals(IPAddress.Loopback) && endpoint.Port == server.Port,

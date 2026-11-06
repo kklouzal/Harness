@@ -179,7 +179,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                     || current.CredentialGeneration != server.CredentialGeneration)
                     throw RevisionConflict(server);
                 contacted = true;
-                var session = await ConnectAsync(server, entry, oauth, null, token);
+                var session = await ConnectAsync(server, entry, oauth, null, token, probe: force);
                 try { await InstallAsync(server, entry, session, approve, token); }
                 catch when (!ReferenceEquals(entry.Session, session))
                 {
@@ -344,11 +344,12 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     }
 
     // The era is cached per server: a legacy server is reconnected with its negotiated version
-    // (no server/discover probe); if that fails the next attempt probes again.
+    // (no server/discover probe); if that fails the next attempt probes again, and a forced connection
+    // (Test, Reconnect) always probes, so a server that changed its protocol is learned again.
     private async Task<IMcpSession> ConnectAsync(McpServerConfig server, Entry entry, McpOAuthOptions? oauth,
-        TimeSpan? initializationTimeout, CancellationToken token)
+        TimeSpan? initializationTimeout, CancellationToken token, bool probe = false)
     {
-        var pinned = server.ProtocolEra is { } era && era != "2026-07-28" && entry.Failures.Count == 0 ? era : null;
+        var pinned = !probe && server.ProtocolEra is { } era && era != "2026-07-28" && entry.Failures.Count == 0 ? era : null;
         var request = new McpConnectRequest(server, entry.Credential, pinned, ChangeHandler(server, entry.Consumer), oauth, initializationTimeout);
         return await factory.ConnectAsync(request, token);
     }
@@ -542,9 +543,9 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         }
     }
 
-    // A list-change notification on an owner's session is that session's business; only the discovery session acts on one.
-    private Func<ValueTask> ChangeHandler(McpServerConfig server, Guid? consumer) =>
-        consumer is null ? () => QueueRefresh(server) : () => ValueTask.CompletedTask;
+    // Only the discovery session acts on a list-change notification; an owner's session takes none (and so opens no listen stream).
+    private Func<ValueTask>? ChangeHandler(McpServerConfig server, Guid? consumer) =>
+        consumer is null ? () => QueueRefresh(server) : null;
 
     private ValueTask QueueRefresh(McpServerConfig server)
     {

@@ -1,4 +1,4 @@
-// The execution sidecar and its project caches are Linux-only; Unix modes are part of their handling.
+// The owner's execution container and its project caches are Linux-only; Unix modes are part of their handling.
 #pragma warning disable CA1416
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -17,8 +17,8 @@ internal sealed record ProjectCheckRoot(string Worktree, string Repository, stri
 }
 
 /// <summary>
-/// Execution-sidecar project checks (docs/language-packs.md#project-checks). Checks run only when
-/// the server asks (<c>/v1/language/project-check</c>): one at a time across the sidecar, at low CPU
+/// Execution-container project checks (docs/language-packs.md#project-checks). Checks run only when
+/// the server asks (<c>/v1/language/project-check</c>): one at a time across the execution container, at low CPU
 /// priority (<c>nice -n 10</c>), through the trusted launcher under a policy that makes the worktree
 /// and repository read-only and only the check's own scratch directory writable. The scratch
 /// directory (HOME, TMPDIR, XDG caches and the pack's build caches such as CARGO_TARGET_DIR or
@@ -600,7 +600,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
     {
         var conversation = root.ConversationId.ToString("D");
         var name = ScratchName(pack, check);
-        // Created on owned descriptors with links refused; only the sidecar writes above the check directory.
+        // Created on owned descriptors with links refused; only the execution container writes above the check directory.
         using (var project = WorkspaceFileSystem.OpenExistingDirectoryChain(root.ProjectDirectory, []))
         using (var caches = project.EnsureDirectory(ExecutionRootLayout.CachesDirectory, "project caches"))
         using (var checks = caches.EnsureDirectory(CacheDirectory, "project-check caches"))
@@ -686,7 +686,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
     }
 
     /// <summary>
-    /// Removes <paramref name="path"/> and everything beneath it. Its parent path is the sidecar's own
+    /// Removes <paramref name="path"/> and everything beneath it. Its parent path is the execution container's own
     /// (checks cannot write it); beneath it check processes wrote freely, so the tree is removed without
     /// following links and through read-only directories (<see cref="WorkspaceFileSystem.DeleteTreeAt"/>).
     /// A missing path is nothing to do.

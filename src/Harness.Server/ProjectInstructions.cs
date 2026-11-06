@@ -12,7 +12,7 @@ using Npgsql;
 // Files in subdirectories are appended to the first successful file-tool result
 // that touches a path below them, and again only once that result no longer
 // renders verbatim (pair summary, compaction) or the file reads differently. The root is a parameter: the
-// agent workspace today, a project worktree later. Reads use the file tools'
+// run's execution root (the agent workspace, or a coding conversation's worktree). Reads use the file tools'
 // confinement (openat2 beneath the root, no symlinks, regular files only).
 internal static class ProjectInstructions
 {

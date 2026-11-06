@@ -79,8 +79,8 @@ public sealed class GitHubClientTests
             await client.ProbePullRequestAccessAsync(Repository, Token, token);
 
             var created = await client.CreatePullRequestAsync(Repository, Token, "harness/p/c", "main", "Title", "Body", token);
-            Assert.Equal((1, "open", false, head, "harness/p/c", "main"),
-                (created.Number, created.State, created.Merged, created.HeadCommit, created.HeadRef, created.BaseRef));
+            Assert.Equal((1, "open", false, head, "harness/p/c"),
+                (created.Number, created.State, created.Merged, created.HeadCommit, created.HeadRef));
             var duplicate = await Assert.ThrowsAsync<UpstreamException>(() =>
                 client.CreatePullRequestAsync(Repository, Token, "harness/p/c", "main", "Title", "Body", token));
             Assert.Equal("pull_request_exists", duplicate.Code);
@@ -99,6 +99,10 @@ public sealed class GitHubClientTests
             Assert.True(merged.Merged);
             Assert.Equal("closed", merged.State);
             Assert.Equal(squash, merged.MergeCommit);
+            // A reviewer may retarget a pull request on GitHub to any base, including names outside the subset Harness
+            // creates; Harness never reads the base, so polling keeps working instead of failing as a protocol error.
+            api.Pulls[0].Base = "release+1/ü";
+            Assert.True((await client.GetPullRequestAsync(Repository, Token, 1, null, token)).PullRequest!.Merged);
 
             var badToken = await Assert.ThrowsAsync<UpstreamException>(() => client.GetRepositoryAsync(Repository, "github_pat_wrong", token));
             Assert.Equal("credentials_rejected", badToken.Code);

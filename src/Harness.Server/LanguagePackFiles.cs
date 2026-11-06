@@ -23,11 +23,11 @@ internal sealed record InstalledLanguagePack(LanguagePackManifest Manifest, stri
 /// same filesystem so publication is a rename. Retired trees stay in <c>.trash/</c> for
 /// <see cref="RetirementGrace"/> (running language servers and commands may still use them) and
 /// are deleted by a later operation or at startup. The server owns writes (rw at
-/// <c>Tools:RootPath</c>); the execution sidecar mounts the same tree read-only at <see cref="SidecarRoot"/>.
+/// <c>Tools:RootPath</c>); the owner's execution container mounts the same tree read-only at <see cref="ExecutionMountRoot"/>.
 /// </summary>
 internal sealed class LanguagePackFiles(string root, TimeProvider? timeProvider = null)
 {
-    internal const string SidecarRoot = "/opt/harness-tools";
+    internal const string ExecutionMountRoot = "/opt/harness-tools";
     internal const string DefaultServerRoot = "/var/lib/harness/tools";
     internal const string IndexSchema = "harness.language-pack-index/2";
     internal static readonly TimeSpan RetirementGrace = TimeSpan.FromMinutes(15);
@@ -294,7 +294,7 @@ internal sealed class LanguagePackFiles(string root, TimeProvider? timeProvider 
 /// <summary>
 /// Command environment contributed by installed packs (their <c>toolchain</c>): PATH directories
 /// placed after the root's <c>.tools/bin</c> and before the system PATH, and extra variables. Read
-/// from the read-only sidecar mount and cached by index file identity; a missing or damaged index
+/// from the read-only execution-container mount and cached by index file identity; a missing or damaged index
 /// contributes nothing (commands keep the base environment).
 /// </summary>
 internal static class LanguagePackToolchainEnvironment
@@ -303,7 +303,7 @@ internal static class LanguagePackToolchainEnvironment
     private static (string IndexSha256, string[] Path, KeyValuePair<string, string>[] Variables)? _cache;
 
     internal static (IReadOnlyList<string> Path, IReadOnlyList<KeyValuePair<string, string>> Variables) ForExecution(
-        string toolsRoot = LanguagePackFiles.SidecarRoot)
+        string toolsRoot = LanguagePackFiles.ExecutionMountRoot)
     {
         var files = new LanguagePackFiles(toolsRoot);
         string indexSha;
@@ -315,7 +315,7 @@ internal static class LanguagePackToolchainEnvironment
             indexSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(files.IndexPath)));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return ([], []); }
-        var cacheable = toolsRoot == LanguagePackFiles.SidecarRoot;
+        var cacheable = toolsRoot == LanguagePackFiles.ExecutionMountRoot;
         lock (Gate)
         {
             if (cacheable && _cache is { } cached && cached.IndexSha256 == indexSha)
@@ -352,7 +352,7 @@ internal static class LanguagePackToolchainEnvironment
 
 internal sealed record ConfinedText(string? Text, bool Exists, string? Problem);
 
-/// <summary>Bounded UTF-8 text helpers shared by the pack runtime (server and sidecar).</summary>
+/// <summary>Bounded UTF-8 text helpers shared by the pack runtime (server and execution container).</summary>
 internal static class LanguagePackText
 {
     internal static readonly UTF8Encoding StrictUtf8 = new(false, true);

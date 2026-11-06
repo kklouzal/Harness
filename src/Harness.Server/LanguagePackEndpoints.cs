@@ -3,7 +3,7 @@ using Microsoft.AspNetCore.Http.Features;
 /// <summary>
 /// <c>/api/language-packs</c> (docs/api.md): the packs this build offers with their install state,
 /// install/uninstall operations (accepted, then run by <see cref="LanguagePackManager"/>), and the
-/// execution sidecar's language-server sessions. Packs are installation-wide tools.
+/// execution container's language-server sessions. Packs are installation-wide tools.
 /// </summary>
 internal static class LanguagePackEndpoints
 {
@@ -50,21 +50,7 @@ internal static class LanguagePackEndpoints
                     status = "available",
                     error = (string?)null,
                     limits = new { reply.Limits.MaxSessions, reply.Limits.MemoryBudgetBytes, reply.Limits.IdleSeconds },
-                    sessions = reply.Sessions.Take(64).Select(session => new
-                    {
-                        session.PackId,
-                        session.PackVersion,
-                        // Keys are agent:<agent> or worktree:<agent>:<project>:<conversation>:<mode>. The kind is instance
-                        // health; which account's agent holds the session is private (spec 7.1).
-                        root = session.RootKey.Split(':')[0],
-                        session.State,
-                        session.RssBytes,
-                        session.StartedAt,
-                        lastUsedAt = session.LastUsedAt,
-                        session.Restarts,
-                        session.OpenDocuments,
-                        session.Error
-                    })
+                    sessions = reply.Sessions.Take(64).Select(SessionView)
                 });
             }
             catch (Exception exception) when (!token.IsCancellationRequested && exception is NotSupportedException
@@ -81,6 +67,27 @@ internal static class LanguagePackEndpoints
             }
         }).RequireAdministrator();
         return app;
+    }
+
+    // One session of the caller's own Pod (the execution container serves one owner), so its agent is the caller's own. Keys are
+    // agent:<agent> or worktree:<agent>:<project>:<conversation>:<mode>; only the kind and the agent are reported.
+    internal static object SessionView(LanguageSessionStatus session)
+    {
+        var key = session.RootKey.Split(':');
+        return new
+        {
+            session.PackId,
+            session.PackVersion,
+            root = key[0],
+            agentId = key.Length > 1 && Guid.TryParse(key[1], out var agent) ? agent : (Guid?)null,
+            session.State,
+            session.RssBytes,
+            session.StartedAt,
+            lastUsedAt = session.LastUsedAt,
+            session.Restarts,
+            session.OpenDocuments,
+            session.Error
+        };
     }
 
     private static async Task<IResult> ReplyAsync(string outcome, string id, LanguagePackManager manager,
@@ -138,7 +145,7 @@ internal static class LanguagePackEndpoints
             }).ToArray(),
             defaultIgnores = manifest.DefaultIgnores,
             notes = manifest.Notes,
-            // The language server's idle grace as the sidecar applies it (the installed version's
+            // The language server's idle grace as the execution container applies it (the installed version's
             // manifest when installed); null: the runtime default, limits.idleSeconds of /runtime.
             idleSeconds = (installed?.Manifest ?? manifest).LanguageServer.IdleTimeoutMinutes * 60,
             installed = installed is null || row?.InstalledAt is null ? null : (object)new

@@ -29,7 +29,7 @@ internal sealed class WebSearchService
     internal Task<WebSearchSettingsResponse> SettingsAsync(Guid owner, CancellationToken token) =>
         store.ReadAndUseAsync(config => Public(owner, config), token);
 
-    internal async Task<WebSearchSettingsResponse> UpdateAsync(Guid owner, WebSearchSettingsUpdate update, CancellationToken token)
+    internal async Task<WebSearchSettingsResponse> UpdateAsync(WebSearchSettingsUpdate update, CancellationToken token)
     {
         var saved = await store.UpdateAsync(update, token, () =>
         {
@@ -53,7 +53,7 @@ internal sealed class WebSearchService
         try
         {
             _ = await ExecuteAsync(owner, new("Brave Search API", Count: 1, Refresh: true), deadline.Token, testRevision: revision);
-            return await WithCurrentAsync(owner, revision, config => Public(owner, config), deadline.Token);
+            return await WithCurrentAsync(revision, config => Public(owner, config), deadline.Token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
@@ -90,18 +90,18 @@ internal sealed class WebSearchService
             var cacheKey = CacheKey(owner, config, args);
             if (testRevision is null && !args.Refresh && CachedResult(cacheKey) is { } immediate)
             {
-                return await WithCurrentAsync(owner, config.Revision,
+                return await WithCurrentAsync(config.Revision,
                     _ => BraveSearchResults.Serialize(immediate with { Cached = true }), ct);
             }
             await network.WaitAsync(ct);
             entered = true;
             // Admission wait does not authorize an old key/configuration. Check
             // before the first external write and again before publishing a result.
-            await RequireCurrent(owner, config.Revision, ct);
+            await RequireCurrent(config.Revision, ct);
             ValidateEnabled(config, testRevision);
             if (testRevision is null && !args.Refresh && CachedResult(cacheKey) is { } completedWhileWaiting)
             {
-                return await WithCurrentAsync(owner, config.Revision,
+                return await WithCurrentAsync(config.Revision,
                     _ => BraveSearchResults.Serialize(completedWhileWaiting with { Cached = true }), ct);
             }
             var credential = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(config.Key!)));
@@ -125,7 +125,7 @@ internal sealed class WebSearchService
                 throw new WebSearchException("rate_limited", "The Brave credential is in a reported rate/quota reset window. Respect retry_at rather than repeating the search.",
                     BraveSearchClient.RetryAt(clock.GetUtcNow(), wait));
             if (wait > TimeSpan.Zero) await Task.Delay(wait, clock, ct);
-            await RequireCurrent(owner, config.Revision, ct);
+            await RequireCurrent(config.Revision, ct);
             ct.ThrowIfCancellationRequested();
             admitted = true;
             rate.Next = Deadline(clock.GetTimestamp(), TimeSpan.FromSeconds(rate.IntervalSeconds));
@@ -140,9 +140,9 @@ internal sealed class WebSearchService
             ct.ThrowIfCancellationRequested();
             var text = BraveSearchResults.Serialize(result);
             if (Encoding.UTF8.GetByteCount(text) > WebSearchTool.MaximumResultBytes) throw BraveSearchResults.Protocol();
-            return await WithCurrentAsync(owner, config.Revision, _ =>
+            return await WithCurrentAsync(config.Revision, _ =>
             {
-                if (testRevision is null) Cache(owner, cacheKey, result, text);
+                if (testRevision is null) Cache(cacheKey, result, text);
                 Observe(owner, config.Revision, "available", testRevision is not null ? "Explicit test succeeded for this saved configuration." : "A search succeeded for this saved configuration.", null);
                 return text;
             }, ct);
@@ -205,10 +205,10 @@ internal sealed class WebSearchService
             observations[owner] = new(revision, new(state, clock.GetUtcNow(), detail, retryAt));
         }
     }
-    private Task RequireCurrent(Guid owner, Guid revision, CancellationToken token) =>
-        WithCurrentAsync(owner, revision, static _ => true, token);
+    private Task RequireCurrent(Guid revision, CancellationToken token) =>
+        WithCurrentAsync(revision, static _ => true, token);
 
-    private Task<T> WithCurrentAsync<T>(Guid owner, Guid revision, Func<WebSearchConfiguration, T> consume, CancellationToken token) =>
+    private Task<T> WithCurrentAsync<T>(Guid revision, Func<WebSearchConfiguration, T> consume, CancellationToken token) =>
         store.ReadAndUseAsync(config =>
         {
             if (config.Revision != revision) throw Changed();
@@ -248,7 +248,7 @@ internal sealed class WebSearchService
             return item.Result;
         }
     }
-    private void Cache(Guid owner, string key, WebSearchResult result, string serialized)
+    private void Cache(string key, WebSearchResult result, string serialized)
     {
         var bytes = Encoding.UTF8.GetByteCount(serialized);
         if (bytes > WebSearchTool.MaximumResultBytes) return;
@@ -258,12 +258,13 @@ internal sealed class WebSearchService
             RemoveCache(key);
             while (cache.Count >= MaximumCacheEntries || cacheBytes + bytes > MaximumCacheBytes)
                 RemoveCache(cache.MinBy(item => item.Value.StoredAt).Key);
-            cache[key] = new(owner, clock.GetTimestamp(), result, bytes); cacheBytes += bytes;
+            cache[key] = new(clock.GetTimestamp(), result, bytes); cacheBytes += bytes;
         }
     }
     private void RemoveCache(string key) { if (cache.Remove(key, out var old)) cacheBytes -= old.Bytes; }
-    // StoredAt is a monotonic timestamp (clock.GetTimestamp), so expiry ignores wall-clock steps.
-    private sealed record Cached(Guid Owner, long StoredAt, WebSearchResult Result, int Bytes);
+    // The owner is part of the key (CacheKey), so one owner never reads another's results. StoredAt is a
+    // monotonic timestamp (clock.GetTimestamp), so expiry ignores wall-clock steps.
+    private sealed record Cached(long StoredAt, WebSearchResult Result, int Bytes);
     private sealed record Observed(Guid Revision, WebSearchAvailability Status);
     // Monotonic timestamps (clock.GetTimestamp); long.MaxValue is an indefinite block.
     private sealed class Rate

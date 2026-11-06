@@ -19,7 +19,8 @@ internal sealed record PendingConversationRewind(Guid RewindId, Guid TargetRunId
 /// Source of pending files-and-conversation rewinds (owned by the projects slice, table
 /// <c>coding_rewinds</c>). Contract for implementations: both methods run inside the caller's
 /// transaction while it holds the conversation row lock (<c>FOR UPDATE</c>); rewind creation and
-/// redo take that same lock, so a rewind is either visible to an admission or created after it.
+/// redo claim the conversation under that same lock (their git work runs after, while admission refuses
+/// the claimed conversation as busy), so a rewind is either visible to an admission or created after it.
 /// <see cref="FindPendingAsync"/> returns the conversation's single pending (not cancelled,
 /// superseded or applied) rewind and locks its row, or null. <see cref="MarkAppliedAsync"/>
 /// records that the admission of run <c>appliedRunId</c> applied it. Failures propagate.

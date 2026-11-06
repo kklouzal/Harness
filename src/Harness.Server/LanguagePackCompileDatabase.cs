@@ -4,7 +4,7 @@ using System.Text.Json;
 /// The root's <c>compile_commands.json</c> as a <c>compile_database</c> project check reads it
 /// (docs/language-packs.md#project-checks). clang-tidy prints a compile command's own spelling of
 /// each path, relative to the entry's <c>directory</c> (<c>../src/x.cpp</c> from <c>build/</c>),
-/// and nothing in its output says which entry a line came from. So the sidecar reads the database
+/// and nothing in its output says which entry a line came from. So the execution container reads the database
 /// (bounded, without following a link), resolves every entry's directory (a relative one from the
 /// root) and file lexically inside the worktree, refuses entries that leave it, and runs the check
 /// once per entry directory with a database of just that directory's entries (absolute directory)

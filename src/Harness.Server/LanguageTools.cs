@@ -241,7 +241,7 @@ internal sealed record LanguageEditBaseline(string Path, InstalledLanguagePack P
 /// <summary>
 /// Server half of the language tools: the post-edit hook (optional reported formatting, then a
 /// bounded diagnostics delta), the <c>diagnostics</c> and <c>code_navigate</c> tools, and the typed
-/// client of the sidecar's <c>/v1/language/*</c> endpoints. Nothing here fails or blocks an edit
+/// client of the execution container's <c>/v1/language/*</c> endpoints. Nothing here fails or blocks an edit
 /// beyond its bounds: every problem becomes an explicit status in the result.
 /// </summary>
 /// <param name="projectSettings">A coding project's language settings by owner and project id (the projects store).</param>
@@ -324,7 +324,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IOwnerRunti
         if (Encoding.UTF8.GetByteCount(text) > MaximumDocumentBytes)
             return Skipped(pack, $"the file is larger than the {MaximumDocumentBytes / 1024} KiB language-server document limit");
         // A missing baseline text (new file, or one too large/unreadable before the edit) lets the
-        // sidecar use an already-open document's previous analysis instead.
+        // execution container use an already-open document's previous analysis instead.
         var baselineText = baseline.Existed ? baseline.Text : null;
         var reply = await CallAsync<LanguageSyncReply>(root, "v1/language/sync",
             new LanguageSyncRequest(root, new LanguagePackReference(pack.Id, pack.Version), baseline.Path, text, baselineText,

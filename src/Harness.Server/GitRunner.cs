@@ -4,7 +4,7 @@ using System.Text.Json;
 
 /// <summary>
 /// Exec control protocol v3 <c>POST /v1/git</c> request. Every local git operation runs in the
-/// sidecar under its root's sandbox policy (PHASE2-DESIGN D1.1): the server sends a root
+/// owner's execution container under its root's sandbox policy (PHASE2-DESIGN D1.1): the server sends a root
 /// descriptor and an argv whose first element is an allowlisted subcommand, never a shell, a path
 /// to a repository or a global git option.
 /// </summary>
@@ -50,8 +50,8 @@ internal sealed record GitRunRequest(
     }.ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>
-    /// Boundary validation shared by the server client (fail before transport) and the sidecar
-    /// (which never trusts the server's shape). The fence is checked by the sidecar endpoint.
+    /// Boundary validation shared by the server client (fail before transport) and the execution container
+    /// (which never trusts the server's shape). The fence is checked by the execution-container endpoint.
     /// </summary>
     internal static void Validate(GitRunRequest? request)
     {
@@ -85,7 +85,7 @@ internal sealed record GitRunRequest(
                 || !TextBounds.IsPersistable(value) || value.Any(char.IsControl))
                 throw new ArgumentException("Git environment value is invalid.");
             // The index stays inside the root's own git directory: a relative
-            // path of plain components, resolved by the sidecar.
+            // path of plain components, resolved by the execution container.
             if (name == IndexFileVariable && (value[0] == '/' || value.EndsWith('/')
                 || value.Split('/').Any(segment => segment is "" or "." or "..")))
                 throw new ArgumentException("GIT_INDEX_FILE must be a relative path inside the root's git directory.");
@@ -127,7 +127,7 @@ internal sealed record GitRunResult(
     }
 }
 
-/// <summary>Sidecar side: hardened argv/environment and bounded, cancellable execution.</summary>
+/// <summary>Execution-container side: hardened argv/environment and bounded, cancellable execution.</summary>
 internal static class GitRunner
 {
     // No user/XDG configuration, attributes or ignore files: HOME points at a
@@ -211,7 +211,7 @@ internal static class GitRunner
         bool useTrustedLauncher,
         FileProcessOwner? processOwner = null)
     {
-        // The sidecar endpoint validated the request (GitRunRequest.Validate).
+        // The execution-container endpoint validated the request (GitRunRequest.Validate).
         if (root.Policy is null)
             throw new InvalidOperationException("Git execution requires a sandbox policy root.");
         using var localOwner = processOwner is null ? new FileProcessOwner() : null;
@@ -229,7 +229,7 @@ internal static class GitRunner
 
     /// <summary>
     /// Bounded, cancellable execution of a git process whose start information (sandbox, argv and
-    /// environment) the caller built and whose owner it prepared. Shared by the sidecar runner and
+    /// environment) the caller built and whose owner it prepared. Shared by the execution container's runner and
     /// the server's credentialed network runner (<see cref="UpstreamGitRunner"/>): one capture,
     /// timeout, termination and settlement policy for every Harness-run git process.
     /// </summary>
@@ -355,7 +355,7 @@ internal static class GitRunner
 
 /// <summary>
 /// Server-side typed client for sandboxed git (used by the git engine). Requests are validated
-/// before transport with the sidecar's own rules; a result is returned only with confirmed
+/// before transport with the execution container's own rules; a result is returned only with confirmed
 /// process settlement. The owner comes from the root. Each call holds its own short lease, which
 /// may start the owner's Pod; a root marked <see cref="ExecRootDescriptor.IfRunning"/> never does.
 /// </summary>

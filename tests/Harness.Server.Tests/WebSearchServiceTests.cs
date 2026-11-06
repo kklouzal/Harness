@@ -35,10 +35,10 @@ public sealed class WebSearchServiceTests
     {
         using var f = new Fixture(); var saved = await f.Configure();
         var old = new WebSearchSettingsUpdate(Guid.Empty, true, "moderate", "US", "en", "replace", "other-key");
-        Assert.Equal("settings_conflict", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner, old, f.Token))).Code);
-        await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner, old with { ExpectedRevision = saved.Settings.Revision, ApiKey = "" }, f.Token));
+        Assert.Equal("settings_conflict", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(old, f.Token))).Code);
+        await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(old with { ExpectedRevision = saved.Settings.Revision, ApiKey = "" }, f.Token));
         Assert.Equal(Fixture.Key, (await f.Store.ReadAsync(f.Token)).Key);
-        var removed = await f.Service.UpdateAsync(f.Owner, new(saved.Settings.Revision, false, "moderate", "US", "en", "remove"), f.Token);
+        var removed = await f.Service.UpdateAsync(new(saved.Settings.Revision, false, "moderate", "US", "en", "remove"), f.Token);
         Assert.False(removed.Settings.Enabled); Assert.False(removed.Settings.KeyConfigured);
         Assert.Null((await f.Store.ReadAsync(f.Token)).Key);
     }
@@ -54,7 +54,7 @@ public sealed class WebSearchServiceTests
         Assert.False(a.RootElement.GetProperty("cached").GetBoolean()); Assert.True(b.RootElement.GetProperty("cached").GetBoolean());
         Assert.Equal(a.RootElement.GetProperty("searched_at").GetString(), b.RootElement.GetProperty("searched_at").GetString());
         Assert.Equal(1, f.Calls);
-        await f.Service.UpdateAsync(f.Owner, new(settings.Settings.Revision, false, "moderate", "US", "en"), f.Token);
+        await f.Service.UpdateAsync(new(settings.Settings.Revision, false, "moderate", "US", "en"), f.Token);
         Assert.Equal("disabled", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("Exact Query"), f.Token))).Code);
         Assert.Equal(1, f.Calls);
     }
@@ -127,7 +127,7 @@ public sealed class WebSearchServiceTests
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), f.Token);
         try
         {
-            var replaced = await f.Service.UpdateAsync(f.Owner, new(settings.Settings.Revision, false, "moderate", "US", "en", "replace", "NEW_KEY"), f.Token);
+            var replaced = await f.Service.UpdateAsync(new(settings.Settings.Revision, false, "moderate", "US", "en", "replace", "NEW_KEY"), f.Token);
             release.TrySetResult();
             Assert.Equal("settings_changed", (await Assert.ThrowsAsync<WebSearchException>(() => pending)).Code);
             var status = await f.Service.SettingsAsync(f.Owner, f.Token);
@@ -261,7 +261,7 @@ public sealed class WebSearchServiceTests
         var queued = f.Service.ExecuteAsync(f.Owner, new("still waiting"), f.Token);
         try
         {
-            await f.Service.UpdateAsync(f.Owner, new(saved.Settings.Revision, false, "moderate", "US", "en"), f.Token);
+            await f.Service.UpdateAsync(new(saved.Settings.Revision, false, "moderate", "US", "en"), f.Token);
             release.TrySetResult();
             Assert.Equal("settings_changed", (await Assert.ThrowsAsync<WebSearchException>(() => first)).Code);
             Assert.Equal("settings_changed", (await Assert.ThrowsAsync<WebSearchException>(() => queued)).Code);
@@ -305,8 +305,7 @@ public sealed class WebSearchServiceTests
             Assert.True(cached.RootElement.GetProperty("cached").GetBoolean());
         Assert.Equal("available", (await f.Service.SettingsAsync(f.Owner, f.Token)).Availability.State);
         failConfirmation = true;
-        var failure = await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner,
-            new(initial.Settings.Revision, true, "strict", "US", "en"), f.Token));
+        var failure = await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(new(initial.Settings.Revision, true, "strict", "US", "en"), f.Token));
         Assert.Equal("configuration_unavailable", failure.Code);
         Assert.Same(injected, failure.InnerException);
         Assert.DoesNotContain(Fixture.Key, failure.ToString(), StringComparison.Ordinal);
@@ -321,8 +320,7 @@ public sealed class WebSearchServiceTests
         using (var fresh = JsonDocument.Parse(await f.Service.ExecuteAsync(f.Owner, new("Exact Query"), f.Token)))
             Assert.False(fresh.RootElement.GetProperty("cached").GetBoolean());
         Assert.Equal(2, f.Calls);
-        Assert.Equal("settings_conflict", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner,
-            new(initial.Settings.Revision, false, "moderate", "US", "en"), f.Token))).Code);
+        Assert.Equal("settings_conflict", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(new(initial.Settings.Revision, false, "moderate", "US", "en"), f.Token))).Code);
         Assert.Equal(2, publications);
     }
 
@@ -357,8 +355,7 @@ public sealed class WebSearchServiceTests
             { Timeout = Timeout.InfiniteTimeSpan };
             transport = new(client); Service = new(Store, transport, Clock);
         }
-        internal Task<WebSearchSettingsResponse> Configure(bool enabled = true) => Service.UpdateAsync(Owner,
-            new(Guid.Empty, enabled, "moderate", "US", "en", "replace", Key), Token);
+        internal Task<WebSearchSettingsResponse> Configure(bool enabled = true) => Service.UpdateAsync(new(Guid.Empty, enabled, "moderate", "US", "en", "replace", Key), Token);
         internal static HttpResponseMessage Success(string query) => new(HttpStatusCode.OK)
         {
             Content = new StringContent(JsonSerializer.Serialize(new

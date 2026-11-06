@@ -125,7 +125,7 @@ internal static class ProjectCheckReplies
     }
 
     /// <summary>
-    /// The language servers' already-known diagnostics of one pack (the sidecar's directory listing,
+    /// The language servers' already-known diagnostics of one pack (the execution container's directory listing,
     /// which never starts a server) as a pseudo-check. Null when no server of the pack has analysed
     /// anything: earlier results are then kept rather than replaced by an empty list.
     /// </summary>
@@ -148,7 +148,7 @@ internal static class ProjectCheckReplies
                 if (items.Count == ProjectDiagnostics.MaximumItemsPerCheck) { truncated = true; break; }
                 if (item.Line < 0 || item.Column < 0)
                     return new(pack, ProjectDiagnostics.LanguageServerCheck, "failed", "The language-server listing had a negative position.", durationMs, null);
-                // The sidecar's own ranking: unknown LSP severities are hints there too.
+                // The execution container's own ranking: unknown LSP severities are hints there too.
                 items.Add(new(file.Path, item.Line, item.Column, LanguageSession.SeverityRank(item.Severity),
                     TextBounds.BoundDiagnostic(item.Message.Length == 0 ? "(no message)" : item.Message, ProjectDiagnostics.MaximumMessageLength),
                     Bound(item.Source), Bound(item.Code)));

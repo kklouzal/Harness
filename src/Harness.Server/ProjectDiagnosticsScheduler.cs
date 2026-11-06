@@ -18,7 +18,7 @@ internal enum ProjectAnalysisTrigger
 /// <summary>What a request did: queued behind other work, already running, or nothing to do.</summary>
 internal enum ProjectAnalysisActivity { Idle, Queued, Running }
 
-/// <summary>The analysis of one worktree, run by the scheduler one at a time.</summary>
+/// <summary>The analysis of one worktree, run by the scheduler at most one at a time per owner.</summary>
 internal interface IProjectAnalysisExecutor
 {
     /// <summary>
@@ -46,16 +46,24 @@ internal sealed record ProjectDiagnosticsSchedulerOptions
 
     /// <summary>Worktrees with queued work; the oldest automatic request is dropped beyond it.</summary>
     internal int MaximumQueued { get; init; } = 1_024;
+
+    /// <summary>
+    /// Analyses running at once across owners, at most one per owner. Each owner's checks run in that owner's own
+    /// Pod, whose execution container runs one project check at a time, so this bounds only the server's share (captures,
+    /// listings, persists) and keeps one owner's long analysis from holding up everyone else's.
+    /// </summary>
+    internal int MaximumConcurrent { get; init; } = 4;
 }
 
 /// <summary>
 /// On-demand scheduling of project analyses (ledger §B1, owner requirement 2026-10-28): nothing runs
 /// at startup or on a timer; only coding-conversation activity queues work. Requests never block a
-/// turn (in-memory, O(1)); each worktree has at most one queued and one running analysis, and the
-/// single worker loop runs at most one analysis at a time globally, so the sidecar's shared 2 CPU /
-/// 3 GiB budget sees one project check at a time. Automatic (changed-files) requests wait while any
-/// run of that worktree is active in this process (the run's own tools come first); a newer change
-/// cancels a running analysis it supersedes. Worktree removal and shutdown cancel.
+/// turn (in-memory, O(1)); each worktree has at most one queued and one running analysis, and each
+/// owner at most one running analysis, so that owner's Pod (2 CPU / 3 GiB for its commands) sees one
+/// project check at a time while other owners' analyses proceed in their own Pods, up to
+/// <see cref="ProjectDiagnosticsSchedulerOptions.MaximumConcurrent"/>. Automatic (changed-files)
+/// requests wait while any run of that worktree is active in this process (the run's own tools come
+/// first); a newer change cancels a running analysis it supersedes. Worktree removal and shutdown cancel.
 /// </summary>
 internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor executor, ILogger<ProjectDiagnosticsScheduler> logger,
     ProjectDiagnosticsSchedulerOptions? options = null, TimeProvider? timeProvider = null) : BackgroundService
@@ -66,6 +74,8 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
     private readonly Dictionary<Guid, Entry> _entries = [];
     private readonly Dictionary<Guid, (Guid Owner, Guid Worktree)> _activeRuns = [];
     private readonly Dictionary<Guid, int> _busy = [];
+    private readonly HashSet<Guid> _runningOwners = [];
+    private readonly Dictionary<Guid, Task> _running = [];
     private readonly SemaphoreSlim _signal = new(0, 1);
 
     private sealed class Entry(Guid ownerUserId)
@@ -147,7 +157,6 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
                 : entry.Pending ? ProjectAnalysisActivity.Queued : ProjectAnalysisActivity.Idle;
     }
 
-    /// <summary>The worktree is gone: drop its queued work and cancel a running analysis.</summary>
     /// <summary>The account lost its authority: cancels its running analysis and drops what is queued (spec 16.3).</summary>
     internal void ForgetOwner(Guid ownerUserId)
     {
@@ -156,6 +165,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         foreach (var worktree in worktrees) Forget(worktree);
     }
 
+    /// <summary>The worktree is gone: drop its queued work and cancel a running analysis.</summary>
     internal void Forget(Guid worktree)
     {
         lock (_lock)
@@ -188,43 +198,54 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        while (!stoppingToken.IsCancellationRequested)
+        try
         {
-            Guid worktree;
-            Entry? entry;
-            bool requested;
-            TimeSpan? wait;
-            lock (_lock)
+            while (!stoppingToken.IsCancellationRequested)
             {
-                var now = _time.GetUtcNow();
-                (worktree, entry, wait) = Next(now);
-                requested = entry?.Requested ?? false;
-                if (entry is not null)
+                TimeSpan? wait = null;
+                var started = false;
+                lock (_lock)
                 {
-                    entry.Pending = false;
-                    entry.Requested = false;
-                    entry.Urgent = false;
-                    entry.Superseded = false;
-                    entry.Running = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                    entry.Running.CancelAfter(_options.AnalysisBudget);
+                    if (_running.Count < _options.MaximumConcurrent)
+                    {
+                        var now = _time.GetUtcNow();
+                        (var worktree, var entry, wait) = Next(now);
+                        if (entry is not null)
+                        {
+                            var requested = entry.Requested;
+                            entry.Pending = false;
+                            entry.Requested = false;
+                            entry.Urgent = false;
+                            entry.Superseded = false;
+                            entry.Running = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                            entry.Running.CancelAfter(_options.AnalysisBudget);
+                            _runningOwners.Add(entry.OwnerUserId);
+                            _running[worktree] = RunAsync(worktree, entry, requested, stoppingToken);
+                            started = true;
+                        }
+                    }
                 }
-            }
-            if (entry is null)
-            {
+                if (started) continue;
                 try
                 {
                     if (wait is { } delay) await _signal.WaitAsync(delay, stoppingToken);
                     else await _signal.WaitAsync(stoppingToken);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
-                continue;
             }
-            await RunAsync(worktree, entry, requested, stoppingToken);
+        }
+        finally
+        {
+            // Shutdown cancels every running analysis through its linked token; join them before stopping.
+            Task[] running;
+            lock (_lock) running = [.. _running.Values];
+            await Task.WhenAll(running);
         }
     }
 
-    // The earliest due entry that may start now (an urgent one even while its worktree is busy),
-    // else how long until the earliest becomes due (null: wait for a signal).
+    // The earliest due entry that may start now (an urgent one even while its worktree is busy; none of an
+    // owner that already has an analysis running), else how long until the earliest becomes due (null: wait
+    // for a signal; a finishing analysis signals).
     private (Guid, Entry?, TimeSpan?) Next(DateTimeOffset now)
     {
         Entry? best = null;
@@ -232,7 +253,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         DateTimeOffset? earliest = null;
         foreach (var (key, candidate) in _entries)
         {
-            if (!candidate.Pending || candidate.Running is not null) continue;
+            if (!candidate.Pending || candidate.Running is not null || _runningOwners.Contains(candidate.OwnerUserId)) continue;
             if (!candidate.Urgent && _busy.ContainsKey(key)) continue;
             if (candidate.DueAt > now)
             {
@@ -251,6 +272,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
     private async Task RunAsync(Guid worktree, Entry entry, bool requested, CancellationToken stoppingToken)
     {
         var cancellation = entry.Running!;
+        await Task.Yield(); // started under the scheduler's lock; the analysis itself runs outside it
         try
         {
             await executor.AnalyzeAsync(entry.OwnerUserId, worktree, requested, cancellation.Token);
@@ -271,8 +293,11 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
             {
                 entry.Running = null;
                 if (!entry.Pending && _entries.TryGetValue(worktree, out var current) && current == entry) _entries.Remove(worktree);
+                _runningOwners.Remove(entry.OwnerUserId);
+                _running.Remove(worktree);
             }
             cancellation.Dispose();
+            Signal();
         }
     }
 

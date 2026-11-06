@@ -301,7 +301,7 @@ internal sealed partial record LanguagePackManifest(
                 JsonValueKind.False => false,
                 _ => throw new LanguagePackManifestException(path + ".compile_database", "must be true or false")
             });
-            // The sidecar writes each run's database to ${scratch}/compile-database and maps the gcc
+            // The execution container writes each run's database to ${scratch}/compile-database and maps the gcc
             // parser's relative paths by its entry directory (LanguagePackCompileDatabase).
             if (compileDatabase && (scope != LanguagePackCheckScope.Files || output != LanguagePackCheckOutputs.Gcc
                                     || !args.Contains(LanguagePackCompileDatabase.Argument, StringComparer.Ordinal)

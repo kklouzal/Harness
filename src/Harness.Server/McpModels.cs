@@ -151,7 +151,7 @@ internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> H
     public override string ToString() => $"McpStaticCredential {{ Headers = {Headers.Count}, Token = {(Token is null ? "none" : "[redacted]")} }}";
 }
 
-/// <summary>An owner-registered OAuth client for one server (write-only).</summary>
+/// <summary>An OAuth client an Administrator registered for one server (write-only).</summary>
 internal sealed record McpOAuthClient(string ClientId, string? ClientSecret)
 {
     internal const int MaxClientIdLength = 512;

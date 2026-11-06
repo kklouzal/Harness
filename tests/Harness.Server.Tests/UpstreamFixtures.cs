@@ -233,7 +233,7 @@ internal sealed class FakeGitHubApi : IAsyncDisposable
         internal bool Merged { get; set; }
         internal string? MergeCommit { get; set; }
         internal string Head { get; init; } = "";
-        internal string Base { get; init; } = "";
+        internal string Base { get; set; } = "";
         internal string Title { get; set; } = "";
         internal string? Body { get; set; }
         internal int Version { get; set; }
@@ -524,8 +524,12 @@ internal sealed class FakeUpstreamDirectory : IUpstreamProjectDirectory
         Task.FromResult(ownerUserId == Owner && Projects.TryGetValue(projectId, out var project) ? project : null);
 
     public Task<UpstreamBranchRecord?> FindConversationBranchAsync(Guid ownerUserId, Guid conversationId,
-        CancellationToken cancellationToken) =>
-        Task.FromResult(ownerUserId == Owner && Branches.TryGetValue(conversationId, out var branch) ? branch : null);
+        CancellationToken cancellationToken, string? knownTip = null) =>
+        Task.FromResult(ownerUserId == Owner && Branches.TryGetValue(conversationId, out var branch)
+            ? knownTip is null ? branch : branch with { TipCommit = knownTip } : null);
+
+    public Task<Guid?> FindConversationProjectAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
+        Task.FromResult(ownerUserId == Owner && Branches.TryGetValue(conversationId, out var branch) ? branch.ProjectId : (Guid?)null);
 
     public Task MarkBranchMergedAsync(Guid ownerUserId, Guid projectId, Guid conversationId, string? mergeCommit,
         CancellationToken cancellationToken)

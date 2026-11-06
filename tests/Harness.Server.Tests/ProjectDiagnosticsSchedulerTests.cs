@@ -6,7 +6,7 @@ namespace Harness.Server.Tests;
 
 /// <summary>
 /// The on-demand analysis scheduler (ledger §B1) against a controllable executor: coalescing and
-/// debounce, single flight per worktree, one analysis at a time globally, busy deferral, supersession,
+/// debounce, single flight per worktree, one analysis at a time per owner (owners in parallel, bounded), busy deferral, supersession,
 /// removal and shutdown cancellation, the queue bound, and that requests never block the caller.
 /// </summary>
 public sealed class ProjectDiagnosticsSchedulerTests
@@ -139,7 +139,7 @@ public sealed class ProjectDiagnosticsSchedulerTests
     }
 
     [Fact]
-    public async Task AtMostOneAnalysisRunsGlobally()
+    public async Task AnOwnerRunsOneAnalysisAtATime()
     {
         var (scheduler, executor) = await StartAsync();
         using (scheduler)
@@ -154,6 +154,67 @@ public sealed class ProjectDiagnosticsSchedulerTests
             await WaitAsync(executor.Finished, 4);
             Assert.Equal(worktrees, executor.Calls.Select(call => call.Worktree)); // in request order
             Assert.Equal(1, executor.MaximumConcurrent);
+            await scheduler.StopAsync(Token);
+        }
+    }
+
+    // Each owner's checks run in that owner's own Pod, so one owner's long analysis must not hold up
+    // another's; the server-wide bound still applies.
+    [Fact]
+    public async Task OwnersAnalyseInParallelUpToTheServerBound()
+    {
+        var executor = new GatedExecutor { Gate = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var scheduler = new ProjectDiagnosticsScheduler(executor, NullLogger<ProjectDiagnosticsScheduler>.Instance,
+            new ProjectDiagnosticsSchedulerOptions { ChangeDebounce = TimeSpan.FromMilliseconds(150), MaximumConcurrent = 2 });
+        await scheduler.StartAsync(Token);
+        using (scheduler)
+        {
+            var (a, b, c) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            var (a1, a2, b1, c1) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            scheduler.Request(a, a1, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(a, a2, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(b, b1, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(c, c1, ProjectAnalysisTrigger.Requested);
+            await WaitAsync(executor.Started, 2);
+            await Task.Delay(Settle, Token);
+            // Owner A's first worktree and owner B's run together; A's second waits for A, C for the bound.
+            Assert.Equal(new[] { a1, b1 }.Order(), executor.Calls.Select(call => call.Worktree).Order());
+            Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Activity(a2));
+            Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Activity(c1));
+            executor.Gate.SetResult();
+            await WaitAsync(executor.Finished, 4);
+            Assert.Equal(2, executor.MaximumConcurrent);
+            var order = executor.Calls.Select(call => call.Worktree).ToList();
+            Assert.True(order.IndexOf(a2) > order.IndexOf(a1));
+            await scheduler.StopAsync(Token);
+        }
+    }
+
+    // Spec 16.3: an account that loses its authority loses its analyses, running and queued; nobody else's.
+    [Fact]
+    public async Task ForgettingAnOwnerCancelsAndDropsOnlyThatOwnersAnalyses()
+    {
+        var (scheduler, executor) = await StartAsync();
+        using (scheduler)
+        {
+            executor.Gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+            var (a1, a2, b1) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            scheduler.Request(a, a1, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(a, a2, ProjectAnalysisTrigger.Requested);
+            scheduler.Request(b, b1, ProjectAnalysisTrigger.Requested);
+            await WaitAsync(executor.Started, 2);
+            scheduler.ForgetOwner(a);
+            await WaitAsync(executor.Finished);
+            Assert.Equal([a1], executor.Cancelled);
+            Assert.Equal(ProjectAnalysisActivity.Idle, scheduler.Activity(a1));
+            Assert.Equal(ProjectAnalysisActivity.Idle, scheduler.Activity(a2));
+            Assert.Equal(ProjectAnalysisActivity.Running, scheduler.Activity(b1));
+            executor.Gate.SetResult();
+            await WaitAsync(executor.Finished);
+            await Task.Delay(Settle, Token);
+            Assert.DoesNotContain(executor.Calls, call => call.Worktree == a2);
+            Assert.Equal([a1], executor.Cancelled);
             await scheduler.StopAsync(Token);
         }
     }

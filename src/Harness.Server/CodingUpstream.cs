@@ -15,12 +15,15 @@ internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engin
             ? new(project.Id, project.OwnerUserId, project.Name, project.DefaultBranch)
             : null;
 
+    public async Task<Guid?> FindConversationProjectAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
+        (await store.GetBranchAsync(ownerUserId, conversationId, cancellationToken))?.ProjectId;
+
     public async Task<UpstreamBranchRecord?> FindConversationBranchAsync(Guid ownerUserId, Guid conversationId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? knownTip = null)
     {
         var branch = await store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
         if (branch is null) return null;
-        var tip = await engine.ResolveAsync(branch.ProjectRoot, $"refs/heads/{branch.BranchName}", cancellationToken);
+        var tip = knownTip ?? await engine.ResolveAsync(branch.ProjectRoot, $"refs/heads/{branch.BranchName}", cancellationToken);
         if (tip is null) return null; // Archived after merge or abandonment.
         var summaries = new List<string>();
         await using (var ownerDb = await store.ScopeAsync(ownerUserId, cancellationToken))

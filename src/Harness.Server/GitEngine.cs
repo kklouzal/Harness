@@ -18,10 +18,10 @@ internal sealed record GitInvariantViolation(string Code, string Message);
 
 /// <summary>
 /// Every local git operation of coding projects (PHASE2-DESIGN D1, D2, D3), executed by the
-/// sidecar through <see cref="GitRunnerClient"/>: project setup and maintenance under the project
+/// owner's execution container through <see cref="GitRunnerClient"/>: project setup and maintenance under the project
 /// descriptor, conversation operations under the worktree's build descriptor (Harness-authored
 /// argv with hooks disabled; plan mode restricts the agent, not Harness). Paths given to git are
-/// relative to the descriptor's working directory, so the engine never names sidecar paths.
+/// relative to the descriptor's working directory, so the engine never names execution-container paths.
 /// Change detection goes through the persistent private index <c>harness-index</c> in the
 /// worktree's git directory, reset to HEAD (keeping stat data of unchanged entries) before every capture, so the
 /// branch, the working tree and the agent's own index never move during a snapshot.
@@ -586,7 +586,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     // Runner ---------------------------------------------------------------------------------------
 
     // Every Harness git operation on a project passes the storage gate first: a remote project
-    // whose share is offline is refused before the sidecar touches the tree.
+    // whose share is offline is refused before the execution container touches the tree.
     internal async Task<GitRunResult> RunAsync(ExecRootDescriptor root, IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, string>? environment = null, ReadOnlyMemory<byte> stdin = default,
         CancellationToken token = default, TimeSpan? timeout = null)

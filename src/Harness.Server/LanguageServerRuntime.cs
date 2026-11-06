@@ -5,12 +5,12 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 
 /// <summary>
-/// Execution-sidecar language-server limits. The sidecar has 2 CPU / 3 GiB shared with commands,
+/// Execution-container language-server limits. The execution container has 2 CPU / 3 GiB shared with commands,
 /// PTYs and browsers, so the defaults are conservative: three concurrent (root, pack) sessions,
 /// 1.5 GiB of language-server resident memory in total. A session stays warm for its pack's idle
 /// grace (<c>idle_timeout_minutes</c>, else <see cref="IdleTimeout"/>) so a conversation does not pay
 /// cold starts and re-indexing between turns; memory needs win over warmth: admission evicts the
-/// least recently used idle session, and housekeeping stops idle sessions while the sidecar's
+/// least recently used idle session, and housekeeping stops idle sessions while the execution container's
 /// cgroup working set is above <see cref="MemoryPressureRatio"/> of its limit. Housekeeping runs
 /// only while sessions exist. Each server's own soft limit
 /// comes from its manifest (<c>memory_limit_mib</c>). Project checks run one at a time within
@@ -43,11 +43,11 @@ internal sealed record LanguageRuntimeOptions
     internal TimeSpan MaximumBackoff { get; init; } = TimeSpan.FromSeconds(60);
     internal int MaximumConcurrentFormatters { get; init; } = 2;
     internal bool UseTrustedLauncher { get; init; } = true;
-    internal string ToolsRoot { get; init; } = LanguagePackFiles.SidecarRoot;
+    internal string ToolsRoot { get; init; } = LanguagePackFiles.ExecutionMountRoot;
 }
 
 /// <summary>
-/// An execution root as the sidecar resolved it: a stable key, its directory and, for coding
+/// An execution root as the execution container resolved it: a stable key, its directory and, for coding
 /// worktrees, the sandbox policy every pack process runs under (null: the agent-workspace rules).
 /// </summary>
 internal sealed record LanguageRoot(string Key, string Directory, ExecSandboxPolicy? Policy = null);
@@ -74,7 +74,7 @@ internal sealed class LanguageOperationException(string status, string message) 
 }
 
 /// <summary>
-/// Owns every language-server session in the sidecar: one per (execution root, pack), started on
+/// Owns every language-server session in the execution container: one per (execution root, pack), started on
 /// first use, stopped after <see cref="LanguageRuntimeOptions.IdleTimeout"/>, when its pack is no
 /// longer published, or when a server exceeds its memory limit. Crashes restart with exponential
 /// backoff; too many crashes in the crash window disable the session for that window. Servers are
@@ -325,7 +325,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         return session;
     }
 
-    // A background stop has no requester: an unconfirmed cleanup is reported to the sidecar log,
+    // A background stop has no requester: an unconfirmed cleanup is reported to the execution container log,
     // and the next session sweep continues (one session's failure must not stop the others').
     private async Task StopReportingAsync(LanguageSession session, string reason)
     {
@@ -468,7 +468,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         pack.Manifest.LanguageServer.IdleTimeoutMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : _options.IdleTimeout;
 
     /// <summary>
-    /// The sidecar cgroup's working set as a fraction of its limit: cgroup v2 <c>memory.current</c>
+    /// The execution container's cgroup working set as a fraction of its limit: cgroup v2 <c>memory.current</c>
     /// less the <c>inactive_file</c> page cache of <c>memory.stat</c> (what the kubelet counts as the
     /// working set; the kernel reclaims inactive cache before it OOM-kills), over <c>memory.max</c>.
     /// Without a readable <c>memory.stat</c> the whole usage counts. Null without a readable, finite limit.
@@ -517,9 +517,9 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             {
                 _admission.Release();
             }
-            _logger?.LogInformation("Stopping idle language server session {Session} under sidecar memory pressure ({Pressure:P0})",
+            _logger?.LogInformation("Stopping idle language server session {Session} under execution-container memory pressure ({Pressure:P0})",
                 session.Key, pressure);
-            await StopReportingAsync(session, "the execution sidecar needed its memory");
+            await StopReportingAsync(session, "the owner's execution container needed its memory");
         }
     }
 
@@ -596,7 +596,7 @@ internal static class LanguageProcess
         ExecTool.ApplyEnvironment(startInfo, root.Directory, root.Policy);
         // The pack's own toolchain applies even before it is visible through the published index.
         // Normally already present through the published index; a tools root other than the
-        // sidecar mount (tests) still gets it, after the root's .tools/bin like the command PATH.
+        // execution-container mount (tests) still gets it, after the root's .tools/bin like the command PATH.
         var current = startInfo.Environment["PATH"]!.Split(':').ToList();
         var toolchainPath = pack.Manifest.Toolchain.Path.Select(entry => pack.Manifest.Expand(entry, pack.Directory))
             .Where(entry => !current.Contains(entry, StringComparer.Ordinal)).ToArray();

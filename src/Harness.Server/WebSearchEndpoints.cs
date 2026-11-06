@@ -7,7 +7,7 @@ internal static class WebSearchEndpoints
     {
         app.MapGet("/api/web-search/settings", async (HttpContext context, CurrentIdentity identity, WebSearchService service, CancellationToken token) =>
             await HandleAsync(context, () => service.SettingsAsync(identity.User.Id, token))).RequireAdministrator();
-        app.MapPut("/api/web-search/settings", async (HttpContext context, CurrentIdentity identity, WebSearchService service, CancellationToken token) =>
+        app.MapPut("/api/web-search/settings", async (HttpContext context, WebSearchService service, CancellationToken token) =>
             await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
@@ -20,7 +20,7 @@ internal static class WebSearchEndpoints
                     value.GetProperty("country").GetString()!, value.GetProperty("language").GetString()!,
                     value.TryGetProperty("keyAction", out var action) ? action.GetString()! : "keep",
                     value.TryGetProperty("apiKey", out var key) && key.ValueKind != JsonValueKind.Null ? key.GetString() : null);
-                return await service.UpdateAsync(identity.User.Id, request, token);
+                return await service.UpdateAsync(request, token);
             })).RequireAdministrator();
         app.MapPost("/api/web-search/test", async (HttpContext context, CurrentIdentity identity, WebSearchService service, CancellationToken token) =>
             await HandleAsync(context, async () =>

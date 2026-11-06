@@ -319,6 +319,21 @@ public sealed class McpOAuthPostgreSqlTests
             McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync(complete, new { code = "c", state = "forged" }),
                 HttpStatusCode.Conflict));
 
+            // A response pasted into another server's route is refused there and is still usable where it was started.
+            var other = (await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", new
+            {
+                name = "other",
+                url = fixture.Server.Url.AbsoluteUri,
+                authKind = "oauth",
+                allowPrivateNetwork = true,
+                connectTimeoutSeconds = 10
+            }), HttpStatusCode.Created)).GetProperty("id").GetGuid();
+            var misplaced = await McpOAuthAuthorizationServer.BrowseAsync(await StartAsync(client, id), token);
+            McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{other}/oauth/complete",
+                new { callbackUrl = misplaced.AbsoluteUri }), HttpStatusCode.Conflict));
+            Assert.Equal("connected", (await JsonAsync(await client.PostAsJsonAsync(complete, new { callbackUrl = misplaced.AbsoluteUri }),
+                HttpStatusCode.OK)).GetProperty("server").GetProperty("status").GetString());
+
             // An expired flow is refused even with a genuine response.
             var expiring = await McpOAuthAuthorizationServer.BrowseAsync(await StartAsync(client, id), token);
             await using (var connection = new NpgsqlConnection(connectionString))

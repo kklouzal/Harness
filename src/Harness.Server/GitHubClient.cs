@@ -10,7 +10,6 @@ internal sealed record GitHubRepositoryInfo(
     string Owner,
     string Name,
     string DefaultBranch,
-    bool Private,
     bool Archived,
     bool? CanPush,
     DateTimeOffset? TokenExpiresAt);
@@ -25,8 +24,6 @@ internal sealed record GitHubPullRequest(
     string HtmlUrl,
     string HeadRef,
     string HeadCommit,
-    string BaseRef,
-    string Title,
     string? Body);
 
 /// <summary>Result of a conditional pull-request read: unchanged since <c>ETag</c>, or the new state.</summary>
@@ -120,7 +117,7 @@ internal sealed class GitHubClient : IDisposable
             bool? canPush = root.TryGetProperty("permissions", out var permissions) && permissions.ValueKind == JsonValueKind.Object
                 && permissions.TryGetProperty("push", out var push) && push.ValueKind is JsonValueKind.True or JsonValueKind.False
                 ? push.GetBoolean() : null;
-            return new(owner!, name!, defaultBranch!, root.GetProperty("private").GetBoolean(),
+            return new(owner!, name!, defaultBranch!,
                 root.TryGetProperty("archived", out var archived) && archived.ValueKind == JsonValueKind.True, canPush, expires);
         }
         catch (Exception failure) when (failure is KeyNotFoundException or InvalidOperationException)
@@ -431,17 +428,14 @@ internal sealed class GitHubClient : IDisposable
             var head = value.GetProperty("head");
             var headRef = head.GetProperty("ref").GetString();
             var headCommit = head.GetProperty("sha").GetString();
-            var baseRef = value.GetProperty("base").GetProperty("ref").GetString();
-            var title = value.GetProperty("title").GetString() ?? string.Empty;
             var body = value.TryGetProperty("body", out var text) && text.ValueKind == JsonValueKind.String ? text.GetString() : null;
             if (number < 1 || state is not ("open" or "closed") || !UpstreamRefNames.IsBranch(headRef)
-                || !UpstreamRefNames.IsCommit(headCommit) || !UpstreamRefNames.IsBranch(baseRef)
+                || !UpstreamRefNames.IsCommit(headCommit)
                 || url is null || url.Length > 500 || !url.StartsWith("https://", StringComparison.Ordinal)
                 || mergeCommit is not null && !UpstreamRefNames.IsCommit(mergeCommit))
                 throw Protocol();
             return new(number, state, merged, mergedAt, OptionalTime(value, "closed_at"), mergeCommit, url, headRef!,
-                headCommit!, baseRef!, TextBounds.Truncate(title, MaximumTitleLength),
-                body is { Length: <= MaximumBodyLength } ? body : null);
+                headCommit!, body is { Length: <= MaximumBodyLength } ? body : null);
         }
         catch (Exception failure) when (failure is KeyNotFoundException or InvalidOperationException or FormatException)
         {
