@@ -11,7 +11,7 @@ src/Harness.BrowserRuntime/node_modules/
 web/dist/
 web/*.tsbuildinfo
 
-# Python provider launcher and validation caches
+# Python caches (scripts and tests/provider_interface)
 __pycache__/
 
 # Local environment and editor files
