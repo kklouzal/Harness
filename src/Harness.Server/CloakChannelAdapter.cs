@@ -762,10 +762,10 @@ internal sealed class CloakChannelAdapter(
     public Task DownloadAsync(
         ChannelAccountContext account,
         ChannelAttachmentReference attachment,
-        Stream destination,
+        Func<long, Stream> openDestination,
         CancellationToken cancellationToken) =>
         runtime.DownloadAttachmentAsync(
-            account.Id, attachment, destination, cancellationToken);
+            account.Id, attachment, openDestination, cancellationToken);
 
     internal static ChannelNativeAddress ValidateAddress(
         string conversationKind,
@@ -1929,15 +1929,12 @@ internal sealed partial class CloakBridgeProcess(
 
     internal async Task DownloadAttachmentAsync(
         ChannelAttachmentReference attachment,
-        Stream destination,
+        Func<long, Stream> openDestination,
         CancellationToken cancellationToken)
     {
         using var operation = EnterOperation(cancellationToken);
         cancellationToken = operation.Token;
-        ArgumentNullException.ThrowIfNull(destination);
-        if (!destination.CanWrite)
-            throw new ArgumentException("Attachment destination must be writable.",
-                nameof(destination));
+        ArgumentNullException.ThrowIfNull(openDestination);
         var operationId = Guid.NewGuid();
         var completion = new TaskCompletionSource<AttachmentOperationResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1976,7 +1973,7 @@ internal sealed partial class CloakBridgeProcess(
             await using var source = new FileStream(
                 path, FileMode.Open, FileAccess.Read, FileShare.None,
                 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            await source.CopyToAsync(destination, cancellationToken);
+            await source.CopyToAsync(openDestination(source.Length), cancellationToken);
         }
         catch (TimeoutException exception)
         {

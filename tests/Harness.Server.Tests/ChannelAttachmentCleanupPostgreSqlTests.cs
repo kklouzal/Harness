@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Xunit;
 
@@ -81,8 +82,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
     [Fact]
     public async Task ADownloadedFileIsStagedFromItsDownloadBufferWithoutASecondCopy()
     {
-        // 48 MiB in 64 KiB writes, as the Cloak adapter copies its spool. Writing them into a growing
-        // buffer is the download's own cost; copying the file out of it would add a whole extra copy.
+        // 48 MiB in 64 KiB writes, as the Cloak adapter copies its spool. The adapter states the length first,
+        // so the file lands in one buffer of its size: a growing buffer allocates about 2.7 times the file here
+        // (64 MiB retained), and copying the file out of it would add another whole copy. Allocation over the
+        // download bounds its peak.
         const int size = 48 * 1024 * 1024;
         var content = new byte[size];
         Random.Shared.NextBytes(content);
@@ -92,23 +95,39 @@ public sealed partial class ChannelTransportPostgreSqlTests
             new ChannelNativeAddress("scope", "conversation", null));
         // The fake completes synchronously, so everything below runs and allocates on this thread.
         var before = GC.GetAllocatedBytesForCurrentThread();
-        await capability.DownloadAsync(account, reference, new MemoryStream(), CancellationToken.None);
-        var buffering = GC.GetAllocatedBytesForCurrentThread() - before;
-        before = GC.GetAllocatedBytesForCurrentThread();
         var task = ChannelAttachmentIngressService.DownloadAsync(capability, account, reference, CancellationToken.None);
         var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.True(task.IsCompletedSuccessfully);
         var downloaded = await task;
         Assert.True(content.AsSpan().SequenceEqual(downloaded.Span));
-        Assert.True(allocated < buffering + size / 2,
-            $"Downloading {size} bytes allocated {allocated} bytes; buffering them alone allocates {buffering}.");
+        Assert.True(MemoryMarshal.TryGetArray(downloaded, out var buffer));
+        Assert.Equal(size, buffer.Array!.Length);
+        Assert.True(allocated < size + 64 * 1024,
+            $"Downloading {size} bytes allocated {allocated} bytes; one buffer of the file's size is {size}.");
     }
 
-    private sealed class SynchronousDownload(byte[] content) : IChannelInboundAttachmentsCapability
+    [Fact]
+    public async Task ADownloadMustWriteExactlyTheLengthItStated()
     {
-        public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Stream destination,
+        var account = new ChannelAccountContext(Guid.NewGuid(), Guid.NewGuid(), "test", ChannelConfiguration.Parse("{}"));
+        var reference = new ChannelAttachmentReference("file", "clip.mp4", "file", "video/mp4", null,
+            new ChannelNativeAddress("scope", "conversation", null));
+        Task<ReadOnlyMemory<byte>> Download(long stated, int written) => ChannelAttachmentIngressService.DownloadAsync(
+            new SynchronousDownload(new byte[written], stated), account, reference, CancellationToken.None);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Download(4, 5));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Download(4, 3));
+        Assert.Equal(0, (await Download(0, 0)).Length);
+        var tooLarge = await Assert.ThrowsAsync<ChannelAttachmentTooLargeException>(
+            () => Download(AttachmentLimits.MediaCeilingBytes + 1, 0));
+        Assert.Equal(AttachmentLimits.MediaCeilingBytes + 1, tooLarge.ByteLength);
+    }
+
+    private sealed class SynchronousDownload(byte[] content, long? stated = null) : IChannelInboundAttachmentsCapability
+    {
+        public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Func<long, Stream> openDestination,
             CancellationToken cancellationToken)
         {
+            var destination = openDestination(stated ?? content.Length);
             for (var offset = 0; offset < content.Length; offset += 64 * 1024)
                 destination.Write(content, offset, Math.Min(64 * 1024, content.Length - offset));
             return Task.CompletedTask;

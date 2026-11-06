@@ -722,6 +722,43 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
     }
 
     [Fact]
+    public async Task ADownloadOpensItsDestinationOnceWithTheSpoolLength()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-download-length-").FullName;
+        const string script = """
+            const readline = require('node:readline');
+            const fs = require('node:fs');
+            const emit = value => process.stdout.write(JSON.stringify(value)+'\n');
+            readline.createInterface({input:process.stdin}).on('line', line => {
+              const c = JSON.parse(line);
+              if (c.type === 'stop') { process.exit(0); return; }
+              if (c.type === 'attachment_download') {
+                fs.writeFileSync(c.operationId+'.attachment','spooled bytes');
+                emit({type:'attachment_result', operationId:c.operationId,
+                  succeeded:true, retryable:false, byteLength:13});
+              }
+            });
+            """;
+        var bridge = StartFakeBridge(root, script, _ => Task.CompletedTask);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var destination = new MemoryStream();
+            var lengths = new List<long>();
+            await bridge.DownloadAttachmentAsync(new("file", "file.txt", "file", "text/plain", null,
+                new("server", "channel", null)), length => { lengths.Add(length); return destination; }, deadline.Token);
+            Assert.Equal([13L], lengths);
+            Assert.Equal("spooled bytes"u8.ToArray(), destination.ToArray());
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            Assert.Empty(Directory.EnumerateFiles(root));
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task CancelledDownloadRemovesFileProducedByLateBridgeCompletion()
     {
         var root = Directory.CreateTempSubdirectory("harness-cloak-download-late-").FullName;
@@ -757,7 +794,7 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
             using var caller = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
             using var destination = new MemoryStream();
             var download = bridge.DownloadAttachmentAsync(new("file", "file.txt", "file", "text/plain", 4,
-                new("server", "channel", null)), destination, caller.Token);
+                new("server", "channel", null)), _ => destination, caller.Token);
             await started.Task.WaitAsync(deadline.Token);
             caller.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
