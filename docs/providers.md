@@ -576,7 +576,7 @@ Claude Code provider configurations use that same account. Cancel waits for nati
 termination, and uncertain cleanup prevents a replacement writer. Pending login
 expires after 15 minutes. The account's private state lives in the owner's native
 home. Only the native-worker container of that owner's Pods mounts it; the server
-mounts the parent directory to create and remove homes, and the execution sidecar and
+mounts the parent directory to create and remove homes, and the execution container and
 web container never see it.
 
 Cancellation ends the sign-in interaction; it does not promise credential rollback.

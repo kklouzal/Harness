@@ -8,11 +8,11 @@ Three tools share one managed browser session, split by what the agent is doing 
 - `playwright_act` acts on those element refs: clicks, typing, filling, selecting, drag and drop, uploads and dialogs.
 - `playwright_inspect` is the devtools side: console, network requests, routes and mocks, offline mode, `evaluate`/`run_code`, traces, video and `state_save`/`state_load`.
 
-An action sent to the wrong one of the three is rejected with the name of the tool that has it. All three take the same arguments and run the same way. The browser runs the pinned Playwright CLI and bundled headless Chromium inside the credential-separated execution sidecar. Firefox, WebKit, headed/desktop control, external-browser attachment and runtime browser installation are not supplied capabilities.
+An action sent to the wrong one of the three is rejected with the name of the tool that has it. All three take the same arguments and run the same way. The browser runs the pinned Playwright CLI and bundled headless Chromium inside the credential-separated execution container. Firefox, WebKit, headed/desktop control, external-browser attachment and runtime browser installation are not supplied capabilities.
 
 A native session belongs to a conversation; its optional `session` is a short local alias, not a global name. Operations are serialized per session. Limits are two native sessions per conversation and eight runtime-wide. **Idle lifetime defaults to 30 minutes**; `open` and `state_load` accept 1–120 minutes. A one-minute sweep closes eligible idle sessions after their current action settles.
 
-`state_save`/`state_load` preserve cookies and local storage where appropriate. Loading can reopen a reaped session, but cannot restore tabs, navigation history or interrupted work. Restoring a newly opened session unsuccessfully triggers exact cleanup. A sidecar restart ends all live sessions.
+`state_save`/`state_load` preserve cookies and local storage where appropriate. Loading can reopen a reaped session, but cannot restore tabs, navigation history or interrupted work. Restoring a newly opened session unsuccessfully triggers exact cleanup. An execution container restart ends all live sessions.
 
 When the named session is not open (never opened, closed, idle-expired or lost to a runtime restart):
 
@@ -84,7 +84,7 @@ Use the returned exec job ID with `exec_cancel` when finished. Choose a differen
 
 The browser receives no Harness server, database, identity, channel or Codex credentials. It shares the agent filesystem authority and network environment of exec. Profiles, saved state, downloaded files and `.home` credentials can be sensitive.
 
-Chromium’s namespace sandbox is explicitly disabled under the hardened container profile; the execution sidecar is the enclosing boundary. It is **not** a VM or tenant boundary. Hostile browsing or private-network restrictions require operator-enforced egress and stronger outer isolation. Use a separate uncredentialed workspace when a page should not have access to credentials intentionally installed for another task.
+Chromium’s namespace sandbox is explicitly disabled under the hardened container profile; the execution container is the enclosing boundary. It is **not** a VM or tenant boundary. Hostile browsing or private-network restrictions require operator-enforced egress and stronger outer isolation. Use a separate uncredentialed workspace when a page should not have access to credentials intentionally installed for another task.
 
 The native tool intentionally omits global enumeration/termination, runtime installation and GUI debugging. Long-tail page/context operations use the bounded `run_code` seam rather than inflating the recurring tool catalogue.
 

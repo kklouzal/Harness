@@ -213,9 +213,11 @@ spec:
         && variables.hostVolumes.all(v, v.name in variables.expectedHostPaths
           && v.hostPath.path == variables.expectedHostPaths[v.name] && v.hostPath.type == 'Directory')
       message: Host paths must be exactly this owner's leaves.
+    # The policy type checker leaves Quantity fields out of the Pod type ("undefined field 'sizeLimit'" in the policy's
+    # status), so sizeLimit is read through dyn(). A disk-backed emptyDir has no medium key, which has() turns into a denial.
     - expression: >-
         object.spec.volumes.all(v, has(v.hostPath)
-          || (v.name in variables.memoryVolumes && has(v.emptyDir) && v.emptyDir.medium == 'Memory' && has(v.emptyDir.sizeLimit) && v.emptyDir.sizeLimit == variables.memoryVolumes[v.name]))
+          || (v.name in variables.memoryVolumes && has(v.emptyDir) && has(v.emptyDir.medium) && v.emptyDir.medium == 'Memory' && has(dyn(v.emptyDir).sizeLimit) && dyn(v.emptyDir).sizeLimit == variables.memoryVolumes[v.name]))
       message: The only other volumes are bounded memory scratch.
     - expression: >-
         (variables.signIn || (variables.execContainer[0].volumeMounts.size() == size(variables.execMounts)

@@ -16,10 +16,10 @@ The share is mounted **directly at the project directory**,
 
 This is a recorded deviation from the report's wording (`/srv/harness/workspaces/remote/<project-id>`).
 Mounting at `remote/<id>` would need a second layout everywhere a project path is derived, and
-symbolic links cannot bridge the two (the launcher, `openat2` and the sidecar refuse links). With
+symbolic links cannot bridge the two (the launcher, `openat2` and the execution container refuse links). With
 the share at the project path:
 
-- `ExecutionRootLayout`, the sidecar's root descriptors, the launcher's realpath prefix check
+- `ExecutionRootLayout`, the execution container's root descriptors, the launcher's realpath prefix check
   (`/workspaces/projects/<descriptor's project>/`) and Landlock rules are unchanged: a remote
   worktree has exactly the paths of a local one. Landlock was verified on both share types
   (below).
@@ -29,7 +29,7 @@ the share at the project path:
   tool path. A share that itself contains nested exports (NFS `crossmnt`) would make those
   subdirectories refuse tool access with `EXDEV`; export a single filesystem.
 - **No silent fallback.** The unmounted mount point is root-owned mode `0000`. While a share is
-  absent (offline, detached, after a node reboot before remount), the server and sidecar (uid 1654)
+  absent (offline, detached, after a node reboot before remount), the server and the execution container (uid 1654)
   get `EACCES` at the project path instead of writing a local tree that would split the history.
   The helper refuses to mount over a project directory that already has local content.
 - Renames between the share and local storage fail with `EXDEV`; temporary files must be created
@@ -85,8 +85,8 @@ that only this small project, not the Harness server, runs privileged.
 - The helper has no network listener, no Service, no Kubernetes API token and no RBAC. It
   listens on `/run/harness-storage/helper.sock` (host directory shared with the server Pod only),
   directory `0750 root:1654`, socket `0660 root:1654`. At every start it writes a fresh 256-bit token
-  to `/run/harness-storage/token` (`0640 root:1654`); the server re-reads it after a 401. The exec
-  sidecar mounts neither.
+  to `/run/harness-storage/token` (`0640 root:1654`); the server re-reads it after a 401. Owner Pods
+  mount neither.
 - Mount options always include `nosuid,nodev`, so share content cannot carry privilege or devices.
   `noexec` is not set: agents build and run programs in their worktrees.
 
@@ -330,7 +330,7 @@ helper's probe runs in a killable child.
 retransmits and logs "not responding", so they cannot bound a stall. The bound comes from the
 watchdog: a share that stays silent for `ProjectStorage:StallAbortSeconds` (30 s) is force-detached
 (`MNT_FORCE|MNT_DETACH`), which aborts in-flight NFS requests with `EIO`, so blocked threads in the
-server and processes in the sidecar fail clearly instead of hanging. The share is remounted
+server and processes in the execution container fail clearly instead of hanging. The share is remounted
 automatically when it answers again (with backoff from 10 s to 5 minutes for repeated failures).
 
 Measured with `scripts/test-storage-helper` (disposable local containers on Linux 7.0: kernel

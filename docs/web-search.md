@@ -77,7 +77,7 @@ Errors distinguish unconfigured/disabled, invalid arguments, rejected credential
 
 The supplied Compose file mounts a server-only `web-search-data` volume, initialized from the server image. Kubernetes adds a `harness-web-search-state` PV/PVC and mounts it only in the permission initializer and server—not the execution container. Its host path/node affinity follows the existing site-specific deployment and must be adapted for another cluster. Build and select the new application image; merely applying the old pinned image reference does not install the feature. Apply the new storage definition before rolling out the server. No database schema migration is introduced.
 
-State paths inside the configured workspace or execution-control tree are rejected. The runtime never supplies the key to the execution sidecar, model schema, tool arguments, or ordinary settings response. The administrator can still inspect the protected file; do not describe this as a vault or adversarial host defense. Removing an owner from PostgreSQL does not itself erase an old credential backup/file; review and remove orphaned owner files during administrative account decommissioning.
+State paths inside the configured workspace or execution-control tree are rejected. The runtime never supplies the key to the execution container, model schema, tool arguments, or ordinary settings response. The administrator can still inspect the protected file; do not describe this as a vault or adversarial host defense. Removing an owner from PostgreSQL does not itself erase an old credential backup/file; review and remove orphaned owner files during administrative account decommissioning.
 
 ## Verification
 

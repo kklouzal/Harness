@@ -8,7 +8,7 @@ An account can register the SSH hosts its agents may reach on **Devices → SSH*
 
 How Harness handles key material:
 
-- Private keys are encrypted with the [credential key](configuration.md#credential-key), bound to the key's ID. They are never returned, logged or sent to the execution sidecar.
+- Private keys are encrypted with the [credential key](configuration.md#credential-key), bound to the key's ID. They are never returned, logged or sent to the execution container.
 - The page shows each key's public line and fingerprint, and how to install it:
   - Linux: `~/.ssh/authorized_keys`, ideally with a `restrict` prefix;
   - RouterOS: `/user ssh-keys import`;
@@ -90,12 +90,12 @@ The `[Harness SSH hosts]` runtime frame tells a model that has no memory of thes
 
 ```text
 SshService (server: key, pin) ── SSH.NET ── SOCKS5 on 127.0.0.1 (one-time ticket)
-   ── HTTP/1.1 Upgrade on the owner's control socket ──▶ sidecar GET /v1/tcp-relay ── TCP ──▶ host:port
+   ── HTTP/1.1 Upgrade on the owner's control socket ──▶ execution container GET /v1/tcp-relay ── TCP ──▶ host:port
 ```
 
 The TCP connection leaves from the account's execution Pod, so the cluster's network policy decides what SSH can reach: the namespace policy plus the Administrator's [per-account allowlist](api.md#platform-and-settings), exactly as for `exec`. The Pod sees only encrypted bytes.
 
-SSH.NET accepts no custom transport, only a proxy, so the server presents the relay as a loopback SOCKS5 proxy. Each connection must present a single-use ticket, which is a random user and a 32-byte password compared in constant time. The ticket expires after 30 seconds and is bound to one runtime, host and port, and a CONNECT to any other destination is refused. The sidecar route resolves the name through the Pod's resolver. It connects within the requested deadline (at most 30 seconds), and only then answers `101` and copies bytes. It allows at most 32 open relays. `ExecRuntimeClient.ControlProtocolVersion` is 4 for this route.
+SSH.NET accepts no custom transport, only a proxy, so the server presents the relay as a loopback SOCKS5 proxy. Each connection must present a single-use ticket, which is a random user and a 32-byte password compared in constant time. The ticket expires after 30 seconds and is bound to one runtime, host and port, and a CONNECT to any other destination is refused. The execution container route resolves the name through the Pod's resolver. It connects within the requested deadline (at most 30 seconds), and only then answers `101` and copies bytes. It allows at most 32 open relays. `ExecRuntimeClient.ControlProtocolVersion` is 4 for this route.
 
 A run's tool calls use the run's retained execution lease, as `exec` does. Test takes its own lease. Deployments without owner Pods (Compose) report SSH unavailable.
 
@@ -115,7 +115,7 @@ A run's tool calls use the run's retained execution lease, as `exec` does. Test 
 |---|---|
 | `SshKeysTests` | Generated keys and fingerprints against `ssh-keygen`, encrypted imports, refusals, the capture budget |
 | `SshToolTests` | Arguments, target resolution, listing, the frame and its bound, the binding tool catalog, the dispatch refusal |
-| `SshIntegrationTests` | A real unprivileged OpenSSH server through the real relay and sidecar route: exit codes, signals, stderr, a changed host key, auth refused, refused and unresolvable targets, timeouts, cancellation, an unexpected per-host failure, head and tail truncation, RSA host keys, ticket misuse, a wrong destination, a wrong control token |
+| `SshIntegrationTests` | A real unprivileged OpenSSH server through the real relay and execution container's route: exit codes, signals, stderr, a changed host key, auth refused, refused and unresolvable targets, timeouts, cancellation, an unexpected per-host failure, head and tail truncation, RSA host keys, ticket misuse, a wrong destination, a wrong control token |
 | `SshPostgreSqlTests` | Store rules and isolation between owners under the restricted role, and the Devices API end to end with Test and pinning |
 | `RunWorkerPostgreSqlTests` (`Ssh…`, `SwitchedOff…`, `ASubagentChild…`) | The run loop against a real sshd: catalog placement, the frame, fleet results, a changed host key recorded, switched-off tools, subagent inheritance |
 

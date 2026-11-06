@@ -13,6 +13,7 @@
 | Key | Compose environment override | Meaning |
 | --- | --- | --- |
 | `ConnectionStrings:Postgres` | fixed to the Compose PostgreSQL service | PostgreSQL connection string |
+| `ConnectionStrings:PostgresMigration` | fixed to the Compose PostgreSQL service, `migrate-schema` only | the `--migrate` job's connection, as the role that owns the schema; falls back to `ConnectionStrings:Postgres`. Kubernetes gives it its own Secret, so the serving login cannot change the schema ([Private data](architecture.md#private-data)) |
 | `ApiAccess:ProxyKey` | `HARNESS_PROXY_KEY` (required; also given to the web container) | web proxy key: every API request except the health probes must carry it as `X-Harness-Proxy-Key`; required, 32–512 characters of `A-Z a-z 0-9 + / = _ -` ([Trust boundaries](architecture.md#trust-boundaries)) |
 | `ApiAccess:AllowedHosts` | `HARNESS_ALLOWED_HOSTS` (optional) | further hostnames the owner API accepts in `Host`, as a comma-, semicolon- or space-separated list or a configuration array. Loopback names and the managed HTTPS hostname are always accepted; add the address or name you use when binding Compose to a LAN address ([Trust boundaries](architecture.md#trust-boundaries)) |
 | `ApiAccess:CompanionProxyKey` | direct backend key only | companion proxy key: the only key that admits `/api/companion/*`, sent as `X-Harness-Companion-Proxy-Key`, same alphabet as the web proxy key, and it must differ from it. Without it those routes refuse everything, which is every deployment without a companion proxy ([Native companion](companion.md#the-companion-proxy)) |
@@ -44,7 +45,7 @@
 | `Embeddings:Dimensions` | `HARNESS_EMBEDDINGS_DIMENSIONS` | exact model output dimensions, integer 1–4096 |
 | `Embeddings:RequestTimeoutSeconds` | `HARNESS_EMBEDDINGS_TIMEOUT_SECONDS` | embedding request timeout, integer 1–900 |
 | `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; an operator-configured root symlink is accepted, but UUID-derived agent directories may not be symlinks |
-| `Tools:RootPath` | `/var/lib/harness/tools` (Compose and Kubernetes set it explicitly) | absolute; the server-writable language-pack tools volume, mounted read-only into the execution sidecar at `/opt/harness-tools`. Missing or unwritable, installs are refused and the rest of Harness runs. See [Language packs](language-packs.md). |
+| `Tools:RootPath` | `/var/lib/harness/tools` (Compose and Kubernetes set it explicitly) | absolute; the server-writable language-pack tools volume, mounted read-only into each owner Pod's execution container at `/opt/harness-tools`. Missing or unwritable, installs are refused and the rest of Harness runs. See [Language packs](language-packs.md). |
 | `WebPush:PublicKey` | `HARNESS_WEB_PUSH_PUBLIC_KEY` | optional URL-safe base64 VAPID P-256 public key; configure all three Web Push values together |
 | `WebPush:PrivateKey` | `HARNESS_WEB_PUSH_PRIVATE_KEY` | matching URL-safe base64 32-byte VAPID private scalar; server-only secret |
 | `WebPush:Subject` | `HARNESS_WEB_PUSH_SUBJECT` | absolute `https:` or `mailto:` VAPID contact URI |
@@ -53,6 +54,7 @@
 | `ProjectStorage:CredentialPath` | Kubernetes manifest only | server-only directory for SMB credentials (one 0600 file per project); default `/var/lib/harness/storage-credentials`; refused inside workspaces or shared control directories |
 | `ProjectStorage:ProbeIntervalSeconds` | direct backend key only | remote-share probe interval, integer 2–300 (default 10); cached availability older than twice this is re-probed on demand. Also bounds how long a share stays mounted after an Administrator withdraws its [approved root](remote-storage.md#approved-roots) |
 | `ProjectStorage:DeniedNetworks` | Kubernetes manifest only | comma-separated CIDRs no project share server may be in, besides the fixed loopback/link-local/unspecified/multicast/broadcast refusals ([Server addresses](remote-storage.md#server-addresses)); default `172.16.64.0/18,10.96.0.0/12` (this cluster's pod and service networks), `none` for no extra networks. Must equal the helper's `HARNESS_STORAGE_DENIED_NETWORKS` |
+| `ProjectStorage:NodeAddresses` | Kubernetes manifest only | comma-separated cluster node LAN addresses no project share may use, empty by default; only an early field error, because the helper derives its own node's addresses and is authoritative ([Server addresses](remote-storage.md#server-addresses)) |
 | `ProjectStorage:StallAbortSeconds` | direct backend key only | silence after which a remote share is force-detached so blocked operations fail, integer 10–600 (default 30) |
 | `Upstream:CredentialKeyPath` | not in Compose by default | optional absolute path of the server-only key file that encrypts stored credentials (owners' GitHub upstream tokens, shared MCP server headers and tokens); see [Credential key](#credential-key) |
 | `Mcp:OAuth:RedirectUri` | direct backend key only | optional OAuth callback URL for [MCP sign-in](#mcp-oauth): absolute `https://`, or `http://` to a loopback host; overrides the managed HTTPS hostname |
@@ -115,7 +117,7 @@ The first reserved-headroom and summary-target values can be seeded from the dep
 
 Inside its Pod, an execution container always uses `/workspaces` and `/run/harness-exec/{runtime.sock,token}`; the server reaches them through its own view of that generation's control leaf. The server-only credential paths must lie outside the workspace, native-state and control roots, which is checked at start.
 
-The sidecar accepts `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, defaulting to `en_US.UTF-8` and `America/Phoenix`. The locale and IANA zone must exist in its image. Host clock synchronization does not choose either value. Per-agent `$HOME`, `$TMPDIR` and `.tools` are persistent workspace directories; global `/tmp` and `/dev/shm` are bounded volatile mounts.
+Commands get their `LANG`/`LC_ALL` and `TZ` from `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, which the execution image sets to `en_US.UTF-8` and `America/Phoenix`. The admission policy allows owner Pods no other environment, so changing either means rebuilding that image; the locale and IANA zone must exist in it. Host clock synchronization does not choose either value. Per-agent `$HOME`, `$TMPDIR` and `.tools` are persistent workspace directories; global `/tmp` and `/dev/shm` are bounded volatile mounts.
 
 Native CLIs run only in each owner's native worker, at fixed image paths with versions pinned in code and checked at image build ([Native worker](execution.md#owner-pods)); the server has no native configuration, and Compose reports native providers unavailable. The Cloak bridge uses `Channels:Cloak:StatePath`, `NodeExecutablePath`, and `BridgeScriptPath`. These settings are implementation paths, not model-visible credentials. The [Dockerfile](../src/Harness.Server/Dockerfile) and package lockfiles are authoritative for shipped tool versions.
 
@@ -159,7 +161,7 @@ collection and response-authority contract.
 
 ## Logging
 
-The server and execution sidecar share [`appsettings.json`](../src/Harness.Server/appsettings.json): Harness categories log at `Information`, while ASP.NET Core request/endpoint/result logging is limited to `Warning`. Kubelet and Docker rotate container logs by size, so per-request entries for health, readiness and sidecar lifecycle probes would otherwise displace actual warnings within hours. Outbound provider `HttpClient` start/end/failure entries stay at `Information` because they are the only log trace of some transport outages; durable run, maintenance and index records remain the authoritative failure state. Raise a category temporarily with the standard override, for example `Logging__LogLevel__Microsoft.AspNetCore=Information`, rather than editing the image.
+Every mode of the server image (the server, and an owner Pod's execution and native-worker containers) loads [`appsettings.json`](../src/Harness.Server/appsettings.json): Harness categories log at `Information`, while ASP.NET Core request/endpoint/result logging is limited to `Warning`. Kubelet and Docker rotate container logs by size, so per-request entries for health, readiness and owner Pod probes would otherwise displace actual warnings within hours. Outbound provider `HttpClient` start/end/failure entries stay at `Information` because they are the only log trace of some transport outages; durable run, maintenance and index records remain the authoritative failure state. Raise a category temporarily with the standard override, for example `Logging__LogLevel__Microsoft.AspNetCore=Information`, rather than editing the image.
 
 ## Secrets and safe inspection
 
@@ -168,12 +170,6 @@ Provider/channel text and credential fields must decode to valid Unicode without
 Do not put real provider tokens, channel key stores, connection strings, runtime control tokens or private VAPID material in docs, shell history or source control. Some workspace-based tools intentionally keep credentials in the agent’s private home; those backups are credential-bearing. `docker compose config` can expand secrets, so use `--quiet` for structural validation and redact inspected output.
 
 A checked-in deployment describes desired values at its recorded point in history. Check the live service’s effective configuration separately; old incident logs or successful tests do not update a running model process.
-
-## Implementation reference
-
-[`compose.yaml`](../compose.yaml); [`RuntimeSettings.cs`](../src/Harness.Server/RuntimeSettings.cs); [`GoalLedger.cs`](../src/Harness.Server/GoalLedger.cs); [`ProviderRegistry.cs`](../src/Harness.Server/ProviderRegistry.cs); [`SkillStore.cs`](../src/Harness.Server/SkillStore.cs); [`Program.cs`](../src/Harness.Server/Program.cs).
-
-[Documentation index](README.md) · [Project README](../README.md)
 
 ## Settings refresh and effective goal mode
 
@@ -190,7 +186,7 @@ the actual subsequent-call activation policy remain unchanged.
 
 ## Web Search
 
-`WebSearch:StatePath` / `WebSearch__StatePath` selects the server-only credential directory, default `/var/lib/harness/web-search`. The owner saves enablement, key, SafeSearch and locale defaults together through **Settings → Web Search**. This is independent of model-provider and runtime settings and starts disabled. The new persistent volume is not mounted in the execution sidecar. See [Web Search](web-search.md) for storage, deployment, query and quota boundaries.
+`WebSearch:StatePath` / `WebSearch__StatePath` selects the server-only credential directory, default `/var/lib/harness/web-search`. The owner saves enablement, key, SafeSearch and locale defaults together through **Settings → Web Search**. This is independent of model-provider and runtime settings and starts disabled. Its persistent volume is mounted only in the server. See [Web Search](web-search.md) for storage, deployment, query and quota boundaries.
 
 ## MCP OAuth
 
@@ -200,4 +196,10 @@ the actual subsequent-call activation policy remain unchanged.
 
 ## Credential key
 
-`Upstream:CredentialKeyPath` / `Upstream__CredentialKeyPath` names a file holding base64 of 32 random bytes (for example `openssl rand -base64 32`). Harness reads it once and uses it (`CredentialProtector`) to encrypt stored credentials (AES-256-GCM) in PostgreSQL: owners' project upstream tokens, owners' [SSH private keys](ssh.md), and shared [MCP server](mcp.md#credentials) static headers, bearer tokens, OAuth tokens and pre-registered OAuth clients, each bound to its project, key or server. The name predates MCP; one key protects every credential kind. The key never enters the database, the environment of child processes or the execution sidecar. The path must be outside `Workspaces:RootPath` and the execution-control directory, and the file must not be readable by other users; a symbolic link (a Kubernetes Secret mount) is followed. Without it (or while a configured file is absent, such as the optional Kubernetes Secret before it is created; a file provided later is used without a restart), upstreams still work for public repositories (fetch only), but tokens cannot be saved or used (`credentialStorageAvailable: false`, and a new token is refused before it reaches GitHub), MCP servers can be saved only without a credential (`credential_storage_unavailable`), and SSH keys cannot be created (Devices → SSH says why). Replacing the key makes saved tokens unreadable (`credential_key_changed`) until they are entered again; back the key up with the database if tokens should survive a restore. Kubernetes mounts it from the optional `harness-upstream-credential-key` Secret ([runbook](../deploy/kubernetes/README.md#github-upstream-credential-key)); with Compose, bind-mount a private key file read-only into the server service and set the variable. The server needs outbound HTTPS to `github.com` and `api.github.com`. See [GitHub upstream and pull requests](upstream.md).
+`Upstream:CredentialKeyPath` / `Upstream__CredentialKeyPath` names a file holding base64 of 32 random bytes (for example `openssl rand -base64 32`). Harness reads it once and uses it (`CredentialProtector`) to encrypt stored credentials (AES-256-GCM) in PostgreSQL: owners' project upstream tokens, owners' [SSH private keys](ssh.md), and shared [MCP server](mcp.md#credentials) static headers, bearer tokens, OAuth tokens and pre-registered OAuth clients, each bound to its project, key or server. The name predates MCP; one key protects every credential kind. The key never enters the database, the environment of child processes or an owner Pod. The path must be outside `Workspaces:RootPath` and the execution-control directory, and the file must not be readable by other users; a symbolic link (a Kubernetes Secret mount) is followed. Without it (or while a configured file is absent, such as the optional Kubernetes Secret before it is created; a file provided later is used without a restart), upstreams still work for public repositories (fetch only), but tokens cannot be saved or used (`credentialStorageAvailable: false`, and a new token is refused before it reaches GitHub), MCP servers can be saved only without a credential (`credential_storage_unavailable`), and SSH keys cannot be created (Devices → SSH says why). Replacing the key makes saved tokens unreadable (`credential_key_changed`) until they are entered again; back the key up with the database if tokens should survive a restore. Kubernetes mounts it from the optional `harness-upstream-credential-key` Secret ([runbook](../deploy/kubernetes/README.md#github-upstream-credential-key)); with Compose, bind-mount a private key file read-only into the server service and set the variable. The server needs outbound HTTPS to `github.com` and `api.github.com`. See [GitHub upstream and pull requests](upstream.md).
+
+## Implementation reference
+
+[`compose.yaml`](../compose.yaml); [`RuntimeSettings.cs`](../src/Harness.Server/RuntimeSettings.cs); [`GoalLedger.cs`](../src/Harness.Server/GoalLedger.cs); [`ProviderRegistry.cs`](../src/Harness.Server/ProviderRegistry.cs); [`SkillStore.cs`](../src/Harness.Server/SkillStore.cs); [`Program.cs`](../src/Harness.Server/Program.cs).
+
+[Documentation index](README.md) · [Project README](../README.md)

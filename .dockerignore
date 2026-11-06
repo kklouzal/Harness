@@ -21,5 +21,3 @@ src/Harness.Companion/target
 TestResults
 # Review evidence remains in source archives, not the application build context.
 review
-CLEANUP*.md
-REMEDIATION*.md

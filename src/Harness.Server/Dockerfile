@@ -430,25 +430,15 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS final
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
 USER root
+# Only what the server process itself runs: bash for the permission initializer, ffmpeg/ffprobe for video media,
+# git for upstream fetch and push, and GSSAPI for Npgsql. Agent commands run in owner Pods (exec-runtime).
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs \
     && apt-get install -y --no-install-recommends \
         bash \
-        curl \
-        fd-find \
         ffmpeg \
-        file \
         git \
-        jq \
-        less \
         libgssapi-krb5-2 \
-        openssh-client \
-        ripgrep \
-        tree \
-        unzip \
-        xz-utils \
-        zip \
-    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app .

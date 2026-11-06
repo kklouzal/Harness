@@ -114,7 +114,7 @@ No webhook/SDK implementation type leaks into generic inbox/outbox policy. Anoth
 
 The checked-in bridge uses official Cloak SDK **0.7.1** with the qualified injected LiveKit engine **rtc-node 1.2.1 / rtc-ffi-bindings 0.13.1**. That FFI version is the RTC package’s exact upstream dependency; independent newer FFI releases are not interchangeable. Create an account in Settings → Channels, authenticate the intended bot, then configure its exact address bindings and allowed native user IDs. Keep account identity stable: replacing its token with a different bot is not a safe way to reuse its encryption keys.
 
-Account state beneath `Channels:Cloak:StatePath` is isolated per connection, under a namespace directory that names no owner (connections from before connections became global keep their original directory), and contains `token`, `identity.json`, and the SDK’s `keys.json`. Directories are private. On supported Linux, Harness flushes credential/identity files and confirms their directory and ancestor persistence before acknowledging publication or retirement. Inspection confirms existing state before reporting stored authentication as ready; it creates no missing state. A failed sync may leave a visible partial change and reports unavailability, rather than rolling credentials back or replaying the operation. Trusted configured directory links remain supported; private generated owner/account directories cannot be links. Back up identity and keys together, privately. Never mount that state in the execution sidecar or copy one account’s keys into another.
+Account state beneath `Channels:Cloak:StatePath` is isolated per connection, under a namespace directory that names no owner (connections from before connections became global keep their original directory), and contains `token`, `identity.json`, and the SDK’s `keys.json`. Directories are private. On supported Linux, Harness flushes credential/identity files and confirms their directory and ancestor persistence before acknowledging publication or retirement. Inspection confirms existing state before reporting stored authentication as ready; it creates no missing state. A failed sync may leave a visible partial change and reports unavailability, rather than rolling credentials back or replaying the operation. Trusted configured directory links remain supported; private generated owner/account directories cannot be links. Back up identity and keys together, privately. Never mount that state in the execution container or copy one account’s keys into another.
 
 Managed Cloak requires the Linux server itself to be **PID 1 in its supported container PID namespace**, as supplied by the checked-in Docker/Compose/Kubernetes entrypoint. Launch, SDK verification, authentication suspension, prepared keystore creation and destructive account cleanup fail before mutation outside that process lifetime; read-only authentication inspection remains available. Host-PID/shared-PID layouts, init wrappers that make the server non-PID1, and a standalone host restart are not managed-Cloak recovery contracts. Develop the complete managed integration in the server container; isolated low-level native fixtures explicitly own and join their children instead of bypassing the production guard.
 
@@ -233,6 +233,53 @@ You are in a shared conversation where several people talk to you, sometimes at 
 - A message with no prefix did not come from the channel: the agent's owner typed it in the Harness app, or it arrived before this mode was turned on.
 - Use people's names when it helps, and never start your own reply with a prefix.
 ```
+
+## Replies, questions and semantic presentation
+
+Canonical text remains the fallback. Rich adapters can project bounded `ChannelMessagePresentation` sections rather than use provider-specific cards in Core. Tool output and full reasoning are not mirrored indiscriminately. Question controls refer to the exact pending question and are revalidated server-side; a stale card cannot answer a newer question.
+
+Replies preserve the authorized native reply target, origin and normalized mentions. The first response chunk carries the relevant reply/user notification; subsequent chunks do not repeatedly ping. DMs do not need a redundant group mention. Labels are presentation, never ACLs.
+
+Typing and reactions express actual admitted processing phases. Presence is account-level readiness, not a per-conversation execution phase. Indicators must target the exact DM/thread/forum child and stop on the appropriate terminal/cancel path. They are transient presentation and cannot authorize or acknowledge durable work.
+
+### MCP requests for input
+
+When an [MCP server asks for input](mcp.md#elicitation) during a tool call of a run that a text channel message started, Harness also presents the request where that message came from, as a reply to it (like the run's own replies). Runs started elsewhere (the Web, a schedule) and voice turns present nothing in the channel; scheduled runs and subagents decline before anything is shown. The request card in the web UI is always there and is the one place where every request can be answered.
+
+- **Question.** A form of exactly one field that is a choice of 2–10 options or a yes/no (boolean) becomes a question naming the server, `MCP server '<name>' asks: <message>`, with the options (or **Yes** / **No**) followed by **Decline request** and **Cancel request** (two of the twelve choices a question holds). Cloak shows a dropdown; other adapters show the numbered list. The prompt is cut so the card stays within Cloak's limits and option labels are cut at 100 characters; a form whose labels cannot be told apart (ignoring case) is treated like any other form.
+- **Notice.** Any other request (several fields, a text, number or multi-choice field, a URL request) becomes a notice naming the server: it must be answered in the Harness web UI (open the conversation there). A URL request's link never enters the channel, so no channel client can preview or fetch it: any URL in its message is replaced by `[link shown in the Harness web UI]`.
+- Both say when the request is declined if nobody answers (`Mcp:ElicitationTimeoutSeconds`, 10 minutes by default).
+
+Answers go to the request and are never admitted as a turn or as steering:
+
+- An answer is the question's control (it carries the request's id) or, while exactly one question is pending at the address, a reply with its number or its label (ignoring case). Any other text stays an ordinary message, as does every text while two or more questions are pending there (use the controls or the web UI then).
+- An answer is taken at once, even while earlier messages of the address wait for the run that asks (they would otherwise wait until the request expires). Text taken out of order that turns out not to be an answer goes back behind them (`waiting_for_earlier_message`), so FIFO order is kept.
+- The sender must be allowed on the binding and the address must still route to the request's conversation. The answer is recorded `admitted` / `mcp_elicitation_answered` with no run, and Harness confirms it (`Sent “Staging” to MCP server 'deploy'.`, or that the request was declined or cancelled). The request's status, the event's receipt and the confirming reply commit in one transaction, and the server receives the answer only after it: if the inbox's claim on the event was lost meanwhile, nothing is answered and the event is processed again; a retry after a failure either answers or finds the request settled. The confirmation is the only message posted for an answer.
+- A control of a request that is no longer pending (answered in the web UI, expired, its tool call ended, or the conversation was started fresh) is answered `That MCP request for input is no longer pending. Please use the current conversation instead.` and recorded `ignored` / `stale_mcp_elicitation`.
+- **Retiring the question card.** Once a presented request is no longer pending, however it ended (answered here or in the web UI, declined, cancelled, expired, its call ended, or closed when Harness restarted), Harness retires its question card on channels that support it (Cloak): the card keeps its text and loses its controls, the way Cloak retires a card whose control is used, and shows the outcome as its footer and last line (`Request answered`, `Request declined`, `Request cancelled: Harness restarted before an answer.`, `Request expired: Not answered within 10 minutes.`). This is an edit of the card, never a new message. [`ChannelMcpElicitationCardWorker`](../src/Harness.Server/ChannelMcpElicitations.cs) works from the durable rows (a sent question card in `channel_outbox` whose `mcp_elicitations` row is no longer pending or is past its expiry), so it is idempotent and resumes after a restart; a resolution wakes it and it also polls every 15 seconds, which covers a card sent after its request ended. A card is settled (`elicitation_retired_at`) when retired, when the channel can never retire it (gone from the conversation, with the reason in `elicitation_retirement_error`), or after eight failed attempts with backoff; a disconnected account does not use attempts. Notices have no controls and stay as posted, as do question cards on channels without retirement, where a stale control is still answered as above. Retiring is presentation only: it never changes the request or the replies.
+
+## Attachment boundary
+
+Native attachment references are adapter-owned metadata until Core authorizes the source account, route and user. Download/decryption occurs through the bounded transfer contract; accepted files enter the normal immutable attachment pipeline. Metadata alone is not image understanding or transcript content. Unsupported/oversized transfers fail without silently inventing an artifact.
+
+Outbound files come from the exact canonical assistant attachment and target snapshot. They are not selected heuristically from a workspace. Raw credentials/native encryption state stay with the bridge. A confirmed attachment transfer, sent text, partially dispatched multipart reply and uncertain cleanup have different outcomes.
+
+The pinned SDK has documented allocation/cancellation limitations: a bound enforced after the SDK buffers a download is not a pre-allocation memory guarantee; cancellation can remain ambiguous across upload/send/cleanup. These limitations require conservative result reporting, not an assertion that the adapter enforces stronger upstream guarantees than it can.
+
+## Delivery certainty
+
+| Result | Meaning and handling |
+|---|---|
+| `Sent` | Provider-confirmed persistence with the correct native message/route identity; not a human read receipt. |
+| `Retryable` | Known not to have reached the wire; bounded retry is permitted. |
+| `Indeterminate` | Possibly transmitted or partly delivered; do not automatically resend. |
+| `Rejected` / `Failed` | Explicit terminal failure under the adapter contract. |
+
+The outbox records an attempt before send, preserves per-route order and snapshots target/attachments. Only definitely-unsent failures retry, at most eight times with bounded backoff/jitter. Expired `sending` leases become indeterminate rather than retransmitted. A later multipart failure after earlier chunks crossed the wire can make the entire delivery possibly partial.
+
+Cloak’s acknowledgement or matching persisted own-message echo must validate the expected route and ID. Silence/timeout is not an acknowledgement. Unicode-safe chunking stays within wire limits. A historical watermark prevents newly enabled message-granular projection from broadcasting old replies.
+
+Settings shows runtime state and pending/failed/indeterminate counts. Web-originated turns do not fan out simply because a channel shares an agent. Follow-up routing retains the originating channel/scope; a later room or conversation must not receive an earlier task’s delayed reply.
 
 ## Voice
 

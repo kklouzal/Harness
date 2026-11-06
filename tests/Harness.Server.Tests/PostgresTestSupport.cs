@@ -208,6 +208,7 @@ internal sealed class PostgreSqlTheoryAttribute : TheoryAttribute
     public PostgreSqlTheoryAttribute(
         [CallerFilePath] string sourceFilePath = "",
         [CallerLineNumber] int sourceLineNumber = 0)
+        : base(sourceFilePath, sourceLineNumber)
     {
         if (string.IsNullOrWhiteSpace(PostgreSqlFactAttribute.ConnectionString))
             Skip = "Set HARNESS_TEST_POSTGRES to run this PostgreSQL-backed integration test.";

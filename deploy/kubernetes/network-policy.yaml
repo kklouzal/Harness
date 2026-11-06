@@ -20,7 +20,7 @@ metadata:
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
 spec:
-  description: Keep the server Pod (and the agent commands that share its network) away from the Harness web and companion proxies.
+  description: Keep the server Pod and the processes it runs away from the Harness web and companion proxies.
   endpointSelector:
     matchLabels:
       app.kubernetes.io/name: harness
