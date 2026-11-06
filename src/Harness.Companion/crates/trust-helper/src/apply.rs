@@ -37,13 +37,9 @@ fn lock_ledger(paths: &MachinePaths) -> Result<LedgerLock, String> {
     }
 }
 
-/// See the platform implementations: a machine-wide directory must not belong to an ordinary user.
-pub(crate) fn require_machine_owned(directory: &std::path::Path) -> Result<(), String> {
-    platform::require_machine_owned(directory)
-}
-
 /// A file only machine rights write, such as the ledger, or `None` when there is none. On Windows it
-/// must be the machine's own: one an ordinary user made decides nothing here.
+/// must be the machine's own, and only the machine may change it or add to its directory: one an
+/// ordinary user made, may write or could have put there decides nothing here.
 pub(crate) fn read_machine_file(path: &std::path::Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     platform::read_machine_file(path, limit)
 }
@@ -459,18 +455,23 @@ mod platform {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::path::Path;
     use std::process::Command;
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo};
     use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl, INHERIT_ONLY_ACE, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        GetSecurityDescriptorControl, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SetKernelObjectSecurity, UNPROTECTED_DACL_SECURITY_INFORMATION, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL,
-        WRITE_DAC,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        GetFileInformationByHandle, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE, ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
+        MAXIMUM_ALLOWED,
+    };
 
     const TASK: &str = r"Harness Companion\Trust Helper";
     /// SYSTEM and Administrators full control; Users may create files and traverse; CREATOR OWNER
@@ -568,48 +569,129 @@ mod platform {
         format!("{} was not made by Harness setup and may have been planted. An administrator must check it and this computer's trusted roots, and remove it, before Harness trust can be installed.", path.display())
     }
 
-    /// The attributes of an entry this code made, or why it was not: not a link or junction, a file
-    /// with no other name, and owned by SYSTEM or Administrators. Nobody else can make such an owner.
-    fn check_machine_entry(path: &Path, handle: &OwnedHandle) -> Result<BY_HANDLE_FILE_INFORMATION, String> {
-        let raw = handle.as_raw_handle() as HANDLE;
+    /// SYSTEM or Administrators.
+    ///
+    /// # Safety
+    /// `sid` must point to a valid SID.
+    unsafe fn is_machine(sid: PSID) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 || IsWellKnownSid(sid, WinLocalSystemSid) != 0 }
+    }
+
+    /// Rights that change an entry or what it holds: its data or entries, attributes, name, permissions
+    /// or owner. Generic rights count too, though an ACE that applies normally holds them mapped.
+    const WRITE_RIGHTS: u32 =
+        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_DELETE_CHILD | FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED;
+    /// Deny entries only narrow what the allow entries grant.
+    const DENY_TYPES: [u32; 4] = [ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE, ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE];
+
+    /// An entry's owner and permissions, read through its handle and freed when dropped.
+    struct Security {
+        descriptor: PSECURITY_DESCRIPTOR,
+        owner: PSID,
+        dacl: *mut ACL,
+    }
+
+    impl Security {
+        fn of(path: &Path, handle: &OwnedHandle) -> Result<Self, String> {
+            let (mut owner, mut dacl, mut descriptor) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: the handle is valid; on success `owner` and `dacl` point into `descriptor`, which Self frees.
+            let status = unsafe {
+                GetSecurityInfo(handle.as_raw_handle() as HANDLE, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &mut owner, std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut descriptor)
+            };
+            if status != ERROR_SUCCESS {
+                return Err(format!("permissions of {}: error {status}", path.display()));
+            }
+            Ok(Self { descriptor, owner, dacl })
+        }
+
+        /// Nobody else can make SYSTEM or Administrators an owner.
+        fn machine_owned(&self) -> bool {
+            // SAFETY: `owner` is a valid SID inside the descriptor this value holds.
+            unsafe { is_machine(self.owner) }
+        }
+
+        /// Whether anyone but SYSTEM and Administrators may change the entry. An inherit-only entry
+        /// applies to what a directory would contain, not to it. With no DACL, everyone may.
+        fn others_may_write(&self) -> Result<bool, String> {
+            if self.dacl.is_null() {
+                return Ok(true);
+            }
+            // SAFETY: `dacl` is a valid ACL inside the descriptor this value holds.
+            let count = unsafe { (*self.dacl).AceCount };
+            for index in 0..u32::from(count) {
+                let mut ace = std::ptr::null_mut();
+                // SAFETY: the ACL is valid and `index` is below its count.
+                if unsafe { GetAce(self.dacl, index, &mut ace) } == 0 {
+                    return Err(format!("permissions: {}", std::io::Error::last_os_error()));
+                }
+                // SAFETY: every ACE starts with its header, and the system validated the ACL when it was stored.
+                let header = unsafe { std::ptr::read_unaligned(ace.cast::<ACE_HEADER>()) };
+                let kind = u32::from(header.AceType);
+                if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 || DENY_TYPES.contains(&kind) {
+                    continue;
+                }
+                if usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>() {
+                    return Ok(true);
+                }
+                // SAFETY: every ACE type holds its mask right after the header, within the size checked above.
+                let mask = unsafe { std::ptr::read_unaligned(ace.cast::<ACCESS_ALLOWED_ACE>()) }.Mask;
+                if mask & WRITE_RIGHTS == 0 {
+                    continue;
+                }
+                // Only these two kinds name their trustee right after the mask; any other that grants writing is someone else's.
+                let trustee = ace.cast::<u8>().wrapping_add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)).cast();
+                // SAFETY: for these kinds a valid SID starts at `SidStart`, inside the validated ACE.
+                if !(matches!(kind, ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE) && unsafe { is_machine(trustee) }) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    impl Drop for Security {
+        fn drop(&mut self) {
+            // SAFETY: allocated by GetSecurityInfo and freed once.
+            unsafe { LocalFree(self.descriptor as _) };
+        }
+    }
+
+    /// The attributes and permissions of an entry this code made, or why it was not: not a link or
+    /// junction, a file with no other name, and owned by SYSTEM or Administrators.
+    fn check_machine_entry(path: &Path, handle: &OwnedHandle) -> Result<(BY_HANDLE_FILE_INFORMATION, Security), String> {
         // SAFETY: plain data, filled in by the call below.
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: `raw` is a valid handle and `info` a valid out pointer for the call.
-        if unsafe { GetFileInformationByHandle(raw, &mut info) } == 0 {
+        // SAFETY: the handle is valid and `info` a valid out pointer for the call.
+        if unsafe { GetFileInformationByHandle(handle.as_raw_handle() as HANDLE, &mut info) } == 0 {
             return Err(format!("{}: {}", path.display(), std::io::Error::last_os_error()));
         }
         let directory = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || (!directory && info.nNumberOfLinks != 1) {
             return Err(planted(path));
         }
-        let mut owner: PSID = std::ptr::null_mut();
-        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: `raw` is valid; on success `owner` points into `descriptor`, freed below.
-        let status = unsafe { GetSecurityInfo(raw, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut descriptor) };
-        if status != ERROR_SUCCESS {
-            return Err(format!("owner of {}: error {status}", path.display()));
-        }
-        // SAFETY: `owner` is valid while `descriptor` lives.
-        let machine = unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0 || IsWellKnownSid(owner, WinLocalSystemSid) != 0 };
-        // SAFETY: allocated by GetSecurityInfo and used no further.
-        unsafe { LocalFree(descriptor as _) };
-        if !machine {
+        let security = Security::of(path, handle)?;
+        if !security.machine_owned() {
             return Err(planted(path));
         }
-        Ok(info)
+        Ok((info, security))
     }
 
     /// %ProgramData% lets any user create a directory. Its creator stays its owner, and an owner can
     /// always change the permissions back, so a planted one is refused rather than taken over.
     pub fn require_machine_owned(directory: &Path) -> Result<(), String> {
         let handle = open_entry(directory, READ_CONTROL | FILE_READ_ATTRIBUTES, OPEN_EXISTING, None).map_err(|e| format!("{}: {e}", directory.display()))?;
-        if check_machine_entry(directory, &handle)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        if check_machine_entry(directory, &handle)?.0.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(planted(directory));
         }
         Ok(())
     }
 
     /// The machine's file, read through the handle that was checked, so a swapped name cannot matter.
+    /// Its owner alone does not make it the machine's: a file of the machine's that someone else may
+    /// write, moved here from elsewhere on the volume, would hold what they wrote. Nor does a file in
+    /// a directory others may add to, since it may have been put there with its permissions narrowed
+    /// afterwards; [`secure_data_directory`] leaves such a directory so until an administrator acts.
     pub fn read_machine_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
         use std::io::Read;
         let handle = match open_entry(path, GENERIC_READ, OPEN_EXISTING, None) {
@@ -617,7 +699,17 @@ mod platform {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
-        let info = check_machine_entry(path, &handle)?;
+        let (info, security) = check_machine_entry(path, &handle)?;
+        if security.others_may_write()? {
+            return Err(planted(path));
+        }
+        drop(security);
+        let directory = path.parent().ok_or_else(|| planted(path))?;
+        let parent = open_entry(directory, READ_CONTROL | FILE_READ_ATTRIBUTES, OPEN_EXISTING, None).map_err(|e| format!("{}: {e}", directory.display()))?;
+        let (parent_info, parent_security) = check_machine_entry(directory, &parent)?;
+        if parent_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 || parent_security.others_may_write()? {
+            return Err(planted(path));
+        }
         let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 || size > limit {
             return Err("not a regular bounded file".into());
@@ -651,6 +743,13 @@ mod platform {
         let descriptor = Descriptor::new(LOCK_SDDL)?;
         let handle = open_entry(path, GENERIC_READ | GENERIC_WRITE | WRITE_DAC, OPEN_ALWAYS, Some(&descriptor)).map_err(|e| format!("ledger lock: {e}"))?;
         check_machine_entry(path, &handle)?;
+        set_dacl(path, &handle, &descriptor)?;
+        Ok(std::fs::File::from(handle))
+    }
+
+    /// Sets protected permissions through a checked handle; a directory's inheritable entries also
+    /// pass to what it contains.
+    fn set_dacl(path: &Path, handle: &OwnedHandle, descriptor: &Descriptor) -> Result<(), String> {
         // SAFETY: the handle is valid and the DACL points into `descriptor`, alive for the call.
         let status = unsafe {
             SetSecurityInfo(handle.as_raw_handle() as HANDLE, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), descriptor.dacl()?, std::ptr::null())
@@ -658,7 +757,7 @@ mod platform {
         if status != ERROR_SUCCESS {
             return Err(format!("permissions of {}: error {status}", path.display()));
         }
-        Ok(std::fs::File::from(handle))
+        Ok(())
     }
 
     /// Creates `directory` with the machine's owner and `dacl` in one step. False when it already exists.
@@ -685,42 +784,80 @@ mod platform {
         if create_directory(directory, DATA_SDDL)? { Ok(()) } else { require_machine_owned(directory) }
     }
 
-    /// Sets a machine-owned directory's protected permissions through the handle that was checked.
-    fn set_directory_dacl(directory: &Path, dacl: &str) -> Result<(), String> {
+    /// A machine-owned directory, opened to change its permissions.
+    fn open_machine_directory(directory: &Path) -> Result<(OwnedHandle, Security), String> {
         let handle = open_entry(directory, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, OPEN_EXISTING, None).map_err(|e| format!("{}: {e}", directory.display()))?;
-        if check_machine_entry(directory, &handle)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        let (info, security) = check_machine_entry(directory, &handle)?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(planted(directory));
         }
-        let descriptor = Descriptor::new(dacl)?;
-        // SAFETY: the handle is valid and the DACL points into `descriptor`, alive for the call.
-        let status = unsafe {
-            SetSecurityInfo(handle.as_raw_handle() as HANDLE, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), descriptor.dacl()?, std::ptr::null())
-        };
-        if status != ERROR_SUCCESS {
-            return Err(format!("permissions of {}: error {status}", directory.display()));
+        Ok((handle, security))
+    }
+
+    /// Sets a directory's own permissions through its handle. Unlike [`set_dacl`], this passes nothing
+    /// to its entries.
+    fn set_own_dacl(directory: &Path, handle: &OwnedHandle, descriptor: PSECURITY_DESCRIPTOR, protected: bool) -> Result<(), String> {
+        let protection = if protected { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
+        // SAFETY: the handle is valid and `descriptor` is a valid security descriptor for the call.
+        if unsafe { SetKernelObjectSecurity(handle.as_raw_handle() as HANDLE, DACL_SECURITY_INFORMATION | protection, descriptor) } == 0 {
+            return Err(format!("permissions of {}: {}", directory.display(), std::io::Error::last_os_error()));
         }
         Ok(())
     }
 
-    /// An earlier release created this directory with ProgramData's permissions, which let any user
-    /// add files, and set its own only later, so a user may have added something in between. The
-    /// permissions are set again, and everything in it must be the machine's.
-    pub fn secure_data_directory(directory: &Path) -> Result<(), String> {
-        set_directory_dacl(directory, DATA_SDDL)?;
+    /// Every entry must be the machine's, and every file one only the machine may change; with
+    /// `no_files`, any file is refused.
+    fn check_data_entries(directory: &Path, no_files: bool) -> Result<(), String> {
         let reader = std::fs::read_dir(directory).map_err(|e| format!("{}: {e}", directory.display()))?;
         for (index, entry) in reader.enumerate() {
             let path = entry.map_err(|e| format!("{}: {e}", directory.display()))?.path();
             if index >= MAX_DATA_ENTRIES {
                 return Err(planted(&path));
             }
-            let handle = open_entry(&path, READ_CONTROL | FILE_READ_ATTRIBUTES, OPEN_EXISTING, None).map_err(|e| format!("{}: {e}", path.display()))?;
-            check_machine_entry(&path, &handle)?;
+            let entry = open_entry(&path, READ_CONTROL | FILE_READ_ATTRIBUTES, OPEN_EXISTING, None).map_err(|e| format!("{}: {e}", path.display()))?;
+            let (info, security) = check_machine_entry(&path, &entry)?;
+            if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && (no_files || security.others_may_write()?) {
+                return Err(planted(&path));
+            }
         }
         Ok(())
     }
 
+    /// An earlier release created this directory with ProgramData's permissions, which let any user
+    /// add files, and set its own only later, so a user may have added something in between: their
+    /// own file, or a file of the machine's from elsewhere on the volume that they may write.
+    ///
+    /// The directory is closed first, by itself, so nothing is added while its entries are judged
+    /// with the permissions they came with; setting them with inheritance would replace those. Where
+    /// anyone could add files, any file may have been put there and its permissions narrowed after
+    /// it was written, so none is accepted, and a refused directory is left as it was found: the
+    /// ledger in it stays refused (see [`read_machine_file`]) until an administrator removes what was
+    /// named. Only once everything passes do the entries inherit the directory's permissions.
+    pub fn secure_data_directory(directory: &Path) -> Result<(), String> {
+        let (handle, found) = open_machine_directory(directory)?;
+        let others_could_add = found.others_may_write()?;
+        let descriptor = Descriptor::new(DATA_SDDL)?;
+        set_own_dacl(directory, &handle, descriptor.0, true)?;
+        if let Err(refusal) = check_data_entries(directory, others_could_add) {
+            if others_could_add {
+                let (mut control, mut revision) = (0u16, 0u32);
+                // SAFETY: `found` holds a valid descriptor and the out pointers are valid for the call.
+                if unsafe { GetSecurityDescriptorControl(found.descriptor, &mut control, &mut revision) } == 0 {
+                    return Err(format!("{refusal} Its permissions could not be read back: {}", std::io::Error::last_os_error()));
+                }
+                set_own_dacl(directory, &handle, found.descriptor, control & SE_DACL_PROTECTED != 0).map_err(|e| format!("{refusal} Its permissions could not be put back: {e}"))?;
+            }
+            return Err(refusal);
+        }
+        set_dacl(directory, &handle, &descriptor)
+    }
+
     pub fn prepare_spool(spool: &Path) -> Result<(), String> {
-        if create_directory(spool, SPOOL_SDDL)? { Ok(()) } else { set_directory_dacl(spool, SPOOL_SDDL) }
+        if create_directory(spool, SPOOL_SDDL)? {
+            return Ok(());
+        }
+        let (handle, _) = open_machine_directory(spool)?;
+        set_dacl(spool, &handle, &Descriptor::new(SPOOL_SDDL)?)
     }
 
     fn task_xml(helper: &Path) -> String {
@@ -825,13 +962,24 @@ mod windows_tests {
     /// What a standard user's own file is: theirs. This process may name its own account as owner.
     fn give_to_this_user(path: &Path) {
         let user = String::from_utf8(Command::new("whoami").output().unwrap().stdout).unwrap();
-        let status = Command::new("icacls").arg(path).args(["/setowner", user.trim()]).output().unwrap();
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stdout));
+        icacls(path, &["/setowner", user.trim()]);
+    }
+
+    fn icacls(path: &Path, args: &[&str]) {
+        let status = Command::new("icacls").arg(path).args(args).output().unwrap();
+        assert!(status.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&status.stdout));
     }
 
     fn sddl(path: &Path) -> String {
         let out = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-Acl -LiteralPath '{}').Sddl", path.display())]).output().unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// The DACL's entries, without its control flags: setting a directory's own permissions back keeps
+    /// every entry but not the "auto-inherited" flag, which only records how they were last propagated.
+    fn aces(sddl: &str) -> String {
+        let dacl = &sddl[sddl.find("D:").expect("a DACL")..];
+        dacl[dacl.find('(').unwrap_or(dacl.len())..].to_string()
     }
 
     fn assert_machine_only(path: &Path) {
@@ -893,8 +1041,7 @@ mod windows_tests {
         let lock = data.join("trust-ledger.lock");
         drop(platform::open_lock(&lock).unwrap());
         assert!(!sddl(&lock).contains(";BU)"), "{}", sddl(&lock));
-        let status = Command::new("icacls").arg(&lock).args(["/inheritance:e"]).output().unwrap();
-        assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stdout));
+        icacls(&lock, &["/inheritance:e"]);
         assert!(sddl(&lock).contains(";BU)"), "{}", sddl(&lock));
         drop(platform::open_lock(&lock).unwrap());
         assert!(!sddl(&lock).contains(";BU)"), "{}", sddl(&lock));
@@ -921,18 +1068,105 @@ mod windows_tests {
         let dir = tempdir("older");
         let data = dir.join("Harness Companion");
         std::fs::create_dir(&data).unwrap();
-        let granted = Command::new("icacls").arg(&data).args(["/grant", "*S-1-5-32-545:(CI)(AD,WD)"]).output().unwrap();
-        assert!(granted.status.success());
+        icacls(&data, &["/grant", "*S-1-5-32-545:(CI)(AD,WD)"]);
         let planted = data.join("trust-ledger.json");
         std::fs::write(&planted, br#"{"schema":1,"helper_contract":1,"instances":[]}"#).unwrap();
         give_to_this_user(&planted);
+        let found = sddl(&data);
         let error = platform::secure_data_directory(&data).unwrap_err();
         assert!(error.contains("trust-ledger.json") && error.contains("planted"), "{error}");
-        assert_machine_only(&data);
+        assert_eq!(aces(&sddl(&data)), aces(&found), "left as it was found, so what is in it stays refused");
 
         std::fs::remove_file(&planted).unwrap();
         platform::secure_data_directory(&data).unwrap();
         assert_machine_only(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A file of the machine's holds what anyone who may write it wrote, whoever owns it.
+    #[test]
+    fn a_ledger_others_may_write_is_refused() {
+        let dir = tempdir("writable");
+        let data = dir.join("Harness Companion");
+        ensure_machine_directory(&data).unwrap();
+        let ledger = data.join("trust-ledger.json");
+        Ledger::empty().save(&ledger).unwrap();
+        assert!(Ledger::load(&ledger).unwrap().is_some());
+        icacls(&ledger, &["/grant", "*S-1-5-32-545:(W)"]);
+        assert!(sddl(&ledger).starts_with("O:BA"), "{}", sddl(&ledger));
+        let error = Ledger::load(&ledger).unwrap_err();
+        assert!(error.contains("planted"), "{error}");
+        let error = platform::secure_data_directory(&data).unwrap_err();
+        assert!(error.contains("trust-ledger.json") && error.contains("planted"), "{error}");
+
+        // No DACL at all lets everyone write.
+        let null = format!("$a = Get-Acl -LiteralPath '{0}'; $a.SetSecurityDescriptorSddlForm('D:NO_ACCESS_CONTROL'); Set-Acl -LiteralPath '{0}' -AclObject $a", ledger.display());
+        assert!(Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &null]).status().unwrap().success());
+        // Get-Acl shows no DACL part for it.
+        let text = sddl(&ledger);
+        assert!(text.contains("D:NO_ACCESS_CONTROL") || !text.contains("D:"), "{text}");
+        let error = Ledger::load(&ledger).unwrap_err();
+        assert!(error.contains("planted"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A completed earlier install whose folder a user raced: a file of the machine's, from a folder that lets Users change
+    // what it holds, moved in. Its write access is inherited from where it was; passing the folder's own permissions on
+    // before judging it would replace that, and the file would pass.
+    #[test]
+    fn a_moved_in_file_is_judged_by_the_permissions_it_came_with() {
+        let dir = tempdir("moved");
+        let data = dir.join("Harness Companion");
+        ensure_machine_directory(&data).unwrap();
+        let vendor = dir.join("vendor");
+        std::fs::create_dir(&vendor).unwrap();
+        icacls(&vendor, &["/grant", "*S-1-5-32-545:(OI)(CI)(M)"]);
+        let elsewhere = vendor.join("settings.json");
+        std::fs::write(&elsewhere, br#"{"schema":1,"helper_contract":1,"instances":[]}"#).unwrap();
+        icacls(&elsewhere, &["/setowner", "*S-1-5-32-544"]);
+        let ledger = data.join("trust-ledger.json");
+        std::fs::rename(&elsewhere, &ledger).unwrap();
+        let before = sddl(&ledger);
+        assert!(before.starts_with("O:BA") && before.contains(";BU)"), "{before}");
+        let error = platform::secure_data_directory(&data).unwrap_err();
+        assert!(error.contains("trust-ledger.json") && error.contains("planted"), "{error}");
+        assert_eq!(sddl(&ledger), before, "kept as it came, for an administrator to judge");
+        assert_machine_only(&data);
+        let error = Ledger::load(&ledger).unwrap_err();
+        assert!(error.contains("planted"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // An earlier release's folder that let Users add files: a file of the machine's, written there by someone who could
+    // and narrowed to the machine afterwards, shows nothing of that, so no file there is accepted, now or later.
+    #[test]
+    fn no_file_is_accepted_from_a_folder_anyone_could_add_to() {
+        let dir = tempdir("open");
+        let data = dir.join("Harness Companion");
+        std::fs::create_dir(&data).unwrap();
+        icacls(&data, &["/grant", "*S-1-5-32-545:(CI)(AD,WD)"]);
+        let ledger = data.join("trust-ledger.json");
+        std::fs::write(&ledger, br#"{"schema":1,"helper_contract":1,"instances":[]}"#).unwrap();
+        icacls(&ledger, &["/setowner", "*S-1-5-32-544"]);
+        icacls(&ledger, &["/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"]);
+        assert!(sddl(&ledger).starts_with("O:BA") && !sddl(&ledger).contains(";BU)"), "{}", sddl(&ledger));
+        let error = Ledger::load(&ledger).unwrap_err();
+        assert!(error.contains("planted"), "{error}");
+        let found = sddl(&data);
+        for _ in 0..2 {
+            let error = platform::secure_data_directory(&data).unwrap_err();
+            assert!(error.contains("trust-ledger.json") && error.contains("planted"), "{error}");
+            assert_eq!(aces(&sddl(&data)), aces(&found), "left as it was found");
+            let error = Ledger::load(&ledger).unwrap_err();
+            assert!(error.contains("planted"), "{error}");
+        }
+
+        // Once an administrator has removed it, the folder is closed and a ledger written there is the machine's.
+        std::fs::remove_file(&ledger).unwrap();
+        platform::secure_data_directory(&data).unwrap();
+        assert_machine_only(&data);
+        Ledger::empty().save(&ledger).unwrap();
+        assert!(Ledger::load(&ledger).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

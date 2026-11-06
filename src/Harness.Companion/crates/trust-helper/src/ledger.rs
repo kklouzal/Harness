@@ -57,9 +57,6 @@ impl Ledger {
     pub fn load(path: &Path) -> Result<Option<Self>, String> {
         // A directory or file someone else planted, with a forged ledger, would decide what machine rights add.
         let Some(bytes) = crate::apply::read_machine_file(path, MAX_LEDGER_BYTES).map_err(|e| format!("ledger: {e}"))? else { return Ok(None) };
-        if let Some(parent) = path.parent() {
-            crate::apply::require_machine_owned(parent)?;
-        }
         let ledger: Ledger = serde_json::from_slice(&bytes).map_err(|e| format!("ledger: {e}"))?;
         if ledger.schema != SCHEMA {
             return Err(format!("ledger schema {} is not supported", ledger.schema));
