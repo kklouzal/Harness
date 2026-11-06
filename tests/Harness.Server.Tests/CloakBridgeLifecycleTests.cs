@@ -784,6 +784,20 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         }
     }
 
+    // The bridge refuses to start without --expose-gc (bridge.test.mjs): it collects a download's SDK buffers before
+    // reporting the download, so they are gone while Core still holds the download's media lease.
+    [Fact]
+    public void TheBridgeRunsWithGarbageCollectionExposedForItsDownloads()
+    {
+        var settings = new CloakAdapterSettings(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Channels:Cloak:NodeExecutablePath"] = "/usr/local/bin/node",
+            ["Channels:Cloak:BridgeScriptPath"] = "/app/CloakAdapter/bridge.mjs"
+        }).Build());
+        Assert.Equal(["/run/proof", "/usr/local/bin/node", "--expose-gc", "/app/CloakAdapter/bridge.mjs"],
+            CloakBridgeLauncher.BridgeArguments("/run/proof", settings));
+    }
+
     [Fact]
     public async Task ADownloadOpensItsDestinationOnceWithTheSpoolLength()
     {

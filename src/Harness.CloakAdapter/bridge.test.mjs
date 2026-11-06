@@ -3,7 +3,10 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
-import { readFile } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { ChannelType, Client, CloakActionError, CloakRestError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
 import { selectThreadRecoveryMessages } from './thread-recovery.mjs'
 import {
@@ -123,6 +126,7 @@ import {
   configureOutboundAttachmentLimits,
   configureInboundAttachmentLimit,
   attachmentFailureEnvelope,
+  downloadAttachmentToSpool,
   leaveVoiceSession,
   leaveExpectedVoiceRoom,
   voiceCommandChangesRoom,
@@ -4981,6 +4985,29 @@ test('attachment downloads pass the supported 90-second signal and preserve time
   assert.equal('tooLarge' in attachmentFailureEnvelope(command.operationId, expired), false)
 })
 
+// SDK 0.7.1 leaves about three times a downloaded file as garbage, which an idle bridge would keep after Core's media
+// lease ends. The bridge collects it after the spool is written, and after a failed download, before it reports.
+test('an attachment download collects its garbage before it reports its outcome', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cloak-download-'))
+  try {
+    const command = { operationId: '2e3891fa-54e1-468e-88be-16614c51f847', nativeId: 'file', scopeId: 'server' }
+    const spool = join(root, `${command.operationId}.attachment`)
+    const collected = []
+    const collect = () => collected.push(existsSync(spool) ? readFileSync(spool, 'utf8') : null)
+    let result = downloadAttachmentToSpool(command, { user: { id: 'bot' },
+      downloadAttachment: async () => ({ bytes: Buffer.from('file contents') }) }, root, collect)
+    assert.deepEqual(collected, [])
+    assert.deepEqual(await result, { type: 'attachment_result', operationId: command.operationId,
+      succeeded: true, retryable: false, byteLength: 13 })
+    assert.deepEqual(collected, ['file contents'])
+    await rm(spool)
+    result = await downloadAttachmentToSpool(command, { user: { id: 'bot' },
+      downloadAttachment: async () => ({ bytes: Buffer.alloc(INBOUND_ATTACHMENT_MAX_BYTES + 1) }) }, root, collect)
+    assert.equal(result.tooLarge, true)
+    assert.deepEqual(collected, ['file contents', null])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('DM and forum sends validate persisted native routes', async () => {
   const dm = sendFixture({ conversationKind: 'direct', conversationId: 'dm', scopeId: null,
     targetUserId: 'peer' })
@@ -5071,6 +5098,17 @@ async function invalidBridgeInput(payload, keepStdinOpen = false) {
     await closed
   }
 }
+
+// Core starts node with --expose-gc (CloakBridgeLauncher.BridgeArguments); without it a download's memory would
+// outlive its media lease, so a valid startup is refused before the bridge connects anywhere.
+test('a bridge started without exposed garbage collection refuses its startup', async () => {
+  const startup = { mode: 'runtime', token: 'a.b.secret', keystorePath: '/state/keys.json', mediaRoot: '/tmp/media',
+    commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS, inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES }
+  const { code, stdout } = await invalidBridgeInput(`${JSON.stringify(startup)}\n`, true)
+  assert.equal(code, 1)
+  assert.deepEqual(JSON.parse(stdout), { type: 'fatal', category: 'unavailable',
+    error: 'The Cloak bridge must run with node --expose-gc to return attachment download memory.' })
+})
 
 test('a fatal startup closes even while the supervisor keeps its stdin pipe open', async () => {
   const { code, stdout } = await invalidBridgeInput('{"mode":"invalid"}\n', true)

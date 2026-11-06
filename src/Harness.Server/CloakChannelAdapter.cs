@@ -61,6 +61,20 @@ internal sealed class CloakAuthenticationRejectedException(string message)
     : Exception(message);
 
 /// <summary>
+/// What one Cloak attachment download costs the server's memory. SDK 0.7.1 (vendor code, not patched) reads the whole
+/// encrypted body, copies it and decrypts it into a third buffer, so the bridge's peak above idle is at most 32 MiB plus
+/// 6.2 times the file (measured at 1, 25, 64, 128 and 256 MiB: review/whole-audit-20261106/cloak-r6.md). A Cloak
+/// reference states no size, so any download may be a file at the ceiling: about 1.58 GiB. Core's copy and the spool
+/// follow that peak, once the bridge has collected its buffers, and cost less.
+/// </summary>
+internal static class CloakDownloadMemory
+{
+    internal const long PeakBytes = 32L * 1024 * 1024 + 31 * AttachmentLimits.MediaCeilingBytes / 5;
+    // About 284 MiB: two downloads take turns, as does one beside a view of a file over about 228 MiB.
+    internal static readonly long Weight = MediaMemoryGate.WeightOfCost(PeakBytes);
+}
+
+/// <summary>
 /// The one authority for what a Cloak delivery may carry. Cloak's real per-file and storage
 /// limits are the bot owner's subscription tier, which neither SDK 0.7.1 nor any API states in
 /// advance (the server reports them only in a 413), so these stay conservative. The bridge
@@ -767,6 +781,8 @@ internal sealed class CloakChannelAdapter(
         runtime.DownloadAttachmentAsync(
             account.Id, attachment, openDestination, cancellationToken);
 
+    public long DownloadMemoryWeight(ChannelAttachmentReference attachment) => CloakDownloadMemory.Weight;
+
     internal static ChannelNativeAddress ValidateAddress(
         string conversationKind,
         ChannelNativeAddress address)
@@ -828,6 +844,12 @@ internal sealed class CloakBridgeLauncher(
     ILogger<CloakBridgeLauncher> logger) : ICloakBridgeLauncher, IAsyncDisposable
 {
     private const int MaximumProcesses = 16;
+
+    // The supervisor runs node with the bridge. --expose-gc lets the bridge collect a download's buffers before
+    // reporting it, while Core still holds its media lease; the bridge refuses to start without it.
+    internal static string[] BridgeArguments(string proofPath, CloakAdapterSettings settings) =>
+        [proofPath, settings.NodeExecutablePath, "--expose-gc", settings.BridgeScriptPath];
+
     private readonly object _ownershipGate = new();
     private readonly Dictionary<Guid, ProcessReservation> _reservations = [];
     private readonly Dictionary<Guid, SemaphoreSlim> _accountStartGates = [];
@@ -1042,9 +1064,8 @@ internal sealed class CloakBridgeLauncher(
             }
             reservation.Proof = new CloakSettlementFile(mediaRoot);
             reservation.Proof.Initialize();
-            start.ArgumentList.Add(reservation.Proof.Path);
-            start.ArgumentList.Add(settings.NodeExecutablePath);
-            start.ArgumentList.Add(settings.BridgeScriptPath);
+            foreach (var argument in BridgeArguments(reservation.Proof.Path, settings))
+                start.ArgumentList.Add(argument);
             if (!process.Start())
                 throw new ChannelAuthenticationUnavailableException(
                     "The Cloak adapter bridge could not be started.");

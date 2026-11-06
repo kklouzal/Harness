@@ -3624,6 +3624,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
             if (BeforeDownload is not null) await BeforeDownload(cancellationToken);
             await openDestination(Bytes.Length).WriteAsync(Bytes, cancellationToken);
         }
+
+        // Like Cloak's references, these state no size.
+        internal long MemoryWeight { get; init; } = AttachmentLimits.MediaCeilingBytes;
+        public long DownloadMemoryWeight(ChannelAttachmentReference attachment) => MemoryWeight;
     }
 
     private sealed class RecordingTypingPlugin :

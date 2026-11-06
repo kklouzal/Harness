@@ -97,6 +97,27 @@ public sealed class MediaMemoryGateTests
         foreach (var task in waiting) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
     }
 
+    // A Cloak download costs the server about 1.58 GiB at the ceiling, more per file byte than a view (1.46 GiB), so
+    // it leases its cost in the budget's view units: two at once, or one beside a view at the ceiling, would pass the
+    // ~2.9 GiB two views reach. Smaller media still runs beside it.
+    [Fact]
+    public async Task ACloakDownloadLeasesItsMeasuredCostSoItTakesTurnsWithAnotherOrACeilingView()
+    {
+        Assert.Equal(AttachmentLimits.MediaCeilingBytes, MediaMemoryGate.WeightOfCost(MediaMemoryGate.CeilingViewCostBytes));
+        Assert.True(CloakDownloadMemory.Weight * MediaMemoryGate.CeilingViewCostBytes
+            >= CloakDownloadMemory.PeakBytes * AttachmentLimits.MediaCeilingBytes);
+        var gate = new MediaMemoryGate();
+        using (var download = await gate.AcquireAsync(CloakDownloadMemory.Weight, Long, Token))
+        {
+            Assert.NotNull(download);
+            Assert.Null(await gate.AcquireAsync(CloakDownloadMemory.Weight, TimeSpan.FromMilliseconds(20), Token));
+            Assert.Null(await gate.AcquireAsync(AttachmentLimits.MediaCeilingBytes, TimeSpan.FromMilliseconds(20), Token));
+            using var view = await gate.AcquireAsync(200 * MiB, TimeSpan.FromMilliseconds(20), Token);
+            Assert.NotNull(view);
+        }
+        Assert.Equal(0, gate.HeldBytes);
+    }
+
     [Fact]
     public async Task AFileLargerThanTheBudgetRunsAlone()
     {

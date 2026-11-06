@@ -11,6 +11,18 @@ internal sealed class MediaMemoryGate(long budgetBytes = MediaMemoryGate.Default
     // Two files at the ceiling, as uploads with their multipart overhead. Their measured cost leaves room for
     // the server itself, and their spool stays near half of /tmp.
     internal const long DefaultBudgetBytes = 2 * AttachmentLimits.MaxMultipartBytes;
+    // The budget counts file bytes at the costliest step it was sized for, a view: about 1.46 GiB for a file at the
+    // ceiling, so two views stay near 2.9 GiB. A step that costs more memory per file byte leases WeightOfCost of its
+    // measured cost instead of its file's size (a Cloak download: CloakDownloadMemory), so it bounds no less.
+    internal const long CeilingViewCostBytes = 1460L * 1024 * 1024;
+
+    /// <summary>The weight that bounds a step costing <paramref name="memoryBytes"/> as the budget bounds a view.</summary>
+    internal static long WeightOfCost(long memoryBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(memoryBytes);
+        return checked(memoryBytes * AttachmentLimits.MediaCeilingBytes + CeilingViewCostBytes - 1) / CeilingViewCostBytes;
+    }
+
     internal const int DefaultMaximumWaiters = 32;
     internal const int RetryAfterSeconds = 15;
     // A browser or model waits this long for a turn before being told to retry.

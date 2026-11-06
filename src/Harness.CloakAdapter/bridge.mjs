@@ -4570,16 +4570,32 @@ export function attachmentFailureEnvelope(operationId, reason) {
     ...(reason?.tooLarge === true ? { tooLarge: true, observedByteLength: reason.observedByteLength } : {}) }
 }
 
-async function handleAttachmentDownload(command) {
+// Downloads one attachment into its spool and returns the result envelope. SDK 0.7.1's buffers (the body, its copy and
+// the decryption, about six times the file at the peak) are garbage by then, but an idle bridge would keep about three
+// times the file until some later collection, after Core's media lease for the download has ended. So they are
+// collected first, while Core still holds the lease (docs/channels.md, "Outbound attachment limits"). A full collection
+// takes a few milliseconds, far less than the download's own synchronous decryption.
+export async function downloadAttachmentToSpool(command, activeClient, root, collectGarbage) {
+  let envelope
   try {
-    const bytes = await downloadAttachmentBytes(command, client)
-    const path = resolve(mediaRoot, `${command.operationId}.attachment`)
-    await writeFile(path, bytes, { flag: 'wx', mode: 0o600 })
-    emit({ type: 'attachment_result', operationId: command.operationId,
-      succeeded: true, retryable: false, byteLength: bytes.length })
+    envelope = { type: 'attachment_result', operationId: command.operationId,
+      succeeded: true, retryable: false, byteLength: await writeAttachmentSpool(command, activeClient, root) }
   } catch (reason) {
-    emit(attachmentFailureEnvelope(command?.operationId, reason))
+    envelope = attachmentFailureEnvelope(command?.operationId, reason)
   }
+  collectGarbage()
+  return envelope
+}
+
+// Its own frame: a suspended async frame still references the file's buffer, so the collection above could not free it.
+async function writeAttachmentSpool(command, activeClient, root) {
+  const bytes = await downloadAttachmentBytes(command, activeClient)
+  await writeFile(resolve(root, `${command.operationId}.attachment`), bytes, { flag: 'wx', mode: 0o600 })
+  return bytes.length
+}
+
+async function handleAttachmentDownload(command) {
+  emit(await downloadAttachmentToSpool(command, client, mediaRoot, globalThis.gc))
 }
 
 async function handleTyping(command) {
@@ -6135,6 +6151,10 @@ function quiesce() {
 
 async function start(raw) {
   const config = parseStartup(raw)
+  // Core starts node with --expose-gc (CloakBridgeLauncher.BridgeArguments); without it a download
+  // would keep its memory past Core's media lease (downloadAttachmentToSpool).
+  if (typeof globalThis.gc !== 'function')
+    throw new Error('The Cloak bridge must run with node --expose-gc to return attachment download memory.')
   seedNativeObservedAt(config.nativeObservedAtFloor)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot

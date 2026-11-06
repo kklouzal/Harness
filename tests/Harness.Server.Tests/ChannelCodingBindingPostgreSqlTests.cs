@@ -562,6 +562,8 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Func<long, Stream> openDestination,
             CancellationToken cancellationToken) => openDestination(AttachmentBytes.Length).WriteAsync(AttachmentBytes, cancellationToken).AsTask();
 
+        public long DownloadMemoryWeight(ChannelAttachmentReference attachment) => AttachmentBytes.Length;
+
         public ChannelPluginDescriptor Descriptor { get; } = new(
             Type,
             "Test coding channel",
