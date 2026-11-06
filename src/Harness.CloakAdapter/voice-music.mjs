@@ -457,30 +457,37 @@ export function createMusicDecoder(path, offsetSeconds, gain, { executable = 'ff
   }
 }
 
-// One spoken reply fed into a mix: its PCM is read ahead into a bounded buffer and handed out one
-// sample at a time. `finished` resolves once the mix has handed out the last sample and the player
-// has captured the chunk holding it; it rejects when the voice cannot be decoded or the mix ends first.
+// One spoken reply fed into a mix: its PCM is read ahead into a bounded buffer and handed out in
+// runs of consecutive samples. `finished` resolves once the mix has handed out the last sample and
+// the player has captured the chunk holding it; it rejects when the voice cannot be decoded or the
+// mix ends first.
 function createMixedSpeech(resource, onStart) {
   const chunks = []
   let head = 0, offset = 0, buffered = 0, done = false, cancelled = false, started = false, wakeReader = null
   let resolve, reject
   const finished = new Promise((res, rej) => { resolve = res; reject = rej })
   void finished.catch(() => {})
+  // The run take() last handed out: samples[start, end) of one buffered chunk.
+  const run = { samples: null, start: 0, end: 0 }
   const speech = {
     finished,
     failed: false,
     // True once every sample has been handed out.
     get drained() { return done && buffered === 0 },
-    next() {
-      if (buffered === 0) return null
+    // Hands out up to `maximum` (at least 1) of the next buffered samples as `run`, all from one
+    // chunk; an empty run when none is buffered. The caller mixes every sample it takes.
+    take(maximum) {
+      if (buffered === 0) { run.start = run.end = 0; return run }
       if (!started) { started = true; onStart?.() }
       const chunk = chunks[head]
-      const sample = chunk[offset++]
-      buffered--
+      const count = Math.min(maximum, chunk.length - offset)
+      run.samples = chunk; run.start = offset; run.end = offset + count
+      offset += count
+      buffered -= count
       if (offset === chunk.length) { chunks[head++] = undefined; offset = 0 }
       if (head > 64) { chunks.splice(0, head); head = 0 }
       if (buffered <= SPEECH_BUFFER_SAMPLES) { const wake = wakeReader; wakeReader = null; wake?.() }
-      return sample
+      return run
     },
     complete() { resolve() },
     fail(reason) {
@@ -517,7 +524,7 @@ export function createVoiceMix(music) {
   const replies = []
   let iterator = null
   let accepting = true, musicDone = false, abandon = false, musicFailed = false, musicFailure
-  let duck = 1, sinceSpeech = DUCK_HOLD_SAMPLES, carriedSpeech = false
+  let duck = 1, sinceSpeech = DUCK_HOLD_SAMPLES
   let captured = []
   const end = () => {
     accepting = false
@@ -553,7 +560,11 @@ export function createVoiceMix(music) {
           return
         }
         chunk ??= new Int16Array(CHUNK_SAMPLES)
-        carriedSpeech = false
+        // The run of replies[0] being mixed in: samples[next, last). Once a reply is mixed in, it is
+        // mixed into every later sample of this chunk (the duck stays at its floor while a reply is
+        // queued), so a run never outlasting the chunk is all played. Only end() (from onStart) can
+        // drop the reply first, and it fails the reply.
+        let samples = null, next = 0, last = 0
         for (let index = 0; index < chunk.length; index++) {
           const target = replies.length > 0 || sinceSpeech < DUCK_HOLD_SAMPLES ? DUCK_GAIN : 1
           if (duck > target) duck = Math.max(target, duck - DUCK_ATTACK_STEP)
@@ -561,10 +572,10 @@ export function createVoiceMix(music) {
           let value = chunk[index] * duck
           const speech = replies[0]
           if (speech && (musicDone || duck <= DUCK_GAIN)) {
-            const sample = speech.next()
-            if (sample !== null) { value += sample; sinceSpeech = 0; carriedSpeech = true }
+            if (next === last) ({ samples, start: next, end: last } = speech.take(chunk.length - index))
+            if (next < last) { value += samples[next++]; sinceSpeech = 0 }
             else sinceSpeech++
-            if (speech.drained) { replies.shift(); captured.push(speech) }
+            if (next === last && speech.drained) { replies.shift(); captured.push(speech) }
           } else sinceSpeech++
           chunk[index] = Math.max(-32_768, Math.min(32_767, Math.round(value)))
         }
@@ -580,8 +591,9 @@ export function createVoiceMix(music) {
   return {
     pcm: pcm(),
     get accepting() { return accepting },
-    // Whether the native queue may still hold reply audio: it must not be dropped.
-    get carriedSpeech() { return carriedSpeech || replies.length > 0 || sinceSpeech < DUCK_HOLD_SAMPLES },
+    // Whether the native queue may still hold reply audio: it must not be dropped. Any chunk that
+    // carried reply audio ended under DUCK_HOLD_SAMPLES after its last reply sample.
+    get carriedSpeech() { return replies.length > 0 || sinceSpeech < DUCK_HOLD_SAMPLES },
     get speaking() { return replies.length > 0 },
     // Adds a reply; null when the mix has already ended.
     add(resource, onStart) {
