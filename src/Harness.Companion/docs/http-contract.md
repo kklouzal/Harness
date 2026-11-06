@@ -44,6 +44,7 @@ A non-JSON error body (a proxy page, or a Harness release predating this feature
 | `proof_invalid` | 400 | renewals: JWS, audience, nonce, claim or replay failure |
 | `challenge_expired` | 400 | renewals |
 | `renewal_conflict` | 409 | renewals: changed CSR under an existing operation |
+| `overload` | 429, retryable | challenges: 16 outstanding for the device, or the proxy's limit per address |
 | `protocol_unsupported` | 426 | connect (or a `refused` frame) |
 | `identity_conflict` | 409, retryable | connect (or a `refused` frame) |
 
@@ -79,7 +80,8 @@ The same operation with the same CSR returns the same result, even after the sec
 
 ## POST /api/companion/certificate-challenges
 
-No client certificate.
+No client certificate. The companion proxy allows 4 a minute after a burst of 4 from one address, and
+answers more with 429 `overload`, retryable after 60 seconds.
 
 Request: `{ "instance_id": "uuid", "device_id": "uuid", "operation_id": "uuid", "csr_sha256": "hex" }`
 

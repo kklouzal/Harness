@@ -485,7 +485,8 @@ public sealed class McpMultiUserPostgreSqlTests
         Assert.Equal(new[] { false, false }, connector.Handlers);
     }
 
-    // Spec 16.3 through the lifecycle's own settlement, so a missing call fails here. A session closed is one a later call has to open again.
+    // Spec 16.3 through the lifecycle's own settlement, so a missing call fails here. An account without authority opens no session; once
+    // active again, a session closed is one its next call has to open again.
     [PostgreSqlFact]
     public async Task AnAccountThatLosesAuthorityLosesOnlyItsOwnSessions()
     {
@@ -502,6 +503,8 @@ public sealed class McpMultiUserPostgreSqlTests
         var connections = factory.Services.GetRequiredService<McpConnectionManager>();
         var lifecycle = factory.Services.GetRequiredService<AccountLifecycle>();
         async Task CallAsync(CurrentUser owner) => Assert.False((await connections.CallAsync(config, owner.Id, "echo", Echo, null, null, Token)).IsError);
+        async Task RefusedAsync(CurrentUser owner) => Assert.Equal("account_inactive",
+            (await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(config, owner.Id, "echo", Echo, null, null, Token))).Code);
         int Initializations() => reference.Methods.Count(method => method == "initialize");
         foreach (var owner in new[] { alice, bob, carol }) await CallAsync(owner);
         var opened = Initializations();
@@ -517,6 +520,9 @@ public sealed class McpMultiUserPostgreSqlTests
         await CallAsync(bob);
         await CallAsync(carol);
         Assert.Equal(opened, Initializations());
+        await RefusedAsync(alice);
+        Assert.Equal(opened, Initializations());
+        await ExecuteAsync("UPDATE users SET state='active' WHERE id=@id", ("id", alice.Id));
         await CallAsync(alice);
         Assert.Equal(opened + 1, Initializations());
 
@@ -525,6 +531,9 @@ public sealed class McpMultiUserPostgreSqlTests
         await lifecycle.SettleOnceAsync(bob.Id, deleting: true, Token);
         await CallAsync(carol);
         Assert.Equal(opened + 1, Initializations());
+        await RefusedAsync(bob);
+        Assert.Equal(opened + 1, Initializations());
+        await ExecuteAsync("UPDATE users SET state='active' WHERE id=@id", ("id", bob.Id));
         await CallAsync(bob);
         Assert.Equal(opened + 2, Initializations());
     }
