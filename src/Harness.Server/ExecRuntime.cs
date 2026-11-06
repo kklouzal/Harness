@@ -146,6 +146,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     internal static readonly TimeSpan RecoveryResponseTimeout = TimeSpan.FromSeconds(40);
     internal static readonly TimeSpan ScopeCloseResponseTimeout = TimeSpan.FromSeconds(35);
     internal const int MaximumFileControlResponseBytes = 4096;
+    // Identity and live-work replies are a few hundred bytes.
+    internal const int MaximumMetadataResponseBytes = 4096;
     internal const int MaximumRuntimeResponseBytes = 1_048_576;
     private static readonly JsonSerializerOptions RuntimeJson = new(JsonSerializerDefaults.Web)
     {
@@ -305,14 +307,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    public async Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken)
-    {
-        await EnsureTokenAsync(cancellationToken);
-        using var response = await _client.GetAsync("v1/live-work", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<ExecLiveWork>(RuntimeJson, cancellationToken)
-            ?? throw new InvalidOperationException("The execution runtime returned no live-work state.");
-    }
+    // The idle review reads this under the owner's gate, and every owner's review waits for it: bounded like other metadata.
+    public Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) =>
+        GetMetadataAsync<ExecLiveWork>("v1/live-work", "live-work state", cancellationToken);
 
     public async Task<(Stream? Stream, TcpRelay.Failure? Failure)> OpenTcpRelayAsync(string host, int port, TimeSpan connectTimeout,
         CancellationToken cancellationToken)
@@ -322,14 +319,19 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         return await TcpRelay.OpenAsync(_socketPath, _client.DefaultRequestHeaders.Authorization!.ToString(), host, port, connectTimeout, cancellationToken);
     }
 
-    internal async Task<ExecRuntimeIdentity> GetIdentityAsync(CancellationToken cancellationToken)
-    {
-        await EnsureTokenAsync(cancellationToken);
-        using var response = await _client.GetAsync("v1/identity", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<ExecRuntimeIdentity>(RuntimeJson, cancellationToken)
-            ?? throw new InvalidOperationException("The execution runtime returned no identity.");
-    }
+    internal Task<ExecRuntimeIdentity> GetIdentityAsync(CancellationToken cancellationToken) =>
+        GetMetadataAsync<ExecRuntimeIdentity>("v1/identity", "identity", cancellationToken);
+
+    private Task<T> GetMetadataAsync<T>(string path, string what, CancellationToken cancellationToken) where T : class =>
+        WithinDeadlineAsync(async token =>
+        {
+            await EnsureTokenAsync(token);
+            using var response = await _client.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, token);
+            response.EnsureSuccessStatusCode();
+            await response.Content.LoadIntoBufferAsync(MaximumMetadataResponseBytes, token);
+            return await response.Content.ReadFromJsonAsync<T>(RuntimeJson, token)
+                ?? throw new InvalidOperationException($"The execution runtime returned no {what}.");
+        }, MetadataResponseTimeout, cancellationToken);
 
     public async Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken)
     {

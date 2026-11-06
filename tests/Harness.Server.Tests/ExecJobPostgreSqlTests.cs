@@ -375,6 +375,44 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         finally { await DeleteSchedulingFixtures(fixture, foreign); }
     }
 
+    // Re-implements IExecRuntime so the cancellation below replaces the interface's default.
+    private sealed class UnansweredCancellationRuntime : NoopExecRuntimeBase, IExecRuntime
+    {
+        public override Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) => Task.FromResult(new ExecLiveWork(0, 0, 0));
+        public Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token) =>
+            Task.FromException<ExecFileControlResult>(new TimeoutException("Execution runtime reply exceeded its operation/transport deadline."));
+    }
+
+    // A runtime that does not answer the cancel/join within its deadline is the documented unconfirmed outcome (409 with the
+    // lease held), not an unhandled failure of the request.
+    [PostgreSqlFact]
+    public async Task ASettlementRequestTheRuntimeDoesNotAnswerInTimeStaysUnconfirmed()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var runtime = new TestExecRuntime(Workspace(fixture));
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, Workspace(fixture), wake, broadcaster, cancellations, execRuntime: runtime);
+            using var worker = Worker(fixture, Workspace(fixture), wake, cancellations, broadcaster, runtime: runtime);
+            var job = await InsertJob(fixture, "printf no-replay");
+            await worker.ClaimAsync();
+            await PersistFixtureFence(fixture, job, runtime.FileExecutionFence);
+            await store.CancelAsync(fixture.UserId, fixture.ConversationId, job, TestContext.Current.CancellationToken);
+            var unanswered = Store(fixture, Workspace(fixture), wake, broadcaster, cancellations, execRuntime: new UnansweredCancellationRuntime());
+
+            var settled = await unanswered.SettleAsync(fixture.UserId, fixture.ConversationId, job, TestContext.Current.CancellationToken);
+            Assert.True(settled.Found);
+            Assert.False(settled.Confirmed);
+            Assert.Contains("unavailable or unconfirmed", settled.Error, StringComparison.Ordinal);
+            Assert.False(await Scalar<bool>(fixture.ConnectionString,
+                "SELECT process_settled_at IS NOT NULL FROM exec_jobs WHERE id=@id", job));
+        }
+        finally { await DeleteSchedulingFixtures(fixture); }
+    }
+
     private static async Task PersistFixtureFence(Fixture fixture, Guid job, ExecFileFence fence)
     {
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);

@@ -143,10 +143,15 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         // What a real Pod gives once it is gone: both sockets refuse. A test keeps them answering to model a process outliving its API object.
         internal bool ComponentsGone { get; set; } = true;
         internal bool FailConnect { get; set; }
-        public Task<OwnerRuntimeConnection> ConnectAsync(Guid owner, Guid generation, string podUid, CancellationToken cancellationToken) =>
-            FailConnect
+        // This owner's Pod accepts the connection and never answers, as a frozen process would.
+        internal Guid? UnansweringOwner { get; set; }
+        public async Task<OwnerRuntimeConnection> ConnectAsync(Guid owner, Guid generation, string podUid, CancellationToken cancellationToken)
+        {
+            if (owner == UnansweringOwner) await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return FailConnect
                 ? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.StartFailed, "no")
-                : Task.FromResult(new OwnerRuntimeConnection(Runtime, Native));
+                : new OwnerRuntimeConnection(Runtime, Native);
+        }
         public Task<bool> BothComponentsGoneAsync(Guid owner, Guid generation, CancellationToken cancellationToken) => Task.FromResult(ComponentsGone);
     }
 
@@ -751,6 +756,30 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         // The pass after it sees only rows, so a sign-in Pod is never taken for a generation.
         await restarted.ReconcileOnceAsync(CancellationToken.None);
         Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(owner, CancellationToken.None))!.State);
+    }
+
+    // Every owner waits for the startup pass, so a Pod that never answers is given up on after the start deadline, as a
+    // start would be, and the others are admitted; it becomes unavailable, which the passes then settle.
+    [PostgreSqlFact]
+    public async Task AnUnansweringPodAtRestartDoesNotHoldBackTheOtherOwners()
+    {
+        await using var fixture = await StartAsync();
+        var frozen = await fixture.OwnerAsync();
+        var other = await fixture.OwnerAsync();
+        await using (await fixture.Coordinator.AcquireAsync(frozen, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        await using (await fixture.Coordinator.AcquireAsync(other, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
+        fixture.Connector.UnansweringOwner = frozen;
+        var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
+            fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
+
+        await restarted.ReconcileAtStartupAsync(CancellationToken.None).WaitAsync(fixture.Settings.StartupDeadline + TimeSpan.FromSeconds(10));
+        Assert.Null(restarted.TryRunning(frozen));
+        var stuck = (await fixture.Store.GetAsync(frozen, CancellationToken.None))!;
+        Assert.Equal(OwnerRuntimeStates.Unavailable, stuck.State);
+        Assert.Equal("reconnect_failed", stuck.ReasonCode);
+        Assert.NotNull(restarted.TryRunning(other));
+        Assert.Equal(OwnerRuntimeStates.Ready, (await fixture.Store.GetAsync(other, CancellationToken.None))!.State);
     }
 
     [PostgreSqlFact]
