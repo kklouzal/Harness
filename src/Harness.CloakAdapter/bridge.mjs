@@ -73,13 +73,15 @@ const DISCONNECT_RECOVERY_PAGE_SIZE = 100
 // SDK 0.7.1 pageHistory still uses strictly-newer timestamp cursors, including for
 // Message cursors, and internally advances after 25-row wire batches. Neither
 // a full SDK page nor a shorter internally-paged result proves tied rows were
-// exhausted. Keep this aligned with the pinned SDK when upgrading it.
-const DISCONNECT_RECOVERY_WIRE_PAGE_SIZE = 25
+// exhausted. A read with this limit is exactly one wire batch, so its caller owns
+// the cursor. Keep this aligned with the pinned SDK when upgrading it.
+const HISTORY_WIRE_PAGE_SIZE = 25
 const VOICE_FOLLOW_RECONCILE_WINDOW_MS = 10_000
 const VOICE_FOLLOW_MIN_POLL_INTERVAL_MS = 1_000
 const MAX_THREAD_DISCOVERY_PAGES = 100
 const MAX_FORUM_ACTIVITY_RECOVERY_PAGES = 100
-const MAX_FORUM_HISTORY_RECOVERY_PAGES = 100
+// Wire pages of one post's history per pass: about 10,000 rows.
+const MAX_FORUM_HISTORY_RECOVERY_PAGES = 400
 const ACTIVITY_PHASE_REACTIONS = Object.freeze({
   seen: '👀', thinking: '🧠', using_tools: '🛠️', compacting: '🗜️', responding: '✍️',
 })
@@ -1408,7 +1410,7 @@ export async function recoverDisconnectWindow(
       const timestamps = messages.map((message) =>
         message?.createdAt instanceof Date ? message.createdAt.getTime() : NaN)
         .filter(Number.isFinite).sort((left, right) => left - right)
-      const firstBoundary = timestamps[DISCONNECT_RECOVERY_WIRE_PAGE_SIZE - 1]
+      const firstBoundary = timestamps[HISTORY_WIRE_PAGE_SIZE - 1]
       if (firstBoundary >= windowStart && firstBoundary <= reconnectedAt)
         timestampBoundaryTargets.add(target)
       const newest = timestamps.length === 0
@@ -3416,19 +3418,31 @@ export function resolveThreadParent(msg, activeClient) {
   return validString(parentId) ? { ...msg, threadParentId: parentId } : msg
 }
 
-export function forumRecoveryBatch(messages, previous) {
-  if (!Array.isArray(messages) || !Number.isFinite(previous))
-    return { messages: [], newest: previous }
+// A forum post's history cursor, { at, seen }: every row older than `at` was read, and of the rows at `at` (a
+// millisecond that more rows can share than one page holds) those named in `seen`, or all of them when `seen` is null.
+// History is read oldest first and strictly after a time, so the next page is read after the time through which every
+// row was read (just before `at` while `seen` names some of its rows) and skips `seen`.
+export const forumHistoryCursor = (at) => ({ at, seen: null })
+const historyReadThrough = (cursor) => cursor.seen === null ? cursor.at : cursor.at - 1
+const historyCursorCovers = (cursor, at, messageId) =>
+  at < cursor.at || at === cursor.at && (cursor.seen === null || cursor.seen.has(messageId))
+
+// The rows of one history page not yet read after `cursor`, oldest first, and the cursor after them.
+export function forumRecoveryBatch(messages, cursor) {
+  if (!Array.isArray(messages) || !Number.isFinite(cursor?.at)) return { messages: [], cursor }
   const selected = []
-  let newest = previous
+  let { at, seen } = cursor
   for (const message of messages) {
     const createdAt = message?.createdAt instanceof Date
       ? message.createdAt.getTime() : NaN
-    if (!Number.isFinite(createdAt) || createdAt <= previous) continue
-    newest = Math.max(newest, createdAt)
+    if (!Number.isFinite(createdAt) || !validString(message.messageId)
+        || historyCursorCovers(cursor, createdAt, message.messageId)) continue
     selected.push(message)
+    if (createdAt > at) { at = createdAt; seen = new Set() }
+    else if (createdAt === at && seen === cursor.seen) seen = new Set(seen)
+    if (createdAt === at) seen.add(message.messageId)
   }
-  return { messages: selected, newest }
+  return { messages: selected, cursor: { at, seen } }
 }
 
 // A thread's or forum post's activity sort key (both carry lastActiveAt and createdAt).
@@ -3620,64 +3634,70 @@ export async function recoverForumTarget(activeClient, target, pollStartedAt, {
     const activeAt = forumPostActivityAt(post)
     if (activeAt === null) continue
     const previous = target.postCursors.get(post.postId)
-      ?? target.scanFloor
-    if (activeAt <= previous) continue
-    let starterObservedAt = previous
+      ?? forumHistoryCursor(target.scanFloor)
+    // A post whose newest activity is the cursor's own millisecond is read again only while
+    // rows of that millisecond may remain.
+    if (activeAt < previous.at || activeAt === previous.at && previous.seen === null) continue
+    let starterObservedAt = null
     if (!target.starterIds.has(post.postId)) {
       const starter = forumStarterMessage(post, activeClient)
       const starterAt = starter?.createdAt instanceof Date
         ? starter.createdAt.getTime() : NaN
       if (starter === null || !Number.isFinite(starterAt)
-          || starterAt <= previous) {
+          || historyCursorCovers(previous, starterAt, starter.messageId)) {
         if (post.starterContent != null) target.starterIds.add(post.postId)
       } else {
         const alreadyObserved = alreadySeen(starter.messageId)
         const accepted = alreadyObserved || ingest(starter)
         target.starterIds.add(post.postId)
-        starterObservedAt = Math.max(starterObservedAt, starterAt)
+        starterObservedAt = starterAt
         if (!alreadyObserved && accepted) recovered++
       }
     }
-    let historyCursor = previous
+    let cursor = previous
     let historyComplete = false
     for (let historyPage = 0;
       historyPage < maximumHistoryPages; historyPage++) {
+      // One wire page each, so this loop owns the cursor (see HISTORY_WIRE_PAGE_SIZE).
       const messages = await activeClient.fetchMessages(
         target.scopeId, target.conversationId, {
-          after: new Date(historyCursor), limit: 100, postId: post.postId,
+          after: new Date(historyReadThrough(cursor)), limit: HISTORY_WIRE_PAGE_SIZE, postId: post.postId,
         })
       if (!isCurrent()) return null
-      if (!Array.isArray(messages) || messages.length > 100)
+      if (!Array.isArray(messages) || messages.length > HISTORY_WIRE_PAGE_SIZE)
         throw new Error('Cloak returned invalid forum history.')
       // Advance only through rows actually observed. Post metadata can
       // commit before its history row, and `after` returns the oldest
       // bounded page first; never jump directly to lastActiveAt.
-      const batch = forumRecoveryBatch(messages, historyCursor)
+      const batch = forumRecoveryBatch(messages, cursor)
       for (const message of batch.messages) {
         if (alreadySeen(message.messageId)) continue
         if (ingest({ ...message, postId: post.postId,
           forumChannelId: target.conversationId })) recovered++
       }
-      if (messages.length < 100) {
-        historyCursor = batch.newest
+      if (messages.length < HISTORY_WIRE_PAGE_SIZE) {
+        // A short page is everything after the cursor, including the rest of its millisecond.
+        cursor = forumHistoryCursor(batch.cursor.at)
         historyComplete = true
         break
       }
-      if (batch.newest <= historyCursor)
+      // A full page that is all rows already read (one millisecond holding a whole page) cannot be passed.
+      if (batch.messages.length === 0)
         throw new Error('Cloak forum history recovery did not advance its cursor.')
-      historyCursor = batch.newest
+      cursor = batch.cursor
     }
     if (historyComplete) {
-      target.postCursors.set(post.postId, Math.max(historyCursor, starterObservedAt))
+      target.postCursors.set(post.postId, starterObservedAt !== null && starterObservedAt > cursor.at
+        ? forumHistoryCursor(starterObservedAt) : cursor)
     } else {
-      // Every full page advanced the cursor, so it is past `previous`. Rows after it are
-      // read on the next pass, oldest first, so none is skipped.
-      target.postCursors.set(post.postId, historyCursor)
-      unfinishedCursor = Math.min(unfinishedCursor, historyCursor)
+      // Every full page advanced the cursor past `previous`. Rows after it, and the rest of its
+      // millisecond, are read on the next pass, oldest first, so none is skipped or repeated.
+      target.postCursors.set(post.postId, cursor)
+      unfinishedCursor = Math.min(unfinishedCursor, historyReadThrough(cursor))
     }
   }
   if (!isCurrent()) return null
-  // The floor stays at or below an unfinished post's cursor: that post's activity is newer, so
+  // The floor stays below an unfinished post's unread rows: that post's activity is newer, so
   // the next listing still returns it and compaction keeps its cursor.
   compactForumRecoveryState(target, posts,
     Math.min(pollStartedAt - FORUM_POLL_OVERLAP_MS, unfinishedCursor))
@@ -3702,7 +3722,7 @@ export function compactForumRecoveryState(target, posts, nextScanFloor) {
     // is lagging behind newer post metadata. Once that window closes, the
     // target-wide floor is the authoritative fallback and per-post state is
     // redundant.
-    if (cursor <= floor && !activePostIds.has(postId)) {
+    if (historyReadThrough(cursor) <= floor && !activePostIds.has(postId)) {
       target.postCursors.delete(postId)
       target.starterIds.delete(postId)
     }
