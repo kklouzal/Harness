@@ -39,14 +39,18 @@ internal static class SshTool
                 match = new { type = "string", minLength = 1, maxLength = 253, description = "list only." },
                 targets = new
                 {
-                    type = "array", minItems = 1, maxItems = MaximumTargets,
+                    type = "array",
+                    minItems = 1,
+                    maxItems = MaximumTargets,
                     items = new { type = "string", minLength = 1, maxLength = 253 },
                     description = "run only: host names, tag:<tag>, all, or a registered address."
                 },
                 command = new { type = "string", minLength = 1, maxLength = MaximumCommandLength, description = "run only." },
                 timeout_seconds = new
                 {
-                    type = "integer", minimum = 1, maximum = MaximumTimeoutSeconds,
+                    type = "integer",
+                    minimum = 1,
+                    maximum = MaximumTimeoutSeconds,
                     description = $"run only: per host, default {DefaultTimeoutSeconds}. A host that runs longer is reported timed_out."
                 }
             },

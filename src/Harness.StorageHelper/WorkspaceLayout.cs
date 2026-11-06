@@ -79,7 +79,7 @@ internal static class WorkspaceLayout
     /// the guard mode. An empty directory the helper did not prepare (for example one the workspace
     /// user created) is replaced, never adopted; local content is never hidden under a share.
     /// </summary>
-    internal static void PrepareMountPoint(StorageHelperOptions options, SafeFileHandle projects, Guid ownerId, Guid projectId)
+    internal static void PrepareMountPoint(StorageHelperOptions options, SafeFileHandle projects, Guid projectId)
     {
         var name = projectId.ToString("D");
         if (Native.TryGetMetadataAt(projects, name) is { } existing)
@@ -163,8 +163,8 @@ internal static class WorkspaceLayout
     private static IEnumerable<string> Entries(SafeFileHandle directory) =>
         System.IO.Directory.EnumerateFileSystemEntries($"/proc/self/fd/{(int)directory.DangerousGetHandle()}");
 
-    private const string UsersName = "users";
-    private const string ProjectsName = "projects";
+    internal const string UsersName = "users";
+    internal const string ProjectsName = "projects";
     // Creation mode until the final owner and mode are set on the open directory.
     private const uint OwnerOnlyMode = 0x1c0; // 0700
 

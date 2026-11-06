@@ -148,8 +148,15 @@ public sealed class SshPostgreSqlTests
 
             using var hostCreated = await client.PostAsJsonAsync("/api/devices/ssh/hosts", new
             {
-                name = "lab", address = "127.0.0.1", port = server.Port, username = server.User,
-                keyId = key.GetProperty("id").GetGuid(), platform = "linux", tags = new[] { "lab" }, notes = "", enabled = true
+                name = "lab",
+                address = "127.0.0.1",
+                port = server.Port,
+                username = server.User,
+                keyId = key.GetProperty("id").GetGuid(),
+                platform = "linux",
+                tags = new[] { "lab" },
+                notes = "",
+                enabled = true
             }, Token);
             Assert.Equal(HttpStatusCode.Created, hostCreated.StatusCode);
             var hostId = (await hostCreated.Content.ReadFromJsonAsync<JsonElement>(Token)).GetProperty("id").GetGuid();

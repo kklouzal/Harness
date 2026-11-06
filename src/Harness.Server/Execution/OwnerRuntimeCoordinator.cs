@@ -609,8 +609,8 @@ internal sealed class OwnerRuntimeCoordinator(
         var generation = Guid.NewGuid();
         var podName = OwnerRuntimeSettings.PodName(owner, generation);
         var deadline = timeProvider.GetUtcNow() + settings.StartupDeadline;
-        var row = await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods, deadline, cancellationToken)
-            ?? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity,
+        if (await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods, deadline, cancellationToken) is null)
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity,
                 "Every execution slot is in use. Try again when another environment has stopped.");
         OwnerRuntimeConnection? connection = null;
         try
