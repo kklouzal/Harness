@@ -140,12 +140,14 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     private readonly TimeProvider _timeProvider = TimeProvider.System;
     internal static readonly TimeSpan MetadataResponseTimeout = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan RuntimeResponseGrace = TimeSpan.FromSeconds(20);
-    // Native registry joins allow 20s, plus 5s to observe their receipt. Startup
-    // additionally permits 10s of socket availability polling and a 5s snapshot.
+    // Native registry joins allow 20s, plus 5s to observe their receipt. Recovery
+    // additionally reads a state snapshot first, within the same 40s.
     internal static readonly TimeSpan FileControlResponseTimeout = TimeSpan.FromSeconds(25);
     internal static readonly TimeSpan RecoveryResponseTimeout = TimeSpan.FromSeconds(40);
     internal static readonly TimeSpan ScopeCloseResponseTimeout = TimeSpan.FromSeconds(35);
     internal const int MaximumFileControlResponseBytes = 4096;
+    // Identity and live-work replies are a few hundred bytes.
+    internal const int MaximumMetadataResponseBytes = 4096;
     internal const int MaximumRuntimeResponseBytes = 1_048_576;
     private static readonly JsonSerializerOptions RuntimeJson = new(JsonSerializerDefaults.Web)
     {
@@ -161,7 +163,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     {
         Volatile.Write(ref _fileFence, null);
         await EnsureTokenAsync(token);
-        using var response = await GetFileRuntimeStateAsync(token);
+        // Not retried: a generation is admitted only after it proved its identity over this socket, so a refusal
+        // here means the component ended, which no wait can change.
+        using var response = await _client.GetAsync("v1/file-executions/state", HttpCompletionOption.ResponseHeadersRead, token);
         var state = await ReadFileControlAsync<ExecFileRuntimeState>(response, token);
         if (state.Fence is null || state.Fence.RuntimeInstanceId == Guid.Empty || state.Fence.Generation < 0
             || state.Fence.Generation == long.MaxValue || state.Capacity is < 1 or > 65_536
@@ -175,23 +179,6 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             throw new JsonException("Background recovery proof does not match its runtime/generation.");
         if (proof.SettlementConfirmed) Volatile.Write(ref _fileFence, proof.Fence);
         return proof;
-    }
-
-    private async Task<HttpResponseMessage> GetFileRuntimeStateAsync(CancellationToken token)
-    {
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                return await _client.GetAsync("v1/file-executions/state", HttpCompletionOption.ResponseHeadersRead, token);
-            }
-            catch (HttpRequestException) when (attempt < 40)
-            {
-                // Startup availability only. No malformed/status reply or
-                // mutating reset/dispatch/cancel request is retried.
-                await Task.Delay(TimeSpan.FromMilliseconds(250), token);
-            }
-        }
     }
 
     public async Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token)
@@ -320,14 +307,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
-    public async Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken)
-    {
-        await EnsureTokenAsync(cancellationToken);
-        using var response = await _client.GetAsync("v1/live-work", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<ExecLiveWork>(RuntimeJson, cancellationToken)
-            ?? throw new InvalidOperationException("The execution runtime returned no live-work state.");
-    }
+    // The idle review reads this under the owner's gate, and every owner's review waits for it: bounded like other metadata.
+    public Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) =>
+        GetMetadataAsync<ExecLiveWork>("v1/live-work", "live-work state", cancellationToken);
 
     public async Task<(Stream? Stream, TcpRelay.Failure? Failure)> OpenTcpRelayAsync(string host, int port, TimeSpan connectTimeout,
         CancellationToken cancellationToken)
@@ -337,14 +319,19 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         return await TcpRelay.OpenAsync(_socketPath, _client.DefaultRequestHeaders.Authorization!.ToString(), host, port, connectTimeout, cancellationToken);
     }
 
-    internal async Task<ExecRuntimeIdentity> GetIdentityAsync(CancellationToken cancellationToken)
-    {
-        await EnsureTokenAsync(cancellationToken);
-        using var response = await _client.GetAsync("v1/identity", HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<ExecRuntimeIdentity>(RuntimeJson, cancellationToken)
-            ?? throw new InvalidOperationException("The execution runtime returned no identity.");
-    }
+    internal Task<ExecRuntimeIdentity> GetIdentityAsync(CancellationToken cancellationToken) =>
+        GetMetadataAsync<ExecRuntimeIdentity>("v1/identity", "identity", cancellationToken);
+
+    private Task<T> GetMetadataAsync<T>(string path, string what, CancellationToken cancellationToken) where T : class =>
+        WithinDeadlineAsync(async token =>
+        {
+            await EnsureTokenAsync(token);
+            using var response = await _client.GetAsync(path, HttpCompletionOption.ResponseHeadersRead, token);
+            response.EnsureSuccessStatusCode();
+            await response.Content.LoadIntoBufferAsync(MaximumMetadataResponseBytes, token);
+            return await response.Content.ReadFromJsonAsync<T>(RuntimeJson, token)
+                ?? throw new InvalidOperationException($"The execution runtime returned no {what}.");
+        }, MetadataResponseTimeout, cancellationToken);
 
     public async Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken)
     {
@@ -500,7 +487,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     }
 
     public Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
-        PostWithinDeadlineAsync<T>(path, request, budget, cancellationToken, waitForAvailability: false);
+        PostWithinDeadlineAsync<T>(path, request, budget, cancellationToken);
 
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
@@ -524,8 +511,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
             "read", agentId, runId, null, sessionId, null, null, null,
             offset, waitSeconds, null, null, null),
-            TimeSpan.FromSeconds(waitSeconds) + MetadataResponseTimeout, cancellationToken,
-            waitForAvailability: false);
+            TimeSpan.FromSeconds(waitSeconds) + MetadataResponseTimeout, cancellationToken);
 
     public async Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
         Guid agentId,
@@ -668,9 +654,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     }
 
     private Task<T> PostWithinDeadlineAsync<T>(string path, object request, TimeSpan budget,
-        CancellationToken caller, bool waitForAvailability = true,
-        Func<string, Exception>? availabilityFailure = null, Action<JsonElement>? validateResponse = null)
-        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, waitForAvailability, availabilityFailure, validateResponse), budget, caller);
+        CancellationToken caller, Func<string, Exception>? availabilityFailure = null, Action<JsonElement>? validateResponse = null)
+        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, availabilityFailure, validateResponse), budget, caller);
 
     private async Task<T> WithinDeadlineAsync<T>(Func<CancellationToken, Task<T>> operation, TimeSpan budget,
         CancellationToken caller)
@@ -688,18 +673,16 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         }
     }
 
+    // Sent at once, never after a liveness poll: the generation proved its identity over this socket before it was
+    // admitted, and nothing restarts its components, so a refused connection means it ended (OwnerRuntimeCoordinator).
     private async Task<T> PostJsonAsync<T>(
         string path,
         object request,
         CancellationToken cancellationToken,
-        bool waitForAvailability = true,
         Func<string, Exception>? availabilityFailure = null,
         Action<JsonElement>? validateResponse = null)
     {
-        if (waitForAvailability)
-            await WaitUntilAvailableAsync(cancellationToken, availabilityFailure);
-        else
-            await EnsureTokenAsync(cancellationToken);
+        await EnsureTokenAsync(cancellationToken);
         using var response = await _client.PostAsJsonAsync(path, request, cancellationToken);
         // Enforce the private wire bound even with an injected HttpClient. More
         // importantly, duplicate case aliases cannot turn conflicting cleanup
@@ -720,26 +703,6 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         return document.RootElement.Deserialize<T>(RuntimeJson)
                ?? throw (availabilityFailure is null ? (Exception)new InvalidOperationException("Execution runtime returned an empty response.")
                    : new JsonException("Execution runtime returned an empty cleanup proof."));
-    }
-
-    private async Task WaitUntilAvailableAsync(CancellationToken cancellationToken,
-        Func<string, Exception>? availabilityFailure = null)
-    {
-        await EnsureTokenAsync(cancellationToken);
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                using var response = await _client.GetAsync("health/live", cancellationToken);
-                if (response.IsSuccessStatusCode) return;
-                var failure = $"Execution runtime health check returned HTTP {(int)response.StatusCode}.";
-                throw availabilityFailure?.Invoke(failure) ?? new InvalidOperationException(failure);
-            }
-            catch (HttpRequestException) when (attempt < 40)
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
-            }
-        }
     }
 
     private async Task EnsureTokenAsync(CancellationToken cancellationToken)

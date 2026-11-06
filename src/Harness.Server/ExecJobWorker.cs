@@ -168,9 +168,9 @@ internal sealed class ExecJobWorker(
         return boundary;
     }
 
-    // One owner's claim. The capacity counts are the shared lanes' occupancy across every owner: the
-    // sidecar's ceiling is instance-wide, and LockAsync holds the count and the claim together. Between
-    // owners the lock is released, so each owner's claim counts again; the ceiling still holds per claim.
+    // One owner's claim. The capacity counts are the shared lanes' occupancy across every owner: the lanes
+    // are installation-wide (ExecJobSchedulingPolicy), and LockAsync holds the count and the claim together.
+    // Between owners the lock is released, so each owner's claim counts again; the ceiling still holds per claim.
     internal const string ClaimSql = $$"""
             -- Holds the account row until this claim commits, so a disablement sees the job it must cancel (spec 16.3).
             WITH authority AS MATERIALIZED (

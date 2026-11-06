@@ -207,13 +207,19 @@ caller-owned without a reply deadline. Interactive actions allow their requested
 wait plus 20 seconds (a project terminal's start waits 0), browser actions 75+20 seconds, PTY reads their requested wait
 plus 5 seconds, and PTY lists 5 seconds. Scoped/startup closure allows 35 seconds,
 file cancellation 25 seconds, and fenced startup recovery 40 seconds, derived
-from the native 20-second join and bounded availability/receipt allowances.
+from the native 20-second join, its receipt and the state snapshot read first.
 An earlier caller deadline still wins. Expiry means the reply is unavailable,
 not that the action was unreceived or processes settled: mutating requests are
 never replayed, and existing scope cleanup or background lease quarantine applies.
+A request is sent at once, with no liveness poll first and no retry of a refused
+connection: a generation is admitted only after both components proved their
+identity over their sockets, and nothing restarts them, so a refusal means the
+generation ended (its work then follows [Owner Pods](#owner-pods)).
 
-The private control protocol is versioned (`ControlProtocolVersion`, currently 3:
-root descriptors on execute/interactive-start and the git runner). Interactive
+The private control protocol is versioned (`ControlProtocolVersion`, currently 4:
+root descriptors on execute/interactive-start and the git runner, and the
+[SSH](ssh.md#how-the-connection-is-made) TCP relay `GET /v1/tcp-relay`); a generation that proves
+another version is refused at connection. Interactive
 start requests may add `retention` and session listings report it; this is
 additive, and the server refuses project terminals from a runtime whose listing
 does not report `window` rather than running them with bounded retention. These private
@@ -271,7 +277,7 @@ Files left there by a crash are removed after 24 hours.
 
 ## Background jobs and wakes
 
-Background admission returns a durable job UUID, not proof of execution or application readiness. The single installation-wide scheduler reserves separate lanes for finite jobs and indefinite services (`timeout_seconds: -1`): defaults are two slots each, a global waiting queue of 64, and 16 outstanding jobs per owner. Both lanes share the execution container's resource ceiling. Admission and claims use serialized durable accounting; lane-local dispatch favors owners/conversations that have waited longest since their last dispatch, with deterministic creation/UUID ties. Capacity exhaustion returns a structured failure without creating a job. Existing jobs are not cancelled or given a new timeout when limits change.
+Background admission returns a durable job UUID, not proof of execution or application readiness. The single installation-wide scheduler reserves separate lanes for finite jobs and indefinite services (`timeout_seconds: -1`): defaults are two slots each, a global waiting queue of 64, and 16 outstanding jobs per owner. The lanes are installation-wide on purpose: they bound the node's aggregate background load across every owner's Pod, which a per-owner multiple of them would not, and each job also runs within its owner's execution container limits. Admission and claims use serialized durable accounting; lane-local dispatch favors owners/conversations that have waited longest since their last dispatch, with deterministic creation/UUID ties. Capacity exhaustion returns a structured failure without creating a job. Existing jobs are not cancelled or given a new timeout when limits change.
 
 Logs live under `.harness/exec-jobs/<conversation-id>/<job-id>/`. Queued jobs survive restart; interrupted dispatched commands are never replayed automatically. A slot remains occupied until authenticated execution-runtime recovery confirms owned processes stopped. Output drain, HTTP cancellation, a terminal database status, or a command exit code alone is insufficient. Unconfirmed cleanup is visible as a held/quarantined lease in the Runtime inspector. **Confirm stopped processes** requests scoped cancellation/join again; it does not rerun the command. Unrecoverable native cleanup requires controlled execution-container recovery, not deleting the job. Conversation/agent/provider and binding mutations retain active-work guards while such leases exist.
 

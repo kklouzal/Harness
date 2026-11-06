@@ -17,7 +17,9 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         { "cancel", false }, { "cancel", true },
         { "finite_background", false }, { "finite_background", true },
         { "close_all", false }, { "close_all", true },
-        { "close_run", false }, { "close_run", true }
+        { "close_run", false }, { "close_run", true },
+        { "live_work", false }, { "live_work", true },
+        { "identity", false }, { "identity", true }
     };
 
     [Theory]
@@ -61,7 +63,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         }
         Assert.True(clock.Last.Disposed);
         if (stream is not null) Assert.True(stream.Disposed);
-        Assert.Equal(operation == "recovery_state" ? 0 : 1,
+        Assert.Equal(operation is "recovery_state" or "live_work" or "identity" ? 0 : 1,
             fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
         if (operation.StartsWith("recovery_", StringComparison.Ordinal)) Assert.Null(fixture.Client.FileExecutionFence);
     }
@@ -124,6 +126,8 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             "stdout.log", "stderr.log", TimeSpan.FromMilliseconds(501), token),
         "close_all" => client.CloseAllInteractiveSessionsAsync(token),
         "close_run" => client.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), token),
+        "live_work" => client.GetLiveWorkAsync(token),
+        "identity" => client.GetIdentityAsync(token),
         _ => throw new ArgumentOutOfRangeException(nameof(operation))
     };
 
@@ -137,6 +141,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         "recovery_state" or "recovery_reset" => ExecRuntimeClient.RecoveryResponseTimeout,
         "cancel" => ExecRuntimeClient.FileControlResponseTimeout,
         "close_all" or "close_run" => ExecRuntimeClient.ScopeCloseResponseTimeout,
+        "live_work" or "identity" => ExecRuntimeClient.MetadataResponseTimeout,
         _ => throw new ArgumentOutOfRangeException(nameof(operation))
     };
 

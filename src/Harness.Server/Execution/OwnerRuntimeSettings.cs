@@ -87,8 +87,8 @@ internal sealed record OwnerRuntimeSettings(
                 $"Execution:ServerControlRoot makes a control socket path longer than {MaximumSocketPathBytes} bytes.");
     }
 
-    internal string ServerOwnerRoot(Guid owner) => Path.Combine(ServerWorkspaceRoot, "users", owner.ToString("D"));
-    internal string HostOwnerRoot(Guid owner) => $"{HostWorkspaceRoot}/users/{owner:D}";
+    internal string ServerOwnerRoot(Guid owner) => Path.Combine(ServerWorkspaceRoot, WorkspaceSettings.UsersDirectory, owner.ToString("D"));
+    internal string HostOwnerRoot(Guid owner) => $"{HostWorkspaceRoot}/{WorkspaceSettings.UsersDirectory}/{owner:D}";
     internal string ServerNativeHome(Guid owner) => Path.Combine(ServerNativeRoot, owner.ToString("D"));
     internal string HostNativeHome(Guid owner) => $"{HostNativeRoot}/{owner:D}";
     internal string ServerControlLeaf(Guid owner, Guid generation, string component) =>

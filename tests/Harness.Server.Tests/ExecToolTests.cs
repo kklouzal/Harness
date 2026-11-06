@@ -411,6 +411,7 @@ public sealed class ExecToolTests : IDisposable
             out _, out error));
         Assert.False(background);
         Assert.False(steerOnComplete);
+        Assert.Null(error);
 
         Assert.False(ExecTool.TryParseArguments(
             "{\"command\":\"pwd\",\"background\":false,\"steer_on_complete\":true}",
@@ -456,7 +457,9 @@ public sealed class ExecToolTests : IDisposable
         Assert.True(ExecTool.TryParseArguments(
             "{\"timeout_seconds\":604800,\"command\":\"printf hello\",\"background\":true}",
             out command, out background, out parallel, out timeout, out error));
+        Assert.Equal("printf hello", command);
         Assert.True(background);
+        Assert.False(parallel);
         Assert.Equal(604800, timeout);
         Assert.Null(error);
 

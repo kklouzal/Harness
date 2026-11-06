@@ -649,10 +649,10 @@ internal sealed partial class BashCommandAnalyzer
                 UnwrapSuUser(scope, node, command, arguments, source);
                 return;
             case "sg":
-                UnwrapSg(scope, node, arguments, source);
+                UnwrapSg(scope, arguments, source);
                 return;
             case "script":
-                UnwrapScript(scope, node, arguments, source);
+                UnwrapScript(scope, arguments, source);
                 return;
             case "parallel":
                 UnwrapParallel(scope, node, arguments, source);
@@ -1050,7 +1050,7 @@ internal sealed partial class BashCommandAnalyzer
         // Otherwise an interactive login shell starts; it runs no command given on this line.
     }
 
-    private void UnwrapSg(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
+    private void UnwrapSg(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
         // sg [-] group [-c command]: only -c carries a command to run; otherwise a shell starts.
         if (CommandStringOption(arguments) is { } code)
@@ -1058,7 +1058,7 @@ internal sealed partial class BashCommandAnalyzer
                 "Pass the command to sg with -c as a literal string, or run it without sg.");
     }
 
-    private void UnwrapScript(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
+    private void UnwrapScript(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
     {
         // script -c COMMAND logs one command; without -c it logs an interactive shell.
         if (CommandStringOption(arguments) is { } code)

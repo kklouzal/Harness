@@ -240,7 +240,8 @@ internal sealed class SshSessions(SshProxyRelay relay)
         }
         var ticket = relay.Issue(ready, host.Address, host.Port, ConnectTimeout);
         var info = new ConnectionInfo(host.Address, host.Port, host.Username, ProxyTypes.Socks5, "127.0.0.1", relay.Port,
-            ticket.User, ticket.Password, new PrivateKeyAuthenticationMethod(host.Username, key)) { Timeout = ClientTimeout };
+            ticket.User, ticket.Password, new PrivateKeyAuthenticationMethod(host.Username, key));
+        info.Timeout = ClientTimeout;
         if (host.Pin is { } pin) RestrictHostKeyAlgorithms(info, pin.Algorithm);
         var client = new SshClient(info);
         client.HostKeyReceived += (_, e) =>

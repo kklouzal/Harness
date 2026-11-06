@@ -470,7 +470,7 @@ public static class RemoteStorageAddressPolicy
         IReadOnlySet<IPAddress>? nodeAddresses = null)
     {
         address = Normalize(address);
-        string? fixedClass = null;
+        string? fixedClass;
         if (address.AddressFamily == AddressFamily.InterNetwork)
         {
             var bytes = address.GetAddressBytes();

@@ -423,47 +423,60 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
     }
 
+    // A generation is admitted only after it proved its identity over its socket, and nothing restarts its
+    // components, so a refusal means it ended: recovery fails at once with no retry and no reset.
     [Fact]
-    public async Task StartupRefusalRetriesOnlyReadOnlyStateThenResetsExactlyOnce()
+    public async Task ARefusedRecoveryStateReadFailsAtOnceWithoutRetryOrReset()
     {
-        var stateAttempts = 0;
-        using var fixture = new RuntimeFixture(request =>
-        {
-            if (request.Path == "/v1/file-executions/state")
-            {
-                if (++stateAttempts == 1) throw new HttpRequestException("Controlled fixture startup refusal.");
-                return JsonResponse(State());
-            }
-            Assert.Equal("/v1/file-executions/reset", request.Path);
-            return JsonResponse(Proof(Fence with { Generation = 8 }));
-        });
-        var recovery = await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None).WaitAsync(Deadline);
-        Assert.True(recovery.SettlementConfirmed);
-        Assert.Equal(Fence with { Generation = 8 }, fixture.Client.FileExecutionFence);
-        Assert.Equal(2, stateAttempts);
-        Assert.Equal(new[] { "/v1/file-executions/state", "/v1/file-executions/state", "/v1/file-executions/reset" },
-            fixture.Handler.Requests.Select(request => request.Path));
-        Assert.Single(fixture.Handler.Requests, request => request.Method == HttpMethod.Post);
-    }
-
-    [Fact]
-    public async Task CancellationDuringStartupRefusalBackoffPreventsRetryAndReset()
-    {
-        using var cancellation = new CancellationTokenSource();
-        var refused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var fixture = new RuntimeFixture(_ =>
-        {
-            refused.TrySetResult();
-            throw new HttpRequestException("Controlled fixture startup refusal.");
-        });
-        var recovery = fixture.Client.RecoverFileExecutionsAsync(cancellation.Token);
-        await refused.Task.WaitAsync(Deadline);
-        cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recovery.WaitAsync(Deadline));
+        using var fixture = new RuntimeFixture(_ => throw new HttpRequestException("Controlled fixture refusal."));
+        await Assert.ThrowsAsync<HttpRequestException>(() => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None).WaitAsync(Deadline));
         Assert.Null(fixture.Client.FileExecutionFence);
         var request = Assert.Single(fixture.Handler.Requests);
         Assert.Equal(HttpMethod.Get, request.Method);
         Assert.Equal("/v1/file-executions/state", request.Path);
+    }
+
+    // Each control call is its own request, with no liveness poll before it (the shared sidecar's restart wait,
+    // which against an ended generation only delayed the failure by 10 seconds).
+    [Theory]
+    [InlineData("list")]
+    [InlineData("browser")]
+    [InlineData("foreground")]
+    public async Task ControlCallsSendOneRequestAndFailAtOnceWhenTheRuntimeIsGone(string operation)
+    {
+        var gone = false;
+        using var fixture = new RuntimeFixture(request => gone ? throw new HttpRequestException("Controlled fixture refusal.")
+            : request.Path switch
+            {
+                "/v1/file-executions/state" => JsonResponse(State()),
+                "/v1/file-executions/reset" => JsonResponse(Proof(Fence with { Generation = 8 })),
+                _ => JsonResponse(request.Path == "/v1/interactive" ? "[]" : "{}")
+            });
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        fixture.Handler.Requests.Clear();
+        if (operation == "list")
+        {
+            Assert.Empty(await fixture.Client.ListInteractiveSessionsAsync(Execution, Instance, default));
+            Assert.Equal("/v1/interactive", Assert.Single(fixture.Handler.Requests).Path);
+            fixture.Handler.Requests.Clear();
+        }
+        gone = true;
+        Task call = operation switch
+        {
+            "list" => fixture.Client.ListInteractiveSessionsAsync(Execution, Instance, default),
+            "browser" => fixture.Client.ExecutePlaywrightAsync(Execution, Instance, Execution, PlaywrightArguments(), default),
+            _ => fixture.Client.ExecuteAsync(ExecRootDescriptor.Agent(Guid.NewGuid(), Execution), Instance, "true", TimeSpan.FromSeconds(1), Guid.NewGuid(), default)
+        };
+        var failure = await Record.ExceptionAsync(() => call.WaitAsync(Deadline));
+        Assert.True(failure is HttpRequestException or ForegroundSettlementException { InnerException: HttpRequestException },
+            failure?.ToString() ?? "The call succeeded against an ended runtime.");
+        Assert.Equal(HttpMethod.Post, Assert.Single(fixture.Handler.Requests).Method);
+    }
+
+    private static PlaywrightPageTool.Arguments PlaywrightArguments()
+    {
+        Assert.True(PlaywrightPageTool.TryParseArguments("{\"action\":\"status\"}", out var arguments, out var error), error);
+        return arguments!;
     }
 
     [Theory]

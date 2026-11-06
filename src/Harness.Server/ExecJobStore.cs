@@ -333,7 +333,8 @@ internal sealed class ExecJobStore(
         try { proof = await execRuntime.CancelFileExecutionAsync(fence, jobId, token); }
         catch (JsonException)
         { return new(true, false, "The runtime returned invalid process-settlement metadata; the durable lease was not released."); }
-        catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException)
+        // TimeoutException: the reply deadline (ExecRuntimeClient.FileControlResponseTimeout) passed, which proves nothing either way.
+        catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException or TimeoutException)
         { return new(true, false, "Authenticated runtime cleanup is unavailable or unconfirmed; the durable lease was not released."); }
         if (!proof.SettlementConfirmed || proof.Fence != fence || proof.ExecutionId != jobId)
             return new(true, false, proof.Error ?? "Matching process settlement remains unconfirmed; lease is held.");

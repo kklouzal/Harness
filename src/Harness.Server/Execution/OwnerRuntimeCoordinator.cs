@@ -609,8 +609,8 @@ internal sealed class OwnerRuntimeCoordinator(
         var generation = Guid.NewGuid();
         var podName = OwnerRuntimeSettings.PodName(owner, generation);
         var deadline = timeProvider.GetUtcNow() + settings.StartupDeadline;
-        var row = await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods, deadline, cancellationToken)
-            ?? throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity,
+        if (await store.ElectStartAsync(owner, generation, podName, settings.MaximumActivePods, deadline, cancellationToken) is null)
+            throw new OwnerRuntimeUnavailableException(OwnerRuntimeUnavailableException.Capacity,
                 "Every execution slot is in use. Try again when another environment has stopped.");
         OwnerRuntimeConnection? connection = null;
         try
@@ -780,22 +780,26 @@ internal sealed class OwnerRuntimeCoordinator(
                 if (pod is { AllRunning: true })
                 {
                     OwnerRuntimeConnection? connection = null;
+                    // Every owner waits for this pass, so one Pod that does not answer (frozen, or a recovery join that keeps
+                    // reporting live owners) is given up on, as a start would be, instead of holding everyone back.
+                    using var deadline = new CancellationTokenSource(settings.StartupDeadline, timeProvider);
+                    using var reconnect = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, deadline.Token);
                     try
                     {
                         var entry = EntryFor(row.OwnerUserId);
                         if (entry.Connection is not null && entry.Generation == generation) continue; // A retried pass.
-                        connection = await connector.ConnectAsync(row.OwnerUserId, generation, uid, cancellationToken);
+                        connection = await connector.ConnectAsync(row.OwnerUserId, generation, uid, reconnect.Token);
                         foreach (var recovery in recoveries)
-                            await recovery.OnGenerationReadyAsync(row.OwnerUserId, generation, connection.Execution, cancellationToken);
+                            await recovery.OnGenerationReadyAsync(row.OwnerUserId, generation, connection.Execution, reconnect.Token);
                         // This server lost every sign-in's session binding, so none can be followed up. Pending ones would only pin the Pod.
-                        await connection.Native.AbandonLoginsAsync(cancellationToken);
+                        await connection.Native.AbandonLoginsAsync(reconnect.Token);
                         entry.Generation = generation;
                         entry.PodUid = uid;
                         entry.Connection = connection;
                         Volatile.Write(ref entry.LastActivityTicks, timeProvider.GetUtcNow().UtcTicks);
                         continue;
                     }
-                    catch (Exception exception) when (exception is not OperationCanceledException)
+                    catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
                     {
                         if (connection is not null) await connection.DisposeAsync();
                         if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not reconnect to generation {Generation}", generation);

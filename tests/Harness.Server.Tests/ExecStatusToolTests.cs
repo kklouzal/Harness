@@ -70,16 +70,22 @@ public sealed class ExecStatusToolTests
         Assert.NotNull(error);
         Assert.False(ExecStatusTool.TryParseArguments(
             $"{{\"job_id\":\"{expected:D}\",\"wait_seconds\":-1}}", out _, out error));
+        Assert.NotNull(error);
         Assert.False(ExecStatusTool.TryParseArguments(
             $"{{\"job_id\":\"{expected:D}\",\"wait_seconds\":31}}", out _, out error));
+        Assert.NotNull(error);
         Assert.False(ExecStatusTool.TryParseArguments(
             $"{{\"job_id\":\"{expected:D}\",\"wait_seconds\":1.5}}", out _, out error));
+        Assert.NotNull(error);
         Assert.False(ExecStatusTool.TryParseArguments(
             $"{{\"job_id\":\"{expected:D}\",\"wait_seconds\":\"1\"}}", out _, out error));
+        Assert.NotNull(error);
         Assert.False(ExecStatusTool.TryParseArguments(
             $"{{\"job_id\":\"{expected:D}\",\"tail_bytes\":-1}}", out _, out error));
+        Assert.NotNull(error);
         Assert.False(ExecStatusTool.TryParseArguments(
             $"{{\"job_id\":\"{expected:D}\",\"tail_bytes\":{ExecJobStore.TailBytes + 1}}}", out _, out error));
+        Assert.NotNull(error);
         Assert.False(ExecStatusTool.TryParseArguments("not-json", out _, out error));
         Assert.NotNull(error);
     }
