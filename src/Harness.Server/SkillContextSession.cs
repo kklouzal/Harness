@@ -50,9 +50,13 @@ internal sealed partial class SkillContextSession
             PRIMARY KEY(scope_id,window_key,skill_id,revision),
             FOREIGN KEY(skill_id,revision) REFERENCES skill_revisions(skill_id,revision) ON DELETE CASCADE
         );
-        ALTER TABLE skill_context_deliveries ADD COLUMN IF NOT EXISTS delivery_order integer NOT NULL DEFAULT 0 CHECK(delivery_order BETWEEN 0 AND 11);
         ALTER TABLE skill_context_deliveries ADD COLUMN IF NOT EXISTS needed_run_id uuid REFERENCES runs(id) ON DELETE SET NULL;
         CREATE INDEX IF NOT EXISTS ix_skill_context_deliveries_skill ON skill_context_deliveries(skill_id,revision);
+        -- Schema 4: the foreign keys' actions find a deleted message's or run's deliveries by these columns.
+        CREATE INDEX IF NOT EXISTS ix_skill_context_deliveries_anchor ON skill_context_deliveries(anchor_message_id);
+        CREATE INDEX IF NOT EXISTS ix_skill_context_deliveries_run ON skill_context_deliveries(run_id);
+        CREATE INDEX IF NOT EXISTS ix_skill_context_deliveries_needed_run ON skill_context_deliveries(needed_run_id)
+            WHERE needed_run_id IS NOT NULL;
         ALTER TABLE skill_context_deliveries ADD COLUMN IF NOT EXISTS boundary_tool_id uuid;
         ALTER TABLE skill_context_deliveries ADD COLUMN IF NOT EXISTS guidance_created_at timestamptz;
         ALTER TABLE skill_context_deliveries ADD COLUMN IF NOT EXISTS after_anchor boolean NOT NULL DEFAULT false;
@@ -66,7 +70,6 @@ internal sealed partial class SkillContextSession
         -- Count + max detects deletion as well as publication/activation.
         CREATE SEQUENCE IF NOT EXISTS skill_catalog_revision;
         ALTER TABLE skills ADD COLUMN IF NOT EXISTS catalog_revision bigint NOT NULL DEFAULT nextval('skill_catalog_revision');
-        DROP INDEX IF EXISTS ix_skills_catalog_revision;
         CREATE INDEX IF NOT EXISTS ix_skills_library_catalog_revision ON skills(owner_user_id,catalog_revision)
             WHERE status='active';
         CREATE OR REPLACE FUNCTION harness_skill_catalog_changed() RETURNS trigger LANGUAGE plpgsql AS $body$

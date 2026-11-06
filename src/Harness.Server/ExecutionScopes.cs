@@ -39,53 +39,12 @@ internal static class ExecutionScopes
         );
         CREATE UNIQUE INDEX IF NOT EXISTS execution_scopes_ordinary_idx
             ON execution_scopes(conversation_id) WHERE kind='ordinary';
-        ALTER TABLE execution_scopes ADD COLUMN IF NOT EXISTS context_reset_at timestamp with time zone;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS execution_scope_id uuid;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS autonomous_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_resume_run_id uuid;
         ALTER TABLE conversation_wakes ADD COLUMN IF NOT EXISTS execution_scope_id uuid;
         ALTER TABLE messages ADD COLUMN IF NOT EXISTS execution_scope_id uuid;
 
-        -- Skip migrated scopes before INSERT: BEFORE triggers run even when
-        -- ON CONFLICT would discard the fresh identity and its compaction pointer.
-        INSERT INTO execution_scopes(owner_user_id,conversation_id,kind,evidence_epoch,
-            provider_continuation_id,provider_continuation_fingerprint,active_compaction_id)
-        SELECT owner_user_id,id,'ordinary',goal_ledger_evidence_version,
-            CASE WHEN EXISTS(SELECT 1 FROM cron_job_runs cr WHERE cr.conversation_id=conversations.id
-                AND NOT EXISTS(SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.run_id=cr.run_id AND NOT gl.isolated)) THEN NULL ELSE provider_continuation_id END,
-            CASE WHEN EXISTS(SELECT 1 FROM cron_job_runs cr WHERE cr.conversation_id=conversations.id
-                AND NOT EXISTS(SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.run_id=cr.run_id AND NOT gl.isolated)) THEN NULL ELSE provider_continuation_fingerprint END,
-            CASE WHEN EXISTS(SELECT 1 FROM cron_job_runs cr WHERE cr.conversation_id=conversations.id
-                AND NOT EXISTS(SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.run_id=cr.run_id AND NOT gl.isolated)) THEN NULL ELSE active_compaction_id END
-        FROM conversations
-        WHERE NOT EXISTS (SELECT 1 FROM execution_scopes scope
-            WHERE scope.conversation_id=conversations.id AND scope.kind='ordinary')
-        ON CONFLICT (conversation_id) WHERE kind='ordinary' DO NOTHING;
-
-        -- A mutable cron setting cannot establish historical isolation. Retain
-        -- unproven occurrences separately; a new known occurrence can resume work.
-        INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
-        SELECT r.id,r.owner_user_id,r.conversation_id,
-            CASE WHEN EXISTS (SELECT 1 FROM conversation_goal_ledger_updates gl
-                WHERE gl.run_id=r.id AND gl.isolated) THEN 'isolated' ELSE 'legacy_unknown' END,r.id
-        FROM runs r WHERE r.execution_scope_id IS NULL
-            AND EXISTS (SELECT 1 FROM cron_job_runs cr WHERE cr.run_id=r.id)
-            AND NOT EXISTS (SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.run_id=r.id AND NOT gl.isolated)
-        ON CONFLICT (id) DO NOTHING;
-        UPDATE runs r SET execution_scope_id=CASE
-            WHEN EXISTS (SELECT 1 FROM execution_scopes s WHERE s.id=r.id) THEN r.id
-            ELSE (SELECT id FROM execution_scopes s WHERE s.conversation_id=r.conversation_id AND s.kind='ordinary') END
-        WHERE execution_scope_id IS NULL;
-        UPDATE runs r SET status='failed',completed_at=GREATEST(clock_timestamp(),COALESCE(started_at,created_at)),
-            error='Historical scheduled occurrence isolation cannot be established. Start a new occurrence explicitly.'
-        WHERE status='queued' AND EXISTS(SELECT 1 FROM execution_scopes scope
-            WHERE scope.id=r.execution_scope_id AND scope.kind='legacy_unknown');
-        UPDATE messages m SET execution_scope_id=COALESCE(
-            (SELECT execution_scope_id FROM runs WHERE id=m.run_id),
-            (SELECT id FROM execution_scopes WHERE conversation_id=m.conversation_id AND kind='ordinary'))
-        WHERE execution_scope_id IS NULL;
-        UPDATE conversation_goal_ledger_updates gl SET execution_scope_id=r.execution_scope_id
-            FROM runs r WHERE r.id=gl.run_id AND gl.execution_scope_id IS NULL;
         ALTER TABLE messages ALTER COLUMN execution_scope_id SET NOT NULL;
         CREATE INDEX IF NOT EXISTS messages_execution_scope_idx ON messages(execution_scope_id,created_at,id);
         ALTER TABLE runs ALTER COLUMN execution_scope_id SET NOT NULL;

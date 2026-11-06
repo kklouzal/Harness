@@ -60,30 +60,6 @@ internal static class AccountingTupleSchema
                     AND chunk_keep_revision > 0 AND chunk_snapshot_revision >= indexed_revision))
         ) ON COMMIT DROP;
 
-        -- Only these two exact anonymous historical Wiki checks are superseded.
-        -- Do not drop arbitrary/operator constraints by guessed name or substring.
-        CREATE TEMPORARY TABLE legacy_wiki_tuple_checks (
-            embedding public.vector, embedding_provider text, embedding_model text,
-            embedding_dimensions integer, embedding_revision bigint, indexed_revision bigint,
-            chunk_offset integer, chunk_keep_page_id uuid, chunk_keep_revision bigint,
-            chunk_snapshot_revision bigint,
-            CHECK ((embedding IS NULL AND embedding_provider IS NULL
-                    AND embedding_model IS NULL AND embedding_dimensions IS NULL
-                    AND embedding_revision IS NULL)
-                OR (embedding IS NOT NULL AND embedding_provider IS NOT NULL
-                    AND embedding_provider=btrim(embedding_provider)
-                    AND char_length(embedding_provider) BETWEEN 1 AND 2000
-                    AND embedding_model IS NOT NULL AND embedding_model=btrim(embedding_model)
-                    AND char_length(embedding_model) BETWEEN 1 AND 500
-                    AND embedding_dimensions BETWEEN 1 AND 4096
-                    AND public.vector_dims(embedding)=embedding_dimensions
-                    AND embedding_revision > 0)),
-            CHECK ((chunk_offset=0 AND chunk_keep_page_id IS NULL
-                    AND chunk_keep_revision IS NULL AND chunk_snapshot_revision IS NULL)
-                OR (chunk_offset > 0 AND chunk_keep_page_id IS NOT NULL
-                    AND chunk_keep_revision > 0 AND chunk_snapshot_revision >= indexed_revision))
-        ) ON COMMIT DROP;
-
         DO $tuple_migration$
         DECLARE
             expected record;
@@ -140,22 +116,6 @@ internal static class AccountingTupleSchema
                     -- naming the broken invariant; never infer or erase values.
                     EXECUTE format('ALTER TABLE %s VALIDATE CONSTRAINT %I', target_table, expected.conname);
                 END IF;
-            END LOOP;
-
-            FOR actual IN
-                SELECT candidate.conname
-                FROM pg_constraint candidate
-                WHERE candidate.conrelid='memory_consolidation_page_state'::regclass
-                    AND candidate.contype='c'
-                    AND candidate.conname NOT IN (
-                        'memory_consolidation_page_state_embedding_shape_check',
-                        'memory_consolidation_page_state_chunk_shape_check')
-                    AND EXISTS (SELECT 1 FROM pg_constraint legacy
-                        WHERE legacy.conrelid='legacy_wiki_tuple_checks'::regclass
-                            AND legacy.contype='c'
-                            AND pg_get_constraintdef(candidate.oid, true)=pg_get_constraintdef(legacy.oid, true))
-            LOOP
-                EXECUTE format('ALTER TABLE memory_consolidation_page_state DROP CONSTRAINT %I', actual.conname);
             END LOOP;
         END
         $tuple_migration$;

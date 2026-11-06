@@ -244,88 +244,6 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
-    public async Task InitializeAsync_ReplacesOnlyHarnessProviderTransportChecks_AndIsStructurallyIdempotent()
-    {
-        var administrativeConnectionString = InstanceScope.ConnectionString!;
-        var schema = $"provider_transport_migration_{Guid.NewGuid():N}";
-        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
-        {
-            SearchPath = schema
-        }.ConnectionString;
-        var configuration = Configuration(
-            schemaConnectionString,
-            "provider-transport-migration",
-            "Provider transport migration",
-            ("LlamaCpp:BaseUrl", "https://provider-transport-migration.invalid/root"),
-            ("LlamaCpp:Model", "provider-transport-migration-model"),
-            ("LlamaCpp:RequestTimeoutSeconds", "30"));
-
-        await using var administrativeConnection = await OpenAsync(administrativeConnectionString);
-        try
-        {
-            await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
-                await createSchema.ExecuteNonQueryAsync();
-
-            var owner = await TestDatabase.InitializeAsync(configuration);
-            await using var connection = await OpenAsync(schemaConnectionString);
-            await using (var installLegacyAndOperatorChecks = new NpgsqlCommand("""
-                ALTER TABLE providers DROP CONSTRAINT providers_type_check;
-                ALTER TABLE providers ADD CONSTRAINT providers_type_check
-                    CHECK (type IN ('llama.cpp', 'vllm', 'codex')) NOT VALID;
-                ALTER TABLE providers DROP CONSTRAINT providers_transport_check;
-                ALTER TABLE providers ADD CHECK (
-                    base_url = btrim(base_url) AND char_length(base_url) BETWEEN 1 AND 2000);
-                ALTER TABLE providers ADD CONSTRAINT operator_providers_base_url_policy CHECK (
-                    base_url IS NULL OR base_url !~ '[[:space:]]');
-                """, connection))
-                await installLegacyAndOperatorChecks.ExecuteNonQueryAsync();
-
-            await DatabaseInitializer.MigrateAsync(configuration);
-            var afterMigration = await ReadProviderCheckStructureAsync(connection);
-            await DatabaseInitializer.MigrateAsync(configuration);
-            var afterRestart = await ReadProviderCheckStructureAsync(connection);
-
-            Assert.Equal(afterMigration, afterRestart);
-            Assert.Single(afterRestart, check => check.Name == "providers_transport_check");
-            Assert.Single(afterRestart, check => check.Name == "operator_providers_base_url_policy");
-            Assert.Single(afterRestart, check => check.Name == "providers_scope_by_kind");
-            Assert.DoesNotContain(afterRestart, check => check.Name.StartsWith("providers_base_url_check", StringComparison.Ordinal));
-
-            async Task InsertProvider(string type, string? baseUrl)
-            {
-                await using var command = new NpgsqlCommand("""
-                    INSERT INTO providers (
-                        id, owner_user_id, name, type, base_url, model,
-                        request_timeout_seconds, enabled, display_order)
-                    VALUES (gen_random_uuid(), @owner, @name, @type, @base_url, 'migration-model', 30, TRUE, 10)
-                    """, connection);
-                command.Parameters.Add("owner", NpgsqlTypes.NpgsqlDbType.Uuid).Value =
-                    ProviderScope.IsNative(type) ? owner.Id : DBNull.Value;
-                command.Parameters.AddWithValue("name", $"{type} migration fixture");
-                command.Parameters.AddWithValue("type", type);
-                command.Parameters.Add("base_url", NpgsqlTypes.NpgsqlDbType.Text).Value =
-                    baseUrl is null ? DBNull.Value : baseUrl;
-                await command.ExecuteNonQueryAsync();
-            }
-
-            await InsertProvider("codex", null);
-            await InsertProvider("vllm", "https://valid-vllm.invalid/");
-            await InsertProvider("custom.local", null);
-            await InsertProvider("custom.http", "https://sentinel.invalid/");
-            var invalidTransport = await Assert.ThrowsAsync<PostgresException>(
-                () => InsertProvider("custom.invalid", ""));
-            Assert.Equal(PostgresErrorCodes.CheckViolation, invalidTransport.SqlState);
-            Assert.Equal("providers_transport_check", invalidTransport.ConstraintName);
-        }
-        finally
-        {
-            await using var dropSchema = new NpgsqlCommand(
-                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
-            await dropSchema.ExecuteNonQueryAsync();
-        }
-    }
-
-    [PostgreSqlFact]
     public async Task InitializeAsync_WidensLegacyRequestTimeoutBounds_AndIsStructurallyIdempotent()
     {
         var administrativeConnectionString = InstanceScope.ConnectionString!;
@@ -1295,39 +1213,11 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
-    public async Task SkillDefaultMigrationSeedsOnceAndEnforcesScope()
+    public async Task SkillDefaultEnforcesScope()
     {
         var connectionString = InstanceScope.ConnectionString!;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
-        await using (var transaction = await connection.BeginTransactionAsync())
-        {
-            // Transaction-local tables shadow production names without altering shared test schema.
-            await using var setup = new NpgsqlCommand("""
-                CREATE TEMP TABLE providers(id uuid, owner_user_id uuid, UNIQUE(id, owner_user_id)) ON COMMIT DROP;
-                CREATE TEMP TABLE provider_defaults(owner_user_id uuid PRIMARY KEY, default_goal_ledger_provider_id uuid) ON COMMIT DROP;
-                INSERT INTO providers VALUES(@provider,@owner);
-                INSERT INTO provider_defaults VALUES(@owner,@provider),(@other,NULL);
-                """, connection, transaction);
-            var owner = Guid.NewGuid();
-            var other = Guid.NewGuid();
-            var provider = Guid.NewGuid();
-            setup.Parameters.AddWithValue("owner", owner);
-            setup.Parameters.AddWithValue("other", other);
-            setup.Parameters.AddWithValue("provider", provider);
-            await setup.ExecuteNonQueryAsync();
-            await using var migrate = new NpgsqlCommand(DatabaseInitializer.SkillLearningProviderMigrationSql, connection, transaction);
-            await migrate.ExecuteNonQueryAsync();
-            await using var selected = new NpgsqlCommand("SELECT default_skill_learning_provider_id FROM provider_defaults WHERE owner_user_id=@owner", connection, transaction);
-            selected.Parameters.AddWithValue("owner", owner);
-            Assert.Equal(provider, await selected.ExecuteScalarAsync());
-            await using var clear = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=NULL", connection, transaction);
-            await clear.ExecuteNonQueryAsync();
-            await migrate.ExecuteNonQueryAsync();
-            Assert.Equal(DBNull.Value, await selected.ExecuteScalarAsync());
-            await transaction.RollbackAsync();
-        }
-
         // On the real schema the instance row names shared services only, and a private row holds Chat alone.
         var account = await InitializeConfiguredAsync(connectionString, "skill-default-scope");
         try

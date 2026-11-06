@@ -248,33 +248,10 @@ internal sealed class CommandTemplateStore(IConfiguration configuration)
         );
         """;
 
-    /// <summary>Converts per-owner templates to the instance list, refusing when two accounts gave one name different content.</summary>
     internal static async Task MigrateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
     {
-        await using (var schema = new NpgsqlCommand(SchemaSql, connection, transaction))
-            await schema.ExecuteNonQueryAsync(cancellationToken);
-        await using (var legacy = new NpgsqlCommand("""
-            SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='command_templates'::regclass AND attname='owner_user_id' AND NOT attisdropped)
-            """, connection, transaction))
-            if (await legacy.ExecuteScalarAsync(cancellationToken) is not true) return;
-        var conflicts = new List<string>();
-        await using (var conflict = new NpgsqlCommand("""
-            SELECT 'Command template "' || name || '" has different content for ' || count(DISTINCT owner_user_id) || ' accounts ('
-                || string_agg(DISTINCT owner_user_id::text, ', ') || ')'
-            FROM command_templates GROUP BY name HAVING count(DISTINCT content) > 1 ORDER BY name
-            """, connection, transaction))
-        await using (var reader = await conflict.ExecuteReaderAsync(cancellationToken))
-            while (await reader.ReadAsync(cancellationToken)) conflicts.Add(reader.GetString(0));
-        if (conflicts.Count > 0) throw new InstanceScopeConflictException(conflicts);
-        await using var convert = new NpgsqlCommand("""
-            ALTER TABLE command_templates ADD COLUMN IF NOT EXISTS created_by_user_id uuid;
-            UPDATE command_templates SET created_by_user_id=owner_user_id;
-            DELETE FROM command_templates t USING command_templates kept
-            WHERE t.name=kept.name AND (kept.created_at, kept.id) < (t.created_at, t.id);
-            ALTER TABLE command_templates DROP COLUMN owner_user_id;
-            ALTER TABLE command_templates ADD CONSTRAINT command_templates_name_key UNIQUE (name);
-            """, connection, transaction);
-        await convert.ExecuteNonQueryAsync(cancellationToken);
+        await using var schema = new NpgsqlCommand(SchemaSql, connection, transaction);
+        await schema.ExecuteNonQueryAsync(cancellationToken);
     }
 
     internal sealed record StoredTemplate(

@@ -193,8 +193,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await connection.OpenAsync(token);
                 await using var cron = new NpgsqlCommand("""
                     INSERT INTO cron_jobs(id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds, max_run_duration_seconds,
-                        isolated, one_shot, schedule_offset_seconds, next_run_at)
-                    VALUES(@job, @owner, @agent, @conversation, 'Check', 3600, 60, false, false, 0, clock_timestamp() + interval '1 hour');
+                        isolated, one_shot, next_run_at)
+                    VALUES(@job, @owner, @agent, @conversation, 'Check', 3600, 60, false, false, clock_timestamp() + interval '1 hour');
                     INSERT INTO cron_job_runs(cron_job_id, run_id, owner_user_id, agent_id, conversation_id, scheduled_for)
                     VALUES(@job, @run, @owner, @agent, @conversation, clock_timestamp());
                     """, connection);

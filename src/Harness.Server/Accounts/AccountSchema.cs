@@ -32,20 +32,6 @@ internal static class AccountSchema
         ALTER TABLE users ADD COLUMN IF NOT EXISTS activated_at timestamp with time zone;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS network_allowlist cidr[] NOT NULL DEFAULT '{}';
 
-        -- A row from before accounts existed is established data awaiting operator bootstrap, never
-        -- an invitable empty account. Its username is a placeholder until bootstrap names it.
-        UPDATE users SET
-            username = COALESCE(username, 'owner-' || substr(replace(id::text, '-', ''), 1, 12)),
-            normalized_username = COALESCE(normalized_username, 'owner-' || substr(replace(id::text, '-', ''), 1, 12)),
-            role = COALESCE(role, 'Administrator'),
-            state = COALESCE(state, 'pending'),
-            concurrency_stamp = COALESCE(concurrency_stamp, replace(gen_random_uuid()::text, '-', '')),
-            origin = COALESCE(origin, 'bootstrap'),
-            created_at = COALESCE(created_at, clock_timestamp()),
-            updated_at = COALESCE(updated_at, clock_timestamp())
-        WHERE username IS NULL OR normalized_username IS NULL OR role IS NULL OR state IS NULL
-           OR concurrency_stamp IS NULL OR origin IS NULL OR created_at IS NULL OR updated_at IS NULL;
-
         ALTER TABLE users ALTER COLUMN username SET NOT NULL;
         ALTER TABLE users ALTER COLUMN normalized_username SET NOT NULL;
         ALTER TABLE users ALTER COLUMN role SET NOT NULL;
@@ -56,17 +42,7 @@ internal static class AccountSchema
         ALTER TABLE users ALTER COLUMN created_at SET DEFAULT clock_timestamp();
         ALTER TABLE users ALTER COLUMN updated_at SET NOT NULL;
         ALTER TABLE users ALTER COLUMN updated_at SET DEFAULT clock_timestamp();
-        ALTER TABLE users DROP COLUMN IF EXISTS trusted_lan_identity_key;
 
-        -- Never part of this schema path, but found installed by hand on a long-lived database: it filled a missing
-        -- message owner from the conversation. Every writer names the owner, and a schema must not depend on history.
-        DO $legacy_owner$ BEGIN
-            IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'harness_set_message_owner_user_id'
-                    AND pronamespace = current_schema()::regnamespace) THEN
-                DROP TRIGGER IF EXISTS messages_set_owner_user_id ON messages;
-                DROP FUNCTION harness_set_message_owner_user_id();
-            END IF;
-        END $legacy_owner$;
 
         DO $account$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'users_role_check' AND conrelid = 'users'::regclass) THEN
@@ -94,9 +70,6 @@ internal static class AccountSchema
             access_failed_count integer NOT NULL DEFAULT 0 CHECK (access_failed_count >= 0),
             lockout_end timestamp with time zone
         );
-        INSERT INTO user_credentials (user_id, security_stamp)
-        SELECT id, replace(gen_random_uuid()::text, '-', '') FROM users
-        ON CONFLICT (user_id) DO NOTHING;
 
         CREATE TABLE IF NOT EXISTS user_sessions (
             id uuid PRIMARY KEY,

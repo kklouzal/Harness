@@ -125,8 +125,8 @@ public sealed class InterruptedRunRecoveryTests
                     await connection.OpenAsync();
                     await using (var insert = new NpgsqlCommand("""
                         INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,
-                            interval_seconds,max_run_duration_seconds,isolated,schedule_offset_seconds,next_run_at)
-                        SELECT @job,owner_user_id,agent_id,id,'Do scheduled work.',60,60,true,0,
+                            interval_seconds,max_run_duration_seconds,isolated,next_run_at)
+                        SELECT @job,owner_user_id,agent_id,id,'Do scheduled work.',60,60,true,
                             clock_timestamp()+interval '1 hour' FROM conversations WHERE id=@conversation;
                         INSERT INTO cron_job_runs(cron_job_id,run_id,owner_user_id,agent_id,conversation_id,scheduled_for)
                         SELECT id,@run,owner_user_id,agent_id,conversation_id,clock_timestamp()
