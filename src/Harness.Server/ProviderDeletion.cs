@@ -570,7 +570,7 @@ internal sealed class ProviderRetirementProcessor(
 /// </summary>
 internal sealed class ProviderMaintenanceWorker(
     IConfiguration configuration, ProviderRetirementProcessor retirements, DatabaseInitializationReadiness readiness,
-    ILogger<ProviderMaintenanceWorker> logger) : BackgroundService
+    ILogger<ProviderMaintenanceWorker> logger, GoalLedgerWakeSignal? goalWake = null) : BackgroundService
 {
     internal static readonly TimeSpan Interval = TimeSpan.FromSeconds(15);
     internal const int OwnersPerPass = 25;
@@ -616,11 +616,16 @@ internal sealed class ProviderMaintenanceWorker(
             var page = owners.Where(owner => cursor is null || owner.CompareTo(cursor.Value) > 0).Take(OwnersPerPass).ToArray();
             foreach (var owner in page)
             {
-                await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
-                await using var retry = new NpgsqlCommand("SELECT harness_retry_goal_configuration_for_owner(@owner, @provider)", ownerDb.Connection);
-                retry.Parameters.AddWithValue("owner", owner);
-                retry.Parameters.Add(new NpgsqlParameter("provider", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)provider ?? DBNull.Value });
-                await retry.ExecuteNonQueryAsync(cancellationToken);
+                bool retried;
+                await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken))
+                {
+                    await using var retry = new NpgsqlCommand("SELECT harness_retry_goal_configuration_for_owner(@owner, @provider)", ownerDb.Connection);
+                    retry.Parameters.AddWithValue("owner", owner);
+                    retry.Parameters.Add(new NpgsqlParameter("provider", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)provider ?? DBNull.Value });
+                    retried = await retry.ExecuteScalarAsync(cancellationToken) is > 0;
+                }
+                // After the scope's commit: re-armed evidence is new goal work.
+                if (retried) goalWake?.Signal();
             }
             await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
             // A newer change resets the cursor, and that request's row must then survive this page.

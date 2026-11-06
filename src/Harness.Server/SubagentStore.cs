@@ -9,7 +9,8 @@ internal sealed class SubagentStore(
     RunCancellationCoordinator cancellation,
     RunWorkerWakeSignal runWake,
     ConversationWakeSignal conversationWake,
-    AssistantDeltaBroadcaster broadcaster)
+    AssistantDeltaBroadcaster broadcaster,
+    SubagentWakeSignal? wake = null)
 {
     internal const int MaximumActive = 4;
     internal const int MaximumPerRun = 32;
@@ -148,6 +149,7 @@ internal sealed class SubagentStore(
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         runWake.Signal();
+        wake?.Signal();
         broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
         return content;
     }
@@ -240,6 +242,7 @@ internal sealed class SubagentStore(
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         cancellation.Cancel(taskId);
+        wake?.Signal();
         broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
         return content;
     }
@@ -459,6 +462,7 @@ internal sealed class SubagentStore(
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         await NotifyChangedParentAsync(ownerDb, command, token);
+        wake?.Signal();
     }
 
     internal async Task SettleAsync(Guid ownerUserId, Guid runId, CancellationToken token)
@@ -473,6 +477,7 @@ internal sealed class SubagentStore(
         command.Parameters.AddWithValue("owner", ownerUserId);
         await NotifyChangedParentAsync(ownerDb, command, token);
         conversationWake.Signal();
+        wake?.Signal();
     }
 
     // Unconfirmed cleanup lists a child as failed with its diagnostic until settlement (ReadListAsync). Both changes
@@ -504,35 +509,42 @@ internal sealed class SubagentStore(
     }
 
     // Settlement of children, so every account: a disabled owner's expired child still ends. No new work starts here.
-    internal async Task ReconcileAsync(CancellationToken token)
+    // Returns whether any owner still has an outstanding child or an unrouted job notice (SubagentWorker's active state).
+    internal async Task<bool> ReconcileAsync(CancellationToken token)
     {
+        var active = false;
         foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(connectionString, token))
-            await ReconcileOwnerAsync(ownerUserId, token);
+            active |= await ReconcileOwnerAsync(ownerUserId, token);
+        return active;
     }
 
-    private async Task ReconcileOwnerAsync(Guid ownerUserId, CancellationToken token)
+    private async Task<bool> ReconcileOwnerAsync(Guid ownerUserId, CancellationToken token)
     {
         // One batch: an owner with nothing outstanding costs this one round trip each poll.
         int routed;
         bool outstanding;
+        bool unrouted;
         await using (var check = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
         {
             await using var batch = new NpgsqlBatch(check.Connection, check.Transaction);
             var route = new NpgsqlBatchCommand(ConversationWakeStore.RouteTerminalChildJobWakesSql);
             route.Parameters.AddWithValue("owner", ownerUserId);
             batch.BatchCommands.Add(route);
-            var pending = new NpgsqlBatchCommand("SELECT EXISTS(SELECT 1 FROM subagent_tasks WHERE owner_user_id=@owner AND reported_at IS NULL)");
+            // After the route: notices it skipped (locked, or beyond its batch) still wait.
+            var pending = new NpgsqlBatchCommand("SELECT EXISTS(SELECT 1 FROM subagent_tasks WHERE owner_user_id=@owner AND reported_at IS NULL),"
+                + ConversationWakeStore.UnroutedTerminalChildJobWakesSql);
             pending.Parameters.AddWithValue("owner", ownerUserId);
             batch.BatchCommands.Add(pending);
             await using var reader = await batch.ExecuteReaderAsync(token);
             while (reader.FieldCount == 0 && await reader.NextResultAsync(token)) { }
             await reader.ReadAsync(token);
             outstanding = reader.GetBoolean(0);
+            unrouted = reader.GetBoolean(1);
             await reader.DisposeAsync();
             routed = route.RecordsAffected;
         }
         if (routed > 0) conversationWake.Signal();
-        if (!outstanding) return;
+        if (!outstanding) return unrouted;
         // Bound the batch. No provider calls and no transcript materialization.
         var cancelled = new List<Guid>();
         // Parents whose listed children changed status here (ReadListAsync).
@@ -643,6 +655,7 @@ internal sealed class SubagentStore(
         await report.CommitAsync(token);
         foreach (var parent in unstartedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
         if (completed.Count > 0) conversationWake.Signal();
+        return true;
     }
 
     internal static string ReportSummary(string? value)

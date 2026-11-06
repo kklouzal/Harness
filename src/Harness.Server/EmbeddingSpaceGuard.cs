@@ -68,6 +68,7 @@ internal sealed class EmbeddingSpaceGuard
 
     // Single-consumer state: only MemoryIndexWorker's loop calls these members.
     internal bool IsDue => _clock.GetUtcNow() >= _nextDue;
+    internal TimeSpan UntilDue => _nextDue - _clock.GetUtcNow();
 
     // An observed width mismatch is direct evidence; check soon, but never in a busy loop.
     internal void Request()

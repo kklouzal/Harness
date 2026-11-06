@@ -369,7 +369,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
             Assert.Equal("Build package", page.GetProperty("goals")[0].GetProperty("outcome").GetString());
             var pending = new HashSet<Guid>();
             var after = Guid.Empty;
-            while (await GoalLedgerPendingWorker.ReadPendingAsync(cs, owner.Id, after, token) is { } work)
+            while ((await GoalLedgerPendingWorker.ReadPendingAsync(cs, owner.Id, after, token)).Work is { } work)
             {
                 pending.Add(work.Scope);
                 after = work.Scope;

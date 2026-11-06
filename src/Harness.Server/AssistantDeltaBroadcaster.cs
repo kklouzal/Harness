@@ -12,10 +12,16 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     private readonly ConcurrentDictionary<ConversationKey, Hub> _hubs = new();
     private readonly object _hubLifecycleGate = new();
     private readonly Action? _beforeIdleHubRemoval;
+    private readonly DurableConversationChangeSignals? _changes;
     private int _disposed;
 
     public AssistantDeltaBroadcaster()
     {
+    }
+
+    public AssistantDeltaBroadcaster(DurableConversationChangeSignals changes)
+    {
+        _changes = changes;
     }
 
     internal AssistantDeltaBroadcaster(Action beforeIdleHubRemoval)
@@ -99,8 +105,11 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         }
     }
 
+    // Callers notify after their commit, so a stream that reloads sees the change; the background workers woken here
+    // read it the same way.
     internal void NotifyDurableStateChanged(Guid ownerUserId, Guid conversationId)
     {
+        _changes?.Signal();
         if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
             hub.NotifyDurableStateChanged();
     }
@@ -699,4 +708,20 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     }
 
     internal readonly record struct ConversationKey(Guid OwnerUserId, Guid ConversationId);
+}
+
+/// <summary>
+/// Wakes the background workers whose work derives from conversations' durable state: goal evidence (messages, tool
+/// rows, run terminal transitions) and memory index jobs (messages and their attachments, which triggers enqueue).
+/// Every such change is announced through <see cref="AssistantDeltaBroadcaster.NotifyDurableStateChanged"/> after its
+/// commit, which raises these. The workers serve a signal no sooner than their former poll interval after their last
+/// idle pass (CoalescingWakeSignal.WaitIdleAsync), so a busy conversation costs them no more than polling did.
+/// </summary>
+internal sealed class DurableConversationChangeSignals(GoalLedgerWakeSignal goals, MemoryIndexWakeSignal index)
+{
+    internal void Signal()
+    {
+        goals.Signal();
+        index.Signal();
+    }
 }

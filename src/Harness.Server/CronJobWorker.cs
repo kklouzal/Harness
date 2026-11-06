@@ -34,7 +34,12 @@ internal sealed class CronJobWorker(
                         if (!action.Progressed) break;
                         progressed = true;
                         if (action.QueuedRunId is not null)
+                        {
                             runWorkerWakeSignal.Signal();
+                            // The queued run and its prompt message are a durable change of the conversation.
+                            if (action.OwnerUserId is Guid queuedOwner && action.ConversationId is Guid queuedConversation)
+                                deltaBroadcaster.NotifyDurableStateChanged(queuedOwner, queuedConversation);
+                        }
                         if (action.CancelledRunId is Guid cancelledRunId)
                         {
                             cancellationCoordinator.Cancel(cancelledRunId);

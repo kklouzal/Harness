@@ -12,12 +12,13 @@ internal static class MemoryIndexEndpoints
             return status is null ? Results.NotFound(new { error = "Agent not found." }) : Results.Ok(status);
         });
         app.MapPost("/api/agents/{agentId:guid}/memory-index/retry", async (Guid agentId,
-            RetryRequest request, MemoryStore store, CurrentIdentity identity, CancellationToken token) =>
+            RetryRequest request, MemoryStore store, MemoryIndexWakeSignal wake, CurrentIdentity identity, CancellationToken token) =>
         {
             if (request.SourceMessageIds is not { Count: >= 1 and <= 100 } ids
                 || ids.Any(id => id == Guid.Empty) || ids.Distinct().Count() != ids.Count)
                 return Results.BadRequest(new { error = "Select 1 to 100 distinct source message IDs." });
             var result = await store.RetryQuarantinedAsync(identity.User.Id, agentId, ids, token);
+            if (result == MemoryStore.IndexRetryResult.Retried) wake.Signal();
             return result switch
             {
                 MemoryStore.IndexRetryResult.NotFound => Results.NotFound(new { error = "Memory index source not found." }),

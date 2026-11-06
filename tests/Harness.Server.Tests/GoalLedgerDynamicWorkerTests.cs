@@ -6,7 +6,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 [Collection(InstanceScope.Name)]
-public sealed class GoalLedgerDynamicWorkerTests
+public sealed partial class GoalLedgerDynamicWorkerTests
 {
     [PostgreSqlFact]
     public async Task DisabledWorkerRemainsAliveAndObservesExistingEvidenceAfterEnabling()
@@ -115,7 +115,15 @@ public sealed class GoalLedgerDynamicWorkerTests
         ProviderConfig provider, Guid owner) : IAsyncDisposable
     {
         internal readonly CompletionPlugin Plugin = new(provider.Type);
-        private readonly AssistantDeltaBroadcaster broadcaster = new();
+        internal readonly GoalLedgerWakeSignal Wake = new();
+        internal readonly MemoryIndexWakeSignal IndexWake = new();
+        private AssistantDeltaBroadcaster? broadcaster;
+        // Raises Wake and IndexWake, as the server's broadcaster does.
+        internal AssistantDeltaBroadcaster Broadcaster => broadcaster ??= new(new DurableConversationChangeSignals(Wake, IndexWake));
+        internal IConfiguration Configuration => configuration;
+        internal string ConnectionString => connectionString;
+        internal Guid Owner => owner;
+        internal Guid ProviderId => provider.Id;
         internal static async Task<Fixture> CreateAsync(string? providerType = null)
         {
             var schema = "goal_dynamic_" + Guid.NewGuid().ToString("N");
@@ -157,18 +165,20 @@ public sealed class GoalLedgerDynamicWorkerTests
             }
         }
         internal GoalLedgerPendingWorker CreateWorker(IRuntimeSettingsAccessor runtime, TimeProvider time,
-            BackgroundProviderLoadGate? gate = null)
+            BackgroundProviderLoadGate? gate = null, TimeSpan? idleFallback = null)
         {
             var database = new DatabaseInitializationReadiness(); database.MarkReady();
             var readiness = new ServerRecoveryReadiness(); readiness.MarkRunsRecovered(); readiness.MarkJobsRecovered();
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Disabled, new HashSet<Guid>(), new HashSet<Guid>()),
-                new(configuration), new Registry(provider), new([Plugin]), broadcaster,
+                new(configuration), new Registry(provider), new([Plugin]), Broadcaster,
                 NullLogger<GoalLedgerObserver>.Instance, runtime);
-            return new(configuration, database, readiness, observer, time, NullLogger<GoalLedgerPendingWorker>.Instance,
-                new Registry(provider), gate);
+            var worker = new GoalLedgerPendingWorker(configuration, database, readiness, observer, time,
+                NullLogger<GoalLedgerPendingWorker>.Instance, new Registry(provider), gate, wake: Wake);
+            if (idleFallback is { } fallback) worker.IdleFallback = fallback;
+            return worker;
         }
-        internal Task<GoalLedgerPendingWork?> PendingAsync(CancellationToken token) =>
-            GoalLedgerPendingWorker.ReadPendingAsync(connectionString, owner, Guid.Empty, token);
+        internal async Task<GoalLedgerPendingWork?> PendingAsync(CancellationToken token) =>
+            (await GoalLedgerPendingWorker.ReadPendingAsync(connectionString, owner, Guid.Empty, token)).Work;
         internal async Task<string> AttemptDiagnosticsAsync(CancellationToken token)
         {
             await using var connection = new NpgsqlConnection(connectionString);
@@ -185,7 +195,9 @@ public sealed class GoalLedgerDynamicWorkerTests
         }
         public async ValueTask DisposeAsync()
         {
-            broadcaster.Dispose();
+            broadcaster?.Dispose();
+            Wake.Dispose();
+            IndexWake.Dispose();
             await using var pool = new NpgsqlConnection(connectionString);
             NpgsqlConnection.ClearPool(pool);
             await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);

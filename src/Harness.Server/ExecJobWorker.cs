@@ -450,9 +450,10 @@ internal sealed class ExecJobWorker(
                     reader.GetInt64(4), reader.GetInt64(5));
             }
         }
+        var childNotice = false;
         if (completed is not null && conversationWakeStore is not null)
         {
-            await conversationWakeStore.EnqueueExecCompletionAsync(
+            childNotice = await conversationWakeStore.EnqueueExecCompletionAsync(
                 connection, transaction, completed.Id, completed.OwnerUserId,
                 completed.ConversationId, completed.Command, completed.Status,
                 completed.CompletedAt, completed.ExitCode, completed.Error,
@@ -460,6 +461,7 @@ internal sealed class ExecJobWorker(
         }
         await transaction.CommitAsync(token);
         wakeSignal.SignalCompleted(claim.Id);
+        if (childNotice) conversationWakeStore!.ChildJobNoticeCommitted();
         if (completed is not null)
         {
             conversationWakeSignal?.Signal();
