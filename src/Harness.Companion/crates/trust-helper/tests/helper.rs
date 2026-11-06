@@ -404,6 +404,66 @@ fn run_applies_a_valid_document_and_records_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn pending(ca: &Ca, generation: i64) -> RootEntry {
+    RootEntry { pending: true, store_entry: String::new(), ..entry(ca, generation, true) }
+}
+
+// A pending entry is only a record of intent. Whoever could write the ledger would otherwise choose
+// the roots that machine rights install at the next run.
+#[test]
+fn run_installs_no_pending_root_that_no_document_validates() {
+    let dir = tempdir("pending");
+    let paths = temp_paths(&dir);
+    let r1 = root("Root 1");
+    let rogue = root("Rogue");
+    let ledger = ledger_with(vec![entry(&r1, 1, false), pending(&rogue, 2)], 1);
+    ledger.save(&paths.ledger).unwrap();
+    let mut store = MemStore::with(&[r1.der()]);
+    let report = apply::run(&paths, &mut store, now_unix()).unwrap();
+    assert!(!store.certs.contains_key(&rogue.der()), "a pending root no document validates was installed");
+    assert!(report.added.is_empty());
+    assert_eq!(store.commits, 0);
+    assert_eq!(Ledger::load(&paths.ledger).unwrap().unwrap(), ledger, "the ledger is unchanged");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// What a pending entry is for: a crash between recording a validated root and installing it.
+#[test]
+fn run_finishes_a_pending_root_when_its_document_validates_it_again() {
+    let dir = tempdir("pendingdoc");
+    let paths = temp_paths(&dir);
+    let r1 = root("Root 1");
+    let r2 = root("Root 2");
+    ledger_with(vec![entry(&r1, 1, false), pending(&r2, 2)], 1).save(&paths.ledger).unwrap();
+    std::fs::write(paths.spool.join("doc.json"), doc(vec![(r2.pem(), cross(&r2, &r1, urn(2), true))], vec![])).unwrap();
+    let mut store = MemStore::with(&[r1.der()]);
+    apply::run(&paths, &mut store, now_unix()).unwrap();
+    assert!(store.certs.contains_key(&r2.der()));
+    let ledger = Ledger::load(&paths.ledger).unwrap().unwrap();
+    let instance = ledger.instance(INSTANCE).unwrap();
+    assert_eq!(instance.generation, 2);
+    assert_eq!(instance.roots.len(), 2, "no second entry");
+    assert!(instance.roots.iter().all(|r| !r.pending));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trust_apply_installs_only_the_roots_it_carries() {
+    let dir = tempdir("trustapplypending");
+    let paths = temp_paths(&dir);
+    let r1 = root("Root 1");
+    let rogue = root("Rogue");
+    ledger_with(vec![pending(&rogue, 1)], 1).save(&paths.ledger).unwrap();
+    let mut store = MemStore::default();
+    apply::trust_apply(&paths, &mut store, &apply::TrustApply { instance_id: INSTANCE, roots_der: &[r1.der()], generation: 1 }, now_unix()).unwrap();
+    assert!(store.certs.contains_key(&r1.der()));
+    assert!(!store.certs.contains_key(&rogue.der()), "a pending root the request did not carry was installed");
+    assert_eq!(store.policy, vec![r1.der()], "browser policy lists installed roots only");
+    let ledger = Ledger::load(&paths.ledger).unwrap().unwrap();
+    assert!(ledger.instance(INSTANCE).unwrap().roots.iter().any(|r| r.fingerprint_sha256 == rogue.fingerprint() && r.pending));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn expiry_removes_only_owned_roots_and_never_the_last() {
     let r1 = root("Root 1");

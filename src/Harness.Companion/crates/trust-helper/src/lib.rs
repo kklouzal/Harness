@@ -83,11 +83,7 @@ pub fn hex(bytes: &[u8]) -> String {
 
 /// Atomic owner-readable replacement within one directory: temp, sync, rename, sync directory.
 pub fn write_atomic(path: &std::path::Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    use std::io::Write;
-    let parent = path.parent().ok_or_else(|| std::io::Error::other("path has no parent"))?;
-    let name = path.file_name().ok_or_else(|| std::io::Error::other("path has no file name"))?.to_string_lossy();
-    let temp = parent.join(format!(".{name}.tmp{}", std::process::id()));
-    let result = (|| {
+    write_atomic_with(path, bytes, |temp| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -97,12 +93,24 @@ pub fn write_atomic(path: &std::path::Path, bytes: &[u8], mode: u32) -> std::io:
         }
         #[cfg(not(unix))]
         let _ = mode;
-        let mut file = options.open(&temp)?;
+        let file = options.open(temp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
+        Ok(file)
+    })
+}
+
+/// [`write_atomic`] with the temporary file opened by `open`.
+pub(crate) fn write_atomic_with(path: &std::path::Path, bytes: &[u8], open: impl FnOnce(&std::path::Path) -> std::io::Result<std::fs::File>) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| std::io::Error::other("path has no parent"))?;
+    let name = path.file_name().ok_or_else(|| std::io::Error::other("path has no file name"))?.to_string_lossy();
+    let temp = parent.join(format!(".{name}.tmp{}", std::process::id()));
+    let result = (|| {
+        let mut file = open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
