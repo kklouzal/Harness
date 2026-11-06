@@ -235,10 +235,49 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     internal async Task<SkillLearningJob?> NextAsync(CancellationToken token) => (await SelectAsync(token)).Job;
 
     private readonly OwnerRotation _rotation = new();
+    internal static readonly TimeSpan TerminalRetention = TimeSpan.FromDays(120);
+    private static readonly TimeSpan PurgeInterval = TimeSpan.FromHours(1);
+    private const int PurgeBatch = 100;
+    private const int PurgeBatchesPerOwner = 20;
+    private long _purgeDue = long.MinValue;
+
+    // Retention, not model work: it visits every account in any state (spec 8.3), so a disabled account's
+    // terminal jobs expire like an active one's. Bounded committed batches per owner; at most hourly.
+    internal async Task<int> PurgeTerminalAsync(CancellationToken token)
+    {
+        var removed = 0;
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(connectionString, token))
+        {
+            for (var batch = 0; batch < PurgeBatchesPerOwner; batch++)
+            {
+                await using var scope = await OwnerDb.ScopeAsync(connectionString, owner, token);
+                await using var purge = new NpgsqlCommand("""
+                    DELETE FROM skill_learning_jobs WHERE id IN (
+                        SELECT id FROM skill_learning_jobs WHERE stage IN ('done','failed','stale')
+                          AND scope_id IN (SELECT id FROM execution_scopes WHERE owner_user_id=@owner)
+                          AND updated_at<clock_timestamp()-@retention ORDER BY updated_at,id LIMIT @batch);
+                    """, scope.Connection);
+                purge.Parameters.AddWithValue("owner", owner);
+                purge.Parameters.AddWithValue("retention", TerminalRetention);
+                purge.Parameters.AddWithValue("batch", PurgeBatch);
+                var count = await purge.ExecuteNonQueryAsync(token);
+                removed += count;
+                if (count < PurgeBatch) break;
+            }
+        }
+        return removed;
+    }
 
     // Selection starts model work, so it visits active owners only, and returns the first job any yields.
     internal async Task<SkillLearningSelection> SelectAsync(CancellationToken token)
     {
+        if (Environment.TickCount64 >= _purgeDue)
+        {
+            // Due again in an hour even if this pass fails: the failure reaches the worker once, and a failing
+            // purge cannot hold up selection on every later pass.
+            _purgeDue = Environment.TickCount64 + (long)PurgeInterval.TotalMilliseconds;
+            await PurgeTerminalAsync(token);
+        }
         var progressed = false;
         foreach (var owner in _rotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, token)))
         {
@@ -255,10 +294,6 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         // Reconciliation is restart-safe and excludes historical scopes until explicitly requested.
         await using (var scope = await OwnerDb.ScopeAsync(connectionString, owner, token))
         await using (var enroll = new NpgsqlCommand(ExhaustedAttemptsSql + """
-            DELETE FROM skill_learning_jobs WHERE id IN (
-                SELECT id FROM skill_learning_jobs WHERE stage IN ('done','failed','stale')
-                  AND scope_id IN (SELECT id FROM execution_scopes WHERE owner_user_id=@owner)
-                  AND updated_at<clock_timestamp()-interval '120 days' ORDER BY updated_at,id LIMIT 100);
             INSERT INTO skill_learning_scopes(scope_id,after_at,history_before)
             SELECT s.id,settings.learning_started_at,settings.learning_started_at FROM execution_scopes s
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
@@ -357,6 +392,16 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return true;
     }
 
+    // What makes a row of a scope learning evidence, shared by the descriptor query, the active-work eligibility
+    // count and the dormant-scope test of the selection, so the three cannot drift apart.
+    private static string MessageSourceSql(string m) =>
+        $"{m}.role IN ('user','assistant') AND {TranscriptVisibility.MessageSql(m)}";
+    private static string ToolSourceSql(string t) =>
+        $"{t}.completed_at IS NOT NULL AND {t}.raw_payload_retired_at IS NULL AND {TranscriptVisibility.ToolSql(t)} "
+        + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
+    private static string JobSourceSql(string j) =>
+        $"{j}.learning_evidence IS NOT NULL AND {j}.learning_evidence_at IS NOT NULL AND {TranscriptVisibility.ExecJobSql(j)}";
+
     private async Task<SkillLearningSelection> FreezeNextAsync(Guid owner, CancellationToken token)
     {
         Guid scope, agent, conversation, afterId;
@@ -370,13 +415,30 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await using (var select = new NpgsqlCommand("""
+        // A scope is checked only while its history pass is open or it has a source after its cursor that the
+        // descriptor query below could return (that query's conditions, less the run-group and history bounds,
+        // which only narrow it). Any other check would find no descriptor and only record the check time, so a
+        // dormant scope (a finished cron occurrence or subagent child, an idle conversation) costs this
+        // statement's index probes instead of a locked check every minute.
+        await using (var select = new NpgsqlCommand($"""
             SELECT s.id,c.agent_id,s.conversation_id
             FROM skill_learning_scopes cursor JOIN execution_scopes s ON s.id=cursor.scope_id
             JOIN conversations c ON c.id=s.conversation_id
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
             WHERE s.owner_user_id=@owner AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs j WHERE j.scope_id=s.id AND j.stage IN ('discovery','distill','review','publish'))
               AND cursor.last_checked_at<clock_timestamp()-interval '1 minute'
+              AND (cursor.history_after_at IS NOT NULL AND cursor.history_after_at<>'infinity'
+                OR EXISTS(SELECT 1 FROM messages m WHERE m.execution_scope_id=s.id AND {MessageSourceSql("m")}
+                  AND COALESCE(m.goal_ledger_changed_at,m.created_at)>=cursor.after_at
+                  AND (COALESCE(m.goal_ledger_changed_at,m.created_at),0,m.id)>(cursor.after_at,cursor.after_kind,cursor.after_id))
+                OR EXISTS(SELECT 1 FROM runs r JOIN tool_executions t ON t.run_id=r.id
+                  WHERE r.execution_scope_id=s.id AND {ToolSourceSql("t")}
+                  AND COALESCE(t.goal_ledger_changed_at,t.completed_at)>=cursor.after_at
+                  AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(cursor.after_at,cursor.after_kind,cursor.after_id))
+                OR EXISTS(SELECT 1 FROM runs r JOIN exec_jobs j ON j.originating_run_id=r.id
+                  WHERE r.execution_scope_id=s.id AND {JobSourceSql("j")}
+                  AND j.learning_evidence_at>=cursor.after_at
+                  AND (j.learning_evidence_at,2,j.id)>(cursor.after_at,cursor.after_kind,cursor.after_id)))
             ORDER BY cursor.last_checked_at,s.id LIMIT 1;
             """, connection, transaction))
         {
@@ -435,9 +497,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
               OR 32=(SELECT count(*) FROM (
                 SELECT t.run_id,COALESCE(t.provider_turn_id,t.id) FROM tool_executions t
                 JOIN runs r ON r.id=t.run_id
-                WHERE r.execution_scope_id=@scope AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
-                  AND {TranscriptVisibility.ToolSql("t")}
-                  AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent_create','subagent_status','subagent_cancel','subagent_wait')
+                WHERE r.execution_scope_id=@scope AND {ToolSourceSql("t")}
                   AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(@at,@kind,@id)
                   AND COALESCE(t.goal_ledger_changed_at,t.completed_at)<@through
                   AND (NOT @historical OR COALESCE(t.goal_ledger_changed_at,t.completed_at)<@before)
@@ -463,8 +523,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await using (var source = new NpgsqlCommand($"""
             WITH descriptors AS MATERIALIZED (
                 (SELECT m.id,COALESCE(m.goal_ledger_changed_at,m.created_at) AS at,0 AS kind
-                FROM messages m WHERE m.execution_scope_id=@scope AND m.role IN ('user','assistant')
-                  AND {TranscriptVisibility.MessageSql("m")}
+                FROM messages m WHERE m.execution_scope_id=@scope AND {MessageSourceSql("m")}
                   AND COALESCE(m.goal_ledger_changed_at,m.created_at)<@through
                   AND (NOT @historical OR COALESCE(m.goal_ledger_changed_at,m.created_at)<@before)
                   AND (COALESCE(m.goal_ledger_changed_at,m.created_at),0,m.id)>(@at,@kind,@id)
@@ -472,9 +531,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 UNION ALL
                 (SELECT t.id,COALESCE(t.goal_ledger_changed_at,t.completed_at),1
                 FROM tool_executions t JOIN runs r ON r.id=t.run_id
-                WHERE r.execution_scope_id=@scope AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
-                  AND {TranscriptVisibility.ToolSql("t")}
-                  AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent_create','subagent_status','subagent_cancel','subagent_wait')
+                WHERE r.execution_scope_id=@scope AND {ToolSourceSql("t")}
                   AND COALESCE(t.goal_ledger_changed_at,t.completed_at)<@through
                   AND (NOT @historical OR COALESCE(t.goal_ledger_changed_at,t.completed_at)<@before)
                   AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(@at,@kind,@id)
@@ -482,8 +539,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 UNION ALL
                 (SELECT j.id,j.learning_evidence_at,2
                 FROM exec_jobs j JOIN runs r ON r.id=j.originating_run_id
-                WHERE r.execution_scope_id=@scope AND j.learning_evidence IS NOT NULL AND j.learning_evidence_at IS NOT NULL
-                  AND {TranscriptVisibility.ExecJobSql("j")}
+                WHERE r.execution_scope_id=@scope AND {JobSourceSql("j")}
                   AND j.learning_evidence_at<@through AND (NOT @historical OR j.learning_evidence_at<@before)
                   AND (j.learning_evidence_at,2,j.id)>(@at,@kind,@id)
                 ORDER BY j.learning_evidence_at,j.id LIMIT 32)

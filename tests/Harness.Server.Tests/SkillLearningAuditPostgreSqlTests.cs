@@ -68,9 +68,14 @@ public sealed class SkillLearningAuditPostgreSqlTests
         { Unresolved = [new("Old private method", [fixture.Message.ToString("D")], "Old private missing value")] }, ct);
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
         await connection.OpenAsync(ct);
-        await using (var ready = new NpgsqlCommand("UPDATE skill_learning_scopes SET last_checked_at='-infinity' WHERE scope_id=@scope", connection))
+        // New evidence makes the scope due (a scope with none after its cursor is not checked at all).
+        await using (var ready = new NpgsqlCommand("""
+            INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(gen_random_uuid(),@owner,@conversation,'assistant','Later verified result');
+            UPDATE skill_learning_scopes SET last_checked_at='-infinity' WHERE scope_id=@scope;
+            """, connection))
         {
             ready.Parameters.AddWithValue("scope", job.Scope);
+            ready.Parameters.AddWithValue("owner", fixture.Owner); ready.Parameters.AddWithValue("conversation", fixture.Conversation);
             await ready.ExecuteNonQueryAsync(ct);
         }
         await using var transaction = await connection.BeginTransactionAsync(ct);
@@ -205,7 +210,13 @@ public sealed class SkillLearningAuditPostgreSqlTests
         var readyConversation = Guid.NewGuid(); var readyMessage = Guid.NewGuid();
         await using (var seed = new NpgsqlCommand("""
             INSERT INTO conversations(id,owner_user_id,agent_id,title)
-              SELECT gen_random_uuid(),@owner,@agent,'Empty historical scope' FROM generate_series(1,40);
+              SELECT gen_random_uuid(),@owner,@agent,'Busy scope' FROM generate_series(1,40);
+            -- Evidence that cannot be frozen yet (the conversation's run is still working): each check
+            -- records only its time, and uses the scan budget.
+            INSERT INTO messages(id,owner_user_id,conversation_id,role,content)
+              SELECT gen_random_uuid(),@owner,id,'user','Work in progress' FROM conversations WHERE owner_user_id=@owner AND title='Busy scope';
+            INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at)
+              SELECT gen_random_uuid(),@owner,id,'running',clock_timestamp() FROM conversations WHERE owner_user_id=@owner AND title='Busy scope';
             INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@ready,@owner,@agent,'Ready scope');
             INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@ready,'user','A useful new source');
             INSERT INTO skill_learning_scopes(scope_id,after_at,history_before)
@@ -437,6 +448,92 @@ public sealed class SkillLearningAuditPostgreSqlTests
         remaining.Parameters.AddWithValue("scope", packet.Scope);
         remaining.Parameters.AddWithValue("packet", packet.Id);
         Assert.Equal(0L, await remaining.ExecuteScalarAsync(token));
+    }
+
+    [PostgreSqlFact]
+    public async Task DormantScopesAreNotRecheckedUntilTheyHaveNewEvidence()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(token);
+        async Task<DateTime> CheckedAtAsync()
+        {
+            await using var read = new NpgsqlCommand("SELECT last_checked_at FROM skill_learning_scopes WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection);
+            read.Parameters.AddWithValue("conversation", fixture.Conversation);
+            return (DateTime)(await read.ExecuteScalarAsync(token))!;
+        }
+        async Task MakeDueAsync(string? sql = null)
+        {
+            await using var due = new NpgsqlCommand((sql ?? "") + """
+                UPDATE skill_learning_scopes SET last_checked_at='2000-01-01' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation);
+                """, connection);
+            due.Parameters.AddWithValue("conversation", fixture.Conversation); due.Parameters.AddWithValue("owner", fixture.Owner);
+            due.Parameters.AddWithValue("message", Guid.NewGuid());
+            await due.ExecuteNonQueryAsync(token);
+        }
+        // The fixture's message is frozen into a job; the scope then has nothing after its cursor.
+        var job = (await fixture.Store.NextAsync(token))!;
+        await fixture.Store.SaveAsync(job, "done", job.State, token);
+        await MakeDueAsync();
+        var dormant = await fixture.Store.SelectAsync(token);
+        Assert.Null(dormant.Job);
+        Assert.False(dormant.MadeProgress);
+        Assert.Equal(new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc), await CheckedAtAsync());
+        // New evidence makes it due again, and it is frozen.
+        await MakeDueAsync("""
+            INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@conversation,'assistant','A new verified result');
+            """);
+        var next = await fixture.Store.SelectAsync(token);
+        Assert.NotNull(next.Job);
+        Assert.Equal("A new verified result".Length, Assert.Single(next.Job.State.Sources, source => source.Id != fixture.Message).Length);
+        // An open history pass is checked (and closed) even with nothing after the main cursor.
+        await fixture.Store.SaveAsync(next.Job, "done", next.Job.State, token);
+        await MakeDueAsync("UPDATE skill_learning_scopes SET history_after_at='-infinity' WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation);");
+        var history = await fixture.Store.SelectAsync(token);
+        Assert.True(history.MadeProgress);
+    }
+
+    [PostgreSqlFact]
+    public async Task ExpiredTerminalJobsArePurgedForDisabledAccountsToo()
+    {
+        await using var active = await Fixture.CreateAsync();
+        await using var disabled = await Fixture.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        var expired = new List<Guid>();
+        Guid recent = default;
+        foreach (var fixture in new[] { active, disabled })
+        {
+            var job = (await fixture.Store.NextAsync(token))!;
+            await fixture.Store.SaveAsync(job, "done", job.State, token);
+            expired.Add(job.Id);
+        }
+        await using var connection = new NpgsqlConnection(active.ConnectionString);
+        await connection.OpenAsync(token);
+        // A second, recent terminal job of the disabled account stays.
+        await using (var seed = new NpgsqlCommand("""
+            UPDATE skill_learning_jobs SET created_at=clock_timestamp()-interval '122 days',updated_at=clock_timestamp()-interval '121 days'
+            WHERE id=ANY(@expired);
+            INSERT INTO skill_learning_jobs(id,scope_id,evidence_epoch,mode,stage,state)
+            SELECT gen_random_uuid(),scope_id,evidence_epoch,mode,'failed',state FROM skill_learning_jobs WHERE id=@disabled_job
+            RETURNING id;
+            """, connection))
+        {
+            seed.Parameters.AddWithValue("expired", expired.ToArray());
+            seed.Parameters.AddWithValue("disabled_job", expired[1]);
+            recent = (Guid)(await seed.ExecuteScalarAsync(token))!;
+        }
+        await using (var disable = new NpgsqlCommand("UPDATE users SET state='disabled' WHERE id=@owner", connection))
+        {
+            disable.Parameters.AddWithValue("owner", disabled.Owner);
+            Assert.Equal(1, await disable.ExecuteNonQueryAsync(token));
+        }
+        // A fresh store, as after a restart: its first selection pass runs retention.
+        var config = PostgresTestSupport.Configuration(active.ConnectionString, active.ApplicationName, "Skill audit test");
+        await new SkillLearningStore(config, new SkillStore(config)).SelectAsync(token);
+        await using var remaining = new NpgsqlCommand("SELECT array_agg(id) FROM skill_learning_jobs WHERE id=ANY(@ids)", connection);
+        remaining.Parameters.AddWithValue("ids", expired.Append(recent).ToArray());
+        Assert.Equal([recent], (Guid[])(await remaining.ExecuteScalarAsync(token))!);
     }
 
     private sealed record Fixture(string ConnectionString, string ApplicationName, Guid Owner, Guid Agent,
