@@ -320,6 +320,16 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
 
     public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken)
     {
+        try { return await AnalyzeCoreAsync(ownerUserId, conversationId, requested, cancellationToken); }
+        // An automatic analysis whose Pod stopped meanwhile waits for the next turn's, as one that found it stopped does.
+        catch (OwnerRuntimeUnavailableException stopped) when (!requested && stopped.Code == OwnerRuntimeUnavailableException.Stopped)
+        {
+            return ProjectAnalysisOutcome.Skipped;
+        }
+    }
+
+    private async Task<ProjectAnalysisOutcome> AnalyzeCoreAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken)
+    {
         var branch = await coding.Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
         if (branch is not { ConversationExists: true, WorktreeState: "present" }) return ProjectAnalysisOutcome.NotApplicable;
         var packs = languageTools.Applicable(await languageTools.SettingsAsync(branch.BuildRoot, cancellationToken));
@@ -334,10 +344,12 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         // already attempted with these packs, does nothing.
         if (!requested && state.Attempted is { } attempted && attempted.Tree == state.LatestCheckpointTree && state.PacksKey == packsKey)
             return ProjectAnalysisOutcome.Skipped;
-        // Only a person's request starts a Pod for this. An automatic analysis waits for the next turn's.
+        // Only a person's request starts a Pod for this. An automatic analysis waits for the next turn's, and every runtime call it
+        // makes is passive (git through TryRunning, language calls through AcquireIfRunning), so a Pod that idle-stops while it runs
+        // stays stopped.
         if (!requested && owners.TryRunning(ownerUserId) is null) return ProjectAnalysisOutcome.Skipped;
         var started = Stopwatch.GetTimestamp();
-        var worktree = coding.Worktree(branch);
+        var worktree = coding.Worktree(branch) with { Passive = !requested };
         var tree = await coding.CaptureAsync(worktree, cancellationToken);
         var head = await coding.Engine.HeadAsync(worktree.Root, cancellationToken);
         var identity = new ProjectSourceIdentity(head, tree.TreeSha, await coding.Engine.TreeOfAsync(worktree.Root, head, cancellationToken) != tree.TreeSha);
@@ -354,12 +366,15 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
             string? failure = null;
             try
             {
-                await using var lease = await owners.AcquireAsync(ownerUserId, OwnerRuntimePurpose.Language, cancellationToken);
+                await using var lease = requested
+                    ? await owners.AcquireAsync(ownerUserId, OwnerRuntimePurpose.Language, cancellationToken)
+                    : await owners.AcquireIfRunningAsync(ownerUserId, OwnerRuntimePurpose.Language, cancellationToken);
                 reply = await lease.Runtime.PostLanguageRuntimeAsync<LanguageDiagnosticsReply>("v1/language/diagnostics",
                     new LanguageDiagnosticsRequest(serverRoot, new LanguagePackReference(pack.Id, pack.Version), null, true, 0),
                     ListingBudget, cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (OwnerRuntimeUnavailableException stopped) when (!requested && stopped.Code == OwnerRuntimeUnavailableException.Stopped) { throw; }
             catch (Exception exception) when (exception is NotSupportedException or HttpRequestException or TimeoutException
                                               or InvalidOperationException or System.Text.Json.JsonException or IOException
                                               or OperationCanceledException or OwnerRuntimeUnavailableException)
@@ -371,6 +386,7 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         }
         // Project checks run under the worktree's read-only (plan) descriptor.
         var checkRoot = ExecRootDescriptor.Worktree(branch.OwnerUserId, branch.AgentId, branch.ProjectId, branch.ConversationId, CodingMode.Plan);
+        if (!requested) checkRoot = checkRoot.IfRunning();
         var packIds = packs.Select(pack => pack.Id).ToArray();
         var reportedAll = false;
         var answered = false;
@@ -398,6 +414,8 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Project checks of worktree {Worktree} failed", conversationId);
             outcomes.AddRange(Unavailable(state, packs, "unavailable", "Project checks are unavailable: " + TextBounds.BoundDiagnostic(exception.Message, 300)));
         }
+        // The runner reports a stopped Pod as unavailable checks; an automatic analysis drops them rather than store them.
+        if (!requested && owners.TryRunning(ownerUserId) is null) return ProjectAnalysisOutcome.Skipped;
         var complete = answered && outcomes.All(outcome => outcome.Status is "ok" or "skipped");
         var persisted = await store.PersistAsync(ownerUserId, conversationId, identity, packsKey, packIds, reportedAll, complete, state.Attempted?.Tree,
             outcomes, _time.GetUtcNow().UtcDateTime, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, state.LatestCheckpointSequence,

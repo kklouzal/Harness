@@ -107,7 +107,9 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token));
             var (root, packs, changed) = Assert.Single(diagnostics.Checks.Calls);
-            Assert.Equal(ExecRootDescriptor.Worktree(fixture.UserId, fixture.AgentId, rig.ProjectId, fixture.ConversationId, CodingMode.Plan), root);
+            // An automatic analysis's checks never start the Pod.
+            Assert.Equal(ExecRootDescriptor.Worktree(fixture.UserId, fixture.AgentId, rig.ProjectId, fixture.ConversationId, CodingMode.Plan).IfRunning(), root);
+            Assert.True(root.RunningOnly);
             Assert.Equal(["rust"], packs);
             Assert.Null(changed); // the first analysis covers the whole root
             // The language servers are asked for what they already know, under the conversation's own descriptor.
@@ -463,6 +465,70 @@ public sealed partial class RunWorkerPostgreSqlTests
             // A removed worktree is never analysed (and nothing is written for it).
             Assert.Equal(ProjectAnalysisOutcome.NotApplicable, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, token));
             Assert.Null(await diagnostics.Store.LoadSummaryAsync(fixture.UserId, fixture.ConversationId, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    /// <summary>Running when the analysis first looks, stopped (an idle drain) from then on.</summary>
+    private sealed class StopsAfterFirstLook(TestOwnerRuntimes inner) : IOwnerRuntimes
+    {
+        private int _looks;
+        public Task<OwnerRuntimeLease> AcquireAsync(Guid owner, OwnerRuntimePurpose purpose, CancellationToken cancellationToken) =>
+            inner.AcquireAsync(owner, purpose, cancellationToken);
+        public IExecRuntime? TryRunning(Guid owner) => Interlocked.Increment(ref _looks) == 1 ? inner.TryRunning(owner) : null;
+        public INativeWorkerClient? TryRunningNative(Guid owner) => null;
+        public IReadOnlyCollection<Guid> RunningOwners => [];
+        public Task<OwnerRuntimeStatus> GetStatusAsync(Guid owner, CancellationToken cancellationToken) => inner.GetStatusAsync(owner, cancellationToken);
+        public void MarkActivity(Guid owner) { }
+        public Task<OwnerRuntimeStatus> StopForAccountAsync(Guid owner, CancellationToken cancellationToken) =>
+            inner.StopForAccountAsync(owner, cancellationToken);
+    }
+
+    // Only a person's request starts a Pod for an analysis. An automatic one that found the Pod running must not start it again
+    // when it idle-stops before the analysis's git, language listing or project checks reach it.
+    [PostgreSqlFact]
+    public async Task AnAutomaticAnalysisNeverStartsAPodThatStoppedWhileItRan()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            using var rig = await CodingRigAsync(fixture);
+            var diagnostics = DiagnosticsRigFor(rig, fixture.ConnectionString);
+            await RunCodingTurnAsync(fixture, diagnostics.Coding, null,
+                FunctionCall(0, "create", FileTools.CreateName, new { path = "src/main.rs", content = "fn main() {}\n" }));
+            var tools = new LanguageToolService(new TestPackSource(ProjectDiagnosticsTests.Pack("rust", "1")),
+                new TestOwnerRuntimes(diagnostics.Listing), rig.Store.GetLanguageSettingsAsync);
+            ProjectAnalysisExecutor Executor(TestOwnerRuntimes git, IOwnerRuntimes language) => new(
+                new CodingService(rig.Store, new GitEngine(new GitRunnerClient(git), TimeProvider.System), rig.Workspaces,
+                    new CodingConversationGates(), NullLogger<CodingService>.Instance),
+                tools, language, diagnostics.Checks, diagnostics.Store, NullLogger<ProjectAnalysisExecutor>.Instance);
+
+            // Stopped before the analysis's first git call.
+            var stoppedGit = new TestOwnerRuntimes(rig.Runtime) { Stopped = true };
+            var language = new TestOwnerRuntimes(diagnostics.Listing);
+            Assert.Equal(ProjectAnalysisOutcome.Skipped, await Executor(stoppedGit, language).AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token));
+            Assert.Equal(0, stoppedGit.AcquireAttempts);
+            Assert.Equal(0, language.AcquireAttempts);
+
+            // Stopped after git, before the language servers' listing.
+            var git = new TestOwnerRuntimes(rig.Runtime);
+            var languageInner = new TestOwnerRuntimes(diagnostics.Listing);
+            Assert.Equal(ProjectAnalysisOutcome.Skipped, await Executor(git, new StopsAfterFirstLook(languageInner))
+                .AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token));
+            Assert.Equal(0, git.AcquireAttempts);
+            Assert.Equal(0, languageInner.AcquireAttempts);
+            Assert.Empty(diagnostics.Listing.Requests);
+            Assert.Empty(diagnostics.Checks.Calls);
+            Assert.Null(await diagnostics.Store.LoadSummaryAsync(fixture.UserId, fixture.ConversationId, token)); // Nothing stored.
+
+            // A person's request does start it.
+            var requested = new TestOwnerRuntimes(rig.Runtime) { Stopped = true };
+            Assert.Equal(ProjectAnalysisOutcome.Analyzed, await Executor(requested, new TestOwnerRuntimes(diagnostics.Listing) { Stopped = true })
+                .AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, token));
+            Assert.True(requested.AcquireAttempts > 0);
+            Assert.False(Assert.Single(diagnostics.Checks.Calls).Root.RunningOnly);
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }

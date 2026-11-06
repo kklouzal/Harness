@@ -94,7 +94,10 @@ internal sealed class LanguagePackProjectChecks(ILanguagePackSource packs, IOwne
         if (changed is { Length: > MaximumChangedPaths }) changed = null; // Too many changes to scope: check everything.
         try
         {
-            await using var lease = await owners.AcquireAsync(root.OwnerUserId, OwnerRuntimePurpose.Language, token);
+            // A passive root (an automatic analysis) never starts the Pod.
+            await using var lease = root.RunningOnly
+                ? await owners.AcquireIfRunningAsync(root.OwnerUserId, OwnerRuntimePurpose.Language, token)
+                : await owners.AcquireAsync(root.OwnerUserId, OwnerRuntimePurpose.Language, token);
             return await lease.Runtime.PostLanguageRuntimeAsync<ProjectCheckReply>("v1/language/project-check",
                 new LanguageProjectCheckRequest(root, selected, (int)Math.Ceiling(timeout.TotalSeconds), changed),
                 timeout + TransportGrace, token);
