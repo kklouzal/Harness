@@ -342,11 +342,10 @@ impl JobManager {
         }
         // A clone, so a child that is not reading cannot hold up the job's own end of life.
         let sender = job.stdin.lock().expect("stdin lock").clone().ok_or_else(|| CallError::new(codes::INPUT_FAILED, "This job's input is closed."))?;
-        if !data.is_empty() {
-            let mut pending = data;
+        let send = |mut pending: Vec<u8>| -> Result<(), CallError> {
             loop {
                 match sender.try_send(pending) {
-                    Ok(()) => break,
+                    Ok(()) => return Ok(()),
                     Err(TrySendError::Disconnected(_)) => return Err(CallError::new(codes::INPUT_FAILED, "This job's input is closed.")),
                     Err(TrySendError::Full(back)) => {
                         if Instant::now() >= deadline {
@@ -357,11 +356,14 @@ impl JobManager {
                     }
                 }
             }
+        };
+        if !data.is_empty() {
+            send(data)?;
         }
         if params.eof == Some(true) {
             if job.pty.lock().expect("pty lock").is_some() {
-                // On a terminal, EOF is the line discipline's end-of-file character.
-                let _ = sender.try_send(vec![0x04]);
+                // On a terminal, EOF is the line discipline's end-of-file character, queued like any input.
+                send(vec![0x04])?;
             } else {
                 // Closing the pipe is EOF. The writer ends when the last sender drops.
                 drop(sender);

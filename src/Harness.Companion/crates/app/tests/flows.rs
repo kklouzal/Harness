@@ -234,7 +234,8 @@ async fn a10_wrong_name_or_unknown_root_is_denied_with_no_insecure_retry() {
     let fake = FakeDesktop::default();
     let app = bed.app(stranger.trust(), &fake);
     app.start();
-    wait_for("the trust state", || app.connection() == Connection::TrustPending).await;
+    // The state is shown as the check returns, and the supervisor records its error just after.
+    wait_for("the trust state", || app.connection() == Connection::TrustPending && app.last_error().is_some()).await;
     assert_eq!(app.last_error().unwrap().code, codes::TRUST_APPROVAL_REQUIRED);
     assert_eq!(harness.observed(|o| o.enroll_requests.len()), 0);
     app.begin_exit();
@@ -250,6 +251,39 @@ async fn a14_identity_conflict_is_temporary_and_retried() {
     let (_bed, _fake, app, _session) = connected(&harness).await;
     wait_for("Connected", || app.connection() == Connection::Connected).await;
     assert!(harness.observed(|o| o.connect_client_cert.len()) >= 3, "two refusals, then a session");
+    app.begin_exit();
+}
+
+/// Inside the last ten minutes of a leaf, only a replaced credential is worth a reconnect: the same leaf again changes nothing,
+/// and every session end cancels the device's work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leaf_near_expiry_is_not_reconnected_in_a_loop() {
+    let harness = FakeHarness::start().await;
+    harness.script(|s| s.leaf_seconds = 300);
+    let (_bed, _fake, app, _session) = connected(&harness).await;
+    // The first pass renews (the leaf is due) and moves onto the new one; after that nothing changes.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let connects = harness.observed(|o| o.connect_client_cert.len());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(harness.observed(|o| o.connect_client_cert.len()), connects, "no reconnect loop on an unchanged leaf");
+    assert!(connects <= 2, "{connects} connects");
+    app.begin_exit();
+}
+
+/// A renewal the device CA's move asks for is retried after a failure with a growing wait, not on every 15-second pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forced_renewal_that_keeps_failing_backs_off() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, _session) = connected(&harness).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = harness.observed(|o| o.challenge_keys.len());
+    harness.script(|s| s.lose_responses = 100);
+    app.config.update(|c| c.renew_for_device_ca = Some(2)).unwrap();
+    for _ in 0..3 {
+        app.maintenance_pass().await;
+    }
+    assert_eq!(harness.observed(|o| o.challenge_keys.len()) - before, 1, "one attempt, then a wait");
+    assert!(app.config.get().renew_for_device_ca.is_some());
     app.begin_exit();
 }
 

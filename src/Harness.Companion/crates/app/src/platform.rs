@@ -97,7 +97,6 @@ pub fn has_display() -> bool {
     ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
-/// What the wizard says about the one elevated step.
 /// The progress page's trust step. The question can come in a terminal, which is behind this window.
 #[cfg(unix)]
 pub const TRUST_STEP: &str = "Adding the Harness root certificate (if it seems stuck, look for a password window or a question in your terminal)";

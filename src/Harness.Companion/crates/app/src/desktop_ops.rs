@@ -121,11 +121,11 @@ pub enum HeldInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ButtonName(pub &'static str);
 
-fn button_of(name: Option<&str>) -> Result<(Button, ButtonName), CallError> {
+fn button_of(name: Option<&str>) -> Result<Button, CallError> {
     match name.unwrap_or("left") {
-        "left" => Ok((Button::Left, ButtonName("left"))),
-        "right" => Ok((Button::Right, ButtonName("right"))),
-        "middle" => Ok((Button::Middle, ButtonName("middle"))),
+        "left" => Ok(Button::Left),
+        "right" => Ok(Button::Right),
+        "middle" => Ok(Button::Middle),
         other => Err(invalid(format!("Unknown button {other:?}."))),
     }
 }
@@ -256,10 +256,10 @@ pub fn validate_batch(actions: &[Action], frame: Option<&FrameMap>, caps: &Batch
                 if count < 1 || i64::from(count) > CLICK_COUNT_MAX {
                     return Err(invalid(format!("Click count must be 1 to {CLICK_COUNT_MAX}.")));
                 }
-                Step::Click { x, y, button: button_of(action.button.as_deref())?.0, count: count as u32, modifiers: modifiers_of(action, caps)? }
+                Step::Click { x, y, button: button_of(action.button.as_deref())?, count: count as u32, modifiers: modifiers_of(action, caps)? }
             }
-            "pointer_down" => Step::PointerDown { at: optional_point(action, frame)?, button: button_of(action.button.as_deref())?.0 },
-            "pointer_up" => Step::PointerUp { at: optional_point(action, frame)?, button: button_of(action.button.as_deref())?.0 },
+            "pointer_down" => Step::PointerDown { at: optional_point(action, frame)?, button: button_of(action.button.as_deref())? },
+            "pointer_up" => Step::PointerUp { at: optional_point(action, frame)?, button: button_of(action.button.as_deref())? },
             "drag" => {
                 let path = action.path.as_deref().unwrap_or_default();
                 if path.len() < 2 || path.len() as i64 > DRAG_POINTS_MAX {
@@ -273,7 +273,7 @@ pub fn validate_batch(actions: &[Action], frame: Option<&FrameMap>, caps: &Batch
                 }
                 let duration = duration_of(action, DRAG_DURATION_MS_MAX)?;
                 total_ms += duration.as_millis() as u64;
-                Step::Drag { path: points, button: button_of(action.button.as_deref())?.0, duration, modifiers: modifiers_of(action, caps)? }
+                Step::Drag { path: points, button: button_of(action.button.as_deref())?, duration, modifiers: modifiers_of(action, caps)? }
             }
             "scroll" => {
                 let unit = match action.unit.as_deref() {

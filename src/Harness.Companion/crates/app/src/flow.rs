@@ -72,8 +72,8 @@ impl FlowLedger {
         self.transfers.get(transfer).map(|t| t.acked)
     }
 
-    /// Ends a range. Returns the payload still unacknowledged, whose credit stays taken so that a
-    /// caller must end the connection rather than let stale credit accumulate.
+    /// Ends a range and releases its credit. Returns the payload still unacknowledged: a caller with any
+    /// ends the connection, since an acknowledgment for it may still arrive.
     pub fn finish(&mut self, transfer: &[u8; 16]) -> u64 {
         match self.transfers.remove(transfer) {
             Some(entry) => {

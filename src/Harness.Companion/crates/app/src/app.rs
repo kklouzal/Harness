@@ -33,6 +33,8 @@ const SLOW_RETRY: Duration = Duration::from_secs(300);
 const TRUST_POLL: Duration = Duration::from_secs(30);
 const TRUST_REFRESH_SECONDS: i64 = 3600;
 const RENEWAL_CHECK_SECONDS: i64 = 3600;
+/// A renewal the device CA's move asks for is retried after a failure this long, doubling to the hourly check.
+const FORCED_RENEWAL_RETRY_SECONDS: i64 = 60;
 const HOSTNAME_REFRESH_SECONDS: i64 = 600;
 const URL_RETRY_SECONDS: i64 = 600;
 /// Running work can hold a verified move this long, well inside the 30 days the old name is kept, and then new work is refused…
@@ -158,6 +160,8 @@ pub struct App {
     /// Stop, Resume and a retried save each read and write both the stopped flag and its saved copy.
     stop_transition: Mutex<()>,
     renewal_check_at: Mutex<i64>,
+    /// When a forced renewal may be tried again, and how many have failed in a row.
+    forced_renewal_retry: Mutex<(i64, u32)>,
     hostname: Mutex<(String, i64)>,
     url_retry_at: Mutex<i64>,
     diagnostics: Mutex<VecDeque<DiagEvent>>,
@@ -237,6 +241,7 @@ impl App {
             trust_refresh_at: Mutex::new(0),
             stop_transition: Mutex::new(()),
             renewal_check_at: Mutex::new(0),
+            forced_renewal_retry: Mutex::new((0, 0)),
             hostname: Mutex::new((platform::hostname(), 0)),
             url_retry_at: Mutex::new(0),
             diagnostics: Mutex::new(VecDeque::new()),
@@ -705,7 +710,8 @@ impl App {
         if due(&self.trust_refresh_at, TRUST_REFRESH_SECONDS) {
             self.refresh_trust().await;
         }
-        if due(&self.renewal_check_at, RENEWAL_CHECK_SECONDS) || self.config.get().renew_for_device_ca.is_some() {
+        let forced = self.config.get().renew_for_device_ca.is_some() && time >= self.forced_renewal_retry.lock().expect("renewal lock").0;
+        if due(&self.renewal_check_at, RENEWAL_CHECK_SECONDS) || forced {
             self.renew_if_due().await;
         }
         self.plan_credential_reconnect();
@@ -733,8 +739,17 @@ impl App {
             }
         };
         match credentials::run_renewal(&self.http(), &self.config, &key, now()).await {
-            Ok(()) => self.diag("renewal", "completed".into()),
+            Ok(()) => {
+                *self.forced_renewal_retry.lock().expect("renewal lock") = (0, 0);
+                self.diag("renewal", "completed".into());
+            }
             Err(failure) => {
+                {
+                    // A refusal that persists must not become a challenge and a renewal request every pass.
+                    let mut retry = self.forced_renewal_retry.lock().expect("renewal lock");
+                    let wait = (FORCED_RENEWAL_RETRY_SECONDS << retry.1.min(6)).min(RENEWAL_CHECK_SECONDS);
+                    *retry = (now() + wait, retry.1.saturating_add(1));
+                }
                 self.record_error("renewal", &failure);
                 self.apply_terminal_state(&failure);
                 if failure.code == codes::REGISTRATION_REMOVED {
@@ -745,22 +760,21 @@ impl App {
     }
 
     /// After a credential change, the session moves onto it when idle (spec 8.6). A required validity
-    /// deadline takes precedence over draining.
+    /// deadline takes precedence over draining. Without a new credential a reconnect would present the
+    /// same leaf again, so the session keeps it until the server ends it at expiry.
     fn plan_credential_reconnect(&self) {
         let (not_after, serial) = {
             let status = self.status.lock().expect("status lock");
             (status.session_leaf_not_after, status.session_serial.clone())
         };
+        if !self.config.get().credential.is_some_and(|c| c.serial != serial) {
+            return;
+        }
         let left = not_after - now();
-        let replaced = self.config.get().credential.is_some_and(|c| c.serial != serial);
-        if left <= RECONNECT_BEFORE_EXPIRY_SECONDS {
+        if left <= RECONNECT_BEFORE_EXPIRY_SECONDS || !self.is_busy() {
             self.planned_reconnect.notify_one();
-        } else if replaced {
-            if !self.is_busy() {
-                self.planned_reconnect.notify_one();
-            } else if left <= DRAIN_BEFORE_EXPIRY_SECONDS {
-                self.gate.draining.store(true, Ordering::SeqCst);
-            }
+        } else if left <= DRAIN_BEFORE_EXPIRY_SECONDS {
+            self.gate.draining.store(true, Ordering::SeqCst);
         }
     }
 
@@ -1334,15 +1348,8 @@ impl App {
 
     /// The Settings import (spec 3.2): repair by default, never adding a root by itself.
     pub fn import_registration(self: &Arc<Self>, path: &std::path::Path) -> Result<String, String> {
-        let metadata = std::fs::metadata(path).map_err(|e| format!("The file cannot be read: {e}"))?;
-        if metadata.len() > crate::registration::MAX_REGISTRATION_BYTES {
-            return Err("That file is too large to be a registration file.".to_string());
-        }
-        if !metadata.is_file() {
-            return Err("That is not a registration file.".to_string());
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("The file cannot be read: {e}"))?;
-        let registration = Registration::parse(&bytes).map_err(|f| f.message)?;
+        // Bounded by the read itself, not by a size checked before it: the file can grow in between.
+        let registration = crate::install::read_registration_file(path).map_err(|f| f.message)?;
         let config = self.config.get();
         let roots = registration.roots().map_err(|f| f.message)?;
         let fingerprints: Vec<String> = roots.iter().map(|r| r.fingerprint.clone()).collect();

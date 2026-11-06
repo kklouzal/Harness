@@ -65,7 +65,7 @@ fn allowed_while_draining(method: &str) -> bool {
     allowed_while_stopped(method)
         || matches!(
             method,
-            methods::DESKTOP_KEEPALIVE | methods::DESKTOP_RELEASE | methods::DESKTOP_CAPTURE | methods::DESKTOP_PERFORM | methods::DESKTOP_DESCRIBE | methods::PROCESS_STDIN | methods::PROCESS_RESIZE | methods::PROCESS_CANCEL | methods::RECORDING_STOP
+            methods::DESKTOP_KEEPALIVE | methods::DESKTOP_CAPTURE | methods::DESKTOP_PERFORM | methods::DESKTOP_DESCRIBE | methods::PROCESS_STDIN | methods::PROCESS_RESIZE
         )
 }
 
@@ -559,7 +559,7 @@ impl Dispatcher {
         }
         let flow = &link.flow;
         flow.begin(transfer, offset);
-        // Dropped by the call's outer deadline as well: unacknowledged credit must not stay taken.
+        // Dropped by the call's outer deadline as well, which ends the range.
         let range = RangeGuard { link, transfer, armed: true };
         let header = ArtifactChunkHeader { version: REVISION as u8, transfer_id: transfer, offset, length: sent as u32 };
         let mut message = Vec::with_capacity(ArtifactChunkHeader::LEN + bytes.len());
@@ -594,7 +594,9 @@ impl Dispatcher {
     }
 }
 
-/// While armed, leaving a range ends the connection through ordinary loss handling (spec 16.2).
+/// While armed, leaving a range with sent payload still unacknowledged ends the connection through ordinary loss
+/// handling (spec 16.2): Harness may still acknowledge it, or never will. A range that sent nothing, because no credit
+/// came before the deadline, ends only itself.
 struct RangeGuard<'a> {
     link: &'a Arc<SessionLink>,
     transfer: [u8; 16],
@@ -610,8 +612,7 @@ impl RangeGuard<'_> {
 
 impl Drop for RangeGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.link.flow.finish(&self.transfer);
+        if self.armed && self.link.flow.finish(&self.transfer) > 0 {
             self.link.end_connection.notify_one();
         }
     }
@@ -632,13 +633,8 @@ fn artifact_from_path(artifacts: &Arc<ArtifactStore>, path: &str, deadline: Inst
     if !source.is_absolute() {
         return Err(CallError::new(codes::PATH_INVALID, format!("{path} is not an absolute path.")));
     }
-    let metadata = std::fs::metadata(source).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => CallError::new(codes::PATH_NOT_FOUND, format!("{path} does not exist on this device.")),
-        _ => CallError::new(codes::FILE_IO_ERROR, format!("{path}: {e}")),
-    })?;
-    if metadata.is_dir() {
-        return Err(CallError::new(codes::PATH_IS_DIRECTORY, format!("{path} is a directory.")));
-    }
+    // A FIFO would block the open below, holding a blocking-pool thread for good.
+    let metadata = crate::files::regular_file(source)?;
     let reservation = artifacts.reserve(metadata.len())?;
     let temp = artifacts.temp_path("data");
     let copy = (|| -> Result<(), CallError> {
@@ -672,4 +668,47 @@ fn artifact_from_path(artifacts: &Arc<ArtifactStore>, path: &str, deadline: Inst
     }
     let meta = artifacts.adopt_file(&temp, "application/octet-stream", ArtifactKind::File, true, harness_companion_trust::now_unix(), reservation)?;
     Ok(meta.info())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test]
+    async fn a_range_ends_the_connection_only_when_it_leaves_sent_payload_unacknowledged() {
+        let link = crate::session::channels("session").link;
+        let transfer = [3u8; 16];
+        // The credit wait ran out first: nothing was sent.
+        link.flow.begin(transfer, 0);
+        drop(RangeGuard { link: &link, transfer, armed: true });
+        assert!(link.end_connection.notified().now_or_never().is_none(), "nothing sent, nothing to end");
+        // Sent and never acknowledged.
+        link.flow.begin(transfer, 0);
+        assert!(link.flow.reserve_and_record(&transfer, 0, 10, Instant::now()).await);
+        drop(RangeGuard { link: &link, transfer, armed: true });
+        assert!(link.end_connection.notified().now_or_never().is_some(), "unacknowledged payload ends the connection");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_from_a_fifo_is_refused_without_opening_it() {
+        let dir = std::env::temp_dir().join(format!("harness-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let artifacts = ArtifactStore::open(&dir.join("artifacts")).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let path = fifo.display().to_string();
+        std::thread::spawn(move || {
+            let outcome = artifact_from_path(&artifacts, &path, Instant::now() + Duration::from_secs(5), &CancelToken::default());
+            let _ = sender.send(outcome.map(|_| ()).map_err(|e| e.code));
+        });
+        // Opening a FIFO with no writer never returns: an answer at all is the proof.
+        let outcome = receiver.recv_timeout(Duration::from_secs(5));
+        if outcome.is_ok() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        assert_eq!(outcome.expect("the copy returned"), Err(codes::PATH_INVALID));
+    }
 }
