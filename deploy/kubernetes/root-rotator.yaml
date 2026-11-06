@@ -599,7 +599,7 @@ spec:
                             fieldPath: metadata.namespace
           containers:
             - name: rotator
-              image: harness-server:172126afb9e7
+              image: harness-server:6524cc4e7f4d
               imagePullPolicy: IfNotPresent
               volumeMounts:
                 - name: api-access
