@@ -40,7 +40,7 @@ internal sealed class GoalLedgerPendingWorker(
     // disabled; also the least spacing of signalled passes (CoalescingWakeSignal.WaitIdleAsync).
     internal static readonly TimeSpan ActiveInterval = TimeSpan.FromSeconds(2);
     // Otherwise new evidence comes from a signalled producer: conversation changes (DurableConversationChangeSignals)
-    // and global provider retries (ProviderMaintenanceWorker). This bounds the rest: owner-provider and
+    // and global provider and runtime-setting retries (ProviderMaintenanceWorker). This bounds the rest: owner-provider and
     // conversation-model edits that re-arm held evidence, and changes made outside this process.
     internal TimeSpan IdleFallback { get; set; } = TimeSpan.FromSeconds(60);
     private readonly GoalLedgerWakeSignal wakeSignal = wake ?? new();

@@ -47,7 +47,8 @@ internal static class ProviderScopeMigration
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS unavailable_default_roles text[] NOT NULL DEFAULT '{}';
         CREATE TABLE IF NOT EXISTS provider_maintenance_requests (
             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-            -- NULL: the instance defaults changed. Otherwise the shared provider whose configuration changed.
+            -- NULL: the instance defaults or the goal/compaction runtime settings changed (every held ledger is
+            -- retried). Otherwise the shared provider whose configuration changed.
             provider_id uuid,
             owner_cursor uuid,
             requested_at timestamptz NOT NULL DEFAULT clock_timestamp(),
