@@ -283,16 +283,18 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
             let _ = session.close().await;
             return Box::pin(start_session(shared)).await;
         }
+        let _ = session.close().await;
         return Err(unavailable(error));
     }
     if shared.kind == SessionKind::Full {
-        screencast
+        let sources = screencast
             .select_sources(
                 &session,
                 SelectSourcesOptions::default().set_sources(BitFlags::from(SourceType::Monitor)).set_multiple(true).set_cursor_mode(CursorMode::Embedded),
             )
             .await
-            .map_err(unavailable)?;
+            .map_err(unavailable);
+        closed(&session, sources).await?;
     }
     // Optional: a desktop without the clipboard portal still has capture and input.
     let clipboard_requested = clipboard.request(&session, Default::default()).await.is_ok();
@@ -305,7 +307,7 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
         futures_util::pin_mut!(request);
         futures_util::pin_mut!(timeout);
         match futures_util::future::select(request, timeout).await {
-            futures_util::future::Either::Left((request, _)) => request.map_err(|error| denied(error.to_string()))?,
+            futures_util::future::Either::Left((request, _)) => closed(&session, request.map_err(|error| denied(error.to_string()))).await?,
             futures_util::future::Either::Right(_) => {
                 let _ = session.close().await;
                 return Err(denied("the permission dialog was not answered".into()));
@@ -315,7 +317,8 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
     let selected = request.response().map_err(|error| match error {
         ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled) => denied("the request was cancelled in the permission dialog".into()),
         other => denied(other.to_string()),
-    })?;
+    });
+    let selected = closed(&session, selected).await?;
 
     // Every Start replaces the previous token; a stale one must not survive.
     if let Some(token) = selected.restore_token() {
@@ -350,11 +353,11 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
             let _ = session.close().await;
             return Err(denied("no screen was selected".into()));
         }
-        let fd: OwnedFd = screencast.open_pipe_wire_remote(&session, Default::default()).await.map_err(unavailable)?;
-        Some(
-            PipewireHandle::start(fd, None, streams.iter().map(|stream| stream.node_id).collect(), shared.frames.clone(), shared.commands.clone())
-                .map_err(|reason| Status::Unavailable(format!("PipeWire could not start: {reason}")))?,
-        )
+        let fd = screencast.open_pipe_wire_remote(&session, Default::default()).await.map_err(unavailable);
+        let fd: OwnedFd = closed(&session, fd).await?;
+        let started = PipewireHandle::start(fd, None, streams.iter().map(|stream| stream.node_id).collect(), shared.frames.clone(), shared.commands.clone())
+            .map_err(|reason| Status::Unavailable(format!("PipeWire could not start: {reason}")));
+        Some(closed(&session, started).await?)
     } else {
         None
     };
@@ -369,6 +372,15 @@ async fn start_session(shared: &Arc<Shared>) -> Result<Live, Status> {
     let (session, clipboard) = (Arc::new(session), Arc::new(clipboard));
     let signals = forward_signals(session.clone(), clipboard.clone(), shared.commands.clone());
     Ok(Live { proxy, clipboard, session, _signals: signals, clipboard_enabled, offered: None, transfers_done: None, owner_formats: None, is_owner: false, pipewire })
+}
+
+/// ashpd's `Session` has no `Drop`: one left behind by an early return stays on the shared bus connection, with
+/// whatever the person granted it, so every failure after `create_session` closes it.
+async fn closed<T>(session: &Session<RemoteDesktop>, result: Result<T, Status>) -> Result<T, Status> {
+    if result.is_err() {
+        let _ = session.close().await;
+    }
+    result
 }
 
 /// Whether the portal refused the token itself. Any other failure says nothing about it: at logout the

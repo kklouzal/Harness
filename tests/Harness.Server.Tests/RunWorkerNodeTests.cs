@@ -25,6 +25,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal required FakeDeviceRouter Router { get; init; }
         internal required NodeToolService Service { get; init; }
         internal required WorkspaceSettings Workspaces { get; init; }
+        internal required CountingBookSource Books { get; init; }
         internal string WorkspaceOf => Workspaces.EnsureAgentWorkspace(Fixture.UserId, Fixture.AgentId);
         internal CancellationToken Token => TestContext.Current.CancellationToken;
 
@@ -77,6 +78,18 @@ public sealed partial class RunWorkerPostgreSqlTests
         device, owner, Guid.NewGuid(), 1, 1, hostname, "linux", "x86_64", "1", capabilities ?? ["process", "pty", "file", "artifact", "desktop", "recording"],
         new(true, "x11", null), [new("bash", "/bin/bash")], "/home/me", stopped, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(30));
 
+    internal sealed class CountingBookSource(INodeBookSource inner) : INodeBookSource
+    {
+        private int _reads;
+        internal int Reads => Volatile.Read(ref _reads);
+
+        public Task<NodeBook> ReadAsync(Guid ownerUserId, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _reads);
+            return inner.ReadAsync(ownerUserId, cancellationToken);
+        }
+    }
+
     private static async Task<NodeRig> NodeRigAsync(string hostname = "dev-01", bool online = true)
     {
         var fixture = await CreateFixture();
@@ -86,10 +99,11 @@ public sealed partial class RunWorkerPostgreSqlTests
         var router = new FakeDeviceRouter();
         if (online) router.Presences[device] = Present(fixture.UserId, device, hostname);
         var workspaces = Workspace(fixture);
-        var service = new NodeToolService(router, new PostgresDeviceCallJournal(configuration), new CompanionNodeBookSource(new CompanionDeviceStore(configuration)),
+        var books = new CountingBookSource(new CompanionNodeBookSource(new CompanionDeviceStore(configuration)));
+        var service = new NodeToolService(router, new PostgresDeviceCallJournal(configuration), books,
             configuration, workspaces, TimeProvider.System, new MediaAdmission(workspaces, new TestOwnerRuntimes(), configuration, TimeProvider.System),
             options: new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) });
-        return new NodeRig { Fixture = fixture, Device = device, Router = router, Service = service, Workspaces = workspaces };
+        return new NodeRig { Fixture = fixture, Device = device, Router = router, Service = service, Workspaces = workspaces, Books = books };
     }
 
     // Runs one native turn that makes these tool calls in order, returning each result.
@@ -411,6 +425,26 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal("/srv/app", starts[0].GetProperty("cwd").GetString());
         Assert.Equal("/srv/app", starts[1].GetProperty("cwd").GetString());
         Assert.Equal("/srv/app", await rig.ScalarAsync<string>("SELECT working_directory FROM conversation_node_state WHERE conversation_id=@conversation"));
+    }
+
+    // Dispatch reuses the device list its route was resolved from: one read per device call, after the run's one for its frame.
+    [PostgreSqlFact]
+    public async Task EachDeviceCallReadsTheDeviceListOnce()
+    {
+        await using var rig = await NodeRigAsync();
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("job-1", 7)),
+            CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call,
+                new CompanionInspectResult("exited", 0, null, null, Stream("", 0), Stream(""), "2026-11-02T18:00:00Z", "2026-11-02T18:00:01Z")),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        var before = 0;
+        var results = await NodeTurnAsync(rig, claim, [(ExecTool.Name, new { command = "true", node = "dev-01" }), (ExecTool.Name, new { command = "true", node = "dev-01" })],
+            observe: _ => before = rig.Books.Reads);
+        Assert.All(results, result => Assert.Equal("succeeded", (string)JsonNode.Parse(result.Content)!["status"]!));
+        Assert.Equal(2, rig.Books.Reads - before);
     }
 
     [PostgreSqlTheory]

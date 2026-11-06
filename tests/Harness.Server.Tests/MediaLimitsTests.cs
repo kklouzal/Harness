@@ -261,6 +261,7 @@ public sealed class MediaLimitsTests
         public async Task<MediaCompressionOutcome> CompressMediaAsync(MediaCompressionAttempt attempt, CancellationToken token)
         {
             Attempts++;
+            token.ThrowIfCancellationRequested();
             if (Intercept?.Invoke(attempt) is { } scripted) return scripted;
             var start = new ProcessStartInfo("ffmpeg")
             {
@@ -290,11 +291,15 @@ public sealed class MediaLimitsTests
         internal string Root => Path.Combine(Managed, WorkspaceSettings.UsersDirectory, TestWorkspaces.Owner.ToString("D"));
         internal readonly LocalFfmpegRuntime Runtime;
         internal readonly MediaAdmission Admission;
+        internal readonly OwnerWorkFence Fence = new(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = "Host=unused.invalid"
+        }).Build());
 
         internal Rig()
         {
             Runtime = new(Root);
-            Admission = new(TestWorkspaces.Create(Managed), new TestOwnerRuntimes(Runtime), new ConfigurationBuilder().Build(), TimeProvider.System);
+            Admission = new(TestWorkspaces.Create(Managed), new TestOwnerRuntimes(Runtime), new ConfigurationBuilder().Build(), TimeProvider.System, ownerWork: Fence);
         }
 
         internal string JobsDirectory => Path.Combine(Root, MediaStorage.RootDirectory, MediaStorage.JobsDirectory);
@@ -432,6 +437,24 @@ public sealed class MediaLimitsTests
         var unsettled = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(new(TestWorkspaces.Owner, "x.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), token));
         Assert.Equal(NodeErrors.MediaUnusableAfterCompression, unsettled.Code);
         Assert.Contains("sidecar away", unsettled.Message);
+        Assert.Empty(Directory.GetDirectories(rig.JobsDirectory));
+    }
+
+    // Disabling the account cancels its fence: the refusal says so, not that the compression ran out of time.
+    [Fact]
+    public async Task ACompressionTheAccountsFenceStopsIsRefusedAsTheAccountsNotAsATimeout()
+    {
+        using var rig = new Rig();
+        var png = await NoisePngAsync(1400, 1000);
+        rig.Runtime.Intercept = _ =>
+        {
+            rig.Fence.Cancel(TestWorkspaces.Owner);
+            return new(false, "interrupted");
+        };
+        var refused = await Assert.ThrowsAsync<MediaRefusalException>(() => rig.Admission.AdmitAsync(
+            new(TestWorkspaces.Owner, "x.png", png, Limits(4096), true, false, false, null, Guid.NewGuid()), TestContext.Current.CancellationToken));
+        Assert.Equal(NodeErrors.AccountDisabled, refused.Code);
+        Assert.DoesNotContain("deadline", refused.Message, StringComparison.Ordinal);
         Assert.Empty(Directory.GetDirectories(rig.JobsDirectory));
     }
 

@@ -4,9 +4,8 @@ using System.Security.Cryptography;
 // and storage limits. Harness-side paths are ordinary workspace paths, confined the same way.
 internal sealed partial class NodeRunSession
 {
-    private async Task<NodeToolOutcome> CopyAsync(NodeCopyPlan plan, NodeToolRequest request, CancellationToken cancellationToken)
+    private async Task<NodeToolOutcome> CopyAsync(NodeCopyPlan plan, NodeBook book, NodeToolRequest request, CancellationToken cancellationToken)
     {
-        var book = await Service.Books.ReadAsync(Claim.OwnerUserId, cancellationToken);
         foreach (var side in new[] { plan.From, plan.To })
             if (side.IsDevice && Preflight(side, book, "artifact") is { } refused) return NodeToolOutcome.Failed(refused);
         var scratch = Service.NewScratchDirectory(Claim.OwnerUserId);

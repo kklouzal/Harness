@@ -24,7 +24,7 @@ internal sealed partial class NodeRunSession
 
     // Copies a device file to a private local path. The digest is the device's: it is what makes the
     // later write a compare-and-swap against the version that was read.
-    private async Task<(string? Sha256, NodeReceipt? Failure)> FetchAsync(NodeTarget target, string devicePath, long size, string localPath, NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
+    private async Task<(string? Sha256, NodeReceipt? Failure)> FetchAsync(NodeTarget target, string devicePath, long size, string localPath, NodeBook book, CancellationToken cancellationToken)
     {
         await using var output = new FileStream(localPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81_920, useAsync: true);
         if (size <= DirectReadBytes)
@@ -86,7 +86,7 @@ internal sealed partial class NodeRunSession
         try
         {
             var name = DevicePaths.BaseName(devicePath);
-            var (_, fetchFailure) = await FetchAsync(target, devicePath, stat.Size, Path.Combine(scratch, name), request, book, cancellationToken);
+            var (_, fetchFailure) = await FetchAsync(target, devicePath, stat.Size, Path.Combine(scratch, name), book, cancellationToken);
             if (fetchFailure is not null) return NodeToolOutcome.Failed(fetchFailure);
             var result = await FileTools.ReadAsync(arguments with { Path = name }, scratch, cancellationToken);
             return Render(FileTools.ProviderContent(result with { Path = devicePath }), target, result.Outcome == "success", result.Error ?? result.Code);
@@ -108,7 +108,7 @@ internal sealed partial class NodeRunSession
         {
             var name = DevicePaths.BaseName(devicePath);
             var local = Path.Combine(scratch, name);
-            var (digest, fetchFailure) = await FetchAsync(target, devicePath, stat.Size, local, request, book, cancellationToken);
+            var (digest, fetchFailure) = await FetchAsync(target, devicePath, stat.Size, local, book, cancellationToken);
             if (fetchFailure is not null) return NodeToolOutcome.Failed(fetchFailure);
             var result = await FileTools.EditAsync(arguments with { Path = name }, scratch, cancellationToken);
             if (result.Outcome != "success" || !result.Changed)

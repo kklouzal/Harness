@@ -259,7 +259,7 @@ pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Resul
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("ledger: {e}")),
         }
-        // Nothing of this product stays behind. A writer waiting on it finds no ledger either way.
+        // The lock goes with the ledger. A writer waiting on it finds no ledger either way.
         if let Some(parent) = paths.ledger.parent() {
             let _ = std::fs::remove_file(parent.join("trust-ledger.lock"));
         }

@@ -86,7 +86,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         };
     }
 
-    private static string FormatOf(string mediaType, byte[] bytes) => mediaType switch
+    private static string FormatOf(string mediaType) => mediaType switch
     {
         "image/png" => "png_pipe",
         "image/jpeg" => "jpeg_pipe",
@@ -159,7 +159,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         var extension = source.Kind == MediaKind.Video ? ".mp4" : source.Kind == MediaKind.Wav ? ".wav" : mediaType == "image/jpeg" ? ".jpg" : ".webp";
         var derivedPath = Path.Combine(derivedDirectory, $"{digest}-{limit}{extension}");
         // The digest and limit are its key, and it is verified again on every use.
-        if (await UseDerivedAsync(request, source, mediaType, derivedPath, limit, cancellationToken) is { } cached) return cached;
+        if (await UseDerivedAsync(request, source, derivedPath, limit, cancellationToken) is { } cached) return cached;
 
         using var fenced = ownerWork?.Enter(request.OwnerUserId, cancellationToken);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(fenced?.Token ?? cancellationToken);
@@ -173,7 +173,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
             await _oneJob.WaitAsync(deadline.Token);
             try
             {
-                if (await UseDerivedAsync(request, source, mediaType, derivedPath, limit, deadline.Token) is { } raced) return raced;
+                if (await UseDerivedAsync(request, source, derivedPath, limit, deadline.Token) is { } raced) return raced;
                 workspaces.EnsureOwner(request.OwnerUserId);
                 var jobId = Guid.NewGuid();
                 var jobDirectory = Path.Combine(root, MediaStorage.JobsDirectory, jobId.ToString("D"));
@@ -181,7 +181,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
                 try
                 {
                     await File.WriteAllBytesAsync(Path.Combine(jobDirectory, MediaStorage.InputFile), request.Bytes, deadline.Token);
-                    var format = FormatOf(mediaType, request.Bytes);
+                    var format = FormatOf(mediaType);
                     long? lastBytes = null;
                     string reason = "no attempt was possible";
                     var started = time.GetTimestamp();
@@ -205,7 +205,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
                         if (verdict.Reason is not null) { reason = verdict.Reason; continue; }
                         CreatePrivateDirectory(derivedDirectory);
                         File.Move(outputPath, derivedPath, overwrite: true);
-                        return Receipt(verdict.Result!, request, source, verdict.Facts!, attempt + 1);
+                        return Receipt(verdict.Result!, source, verdict.Facts!, attempt + 1);
                     }
                     throw Refuse($"no attempt was usable ({reason})", source.Kind);
                 }
@@ -220,6 +220,12 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
         catch (OwnerRuntimeUnavailableException unavailable)
         {
             throw Refuse(unavailable.Message, source.Kind);
+        }
+        // The owner's fence, not the clock: the account was disabled or deleted while this ran.
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && fenced?.Token.IsCancellationRequested == true)
+        {
+            throw new MediaRefusalException(NodeErrors.AccountDisabled,
+                $"Compressing {request.Path} stopped because this account can no longer run work. Nothing was sent.", request.Path, limit);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -248,12 +254,12 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
                 new(attempt + 1, MediaCompressionPlan.MaxAttempts, $"Compressing {Path.GetFileName(request.Path)} for this model"));
     }
 
-    private async Task<HarnessToolResult?> UseDerivedAsync(MediaAdmissionRequest request, MediaFacts source, string mediaType, string derivedPath, long limit, CancellationToken cancellationToken)
+    private async Task<HarnessToolResult?> UseDerivedAsync(MediaAdmissionRequest request, MediaFacts source, string derivedPath, long limit, CancellationToken cancellationToken)
     {
         var info = new FileInfo(derivedPath);
         if (!info.Exists || info.LinkTarget is not null) return null;
         var verdict = await VerifyAsync(request, source, derivedPath, limit, cancellationToken);
-        if (verdict.Reason is null) return Receipt(verdict.Result!, request, source, verdict.Facts!, 0);
+        if (verdict.Reason is null) return Receipt(verdict.Result!, source, verdict.Facts!, 0);
         // A copy that no longer verifies is not used, and the next job replaces it.
         File.Delete(derivedPath);
         return null;
@@ -283,7 +289,7 @@ internal sealed class MediaAdmission(WorkspaceSettings workspaces, IOwnerRuntime
     }
 
     // An honest receipt: the model knows it may be missing detail.
-    private static HarnessToolResult Receipt(HarnessToolResult result, MediaAdmissionRequest request, MediaFacts source, MediaFacts sent, int attempts)
+    private static HarnessToolResult Receipt(HarnessToolResult result, MediaFacts source, MediaFacts sent, int attempts)
     {
         var receipt = JsonNode.Parse(result.Content)!.AsObject();
         receipt["compressed"] = true;

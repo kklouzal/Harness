@@ -321,6 +321,11 @@ impl Connected {
         if !matches!(&self.shm, ShmState::Attached(segment) if segment.size >= size) {
             // At least the whole screen, so a growing crop does not reallocate on every call.
             let screen = self.stride(u32::from(self.screen_width)) * usize::from(self.screen_height);
+            // The server keeps a segment it attached until told otherwise or the connection closes, so a
+            // replaced one is detached there too, not only here.
+            if let ShmState::Attached(old) = &self.shm {
+                let _ = self.conn.shm_detach(old.seg);
+            }
             self.shm = match attach_segment(&self.conn, size.max(screen)) {
                 Some(segment) => ShmState::Attached(segment),
                 None => ShmState::Unavailable,

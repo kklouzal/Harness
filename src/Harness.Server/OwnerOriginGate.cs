@@ -13,7 +13,6 @@ internal sealed class OwnerOriginGate
     internal const string HostCheckUnavailableCode = "host_check_unavailable";
     internal const string HttpsRequiredCode = "https_required";
     internal const string ForwardedProtoHeader = "X-Forwarded-Proto";
-    private const long ReportIntervalMilliseconds = 60_000;
     private static readonly string[] DefaultHosts = ["localhost", "127.0.0.1", "[::1]"];
 
     private readonly HashSet<string> _allowedHosts;
@@ -21,8 +20,7 @@ internal sealed class OwnerOriginGate
     private readonly ILogger _logger;
     private readonly string _scheme;
     private readonly int _port;
-    private long _unreported;
-    private long _nextReportAt;
+    private readonly RefusalReport _report = new();
 
     internal OwnerOriginGate(IEnumerable<string> allowedHosts, IManagedHostnameSource managedHostname, ILogger logger, Uri? publicOrigin = null)
     {
@@ -148,21 +146,12 @@ internal sealed class OwnerOriginGate
         return value.ToLowerInvariant();
     }
 
-    private static Task RefuseAsync(HttpContext context, int status, string code, string message)
-    {
-        context.Response.StatusCode = status;
-        context.Response.ContentType = "application/json";
-        return context.Response.WriteAsJsonAsync(new { error = message, code });
-    }
+    private static Task RefuseAsync(HttpContext context, int status, string code, string message) =>
+        AccountAuthentication.WriteRefusalAsync(context.Response, status, code, message);
 
     private void Report(HttpContext context, string code)
     {
-        Interlocked.Increment(ref _unreported);
-        var now = Environment.TickCount64;
-        var due = Interlocked.Read(ref _nextReportAt);
-        if (now < due || Interlocked.CompareExchange(ref _nextReportAt, now + ReportIntervalMilliseconds, due) != due)
-            return;
-        var count = Interlocked.Exchange(ref _unreported, 0);
+        if (!_report.Take(out var count)) return;
         if (_logger.IsEnabled(LogLevel.Warning))
             _logger.LogWarning(
                 "Refused {Count} owner API request(s) since the last report; latest {Code} {Method} {Path}.",

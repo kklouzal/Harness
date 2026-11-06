@@ -1,8 +1,8 @@
-//! Runs the real UI against a fake host, for looking at it: `ui_preview SECONDS [settings] [activity]`.
+//! Runs the real UI against a fake host, for looking at it: `ui_preview SECONDS [settings]`.
 //! Touches nothing else, and exits after SECONDS. The tray state cycles through all five.
 use harness_companion_ui::{ActivityEvent, ActivitySnapshot, SettingsSnapshot, TrayDetail, TrayState, UiHost, run};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 struct Preview {
@@ -11,7 +11,6 @@ struct Preview {
     settings_requested: AtomicBool,
     stopped: AtomicBool,
     exit: AtomicBool,
-    ticks: AtomicU32,
 }
 
 impl UiHost for Preview {
@@ -72,7 +71,6 @@ impl UiHost for Preview {
         "preview diagnostics".into()
     }
     fn should_exit(&self) -> bool {
-        self.ticks.fetch_add(1, Ordering::Relaxed);
         self.exit.load(Ordering::SeqCst) || self.started.elapsed().as_secs() >= self.seconds
     }
     fn take_show_settings_request(&self) -> bool {
@@ -90,7 +88,6 @@ fn main() {
         settings_requested: AtomicBool::new(arguments.iter().any(|argument| argument == "settings")),
         stopped: AtomicBool::new(false),
         exit: AtomicBool::new(false),
-        ticks: AtomicU32::new(0),
     };
     if let Err(error) = run(Arc::new(host)) {
         eprintln!("{error}");

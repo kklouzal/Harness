@@ -421,12 +421,12 @@ internal static class AccountEndpoints
 
     private static IResult ChangeResult(AccountChange change) => change switch
     {
-        AccountChange.Applied => Results.NoContent(),
+        AccountChange.Applied or AccountChange.Unchanged => Results.NoContent(),
         AccountChange.NotFound => Results.NotFound(),
         AccountChange.LastAdministrator => Results.Conflict(new { error = "This would leave no usable Administrator.", code = "last_administrator" }),
         AccountChange.NotEligible => Results.Conflict(new { error = "This account's state does not allow that.", code = "not_eligible" }),
         AccountChange.Invalid => Results.BadRequest(new { error = "Use public or private CIDR ranges: not 0.0.0.0/0, ::/0, loopback, link-local or multicast." }),
-        _ => Results.Conflict(new { error = "The account changed. Reload and try again." })
+        _ => throw new ArgumentOutOfRangeException(nameof(change))
     };
 
     private static async Task<IResult> ListAuditAsync(long? before, int? limit, AccountStore store, CancellationToken cancellationToken) =>
@@ -441,7 +441,18 @@ internal static class AccountEndpoints
         if (string.IsNullOrWhiteSpace(request.Host) || request.Port is not (>= 1 and <= 65535)
             || !System.Net.Mail.MailAddress.TryCreate(request.FromAddress, out _))
             return Results.BadRequest(new { error = "A host, a port from 1 to 65535 and a valid sender address are required." });
-        await mail.SaveSettingsAsync(identity.User.Id, request.Host.Trim(), request.Port.Value, request.Username, request.Password, request.FromAddress!, cancellationToken);
+        // What delivery can decrypt again: a longer one would be saved and then fail every message.
+        if (request.Password is { } password && Encoding.UTF8.GetByteCount(password) > AccountMailService.MaximumPasswordBytes)
+            return Results.BadRequest(new { error = $"The password is longer than {AccountMailService.MaximumPasswordBytes} bytes." });
+        try
+        {
+            await mail.SaveSettingsAsync(identity.User.Id, request.Host.Trim(), request.Port.Value, request.Username, request.Password, request.FromAddress!, cancellationToken);
+        }
+        catch (CredentialProtectionException failure)
+        {
+            return Results.Json(new { error = $"The SMTP password cannot be saved. {failure.Message}", code = "credential_storage_unavailable" },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
         return Results.NoContent();
     }
 

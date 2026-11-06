@@ -22,9 +22,6 @@ async-channel = "2"
 async-io = "2"
 futures-util = "0.3"
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-x11rb = { version = "0.13", features = ["randr", "shm", "xtest", "xkb", "xfixes"] }
-
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Win32_Foundation",

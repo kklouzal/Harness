@@ -39,8 +39,10 @@ internal sealed class NodeDirectory(INodeBookSource books, CompanionDeviceStore 
 
     internal async Task<IReadOnlyDictionary<Guid, NodeSummary>> ReadAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        var book = await books.ReadAsync(ownerUserId, cancellationToken);
-        var rows = (await devices.ListDevicesAsync(ownerUserId, includeRevoked: true, cancellationToken)).ToDictionary(device => device.Id);
+        // One read: the book is built from the same rows.
+        var list = await devices.ListDevicesAsync(ownerUserId, includeRevoked: true, cancellationToken);
+        var book = CompanionNodeBookSource.FromRows(list);
+        var rows = list.ToDictionary(device => device.Id);
         var summaries = new Dictionary<Guid, NodeSummary>();
         foreach (var entry in book.Devices)
         {
@@ -112,10 +114,9 @@ internal static class NodeEndpoints
                        OR EXISTS (SELECT 1 FROM channel_binding_subconversations sc WHERE sc.conversation_id=c.id AND sc.owner_user_id=c.owner_user_id) THEN 'binding'
                      WHEN EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id AND j.owner_user_id=c.owner_user_id) THEN 'cron'
                      ELSE 'web' END,
-                   (SELECT node_id FROM harness_node_selection(c.owner_user_id, c.id)),
-                   (SELECT scope FROM harness_node_selection(c.owner_user_id, c.id)),
-                   harness_multi_user_conversation(c.owner_user_id, c.id)
-            FROM conversations c WHERE c.id=@conversation AND c.owner_user_id=@owner{(transaction is null ? "" : " FOR UPDATE OF c")};
+                   selection.node_id, selection.scope, harness_multi_user_conversation(c.owner_user_id, c.id)
+            FROM conversations c CROSS JOIN LATERAL harness_node_selection(c.owner_user_id, c.id) selection
+            WHERE c.id=@conversation AND c.owner_user_id=@owner{(transaction is null ? "" : " FOR UPDATE OF c")};
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversation);
         command.Parameters.AddWithValue("owner", owner);
