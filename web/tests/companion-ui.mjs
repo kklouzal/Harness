@@ -208,6 +208,7 @@ async function open(browser, origin, width, height, s) {
       return json({ id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: s.selectedModel, reasoningEffort: null, projectId: null, parentConversationId: null })
     }
     if (pathname === `/api/conversations/${conversationId}/runs`) return json(s.run === 'running' ? [{ id: '88888888-8888-4888-8888-888888888888', ownerUserId: owner, conversationId, status: 'running', createdAt: stamp, startedAt: stamp, completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null, providerId, providerName: 'Fixture provider', providerModel: 'small', providerReasoningEffort: null }] : [])
+    if (pathname === `/api/conversations/${conversationId}/history-window`) return json({ fromRunId: null })
     if (['messages', 'tool-executions', 'compactions', 'reasoning-messages', 'exec-jobs'].some((end) => pathname === `/api/conversations/${conversationId}/${end}`)) return json([])
     if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return json({ selectionRequired: false, scopes: [] })
     if (pathname === `/api/conversations/${conversationId}/context-estimate`) return json({ contextMaximum: 8192, currentPromptTokens: 10, promptTokens: 10, candidateMessageTokens: 0, availableTokens: 8000 })

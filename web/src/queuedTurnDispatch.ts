@@ -8,6 +8,7 @@ import {
   type LiveToolCallStart,
 } from './appState.ts'
 import type { Message, Run } from './appTypes.ts'
+import { historyListPath } from './historyWindow.ts'
 import { retainPartialAssistantForRun, type PartialAssistant } from './assistantDelta.ts'
 import {
   dispatchableHead,
@@ -113,7 +114,8 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
     if (conflict) {
       const wakePending = reason.code === 'conversation_wake_pending'
       const conflictedRunId = latestRun?.id ?? null
-      return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`)
+      // The newest known run and any later, with every queued or running run (historyWindow.ts).
+      return api<unknown>(historyListPath(conversationId, 'runs', latestRun?.id ?? null))
         .then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)).then((observedRuns) => {
         const observedLatest = observedRuns.at(-1) ?? null
         const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)

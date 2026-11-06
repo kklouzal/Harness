@@ -443,6 +443,8 @@ async function route(state, request) {
       return json({ command: 'mcp', outcome: 'reply', disposition: 'mcp_updated', tone: 'success', conversation: null, turn: null,
         message: 'docs is now on in this conversation.\n\ngithub · connected · 2 of 3 tools on\ndocs · failed · 1 of 1 tools on\n  Connection refused (docs.mcp.example.com:443).' })
     }
+    // Whole histories: every window reaches the first run.
+    if (tail === 'history-window') return json({ fromRunId: null })
     if (tail === 'messages') return json(snapshot(id).messages)
     if (['runs', 'tool-executions', 'compactions', 'exec-jobs', 'attachments', 'reasoning-messages'].includes(tail)) return json([])
     if (tail === 'subagents') return json({ items: [] })

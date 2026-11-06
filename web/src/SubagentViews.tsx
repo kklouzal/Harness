@@ -16,6 +16,7 @@ import type { ConversationCompaction, ConversationState, MaintenanceFailure, Mes
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
+import { historyFloorAfterRead, historyListPath, readHistoryWindowStart, withinHistoryWindow, type HistoryFloor, type HistoryList } from './historyWindow.ts'
 import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
@@ -143,8 +144,8 @@ const HISTORY_PROBLEM = 'The subagent’s full history could not be loaded'
 
 /**
  * A child conversation's transcript and live tail, as the main view renders them, without its controls. Its live
- * window comes from the child's conversation stream; the full history is read only when that window is partial,
- * after a reconnect, or when the server invalidates it.
+ * window comes from the child's conversation stream; its history (a window of it, older windows on scrolling up,
+ * historyWindow.ts) is read only when that live window is partial, after a reconnect, or when the server invalidates it.
  */
 export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, active }: {
   conversationId: string
@@ -161,6 +162,19 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   // The committed rows, read by the stream's membership check and history reads (as ChatWorkspace's conversationRowsRef).
   const childRef = useRef(child)
   useLayoutEffect(() => { childRef.current = child }, [child])
+  // A coalesced history read starts after the commit of the read before it, once the rows reference has caught up:
+  // started earlier, it would take that read's rows as changed during it and keep a row it reports deleted.
+  const historyFollowUpRef = useRef<(() => void) | null>(null)
+  const [historyFollowUp, setHistoryFollowUp] = useState(0)
+  useLayoutEffect(() => {
+    const start = historyFollowUpRef.current
+    historyFollowUpRef.current = null
+    start?.()
+  }, [historyFollowUp])
+  // The held history window, as ChatWorkspace's: undefined until a read succeeds.
+  const floorRef = useRef<HistoryFloor | undefined>(undefined)
+  const [hasOlderHistory, setHasOlderHistory] = useState(false)
+  const olderHistoryRef = useRef<((signal: AbortSignal) => Promise<void>) | null>(null)
   const [loaders, setLoaders] = useState<{ reasoning: ContentLoader<string>; output: ContentLoader<ToolOutput> } | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
@@ -174,6 +188,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
 
   useEffect(() => {
     setChild(emptyChild)
+    floorRef.current = undefined
+    setHasOlderHistory(false)
     setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null)
     mcpLive.clearProgress(); setMcpElicitations(NO_ELICITATIONS)
     setView({ loading: true, problem: null })
@@ -204,6 +220,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       if (historyInFlight) { historyRequested = true; return }
       historyInFlight = true
       const atStart = childRef.current
+      const floorAtStart = floorRef.current
       const versions = {
         messages: new Map(atStart.messages.map(row => [row.id, row])),
         reasoning: new Map(atStart.reasoningMessages.map(row => [row.id, row])),
@@ -211,16 +228,23 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         tools: new Map(atStart.toolExecutions.map(row => [row.id, row])),
       }
       try {
-        const [messages, reasoningRows, runs, tools] = await Promise.all([
-          api<unknown>(`${path}/messages`, { signal: controller.signal }).then(value => decodeConversationMessages(value, conversationId)),
-          api<unknown>(`${path}/reasoning-messages?includeContent=false`, { signal: controller.signal })
-            .then(value => decodeConversationReasoning(value, conversationId)),
-          api<unknown>(`${path}/runs`, { signal: controller.signal })
-            .then(value => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
-          api<unknown>(`${path}/tool-executions?includeOutput=false`, { signal: controller.signal })
-            .then(value => decodeConversationToolExecutions(value, conversationId)),
+        const windowStart = floorAtStart !== undefined ? Promise.resolve(floorAtStart?.runId ?? null)
+          : readHistoryWindowStart(conversationId, null, controller.signal)
+        const list = (name: HistoryList) => windowStart.then(fromRunId =>
+          api<unknown>(historyListPath(conversationId, name, fromRunId), { signal: controller.signal }))
+        const [messages, reasoningRows, runs, tools, fromRunId] = await Promise.all([
+          list('messages').then(value => decodeConversationMessages(value, conversationId)),
+          list('reasoning-messages?includeContent=false').then(value => decodeConversationReasoning(value, conversationId)),
+          list('runs').then(value => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
+          list('tool-executions?includeOutput=false').then(value => decodeConversationToolExecutions(value, conversationId)),
+          windowStart,
         ])
         if (stopped) return
+        const floor = historyFloorAfterRead(fromRunId, runs)
+        if (floorAtStart === undefined) {
+          floorRef.current = floor
+          setHasOlderHistory(floor !== null)
+        }
         setChild(current => ({
           ...current,
           messages: reconcileReadMembership(mergeOrdered(current.messages, messages), current.messages, messages, versions.messages),
@@ -236,9 +260,52 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         setView({ loading: false, problem: `${HISTORY_PROBLEM} (${reason instanceof Error ? reason.message : 'request failed'}); showing its recent live window.` })
       } finally {
         historyInFlight = false
-        if (historyRequested && !stopped) { historyRequested = false; queueMicrotask(() => { void readHistory() }) }
+        if (historyRequested && !stopped) {
+          historyRequested = false
+          historyFollowUpRef.current = () => { void readHistory() }
+          setHistoryFollowUp(value => value + 1)
+        }
       }
     }
+    // The next older window, merged under the held one (see ChatWorkspace's).
+    const loadOlderHistory = async (signal: AbortSignal) => {
+      const floor = floorRef.current
+      if (!floor || stopped) throw new Error('Older history is no longer available.')
+      const read = new AbortController()
+      const stopRead = () => read.abort()
+      controller.signal.addEventListener('abort', stopRead, { once: true })
+      signal.addEventListener('abort', stopRead, { once: true })
+      try {
+        const fromRunId = await readHistoryWindowStart(conversationId, floor.runId, read.signal)
+        const list = (name: HistoryList) => api<unknown>(historyListPath(conversationId, name, fromRunId, floor.runId), { signal: read.signal })
+        const reads = [
+          list('messages').then(value => decodeConversationMessages(value, conversationId)),
+          list('reasoning-messages?includeContent=false').then(value => decodeConversationReasoning(value, conversationId)),
+          list('runs').then(value => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
+          list('tool-executions?includeOutput=false').then(value => decodeConversationToolExecutions(value, conversationId)),
+        ] as const
+        const [messages, reasoningRows, runs, tools] = await Promise.all(reads).catch(async (reason: unknown) => {
+          read.abort()
+          await Promise.allSettled(reads)
+          throw reason
+        })
+        if (stopped || floorRef.current !== floor) return
+        const next = historyFloorAfterRead(fromRunId, runs)
+        setChild(current => ({
+          ...current,
+          messages: mergeOrdered(current.messages, messages),
+          reasoningMessages: mergeReasoningMessages(current.reasoningMessages, reasoningRows),
+          runs: reconcileRuns(current.runs, runs),
+          toolExecutions: reconcileToolExecutions(current.toolExecutions, tools),
+        }))
+        floorRef.current = next
+        setHasOlderHistory(next !== null)
+      } finally {
+        signal.removeEventListener('abort', stopRead)
+        controller.signal.removeEventListener('abort', stopRead)
+      }
+    }
+    olderHistoryRef.current = loadOlderHistory
     const parse = (event: Event): unknown => {
       try { return JSON.parse((event as MessageEvent).data) } catch { return null }
     }
@@ -251,11 +318,12 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           if (!isConversationState(parsed, conversationId)) { stop('Live updates for this subagent returned an invalid response and were stopped.'); return }
           const snapshot = parsed as ConversationState
           const membershipChanged = snapshotNeedsHistoryReconciliation(childRef.current, snapshot)
+          const held = withinHistoryWindow(floorRef.current ?? null, snapshot, childRef.current.runs)
           setChild(current => ({
-            messages: mergeOrdered(current.messages, snapshot.messages),
-            reasoningMessages: mergeReasoningMessages(current.reasoningMessages, snapshot.reasoningMessages),
-            runs: reconcileRuns(current.runs, snapshot.runs),
-            toolExecutions: reconcileToolExecutions(current.toolExecutions, snapshot.toolExecutions),
+            messages: mergeOrdered(current.messages, held.messages),
+            reasoningMessages: mergeReasoningMessages(current.reasoningMessages, held.reasoningMessages),
+            runs: reconcileRuns(current.runs, held.runs),
+            toolExecutions: reconcileToolExecutions(current.toolExecutions, held.toolExecutions),
             compactions: snapshot.compactions,
             maintenanceFailures: snapshot.maintenanceFailures ?? [],
           }))
@@ -316,6 +384,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       controller.abort()
       reasoning.dispose()
       output.dispose()
+      if (olderHistoryRef.current === loadOlderHistory) olderHistoryRef.current = null
     }
   }, [conversationId, attempt, mcpLive])
 
@@ -323,7 +392,11 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const successfulCompactions = useMemo(() => compactions.filter(row => row.status === 'succeeded'), [compactions])
   const rows = useMemo(() => prepareTranscript(messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic),
     successfulCompactions), [messages, reasoningMessages, runs, successfulCompactions, toolExecutions])
-  const history = useChatHistory(rows, `subagent:${conversationId}:${attempt}`, active, false, async () => {})
+  const history = useChatHistory(rows, `subagent:${conversationId}:${attempt}`, active, hasOlderHistory, async (signal) => {
+    if (!olderHistoryRef.current) throw new Error('Older history is no longer available.')
+    await olderHistoryRef.current(signal)
+    return true
+  })
   const mcpHostedTools = useMemo(() => hostedToolExecutionIds(history.rows), [history.rows])
   useLayoutEffect(() => { mcpLive.setElicitations(conversationId, mcpElicitations, mcpHostedTools) },
     [conversationId, mcpElicitations, mcpHostedTools, mcpLive])

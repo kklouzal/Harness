@@ -18,6 +18,8 @@ import {
   type PartialAssistant,
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
+import { historyFloorAfterRead, historyListPath, readHistoryWindowStart, withinHistoryWindow, type HistoryFloor, type HistoryList } from './historyWindow.ts'
+import { compareTimestamps } from './timestampOrder.ts'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
@@ -481,6 +483,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const compactionPagingRef = useRef<{ conversationId: string; beforeId: string | null; coverage: 'unknown' | 'exhausted' } | null>(null)
   const [compactionAttemptPage, setCompactionAttemptPage] = useState<{ beforeId: string | null; hasMore: boolean } | null>(null)
   const [hasEarlierCompactions, setHasEarlierCompactions] = useState(false)
+  // The held history window (historyWindow.ts): its first run while older history exists, null when it is the whole
+  // history, undefined until a read of this conversation succeeds. Older windows are read as the reader scrolls up.
+  const historyFloorRef = useRef<HistoryFloor | undefined>(undefined)
+  const [hasOlderHistory, setHasOlderHistory] = useState(false)
+  const olderHistoryRef = useRef<((signal: AbortSignal) => Promise<void>) | null>(null)
   const compactionSnapshotRef = useRef<{ items: ConversationCompaction[]; complete: boolean } | null>(null)
   // Coding conversations: the snapshot's coding section, dialogs, rail notices and the inspector.
   const [codingSnapshot, setCodingSnapshot] = useState<{ conversationId: string; value: CodingSnapshot } | null>(null)
@@ -822,9 +829,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }, [latestQuestionExecutionId, terminalMessageIds, transcriptRows])
   const chatHistory = useChatHistory(
     transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`, active && shownSubagent === null,
-    hasEarlierCompactions,
+    hasEarlierCompactions || hasOlderHistory,
     async (signal) => {
       const paging = compactionPagingRef.current
+      const floor = historyFloorRef.current
+      // The next older summary boundary may still lie inside the held window; otherwise the next older window comes
+      // first, and the boundaries in it are read as the reader reaches them.
+      const oldestBoundary = paging?.coverage === 'unknown' && paging.beforeId && paging.conversationId === selectedConversationId
+        ? compactions.find((item) => item.id === paging.beforeId) : undefined
+      if (floor && !(oldestBoundary && compareTimestamps(oldestBoundary.createdAt, floor.createdAt) > 0)) {
+        if (!olderHistoryRef.current) throw new Error('Older history is no longer available. Reload the conversation.')
+        await olderHistoryRef.current(signal)
+        return true
+      }
       if (!paging || paging.coverage !== 'unknown' || !paging.beforeId || paging.conversationId !== selectedConversationId)
         throw new Error('Older history is no longer available. Reload the conversation.')
       const cursor = compactions.find((item) => item.id === paging.beforeId)
@@ -837,6 +854,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const snapshot = compactionSnapshotRef.current
       setCompactions((current) => mergeHistoricalCompactions(current, boundary ? [boundary] : [], snapshot?.items ?? null, snapshot?.complete))
       setHasEarlierCompactions(boundary !== null)
+      return false
     },
     retainedQuestionRowKey,
   )
@@ -971,6 +989,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     compactionPagingRef.current = null
     setCompactionAttemptPage(null)
     compactionSnapshotRef.current = null
+    historyFloorRef.current = undefined
+    setHasOlderHistory(false)
+    olderHistoryRef.current = null
     setMaintenanceFailures([])
     setHasEarlierCompactions(false)
     setGoalLedger(null)
@@ -1067,10 +1088,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         })
       }
       const membershipNeedsRead = membershipAuthoritative && snapshotNeedsHistoryReconciliation(conversationRowsRef.current, snapshot)
-      setMessages((current) => mergeOrdered(current, snapshot.messages))
-      setReasoningMessages((current) => mergeReasoningMessages(current, snapshot.reasoningMessages))
-      setRuns((current) => reconcileRuns(current, snapshot.runs))
-      setToolExecutions((current) => reconcileToolExecutions(current, snapshot.toolExecutions))
+      // Only rows of the held window: every later read of it must still cover all it holds.
+      const held = withinHistoryWindow(historyFloorRef.current ?? null, snapshot, conversationRowsRef.current.runs)
+      setMessages((current) => mergeOrdered(current, held.messages))
+      setReasoningMessages((current) => mergeReasoningMessages(current, held.reasoningMessages))
+      setRuns((current) => reconcileRuns(current, held.runs))
+      setToolExecutions((current) => reconcileToolExecutions(current, held.toolExecutions))
       if (membershipAuthoritative) compactionSnapshotRef.current = { items: snapshot.compactions, complete: compactionsComplete }
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
@@ -1305,6 +1328,46 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     ) }
     openEvents()
 
+    // The next older window, merged under the held one. A read of the held window may run beside it: neither removes
+    // a row the other adds (the held read keeps rows added while it was out).
+    const loadOlderHistory = async (signal: AbortSignal) => {
+      const floor = historyFloorRef.current
+      if (!floor || !isCurrentLifecycle()) throw new Error('Older history is no longer available. Reload the conversation.')
+      const cancellation = createLinkedReadCancellation(controller.signal)
+      const readSignal = cancellation.controller.signal
+      const abortRead = () => cancellation.controller.abort()
+      signal.addEventListener('abort', abortRead, { once: true })
+      const reads: Promise<unknown>[] = []
+      try {
+        const fromRunId = await readHistoryWindowStart(conversationId, floor.runId, readSignal)
+        const list = (path: HistoryList) => api<unknown>(historyListPath(conversationId, path, fromRunId, floor.runId), { signal: readSignal })
+        const requests = [
+          list('messages').then((value) => decodeConversationMessages(value, conversationId)),
+          list('reasoning-messages?includeContent=false').then((value) => decodeConversationReasoning(value, conversationId)),
+          list('runs').then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
+          list('tool-executions?includeOutput=false').then((value) => decodeConversationToolExecutions(value, conversationId)),
+        ] as const
+        reads.push(...requests)
+        const [olderMessages, olderReasoning, olderRuns, olderTools] = await Promise.all(requests)
+        if (!isCurrentLifecycle() || historyFloorRef.current !== floor) return
+        const next = historyFloorAfterRead(fromRunId, olderRuns)
+        setMessages((current) => mergeOrdered(current, olderMessages))
+        setReasoningMessages((current) => mergeReasoningMessages(current, olderReasoning))
+        setRuns((current) => reconcileRuns(current, olderRuns))
+        setToolExecutions((current) => reconcileToolExecutions(current, olderTools))
+        historyFloorRef.current = next
+        setHasOlderHistory(next !== null)
+      } catch (reason) {
+        cancellation.controller.abort()
+        throw reason
+      } finally {
+        signal.removeEventListener('abort', abortRead)
+        cancellation.dispose()
+        await Promise.allSettled(reads)
+      }
+    }
+    olderHistoryRef.current = loadOlderHistory
+
     const loadInitialState = async () => {
       if (historyReadInFlight || !isCurrentLifecycle()) return
       historyReadInFlight = true
@@ -1319,6 +1382,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const toolVersions = new Map(atStart.toolExecutions.map(row => [row.id, row]))
       const compactionVersions = new Map((isBootstrap ? [] : compactionsRef.current).map(row => [row.id, row]))
       const stagedAtStart = stagedAttachmentsRef.current
+      // The window this read covers: the held one, or on the first successful read the newest.
+      const floorAtStart = historyFloorRef.current
       const readCancellation = createLinkedReadCancellation(controller.signal)
       const readController = readCancellation.controller
       const readSignal = readController.signal
@@ -1327,21 +1392,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       loadState = isBootstrap ? initialConversationLoad<ConversationState>()
         : { initialRestPending: false, pendingSnapshot: null, restFailed: false }
       try {
+        const windowStart = floorAtStart !== undefined ? Promise.resolve(floorAtStart?.runId ?? null)
+          : readHistoryWindowStart(conversationId, null, readSignal)
+        const list = (path: HistoryList) => windowStart.then((fromRunId) =>
+          api<unknown>(historyListPath(conversationId, path, fromRunId), { signal: readSignal }))
         const requests = [
-          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
-            signal: readSignal,
-          }).then((value) => decodeConversationMessages(value, conversationId)),
+          list('messages').then((value) => decodeConversationMessages(value, conversationId)),
           // Sizes only: text is read when a row opens (reasoningContent.ts).
-          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages?includeContent=false`, {
-            signal: readSignal,
-          }).then((value) => decodeConversationReasoning(value, conversationId)),
+          list('reasoning-messages?includeContent=false').then((value) => decodeConversationReasoning(value, conversationId)),
           // Metrics first: an invalid telemetry DTO keeps its specific error.
-          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`, {
-            signal: readSignal,
-          }).then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
-          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions?includeOutput=false`, {
-            signal: readSignal,
-          }).then((value) => decodeConversationToolExecutions(value, conversationId)),
+          list('runs').then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
+          list('tool-executions?includeOutput=false').then((value) => decodeConversationToolExecutions(value, conversationId)),
           api<unknown>(execJobsPath(conversationId), {
             signal: readSignal,
           }).then(decodeExecJobsScheduling),
@@ -1349,10 +1410,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
             signal: readSignal,
           }).then(decodeStagedAttachments),
+          windowStart,
         ] as const
         readTasks = [...requests]
-        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all(requests)
+        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments,
+          loadedWindowStart] = await Promise.all(requests)
         if (isCurrentLifecycle()) {
+          const floor = historyFloorAfterRead(loadedWindowStart, loadedRuns)
+          // A first read sets the window; a later one covered the held window, which an older window's read may have
+          // extended meanwhile.
+          if (floorAtStart === undefined) {
+            historyFloorRef.current = floor
+            setHasOlderHistory(floor !== null)
+          }
           const checkedCompactions = reconcileCompactionSnapshot(compactionsRef.current, loadedCompactions.items, false)
           const checkedById = new Map(checkedCompactions.map(row => [row.id, row]))
           const retainedCompactions = compactionsRef.current.map(row => {
@@ -1465,6 +1535,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       reasoningContentLoader.dispose()
       toolOutputLoader.dispose()
       stopEvents()
+      if (olderHistoryRef.current === loadOlderHistory) olderHistoryRef.current = null
       if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
     }
   }, [selectedConversationId, conversationReload, conversationLoadEnabled])
@@ -2591,10 +2662,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             current[conversationId] ?? [], turn.id),
         }))
         try {
+          // The steered run's messages and any newer: the run is the active one, inside the held window.
           const refreshed = decodeConversationMessages(await api<unknown>(
-            `/api/conversations/${encodeURIComponent(conversationId)}/messages`), conversationId)
+            historyListPath(conversationId, 'messages', runId)), conversationId)
           if (selectedConversationIdRef.current === conversationId)
-            setMessages((current) => mergeOrdered(current, refreshed))
+            setMessages((current) => mergeOrdered(current, withinHistoryWindow(historyFloorRef.current ?? null,
+              { messages: refreshed, reasoningMessages: [], runs: [], toolExecutions: [] }, conversationRowsRef.current.runs).messages))
         } catch { /* The durable SSE snapshot remains the fallback. */ }
       } else {
         setQueuedTurnsByConversation((current) => ({
@@ -2826,6 +2899,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     compactionPagingRef.current = null
     setCompactionAttemptPage(null)
     compactionSnapshotRef.current = null
+    historyFloorRef.current = undefined
+    setHasOlderHistory(false)
+    olderHistoryRef.current = null
     setMaintenanceFailures([])
     setHasEarlierCompactions(false)
     setGoalLedger(null)
@@ -2911,7 +2987,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const toggleExecJobs = useStableCallback(() => setExecJobsOpen((open) => !open))
   // Nothing to summarize or clear while history is unknown or the conversation is empty.
   const conversationContextEmpty = loadingMessages || (messages.length === 0 && reasoningMessages.length === 0
-    && toolExecutions.length === 0 && compactions.length === 0)
+    && toolExecutions.length === 0 && compactions.length === 0 && !hasOlderHistory)
 
   // Coding mode -----------------------------------------------------------------------------
   const openCodingConversation = useStableCallback((conversation: CodingConversation) => {
@@ -3289,7 +3365,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             {selectedConversation && loadingMessages && <p className="muted" role="status">Loading messages…</p>}
             {selectedConversation && !loadingMessages && messages.length === 0
               && reasoningMessages.length === 0 && toolExecutions.length === 0
-              && visibleToolCallStarts.length === 0
+              && visibleToolCallStarts.length === 0 && !hasOlderHistory
               && <p className="muted">No messages yet.</p>}
             <ChatTranscript
               activeQuestionId={activeQuestionId}

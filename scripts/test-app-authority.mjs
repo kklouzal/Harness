@@ -129,6 +129,8 @@ try {
       return route.fulfill({ json: agent })
     }
     if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation] })
+    // Whole histories: every window reaches the first run.
+    if (pathname === `/api/conversations/${conversationId}/history-window`) return route.fulfill({ json: { fromRunId: null } })
     if (pathname === `/api/conversations/${conversationId}/messages`) return route.fulfill({ json: messages })
     if (pathname === `/api/conversations/${conversationId}/runs`) return route.fulfill({ json: currentRuns() })
     if (pathname === '/api/runs/run-a' || pathname === '/api/runs/run-b') return route.fulfill({ json: run(pathname.endsWith('run-a') ? 'run-a' : 'run-b', pathname.endsWith('run-a') ? 'succeeded' : runStatus) })

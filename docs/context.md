@@ -173,10 +173,10 @@ Each card holds up to 262,144 characters (longer text is cut, with a note of how
 
 ## Browsing long conversations
 
-The chat window initially renders history from the most recent completed summarization boundary through the latest output. Scrolling upward to the top, or choosing **Load older history**, reveals one earlier summary section while keeping the current message in place. Pending and failed summarizations do not shorten the visible history. Conversations with no completed boundaries retain all available history.
+The chat window loads the newest window of a conversation's history, about 200 messages and tool calls in whole turns ([history windows](api.md#history-windows)), and renders it from the most recent completed summarization boundary in it through the latest output. Scrolling upward to the top, or choosing **Load older history**, reveals one earlier summary section, or when none is left loads the next older window, while keeping the current message in place. Pending and failed summarizations do not shorten the visible history. A subagent's transcript loads in the same windows.
 
 Returning to the bottom releases the older rendered sections again. An unanswered question stays mounted until resolved so an unsent answer is preserved. New summaries advance the window while following live output; browsing older messages pins the current section until returning to the bottom. Switching conversations resets the window. Older summary records are fetched in bounded pages when needed, including conversations with more than 50 summaries; errors leave the current section visible and can be retried.
 
-This is a presentation window: it does not delete stored messages or change model context. Message data still loads through the existing history endpoints for actions and live reconciliation; the window reduces mounted components, markdown rendering, and page layout work.
+Neither window deletes stored messages or changes model context. Live reconciliation rereads exactly the loaded history window, so a change inside it is repaired as before; a change to older history is seen when that history is loaded. The summary window reduces mounted components, markdown rendering and layout work; the history window also bounds what each open and each repair reads.
 
 Current-boundary labels follow live activity information rather than delayed history responses. When a bounded live snapshot cannot establish an older summary’s current activity, the history labels its status unavailable instead of asserting it is current or inactive.

@@ -160,6 +160,8 @@ async function handle(server, route, labels) {
     entry.status = 200
     return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': fixture stream ends, as a dropped connection does\n\n' })
   }
+  // Whole histories: every window reaches the first run.
+  if (pathname.endsWith('/history-window')) return reply({ fromRunId: null })
   if (pathname.endsWith('/messages')) return reply([{ id: 'message-a', conversationId: conversationOf(server.account), runId: null, runSequence: null, role: 'user', content: `${server.account.secret} message`, createdAt: stamp,
     attachments: [{ id: attachmentId, fileName: 'photo.png', kind: 'image', mediaType: 'image/png', previewable: true, byteLength: 4, sha256: 'f'.repeat(64), workspacePath: 'inbox/photo.png', createdAt: stamp }] }])
   if (/\/api\/attachments\/.*\/(preview|content)$/.test(pathname)) { entry.status = 200; return route.fulfill({ status: 200, contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64') }) }
@@ -569,7 +571,7 @@ try {
     assert.deepEqual(JSON.parse(sent('/api/admin/mail-settings').at(-1).body), { host: 'mail.example', port: 587, username: null, password: null, fromAddress: 'harness@example.test' })
   })
 
-  await check('a deletion whose account row is gone stays listed by its ID with what it waits for, and offers no action', async () => {
+  await check('a deletion whose account row is gone stays listed by its ID with what it waits for, offers no action, and leaves once settled', async () => {
     server.removed = [{ id: 'removed-account-id', removed: true, state: 'deleting',
       settlement: { kind: 'delete', phase: 'files', requestedAt: stamp, settledAt: stamp, attempts: 2, blocker: 'share_still_mounted', unresolvedRetirements: 0 } }]
     await first.reload()

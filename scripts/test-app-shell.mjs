@@ -315,6 +315,8 @@ try {
           return json({ ...conversation(id, agentA, 'Alpha conversation'), providerId: body.providerId,
             selectedModel: body.model, reasoningEffort: body.reasoningEffort })
         }
+        // Whole histories: every window reaches the first run.
+        if (tail === 'history-window') return json({ fromRunId: null })
         if (tail === 'messages') return json(messages[id] ?? [])
         if (tail === 'runs') return json(runs[id] ?? [])
         if (tail === 'compactions') return json([])

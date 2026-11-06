@@ -39,6 +39,7 @@ internal static class FeatureEndpoints
             "/api/conversations/{conversationId:guid}/runs/{runId:guid}/interactive-sessions/{sessionId:guid}/events",
             InteractiveTerminalEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/history-window", HistoryWindowAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions", ListConversationToolExecutionsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions/output", ListToolOutputAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/subagents", ListLinkedSubagentsAsync);
@@ -1405,28 +1406,28 @@ internal static class FeatureEndpoints
 
     private static async Task<IResult> ListMessagesAsync(
         Guid conversationId,
-        Guid? beforeId,
-        int? limit,
+        Guid? fromRunId,
+        Guid? beforeRunId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        if (HistoryPageError(beforeId, limit) is { } invalid) return invalid;
-        // A page is the newest `limit` messages before the cursor, in the same order. Its attachments are read once the page
-        // is known: a later statement's snapshot could already see a newer page.
-        var paged = limit is not null;
+        // A window's attachments are read once its messages are known: a later statement's snapshot could already see a
+        // message the first did not.
+        var window = new HistoryWindow(fromRunId, beforeRunId);
+        var narrowed = window.Narrowed;
         var messagesSql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-            ){(paged ? HistoryCursorExistsSql("messages") : "")};
+            ){(narrowed ? HistoryWindow.CursorsExistSql : "")};
 
             SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens,
                    NOT {TranscriptVisibility.MessageSql("m")}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id AND c.owner_user_id = @owner_user_id
-            {(paged ? $"AND m.id IN ({HistoryPageSql("messages")})" : "")}
+            {(narrowed ? $"AND m.id IN ({HistoryWindow.MessageIdsSql})" : "")}
             ORDER BY m.created_at, m.id;
             """;
         var attachmentsSql = $"""
@@ -1438,17 +1439,17 @@ internal static class FeatureEndpoints
             WHERE attachment.owner_user_id=@owner_user_id
               AND attachment.conversation_id=@conversation_id
               AND attachment.message_id IS NOT NULL
-              {(paged ? "AND attachment.message_id = ANY(@page_ids)" : "")}
+              {(narrowed ? "AND attachment.message_id = ANY(@page_ids)" : "")}
             ORDER BY attachment.message_id, attachment.ordinal;
             """;
 
         var messages = new List<MessageResponse>();
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(paged ? messagesSql : messagesSql + attachmentsSql, connection);
+        await using var command = new NpgsqlCommand(narrowed ? messagesSql : messagesSql + attachmentsSql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-        if (paged) AddHistoryPageParameters(command, beforeId, limit!.Value);
+        if (narrowed) window.AddParameters(command);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0))
@@ -1463,7 +1464,7 @@ internal static class FeatureEndpoints
         }
 
         Dictionary<Guid, List<AttachmentMetadata>> attachments;
-        if (paged)
+        if (narrowed)
         {
             await reader.DisposeAsync();
             await using var pageAttachments = new NpgsqlCommand(attachmentsSql, connection);
@@ -1489,42 +1490,118 @@ internal static class FeatureEndpoints
     private const int MaxContentReadIds = 32;
 
     /// <summary>
-    /// The largest page of a conversation's messages, runs or tool rows. These lists are whole without <c>limit</c>; with
-    /// it they hold the newest <c>limit</c> rows before the optional <c>beforeId</c> row of the same list, in list order.
+    /// The largest item budget of one history window (<c>GET …/history-window</c>, docs/api.md "History windows").
     /// </summary>
-    internal const int MaxHistoryPage = 500;
+    internal const int MaxHistoryWindow = 500;
 
-    private static IResult? HistoryPageError(Guid? beforeId, int? limit) => limit switch
+    /// <summary>
+    /// Run cursors that narrow the messages, reasoning, runs and tool lists to one window of runs: the rows of the runs from
+    /// <paramref name="FromRunId"/> (inclusive) to <paramref name="BeforeRunId"/> (exclusive) in the runs' (created_at, id)
+    /// order, and the messages without a run created from the first cursor run's <c>created_at</c> to the second's. Without
+    /// either cursor a list is whole. A cursor names a run of the conversation, or the request is 404.
+    /// </summary>
+    private sealed record HistoryWindow(Guid? FromRunId, Guid? BeforeRunId)
     {
-        null when beforeId is not null => Invalid("beforeId requires limit."),
-        < 1 or > MaxHistoryPage => Invalid($"limit must be from 1 to {MaxHistoryPage}."),
-        _ => null
-    };
+        internal bool Narrowed => FromRunId is not null || BeforeRunId is not null;
 
-    // A cursor names a row of this list and conversation, or the request is 404, as for compaction pages.
-    private static string HistoryCursorExistsSql(string table) => $"""
-         AND (@before_id::uuid IS NULL OR EXISTS (
-                SELECT 1 FROM {table} cursor
-                WHERE cursor.id = @before_id AND cursor.conversation_id = @conversation_id
-                  AND cursor.owner_user_id = @owner_user_id))
-        """;
+        internal const string CursorsExistSql = """
+             AND (@from_run_id::uuid IS NULL OR EXISTS (
+                    SELECT 1 FROM runs cursor WHERE cursor.id = @from_run_id
+                      AND cursor.conversation_id = @conversation_id AND cursor.owner_user_id = @owner_user_id))
+             AND (@before_run_id::uuid IS NULL OR EXISTS (
+                    SELECT 1 FROM runs cursor WHERE cursor.id = @before_run_id
+                      AND cursor.conversation_id = @conversation_id AND cursor.owner_user_id = @owner_user_id))
+            """;
 
-    // IDs of the page's messages or runs, both ordered by (created_at, id) under their conversation order index.
-    private static string HistoryPageSql(string table) => $"""
-        SELECT page.id FROM {table} page
-                WHERE page.conversation_id = @conversation_id AND page.owner_user_id = @owner_user_id
-                  AND (@before_id::uuid IS NULL OR (page.created_at, page.id) < (
-                      SELECT cursor.created_at, cursor.id FROM {table} cursor
-                      WHERE cursor.id = @before_id AND cursor.conversation_id = @conversation_id
-                        AND cursor.owner_user_id = @owner_user_id))
-                ORDER BY page.created_at DESC, page.id DESC
-                LIMIT @limit
-        """;
+        private static string Cursor(string parameter, string columns) => $"""
+            (SELECT {columns} FROM runs cursor WHERE cursor.id = @{parameter}
+                      AND cursor.conversation_id = @conversation_id AND cursor.owner_user_id = @owner_user_id)
+            """;
 
-    private static void AddHistoryPageParameters(NpgsqlCommand command, Guid? beforeId, int limit)
+        /// <summary>The run <paramref name="run"/> (an alias of <c>runs</c>) is in the window.</summary>
+        internal static string RunSql(string run) => $"""
+            (@from_run_id::uuid IS NULL OR ({run}.created_at, {run}.id) >= {Cursor("from_run_id", "cursor.created_at, cursor.id")})
+                  AND (@before_run_id::uuid IS NULL OR ({run}.created_at, {run}.id) < {Cursor("before_run_id", "cursor.created_at, cursor.id")})
+            """;
+
+        // The window's runs through their conversation order index, then each run's rows by run_id; messages without a run
+        // through the conversation's (created_at, id) index.
+        internal static string RunIdsSql => $"""
+            SELECT window_run.id FROM runs window_run
+                    WHERE window_run.conversation_id = @conversation_id AND window_run.owner_user_id = @owner_user_id
+                      AND {RunSql("window_run")}
+            """;
+
+        internal static string MessageIdsSql => $"""
+            SELECT window_message.id FROM messages window_message
+                    WHERE window_message.run_id IN ({RunIdsSql})
+                    UNION ALL
+                    SELECT window_message.id FROM messages window_message
+                    WHERE window_message.conversation_id = @conversation_id AND window_message.owner_user_id = @owner_user_id
+                      AND window_message.run_id IS NULL
+                      AND (@from_run_id::uuid IS NULL OR window_message.created_at >= {Cursor("from_run_id", "cursor.created_at")})
+                      AND (@before_run_id::uuid IS NULL OR window_message.created_at < {Cursor("before_run_id", "cursor.created_at")})
+            """;
+
+        internal void AddParameters(NpgsqlCommand command)
+        {
+            command.Parameters.Add("from_run_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)FromRunId ?? DBNull.Value;
+            command.Parameters.Add("before_run_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)BeforeRunId ?? DBNull.Value;
+        }
+    }
+
+    /// <summary>
+    /// Where the newest window of at most <paramref name="limit"/> items (messages and tool rows) before the optional
+    /// <paramref name="beforeRunId"/> starts: <c>{ fromRunId }</c>, the oldest run whose rows and every newer run's (up to
+    /// the cursor) fit, and at least the newest run even when it alone does not. <c>fromRunId</c> is null when that reaches
+    /// the conversation's first run, so the window is the rest of the history. Counting stops after <c>limit + 1</c> runs.
+    /// </summary>
+    private static async Task<IResult> HistoryWindowAsync(
+        Guid conversationId,
+        int? limit,
+        Guid? beforeRunId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
     {
-        command.Parameters.Add("before_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)beforeId ?? DBNull.Value;
-        command.Parameters.AddWithValue("limit", limit);
+        if (limit is not (>= 1 and <= MaxHistoryWindow)) return Invalid($"limit must be from 1 to {MaxHistoryWindow}.");
+        var window = new HistoryWindow(null, beforeRunId);
+        var sql = $"""
+            SELECT EXISTS (
+                SELECT 1 FROM conversations
+                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            ){HistoryWindow.CursorsExistSql};
+
+            SELECT run.id,
+                   (SELECT count(*) FROM messages message WHERE message.run_id = run.id)
+                   + (SELECT count(*) FROM tool_executions tool WHERE tool.run_id = run.id)
+            FROM runs run
+            WHERE run.conversation_id = @conversation_id AND run.owner_user_id = @owner_user_id AND {HistoryWindow.RunSql("run")}
+            ORDER BY run.created_at DESC, run.id DESC
+            LIMIT @runs;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("runs", limit.Value + 1);
+        window.AddParameters(command);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+        await reader.NextResultAsync(cancellationToken);
+        Guid? from = null;
+        long items = 0;
+        var runs = 0;
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            runs++;
+            items += reader.GetInt64(1);
+            if (from is not null && items > limit) return Results.Ok(new { fromRunId = from });
+            from = reader.GetGuid(0);
+        }
+        // Every run up to the cursor fit: the window reaches the start unless counting stopped early.
+        return Results.Ok(new { fromRunId = runs > limit ? from : null });
     }
 
     /// <summary>An optional <c>true</c>/<c>false</c> query flag; absent means <c>true</c>.</summary>
@@ -1544,23 +1621,27 @@ internal static class FeatureEndpoints
     private static async Task<IResult> ListReasoningMessagesAsync(
         Guid conversationId,
         string? includeContent,
+        Guid? fromRunId,
+        Guid? beforeRunId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         if (!TryParseIncludeFlag(includeContent, out var withContent))
             return Invalid("includeContent must be true or false.");
+        var window = new HistoryWindow(fromRunId, beforeRunId);
         var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-            );
+            ){(window.Narrowed ? HistoryWindow.CursorsExistSql : "")};
 
             SELECT id, conversation_id, run_id, run_sequence,
                    {(withContent ? "content" : "octet_length(content)")}, created_at,
                    NOT {TranscriptVisibility.ToolSql("reasoning_messages")}
             FROM reasoning_messages
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+            {(window.Narrowed ? $"AND run_id IN ({HistoryWindow.RunIdsSql})" : "")}
             ORDER BY created_at, id;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1568,6 +1649,7 @@ internal static class FeatureEndpoints
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        if (window.Narrowed) window.AddParameters(command);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0)) return Results.NotFound();
@@ -2199,26 +2281,27 @@ internal static class FeatureEndpoints
 
     private static async Task<IResult> ListRunsAsync(
         Guid conversationId,
-        Guid? beforeId,
-        int? limit,
+        Guid? fromRunId,
+        Guid? beforeRunId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        if (HistoryPageError(beforeId, limit) is { } invalid) return invalid;
-        var paged = limit is not null;
+        // A window that reaches the newest run also lists every queued or running run, however old: whether the
+        // conversation is busy never depends on how much history a reader has loaded.
+        var window = new HistoryWindow(fromRunId, beforeRunId);
         var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-            ){(paged ? HistoryCursorExistsSql("runs") : "")};
+            ){(window.Narrowed ? HistoryWindow.CursorsExistSql : "")};
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
-            {(paged ? $"AND id IN ({HistoryPageSql("runs")})" : "")}
+            {(window.Narrowed ? $"AND ({HistoryWindow.RunSql("runs")} OR @before_run_id::uuid IS NULL AND status IN ('queued', 'running'))" : "")}
             ORDER BY created_at, id;
             """;
 
@@ -2228,7 +2311,7 @@ internal static class FeatureEndpoints
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-        if (paged) AddHistoryPageParameters(command, beforeId, limit!.Value);
+        if (window.Narrowed) window.AddParameters(command);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0))
@@ -2454,48 +2537,21 @@ internal static class FeatureEndpoints
     private static async Task<IResult> ListConversationToolExecutionsAsync(
         Guid conversationId,
         string? includeOutput,
-        Guid? beforeId,
-        int? limit,
+        Guid? fromRunId,
+        Guid? beforeRunId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         if (!TryParseIncludeFlag(includeOutput, out var withOutput))
             return Invalid("includeOutput must be true or false.");
-        if (HistoryPageError(beforeId, limit) is { } invalid) return invalid;
-        // Tool rows are listed by their run's (created_at, id), then (run_sequence, id); a page and its cursor follow that.
-        var paged = limit is not null;
-        // The newest runs are read backwards from the cursor's run, each run's tool rows backwards, until the page is full;
-        // the list then reads only the page's runs.
-        var page = !paged ? "" : """
-            WITH page AS MATERIALIZED (
-                SELECT page.id, page_run.id AS run_id
-                FROM runs page_run
-                CROSS JOIN LATERAL (
-                    SELECT t.id, t.run_sequence FROM tool_executions t
-                    WHERE t.run_id = page_run.id
-                      AND t.owner_user_id = @owner_user_id AND t.conversation_id = @conversation_id
-                    ORDER BY t.run_sequence DESC, t.id DESC) page
-                WHERE page_run.conversation_id = @conversation_id AND page_run.owner_user_id = @owner_user_id
-                  AND (@before_id::uuid IS NULL OR (page_run.created_at, page_run.id) <= (
-                      SELECT cursor_run.created_at, cursor_run.id
-                      FROM tool_executions cursor JOIN runs cursor_run ON cursor_run.id = cursor.run_id
-                      WHERE cursor.id = @before_id AND cursor.conversation_id = @conversation_id))
-                  AND (@before_id::uuid IS NULL OR (page_run.created_at, page_run.id, page.run_sequence, page.id) < (
-                      SELECT cursor_run.created_at, cursor_run.id, cursor.run_sequence, cursor.id
-                      FROM tool_executions cursor JOIN runs cursor_run ON cursor_run.id = cursor.run_id
-                      WHERE cursor.id = @before_id AND cursor.conversation_id = @conversation_id
-                        AND cursor.owner_user_id = @owner_user_id))
-                ORDER BY page_run.created_at DESC, page_run.id DESC, page.run_sequence DESC, page.id DESC
-                LIMIT @limit)
-            """;
+        var window = new HistoryWindow(fromRunId, beforeRunId);
         var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-            ){(paged ? HistoryCursorExistsSql("tool_executions") : "")};
+            ){(window.Narrowed ? HistoryWindow.CursorsExistSql : "")};
 
-            {page}
             SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
                    te.sequence, te.run_sequence, te.provider_call_id, te.provider_turn_id,
                    te.provider_tool_name, te.provider_arguments_json,
@@ -2517,7 +2573,7 @@ internal static class FeatureEndpoints
             ) te
             WHERE recent_runs.conversation_id = @conversation_id
               AND recent_runs.owner_user_id = @owner_user_id
-              {(paged ? "AND recent_runs.id IN (SELECT run_id FROM page) AND te.id IN (SELECT id FROM page)" : "")}
+              {(window.Narrowed ? $"AND {HistoryWindow.RunSql("recent_runs")}" : "")}
             ORDER BY recent_runs.created_at, recent_runs.id, te.run_sequence, te.id;
             """;
 
@@ -2527,7 +2583,7 @@ internal static class FeatureEndpoints
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-        if (paged) AddHistoryPageParameters(command, beforeId, limit!.Value);
+        if (window.Narrowed) window.AddParameters(command);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0)) return Results.NotFound();

@@ -281,6 +281,7 @@ async function scenario(name, view, body, configure = () => {}) {
     }
     if (p.startsWith('/api/conversations/')) {
       const tail = p.split('/').at(-1)
+      if (tail === 'history-window') return json({ fromRunId: null })
       if (['messages', 'reasoning-messages', 'runs', 'tool-executions', 'exec-jobs', 'attachments', 'compactions'].includes(tail)) return json([])
       if (tail === 'execution-scopes') return json(state.scopeValues[p.split('/')[3]] ?? { selectionRequired: false, scopes: [] })
       if (tail === 'context-estimate') return json({ contextMaximum: 131072, promptTokens: 100,

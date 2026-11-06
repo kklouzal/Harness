@@ -606,6 +606,8 @@ async function route(state, request) {
         checks: { state: 'failure', total: 4, failed: 1, partial: true } }
       return json({ pullRequest: state.pullRequests[id], created: true, push: 'created' })
     }
+    // Whole histories: every window reaches the first run.
+    if (tail === 'history-window') return json({ fromRunId: null })
     if (tail === 'messages' && state.failHistory?.delete(id)) return json({ error: 'Controlled history failure' }, 503)
     if (tail === 'messages') return json(state.transcripts[id]?.messages ?? [{ id: uuid(800), conversationId: id, runId: null, runSequence: null,
       role: 'user', content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
