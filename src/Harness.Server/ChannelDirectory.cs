@@ -37,16 +37,16 @@ internal static class ChannelDirectoryInput
 internal static class ChannelDirectoryEndpoints
 {
     internal static Task<IResult> ReadAsync(Guid accountId, string? scopeId, HttpContext httpContext,
-        IConfiguration configuration, CurrentIdentity identity, ChannelAdapterCatalog adapters, CancellationToken cancellationToken) =>
-        ExecuteAsync(accountId, scopeId, null, null, false, httpContext, configuration, identity, adapters, cancellationToken);
+        IConfiguration configuration, ChannelAdapterCatalog adapters, CancellationToken cancellationToken) =>
+        ExecuteAsync(accountId, scopeId, null, null, false, httpContext, configuration, adapters, cancellationToken);
 
     internal static Task<IResult> SearchUsersAsync(Guid accountId, string? scopeId, string? query, string? channelId,
-        HttpContext httpContext, IConfiguration configuration, CurrentIdentity identity, ChannelAdapterCatalog adapters,
+        HttpContext httpContext, IConfiguration configuration, ChannelAdapterCatalog adapters,
         CancellationToken cancellationToken) =>
-        ExecuteAsync(accountId, scopeId, query, channelId, true, httpContext, configuration, identity, adapters, cancellationToken);
+        ExecuteAsync(accountId, scopeId, query, channelId, true, httpContext, configuration, adapters, cancellationToken);
 
     private static async Task<IResult> ExecuteAsync(Guid accountId, string? scopeId, string? query, string? channelId,
-        bool search, HttpContext httpContext, IConfiguration configuration, CurrentIdentity identity,
+        bool search, HttpContext httpContext, IConfiguration configuration,
         ChannelAdapterCatalog adapters, CancellationToken token)
     {
         httpContext.Response.Headers.CacheControl = "no-store";
@@ -63,7 +63,7 @@ internal static class ChannelDirectoryEndpoints
         }
         catch (ChannelManagementValidationException exception)
         { return Results.BadRequest(new { error = exception.Message }); }
-        var account = await ReadAccountAsync(configuration, identity.User.Id, accountId, token);
+        var account = await ReadAccountAsync(configuration, accountId, token);
         if (account is null) return Results.NotFound();
         if (!account.Enabled || !account.Authentication.IsReady())
             return Results.Conflict(new { error = "Enable and authenticate this channel account before discovering its directory." });
@@ -74,7 +74,7 @@ internal static class ChannelDirectoryEndpoints
             object response = search
                 ? await discovery!.SearchDirectoryUsersAsync(account.Context, scope, prefix, channel, token)
                 : await discovery!.ReadDirectoryAsync(account.Context, scope, token);
-            var current = await ReadAccountAsync(configuration, identity.User.Id, accountId, token);
+            var current = await ReadAccountAsync(configuration, accountId, token);
             if (current is null || !current.Enabled || !current.Authentication.IsReady() || current.Revision != account.Revision)
                 return Results.Conflict(new { error = "The channel account changed during discovery. Refresh and try again." });
             return Results.Ok(response);
@@ -86,8 +86,10 @@ internal static class ChannelDirectoryEndpoints
         { return Results.Json(new { error = "The channel directory is temporarily unavailable. Check the account connection and server access, then retry." }, statusCode: 503); }
     }
 
+    // Connections are instance configuration that every Administrator manages (the routes require Administrator), so
+    // the account is read by ID alone; discovery returns native metadata only, never another owner's bindings.
     private sealed record Account(ChannelAccountContext Context, bool Enabled, ChannelAuthenticationState Authentication, long Revision);
-    private static async Task<Account?> ReadAccountAsync(IConfiguration configuration, Guid owner, Guid account, CancellationToken token)
+    private static async Task<Account?> ReadAccountAsync(IConfiguration configuration, Guid account, CancellationToken token)
     {
         await using var connection = await SystemDb.OpenAsync(configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."), token);

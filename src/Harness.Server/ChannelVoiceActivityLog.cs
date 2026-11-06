@@ -2,8 +2,10 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
-/// <summary>One voice moment (docs/channels.md, "Voice activity log"). Times are real-world (UTC).</summary>
-/// <summary>Null owner: an observation of the connection, attributed to the binding owner of its address.</summary>
+/// <summary>
+/// One voice moment (docs/channels.md, "Voice activity log"). Times are real-world (UTC). A null owner is an
+/// observation of the connection, attributed to the binding owner of its address.
+/// </summary>
 internal sealed record ChannelVoiceActivityEntry(
     Guid? OwnerUserId,
     Guid AccountId,
