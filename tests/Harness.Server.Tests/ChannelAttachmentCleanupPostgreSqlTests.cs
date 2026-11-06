@@ -78,6 +78,43 @@ public sealed partial class ChannelTransportPostgreSqlTests
             staged.Note);
     }
 
+    [Fact]
+    public async Task ADownloadedFileIsStagedFromItsDownloadBufferWithoutASecondCopy()
+    {
+        // 48 MiB in 64 KiB writes, as the Cloak adapter copies its spool. Writing them into a growing
+        // buffer is the download's own cost; copying the file out of it would add a whole extra copy.
+        const int size = 48 * 1024 * 1024;
+        var content = new byte[size];
+        Random.Shared.NextBytes(content);
+        var capability = new SynchronousDownload(content);
+        var account = new ChannelAccountContext(Guid.NewGuid(), Guid.NewGuid(), "test", ChannelConfiguration.Parse("{}"));
+        var reference = new ChannelAttachmentReference("file", "clip.mp4", "file", "video/mp4", null,
+            new ChannelNativeAddress("scope", "conversation", null));
+        // The fake completes synchronously, so everything below runs and allocates on this thread.
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        await capability.DownloadAsync(account, reference, new MemoryStream(), CancellationToken.None);
+        var buffering = GC.GetAllocatedBytesForCurrentThread() - before;
+        before = GC.GetAllocatedBytesForCurrentThread();
+        var task = ChannelAttachmentIngressService.DownloadAsync(capability, account, reference, CancellationToken.None);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(task.IsCompletedSuccessfully);
+        var downloaded = await task;
+        Assert.True(content.AsSpan().SequenceEqual(downloaded.Span));
+        Assert.True(allocated < buffering + size / 2,
+            $"Downloading {size} bytes allocated {allocated} bytes; buffering them alone allocates {buffering}.");
+    }
+
+    private sealed class SynchronousDownload(byte[] content) : IChannelInboundAttachmentsCapability
+    {
+        public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Stream destination,
+            CancellationToken cancellationToken)
+        {
+            for (var offset = 0; offset < content.Length; offset += 64 * 1024)
+                destination.Write(content, offset, Math.Min(64 * 1024, content.Length - offset));
+            return Task.CompletedTask;
+        }
+    }
+
     [PostgreSqlTheory]
     [InlineData(false)]
     [InlineData(true)]

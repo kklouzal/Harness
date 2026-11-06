@@ -158,6 +158,15 @@ internal sealed class ShellBindings
         if (nameNode is null) return;
         var name = tree.Text(nameNode.Value);
         var arguments = tree.Children(node).Where(child => tree.Field(child) == "argument").Select(tree.Text).ToArray();
+        // `command`, `builtin` and `time` run the builtin they name in this shell, with its effects on variables.
+        // Their own options are skipped; `command -v eval` only looks a name up, and disabling for it is conservative.
+        while (name is "command" or "builtin" or "time")
+        {
+            var skipped = arguments.TakeWhile(argument => argument.Length > 1 && argument[0] == '-').Count();
+            if (skipped >= arguments.Length) break;
+            name = arguments[skipped];
+            arguments = arguments[(skipped + 1)..];
+        }
         switch (name)
         {
             case "eval" or "source" or ".":

@@ -822,13 +822,22 @@ test('a silent gap longer than five seconds inside an audio window keeps the PCM
       close() {},
     } } } })
   const capture = runtime.capture(command('audio', { durationSeconds: 10 }))
+  let failed = null
+  capture.catch(error => { failed = error })
   const settle = async () => { for (let index = 0; index < 20; index++) await new Promise(resolve => setImmediate(resolve)) }
-  await settle()
+  // The capture creates its files on the libuv pool before it reads, so a fixed number of turns is not
+  // enough under load: wait (by the unmocked wall clock) until it is waiting on the reader.
+  const waitForRead = async () => {
+    for (const deadline = Date.now() + 10_000; !pending && !failed && Date.now() < deadline;)
+      await new Promise(resolve => setImmediate(resolve))
+  }
+  await waitForRead()
+  assert.ok(pending, 'the capture is waiting for in-window PCM')
   // Six silent seconds: past the first-frame timeout, still inside the ten-second window.
   now = 6_000; t.mock.timers.tick(6_000); await settle()
-  assert.ok(pending, 'the capture is still waiting for in-window PCM')
+  assert.equal(failed, null, 'six silent seconds inside the window do not fail the capture')
   pending({ samplesPerChannel: 960, data: pcm, receivedAt: 6_000 }); pending = null
-  await settle()
+  await waitForRead()
   now = 10_000; t.mock.timers.tick(4_000); await settle()
   const result = await capture
   assert.equal(result.audio.samples, 1920)
