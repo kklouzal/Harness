@@ -76,47 +76,66 @@ public sealed class PersistentGoalStorePostgreSqlTests
         try
         {
             var (_, run, _) = await SeedRunningAsync(cs, owner.Id, token);
+            // Settles the request the instance's provider import left.
+            await PostgresTestSupport.RunProviderMaintenanceAsync(config, token);
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync(token);
-            await using var transaction = await connection.BeginTransactionAsync(token);
             await using (var hold = new NpgsqlCommand("""
                 UPDATE goal_ledgers SET initialized=TRUE,dirty_generation=1,
                     observed_generation=0,failed_generation=1
                 WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run);
-                """, connection, transaction))
+                """, connection))
             {
                 hold.Parameters.AddWithValue("run", run);
                 await hold.ExecuteNonQueryAsync(token);
             }
-            Assert.Equal(1L, await Dirty());
-            await Change("UPDATE runtime_settings SET memory_prompt_caching=NOT memory_prompt_caching WHERE singleton");
-            Assert.Equal(1L, await Dirty());
-            await Change("UPDATE runtime_settings SET goal_ledger_enable_thinking=NOT goal_ledger_enable_thinking WHERE singleton");
-            Assert.Equal(2L, await Dirty());
-            await Change("UPDATE runtime_settings SET compaction_enable_thinking=NOT compaction_enable_thinking WHERE singleton");
-            Assert.Equal(3L, await Dirty());
-            await Change("UPDATE runtime_settings SET compaction_prompt_caching=NOT compaction_prompt_caching WHERE singleton");
-            Assert.Equal(4L, await Dirty());
-            await Change("UPDATE runtime_settings SET reserved_completion_tokens=reserved_completion_tokens+1 WHERE singleton");
-            Assert.Equal(5L, await Dirty());
-
-            async Task Change(string sql)
+            // The Settings endpoint's store: the serving role in the instance context, where row-level security shows
+            // no goal ledger. Each change reaches the owner's ledgers through the next provider maintenance pass.
+            var store = new RuntimeSettingsStore(config);
+            var original = await store.GetAsync(token);
+            try
             {
-                await using var command = new NpgsqlCommand(sql, connection, transaction);
-                await command.ExecuteNonQueryAsync(token);
+                Assert.Equal(1L, await Dirty());
+                await Change(current => current with { MemoryPromptCaching = !current.MemoryPromptCaching });
+                Assert.Equal(1L, await Dirty());
+                await Change(current => current with { GoalLedgerEnableThinking = !current.GoalLedgerEnableThinking });
+                Assert.Equal(2L, await Dirty());
+                await Change(current => current with { CompactionEnableThinking = !current.CompactionEnableThinking });
+                Assert.Equal(3L, await Dirty());
+                await Change(current => current with { CompactionPromptCaching = !current.CompactionPromptCaching });
+                Assert.Equal(4L, await Dirty());
+                await Change(current => current with { ReservedCompletionTokens = current.ReservedCompletionTokens + 1 });
+                Assert.Equal(5L, await Dirty());
+            }
+            finally { await Save(store, original with { Revision = (await store.GetAsync(token)).Revision }, token); }
+
+            async Task Change(Func<RuntimeSettings, RuntimeSettings> edit)
+            {
+                Assert.NotNull(await Save(store, edit(await store.GetAsync(token)), token));
+                await PostgresTestSupport.RunProviderMaintenanceAsync(config, token);
             }
             async Task<long> Dirty()
             {
                 await using var query = new NpgsqlCommand("""
                     SELECT dirty_generation FROM goal_ledgers
                     WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run);
-                    """, connection, transaction);
+                    """, connection);
                 query.Parameters.AddWithValue("run", run);
                 return (long)(await query.ExecuteScalarAsync(token))!;
             }
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
+
+    // Writes every field, as the Settings endpoint does; Revision is the expected current revision.
+    internal static Task<RuntimeSettings?> Save(IRuntimeSettingsStore store, RuntimeSettings settings, CancellationToken token) =>
+        store.UpdateAsync(settings.ReservedCompletionTokens, settings.ForegroundExecTimeoutSeconds,
+            settings.BackgroundExecTimeoutSeconds, settings.InteractiveSessionLimit,
+            settings.ArchiveSummaryTargetCharacters, settings.RecentSummaryTargetCharacters,
+            settings.GoalLedgerMaxTokens, settings.Revision, token, settings.GoalLedgerMode,
+            settings.GoalLedgerEnableThinking, settings.CompactionEnableThinking, settings.GoalLedgerPromptCaching,
+            settings.CompactionPromptCaching, settings.MemoryPromptCaching, settings.SkillLearningPromptCaching,
+            settings.DeviceCaptureRetentionDays);
 
     [PostgreSqlFact]
     public async Task ExecutionConfigurationChangesFenceUnheldPendingWorkWithoutReobservingCleanScopes()

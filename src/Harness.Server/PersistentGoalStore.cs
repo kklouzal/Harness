@@ -122,10 +122,12 @@ internal static class PersistentGoalStore
             FOR EACH ROW WHEN((OLD.provider_id,OLD.selected_model,OLD.reasoning_effort)
                 IS DISTINCT FROM (NEW.provider_id,NEW.selected_model,NEW.reasoning_effort))
             EXECUTE FUNCTION harness_retry_goal_conversation_configuration();
+        -- Runtime settings are instance configuration, written in the instance context, where row-level security shows no
+        -- goal ledger. Like a change of the instance defaults, the edit records the durable request that
+        -- ProviderMaintenanceWorker carries to each owner's transaction (spec 8.3).
         CREATE OR REPLACE FUNCTION harness_retry_goal_runtime_configuration() RETURNS trigger LANGUAGE plpgsql AS $retry$
         BEGIN
-            UPDATE goal_ledgers SET dirty_generation=dirty_generation+1
-            WHERE dirty_generation>observed_generation OR failed_generation>=observed_generation;
+            PERFORM harness_request_provider_maintenance(NULL);
             RETURN NEW;
         END $retry$;
         DROP TRIGGER IF EXISTS harness_goal_runtime_retry ON runtime_settings;
