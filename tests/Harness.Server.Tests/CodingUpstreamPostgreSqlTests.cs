@@ -46,10 +46,11 @@ public sealed class CodingUpstreamPostgreSqlTests
         FixtureGit.InitBare(upstream);
         var seed = FixtureGit.Commit(upstream, null, "seed", "seed");
         FixtureGit.Run(upstream, "update-ref", "refs/heads/main", seed);
+        var runtimes = new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(root)));
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
         {
             services.RemoveAll<IOwnerRuntimes>();
-            services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(root))));
+            services.AddSingleton<IOwnerRuntimes>(runtimes);
             services.RemoveAll<UpstreamEndpoints>();
             services.AddSingleton(UpstreamEndpoints.Loopback(git.BaseAddress, api.BaseAddress));
             services.RemoveAll<UpstreamCredentialProtector>();
@@ -102,6 +103,17 @@ public sealed class CodingUpstreamPostgreSqlTests
                 Assert.True(opened.StatusCode == HttpStatusCode.OK, body.ToString());
                 Assert.Equal(record.TipCommit, body.GetProperty("pullRequest").GetProperty("pushedCommit").GetString());
             }
+
+            // Listing commands (each time the composer's menu opens) offers /pr from database rows alone: it
+            // neither reads the repository nor starts the owner's Pod.
+            var attempts = runtimes.AcquireAttempts;
+            using (var listed = await client.GetAsync($"/api/commands?conversation_id={conversation}", Token))
+            {
+                var body = await Json(listed);
+                Assert.True(listed.StatusCode == HttpStatusCode.OK, body.ToString());
+                Assert.Contains(body.GetProperty("commands").EnumerateArray(), command => command.GetProperty("name").GetString() == "pr");
+            }
+            Assert.Equal(attempts, runtimes.AcquireAttempts);
 
             // The next turn's commit is queued for the open pull request, as a fast-forward.
             await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "login.c"), "int login(int user);\n", Token);

@@ -34,7 +34,7 @@ At rest a token is AES-256-GCM ciphertext in `project_upstreams.credential_ciphe
 
 ## Network git (server side)
 
-All local git runs in the sidecar ([Execution](execution.md#sandboxed-git-runner)). The only server-side git is credentialed `fetch` and `push` against the configured repository (PHASE2-DESIGN D1.1):
+All local git runs in the sidecar ([Execution](execution.md#sandboxed-git-runner)). The only server-side git is credentialed `fetch` and `push` against the configured repository (PHASE2-DESIGN D1.1), plus one local `merge-base --is-ancestor` without a credential, which keeps a queued push from moving the remote branch back behind a commit an interactive push already landed; it runs on the same bare repository under the same confinement:
 
 - **Repository.** The project's bare `repo.git` on the workspace mount with explicit `GIT_DIR`, never a worktree (worktree metadata holds sidecar paths and is not needed). The repository is opened component by component without following links, and every run is refused while `objects/info/alternates` or `objects/info/http-alternates` exists (`repository_alternates`).
 - **Confinement.** Git runs under Landlock through the managed sandbox: the project directory is the sandbox root and `repo.git` the only writable rule; nothing else of the workspace volume is readable. An alternates file an agent plants after the check still cannot make git read another project's objects. This needs the same Landlock support as the sidecar.
@@ -67,7 +67,7 @@ All local git runs in the sidecar ([Execution](execution.md#sandboxed-git-runner
 
 ## Worker
 
-`UpstreamWorker` claims due rows with ten-minute leases (`FOR UPDATE SKIP LOCKED`), at most 16 per pass, every 15 seconds or when signalled: queued pushes, due polls, unsettled merges, then due fetches. Network work for one project is serialized in-process (one server replica). Transient failures retry after five minutes or at the rate-limit reset (a failed fetch, scheduled or interactive, reschedules the next scheduled fetch that way instead of after the fetch interval); permanent push failures wait for the next turn commit. A due push whose token is missing or unusable is recorded as a push failure too (`credential_missing` and the other credential codes are permanent), so the row is not claimed again on every pass.
+`UpstreamWorker` claims due rows with ten-minute leases (`FOR UPDATE SKIP LOCKED`) every 15 seconds or when signalled: up to 16 pull-request rows (queued pushes, due polls, unsettled merges), then up to 16 due fetches. Each batch is shared among active accounts: every account gets an equal share, the remainder goes to those with more due work, and the next pass starts after the last account served. A pass that handled 16 rows or more starts the next one at once. Rows run one after another, so one account's slow pushes delay the rest of that pass; claimed leases are released at shutdown. Network work for one project is serialized in-process (one server replica). Transient failures retry after five minutes or at the rate-limit reset (a failed fetch, scheduled or interactive, reschedules the next scheduled fetch that way instead of after the fetch interval); permanent push failures wait for the next turn commit. A due push whose token is missing or unusable is recorded as a push failure too (`credential_missing` and the other credential codes are permanent), so the row is not claimed again on every pass.
 
 ## Projects-module integration
 

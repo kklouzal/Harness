@@ -183,10 +183,12 @@ internal sealed class UpstreamCommands(IServiceProvider services) : ICommandModu
             Availability: AvailableAsync, HelpSummary: "push this branch and open or update its pull request"),
     ];
 
+    // Database rows only: listing commands (each time the composer's menu opens, /help) must neither read the
+    // repository nor start the owner's Pod, and must not fail when the Pod cannot start.
     private async ValueTask<bool> AvailableAsync(CommandRoute route, CommandSurface surface, CancellationToken cancellationToken) =>
         !route.IsSubagentChild
-        && await Directory.FindConversationBranchAsync(route.OwnerUserId, route.ConversationId, cancellationToken) is { } branch
-        && await Store.GetAsync(route.OwnerUserId, branch.ProjectId, cancellationToken) is not null;
+        && await Directory.FindConversationProjectAsync(route.OwnerUserId, route.ConversationId, cancellationToken) is { } project
+        && await Store.GetAsync(route.OwnerUserId, project, cancellationToken) is not null;
 
     private async Task<CommandResult> OpenAsync(CommandInvocation invocation, CancellationToken cancellationToken)
     {

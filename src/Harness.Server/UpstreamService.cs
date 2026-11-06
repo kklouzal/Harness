@@ -374,7 +374,11 @@ internal sealed class UpstreamService(
     {
         if (conversationUrl is not null && !ValidLink(conversationUrl))
             throw new UpstreamException("invalid_request", "conversationUrl must be an absolute http(s) URL without credentials, up to 500 characters.");
-        var branch = await directory.FindConversationBranchAsync(ownerUserId, conversationId, cancellationToken)
+        UpstreamBranchRecord? found;
+        // The tip is read from the repository: an offline share is reported as the upstream routes report it.
+        try { found = await directory.FindConversationBranchAsync(ownerUserId, conversationId, cancellationToken); }
+        catch (ProjectStorageOfflineException offline) { throw new UpstreamException("storage_offline", offline.Message, cause: offline); }
+        var branch = found
             ?? throw new UpstreamException("not_coding_conversation", "This conversation is not a coding conversation, so it has no branch to propose.");
         ValidateBranch(branch);
         var project = await RequireProjectAsync(ownerUserId, branch.ProjectId, cancellationToken);
@@ -517,7 +521,22 @@ internal sealed class UpstreamService(
             // Every claimed lease is released, also those a shutdown left unprocessed.
             foreach (var lease in pulls) await store.ReleasePullRequestAsync(lease, CancellationToken.None);
         }
-        foreach (var lease in await store.ClaimFetchesAsync(limit, cancellationToken))
+        var fetches = await store.ClaimFetchesAsync(limit, cancellationToken);
+        var next = 0;
+        try
+        {
+            for (; next < fetches.Count; next++)
+                handled += await FetchAsync(fetches[next]);
+        }
+        finally
+        {
+            // A shutdown leaves the rest (and the one in progress) unprocessed: released due now, not held for the lease's lifetime.
+            foreach (var lease in fetches.Skip(next)) await store.ReleaseFetchAsync(lease, clock.GetUtcNow(), CancellationToken.None);
+        }
+        if (failures.Count > 0) throw new AggregateException("Upstream work failed for some rows; they are retried later.", failures);
+        return handled;
+
+        async Task<int> FetchAsync(UpstreamLease lease)
         {
             try
             {
@@ -541,10 +560,8 @@ internal sealed class UpstreamService(
                 failures.Add(failure);
                 await store.ReleaseFetchAsync(lease, clock.GetUtcNow().Add(FailureBackoff), CancellationToken.None);
             }
-            handled++;
+            return 1;
         }
-        if (failures.Count > 0) throw new AggregateException("Upstream work failed for some rows; they are retried later.", failures);
-        return handled;
     }
 
     private async Task ProcessPullRequestAsync(UpstreamLease lease, CancellationToken cancellationToken)
@@ -612,7 +629,8 @@ internal sealed class UpstreamService(
             if (pushed && pull is not null)
                 try
                 {
-                    if (await directory.FindConversationBranchAsync(lease.OwnerUserId, record.ConversationId, cancellationToken) is { } branch)
+                    // The tip is the commit just pushed: the body needs no repository read, so the worker never starts the Pod.
+                    if (await directory.FindConversationBranchAsync(lease.OwnerUserId, record.ConversationId, cancellationToken, pending) is { } branch)
                         pull = await RefreshBodyAsync(upstream, token, pull, branch, record.LinkUrl, cancellationToken);
                     await store.RecordPullRequestAsync(record.OwnerUserId, record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
                 }

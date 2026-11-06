@@ -20,8 +20,9 @@ internal sealed record UpstreamPushResult(UpstreamPushOutcome Outcome, string Su
 
 /// <summary>
 /// The only server-side git (PHASE2-DESIGN D1.1): credentialed fetch and push against
-/// the configured GitHub repository, on a project's bare repository with an explicit
-/// <c>GIT_DIR</c>, never a worktree. Every local git operation stays in the sidecar.
+/// the configured GitHub repository, plus the credential-free ancestry check before a queued push
+/// (<see cref="IsAncestorAsync"/>), on a project's bare repository with an explicit
+/// <c>GIT_DIR</c>, never a worktree. Every other local git operation stays in the sidecar.
 /// <list type="bullet">
 /// <item>The repository is opened component by component without following links, and a run is
 /// refused while <c>objects/info/alternates</c> or <c>objects/info/http-alternates</c> exists.

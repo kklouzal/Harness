@@ -91,8 +91,8 @@ internal sealed class UpstreamStore(IConfiguration configuration)
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
 
-    // project_id and conversation_id have no foreign keys to the projects module's tables yet.
-    // The projects module adds, in its schema:
+    // project_id and conversation_id have no foreign keys to the projects module's tables here.
+    // The projects module adds them, in its schema:
     //   project_upstreams_project_fk: (project_id, owner_user_id) REFERENCES projects(id, owner_user_id) ON DELETE CASCADE
     //   project_pull_requests_branch_fk: (conversation_id, owner_user_id)
     //       REFERENCES project_branches(conversation_id, owner_user_id) ON DELETE CASCADE
@@ -245,15 +245,17 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         if (current is not null && !SameRepository(current.Repository, values.Repository))
         {
             await using var open = new NpgsqlCommand(
-                "SELECT EXISTS(SELECT 1 FROM project_pull_requests WHERE project_id=@project AND state='open')",
+                "SELECT EXISTS(SELECT 1 FROM project_pull_requests WHERE project_id=@project AND owner_user_id=@owner AND state='open')",
                 connection, transaction);
             open.Parameters.AddWithValue("project", projectId);
+            open.Parameters.AddWithValue("owner", ownerUserId);
             if ((bool)(await open.ExecuteScalarAsync(cancellationToken))!)
                 return (UpstreamSaveStatus.RepositoryChangeBlocked, null);
             // Branch records belong to the previous repository.
-            await using var clear = new NpgsqlCommand("DELETE FROM project_pull_requests WHERE project_id=@project",
+            await using var clear = new NpgsqlCommand("DELETE FROM project_pull_requests WHERE project_id=@project AND owner_user_id=@owner",
                 connection, transaction);
             clear.Parameters.AddWithValue("project", projectId);
+            clear.Parameters.AddWithValue("owner", ownerUserId);
             await clear.ExecuteNonQueryAsync(cancellationToken);
         }
         await using var write = new NpgsqlCommand($"""

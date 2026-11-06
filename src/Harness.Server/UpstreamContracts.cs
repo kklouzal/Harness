@@ -11,9 +11,16 @@ internal interface IUpstreamProjectDirectory
     /// <summary>The owner's project, including projects still being created (clone).</summary>
     Task<UpstreamProjectRecord?> FindProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken);
 
-    /// <summary>The coding branch of a conversation (project_branches), with its current tip commit.</summary>
+    /// <summary>
+    /// The coding branch of a conversation (project_branches), with its current tip commit. Resolving the tip
+    /// reads the repository through the owner's execution runtime, which may start the owner's Pod; a caller that
+    /// already knows the tip (the commit it just pushed) passes <paramref name="knownTip"/>, and nothing is started.
+    /// </summary>
     Task<UpstreamBranchRecord?> FindConversationBranchAsync(Guid ownerUserId, Guid conversationId,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken, string? knownTip = null);
+
+    /// <summary>The project of a conversation's coding branch, from the database only: never reads the repository or starts the owner's Pod.</summary>
+    Task<Guid?> FindConversationProjectAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken);
 
     /// <summary>
     /// The pull request of this branch was merged on GitHub: mark the conversation merged and
