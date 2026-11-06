@@ -100,6 +100,47 @@ public sealed class MemoryWikiEndpointTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task WikiListQueryMatchesLikeMetacharactersLiterally()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"wiki-like-{Guid.NewGuid():N}", "Wiki Like"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var percent = await InsertPage(connectionString, owner.Id, conversation.AgentId,
+                "notes/percent", "Fully 100% done", "Body.");
+            await InsertPage(connectionString, owner.Id, conversation.AgentId,
+                "notes/hundred", "Fully 100x done", "Body.");
+            var underscore = await InsertPage(connectionString, owner.Id, conversation.AgentId,
+                "notes/snake", "Snake", "Uses max_tokens here.");
+            await InsertPage(connectionString, owner.Id, conversation.AgentId,
+                "notes/other", "Other", "Uses maxitokens here.");
+            var backslash = await InsertPage(connectionString, owner.Id, conversation.AgentId,
+                "notes/windows", "Windows", @"Path C:\temp here.");
+            await InsertPage(connectionString, owner.Id, conversation.AgentId,
+                "notes/unix", "Unix", "Path C:temp here.");
+
+            async Task<Guid[]> Query(string query) => (await client.GetFromJsonAsync<WikiPageSummary[]>(
+                $"/api/agents/{conversation.AgentId}/memory-wiki?query={Uri.EscapeDataString(query)}"))!
+                .Select(page => page.Id).ToArray();
+
+            Assert.Equal([percent], await Query("100%"));
+            Assert.Equal([underscore], await Query("max_tok"));
+            Assert.Equal([backslash], await Query(@"C:\temp"));
+            Assert.Equal([percent], await Query("%"));
+            Assert.Equal([underscore], await Query("_"));
+            Assert.Equal(6, (await Query("e")).Length);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     private static Task<Guid> InsertPage(string connectionString, Guid ownerId, Guid agentId) =>
         InsertPage(connectionString, ownerId, agentId, "architecture/database", "Database architecture", """
             # PostgreSQL

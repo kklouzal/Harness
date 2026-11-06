@@ -216,20 +216,25 @@ internal static class MemoryWikiEndpoints
             return Results.BadRequest(new { error = $"Limit must be an integer from 1 to {MaxLimit}." });
         }
 
+        // The query is a literal substring: its LIKE metacharacters (and the
+        // escape character itself) are escaped, so % and _ match only themselves.
         const string sql = """
             SELECT EXISTS (
                 SELECT 1 FROM agents
                 WHERE id = @agent_id AND owner_user_id = @owner_user_id
             );
 
+            WITH pattern AS (
+                SELECT '%' || replace(replace(replace(@query::text, '\', '\\'), '%', '\%'), '_', '\_') || '%' AS value
+            )
             SELECT id, path, title, created_at, updated_at
-            FROM agent_memory_wiki_pages
+            FROM agent_memory_wiki_pages, pattern
             WHERE owner_user_id = @owner_user_id
               AND agent_id = @agent_id
               AND (@query::text IS NULL
-                   OR title ILIKE ('%' || @query || '%')
-                   OR path ILIKE ('%' || @query || '%')
-                   OR markdown ILIKE ('%' || @query || '%'))
+                   OR title ILIKE pattern.value ESCAPE '\'
+                   OR path ILIKE pattern.value ESCAPE '\'
+                   OR markdown ILIKE pattern.value ESCAPE '\')
             ORDER BY updated_at DESC, path, id
             LIMIT @limit;
             """;

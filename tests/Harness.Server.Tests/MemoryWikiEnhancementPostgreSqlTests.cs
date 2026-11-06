@@ -627,13 +627,45 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         var links = (await f.Wiki.InspectLinksAsync(f.Owner, f.Agent, target.Id, f.Token))!;
         Assert.True(links.Incomplete);
         Assert.Empty(links.Backlinks); // the unread overflow is not asserted absent
+        // Deletion reads the next batch too, and finds the link behind the overflow.
         var batch = await f.Claim(MemoryEditAction.Revise, "A normal consolidation cannot assume no links.");
         var error = await Assert.ThrowsAsync<WikiEditorialException>(() => f.Queue.ApplyAndCompleteAsync(batch,
             [new(CuratorPageAction.Delete, target.Path, null, null, target.Id, target.UpdatedAt)],
             [new(target.Path, target.Id, target.UpdatedAt)], [], [], f.Token,
-            [new(batch[0].Id, "applied", "Would remove a possibly referenced identity.", [])]));
-        Assert.Contains("wiki_link_scan_bound", error.Message);
+            [new(batch[0].Id, "applied", "Would remove a referenced identity.", [])]));
+        Assert.Contains("wiki_inbound_link (topic): Retained page large/002 links here", error.Message);
         Assert.NotNull(await f.Wiki.GetByIdAsync(f.Owner, f.Agent, target.Id, f.Token));
+    }
+
+    [PostgreSqlFact]
+    public async Task DeletionReadsEveryBatchOfALargeWiki()
+    {
+        await using var f = await Fixture.Create();
+        // 600 retained pages: more than two full batches of 256.
+        await f.Sql("""
+            INSERT INTO agent_memory_wiki_pages(id,owner_user_id,agent_id,path,title,markdown)
+            SELECT gen_random_uuid(),@owner,@agent,'p/'||lpad(n::text,3,'0'),'Page '||n,'Known information '||n||'.'
+            FROM generate_series(0,599) n;
+            """);
+        var unlinked = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "topic/unlinked", "Unlinked", "Nothing links here.", f.Token);
+        var linked = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "topic/linked", "Linked", "Retain this identity.", f.Token);
+        await f.Sql("UPDATE agent_memory_wiki_pages SET markdown='See [it](wiki:topic/linked).' WHERE owner_user_id=@owner AND agent_id=@agent AND path='p/577';");
+
+        var batch = await f.Claim(MemoryEditAction.Revise, "Remove the page that nothing references.");
+        Assert.True(await f.Queue.ApplyAndCompleteAsync(batch,
+            [new(CuratorPageAction.Delete, unlinked.Path, null, null, unlinked.Id, unlinked.UpdatedAt)],
+            [new(unlinked.Path, unlinked.Id, unlinked.UpdatedAt)], [], [], f.Token,
+            [new(batch[0].Id, "applied", "No retained page links here.", [])]));
+        Assert.Null(await f.Wiki.GetByIdAsync(f.Owner, f.Agent, unlinked.Id, f.Token));
+
+        batch = await f.Claim(MemoryEditAction.Revise, "Remove the page that a late page references.");
+        var error = await Assert.ThrowsAsync<WikiEditorialException>(() => f.Queue.ApplyAndCompleteAsync(batch,
+            [new(CuratorPageAction.Delete, linked.Path, null, null, linked.Id, linked.UpdatedAt)],
+            [new(linked.Path, linked.Id, linked.UpdatedAt)], [], [], f.Token,
+            [new(batch[0].Id, "applied", "Would remove a referenced identity.", [])]));
+        Assert.Contains("wiki_inbound_link (topic/linked): Retained page p/577 links here", error.Message);
+        Assert.DoesNotContain("wiki_link_scan_bound", error.Message);
+        Assert.NotNull(await f.Wiki.GetByIdAsync(f.Owner, f.Agent, linked.Id, f.Token));
     }
 
     [PostgreSqlFact]
@@ -911,16 +943,18 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
     {
         await using var f = await Fixture.Create();
         var target = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "facts/value", "Value", "Preserved target.", f.Token);
-        await f.Wiki.UpsertAsync(f.Owner, f.Agent, "facts/index", "Index",
+        var index = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "facts/index", "Index",
             string.Join('\n', Enumerable.Range(0, 65).Select(index => $"<wiki:topics/{index}>")) + "\n<wiki:facts/value>", f.Token);
+        // The 66th link of an older page beyond the editorial cap is still a link.
         var inspection = (await f.Wiki.InspectLinksAsync(f.Owner, f.Agent, target.Id, f.Token))!;
-        Assert.True(inspection.Incomplete);
+        Assert.False(inspection.Incomplete);
+        Assert.Equal(index.Path, Assert.Single(inspection.Backlinks).Path);
         var batch = await f.Claim(MemoryEditAction.Revise, "Reorganize the topic safely.");
         var error = await Assert.ThrowsAsync<WikiEditorialException>(() => f.Queue.ApplyAndCompleteAsync(batch,
             [new(CuratorPageAction.Delete, target.Path, null, null, target.Id, target.UpdatedAt)],
             [new(target.Path, target.Id, target.UpdatedAt)], [], [], f.Token,
             [new(batch[0].Id, "applied", "Cannot assume a missing backlink is absent.", [])]));
-        Assert.Contains("wiki_link_scan_bound", error.Message);
+        Assert.Contains("wiki_inbound_link (facts/value): Retained page facts/index links here", error.Message);
         Assert.Equal(target, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, target.Id, f.Token));
     }
 

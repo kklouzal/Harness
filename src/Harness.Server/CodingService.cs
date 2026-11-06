@@ -525,6 +525,52 @@ internal sealed class CodingService(
     }
 
     /// <summary>
+    /// Removes local project directories whose project row is gone: a deletion commits the rows first, so a failed directory
+    /// removal (<see cref="DeleteProjectDirectory"/>) or a crash between the two leaves one. Each owner's directories are
+    /// listed before that owner's rows are read, and a project row commits before its directory is created, so a project
+    /// being created is never swept. The caller runs it once per start, before requests can delete a project concurrently.
+    /// It removes nothing when the backing store is absent (an absent row proves nothing about another disk), and never a
+    /// directory with a mount at or beneath it (a share). Returns the number removed.
+    /// </summary>
+    internal async Task<int> RemoveOrphanedProjectDirectoriesAsync(CancellationToken cancellationToken)
+    {
+        if (!File.Exists(Path.Combine(workspaces.ManagedRootPath, WorkspaceSettings.BackingMarkerName))) return 0;
+        var removed = 0;
+        foreach (var owner in await AccountDirectory.AllOwnersAsync(Store.ConnectionString, cancellationToken))
+        {
+            var projectsPath = Path.Combine(workspaces.OwnerRoot(owner), ExecutionRootLayout.ProjectsDirectory);
+            if (!Directory.Exists(projectsPath)) continue;
+            var listed = Directory.EnumerateDirectories(projectsPath)
+                .Select(path => Guid.TryParseExact(Path.GetFileName(path), "D", out var id) && id.ToString("D") == Path.GetFileName(path) ? id : Guid.Empty)
+                .Where(id => id != Guid.Empty).ToArray();
+            if (listed.Length == 0) continue;
+            var existing = new HashSet<Guid>();
+            await using (var ownerDb = await Store.ScopeAsync(owner, cancellationToken))
+            await using (var command = new NpgsqlCommand("SELECT id FROM projects WHERE owner_user_id = @owner AND id = ANY(@ids);", ownerDb.Connection))
+            {
+                command.Parameters.AddWithValue("owner", owner);
+                command.Parameters.AddWithValue("ids", listed);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) existing.Add(reader.GetGuid(0));
+            }
+            var orphans = listed.Where(id => !existing.Contains(id)).ToArray();
+            if (orphans.Length == 0) continue;
+            var mountInfo = File.ReadLines("/proc/self/mountinfo").ToArray();
+            foreach (var orphan in orphans)
+            {
+                if (WorkspaceFileSystem.MountPointsBeneath(ProjectPath(owner, orphan), mountInfo).Any())
+                {
+                    logger.LogWarning("The directory of deleted project {ProjectId} still holds a mount and is left in place", orphan);
+                    continue;
+                }
+                DeleteProjectDirectory(owner, orphan);
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    /// <summary>
     /// Renames a local-only project's default branch (<c>git branch -m</c> in the bare repository,
     /// which also moves HEAD, the reflog and any worktree pointing at it). Refused while the project
     /// has a GitHub upstream (local main is then the upstream's mirror, and its fetch refspec and

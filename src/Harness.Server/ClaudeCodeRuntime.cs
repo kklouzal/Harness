@@ -758,15 +758,22 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                         if (newline >= 0)
                         {
                             var frameBytes = checked((int)line.Length);
-                            using var document = JsonDocument.Parse(line.GetBuffer().AsMemory(0, frameBytes), new JsonDocumentOptions { MaxDepth = 64 });
+                            // --verbose echoes every tool result back as a `user` frame (an image
+                            // result is tens of MiB). Harness never consumes those echoes, so they
+                            // are validated without a document or a copy, not retained, and not
+                            // charged to the stream bound, which covers only frames handed to the
+                            // turn (and so bounds what the channel holds).
+                            if (ClaudeCodeProtocol.IsUserEcho(line.GetBuffer().AsSpan(0, frameBytes)))
+                            {
+                                line.SetLength(0);
+                                offset = newline + 1;
+                                continue;
+                            }
+                            using var document = JsonDocument.Parse(line.GetBuffer().AsMemory(0, frameBytes), ClaudeCodeProtocol.FrameOptions);
                             var value = document.RootElement.Clone();
                             line.SetLength(0);
                             if (value.ValueKind != JsonValueKind.Object) throw ClaudeCodeProtocol.Failure("a nonobject native frame");
                             var type = ClaudeCodeProtocol.String(value, "type", 100);
-                            // --verbose echoes every tool result back as a `user` frame (an image
-                            // result is tens of MiB). Harness never consumes those echoes, so they
-                            // are not retained or charged to the stream bound, which covers only
-                            // frames handed to the turn (and so bounds what the channel holds).
                             if (type == "user") { }
                             else if (type == "control_cancel_request")
                             {
