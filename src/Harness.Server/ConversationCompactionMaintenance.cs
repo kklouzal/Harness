@@ -572,7 +572,6 @@ internal sealed class ConversationCompactionMaintenance(
         Guid conversationId,
         Guid? triggerRunId,
         CancellationToken cancellationToken,
-        NpgsqlConnection? existingConnection = null,
         NpgsqlTransaction? transaction = null, ProviderConfig? contextProvider = null,
         bool omitCompactedPayloads = false)
     {
@@ -665,7 +664,7 @@ internal sealed class ConversationCompactionMaintenance(
         // A caller's transaction supplies the fence; otherwise one snapshot of its own.
         await using var ownedTransaction = transaction is null
             ? await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken, System.Data.IsolationLevel.RepeatableRead) : null;
-        var connection = ownedTransaction?.Connection ?? existingConnection!;
+        var connection = ownedTransaction?.Connection ?? transaction!.Connection!;
         var snapshot = ownedTransaction?.Transaction ?? transaction!;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, snapshot, conversationId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, snapshot, ownerUserId, conversationId,
@@ -978,12 +977,12 @@ internal sealed class ConversationCompactionMaintenance(
             if (await scopeFence.ExecuteScalarAsync(cancellationToken) is null) throw new CompactionContextChangedException();
         }
         var current = await LoadAsync(ownerUserId, conversationId, triggerRunId,
-            cancellationToken, connection, transaction, contextProvider, omitCompactedPayloads: expectedParentId is not null);
+            cancellationToken, transaction, contextProvider, omitCompactedPayloads: expectedParentId is not null);
         if (current is null || current.ActiveCompaction?.Id != expectedParentId)
             throw new InvalidOperationException("The active run or compaction changed before completion.");
         var projected = ConversationCompactionProjection.Apply(current.Messages, current.Tools, current.ActiveCompaction);
         var configuration = await CompactionPublicationGuard.ConfigurationAsync(_connectionString,
-            ownerUserId, conversationId, contextProvider.Id, cancellationToken, connection, transaction, triggerRunId);
+            ownerUserId, conversationId, contextProvider.Id, cancellationToken, transaction, triggerRunId);
         // Instance settings, on their own connection: no private row, and the fingerprint above holds them FOR SHARE.
         var settings = await runtimeSettings.GetAsync(cancellationToken);
         var frames = GoalGuidance.Retained(current.GoalState, contextProvider,
