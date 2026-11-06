@@ -5584,6 +5584,9 @@ internal sealed class RunWorker(
         turnGroupId ??= Guid.NewGuid();
         Guid? assistantMessageId = null;
 
+        // NO KEY, here and at the other output fences of a running run: it still excludes every writer of the row (status
+        // changes, cancellation, deletion, the other fences), but not a foreign-key check of a row that references the run,
+        // such as an in-flight context capture, which would otherwise wait for this transaction.
         await using (var lockRun = new NpgsqlCommand("""
             SELECT 1
             FROM runs
@@ -5591,7 +5594,7 @@ internal sealed class RunWorker(
               AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id
               AND status = 'running'
-            FOR UPDATE;
+            FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             AddActiveRunParameters(lockRun, claim);
@@ -5948,7 +5951,7 @@ internal sealed class RunWorker(
             SELECT 1 FROM runs
             WHERE id=@run_id AND owner_user_id=@owner_user_id
               AND conversation_id=@conversation_id AND status='running'
-            FOR UPDATE;
+            FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             AddActiveRunParameters(runLock, claim);
@@ -6007,7 +6010,7 @@ internal sealed class RunWorker(
             SELECT 1 FROM runs
             WHERE id=@run_id AND owner_user_id=@owner_user_id
               AND conversation_id=@conversation_id AND status='running'
-            FOR UPDATE;
+            FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             AddActiveRunParameters(runLock, claim);
@@ -6075,7 +6078,7 @@ internal sealed class RunWorker(
             SELECT 1 FROM runs
             WHERE id=@run_id AND owner_user_id=@owner_user_id
               AND conversation_id=@conversation_id AND status='running'
-            FOR UPDATE;
+            FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             AddActiveRunParameters(runLock, claim);
