@@ -163,7 +163,7 @@ Before each provider request the run compares what it is about to send with what
 
 Not shown: separate model calls (compaction, goal analysis, memory curation, Dreaming, skill learning, side questions), which are not this conversation's context; base prompts inside native Codex and Claude Code; and anything from before this feature was deployed. Cards hold text as it left the conversation: the last transport step can still escape model control tokens or remove reasoning markup in it.
 
-Each card holds up to 256 KiB, and a conversation keeps its newest 2,000. Cards are removed with their conversation; a skill's are removed when it is deleted or withdrawn, and a run's when its channel message is deleted.
+Each card holds up to 262,144 characters (longer text is cut, with a note of how many characters were not stored), and a conversation keeps its newest 2,000. A run queues at most 16 captures; one that finds the queue full is skipped with a warning in the log, and the messages it would have compared are compared with the next request. Cards are removed with their conversation; a skill's are removed when it is deleted or withdrawn, and a run's when its channel message is deleted.
 
 ## Implementation reference
 
