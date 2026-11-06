@@ -37,8 +37,9 @@ internal static class EmbeddingIndexProfile
         return SHA256.HashData(Encoding.UTF8.GetBytes(value));
     }
 
+    // The embedding default is the instance's, so whichever owner's transaction asks, one shared row decides.
     internal static async Task<bool> LockCurrentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid owner, byte[] fingerprint, CancellationToken token)
+        byte[] fingerprint, CancellationToken token)
     {
         await using var current = new NpgsqlCommand("""
             SELECT p.id FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id

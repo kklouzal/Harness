@@ -266,27 +266,27 @@ internal static class NativeWorkerHost
         // ---- Account and catalog. Each counts as a live operation while it runs: a native process may be behind it.
         app.MapPost("/v1/auth/scope", async (HttpContext context) =>
             await WriteAsync(context, await operations.ReadAuthScopeAsync(Kind(context), context.RequestAborted)));
-        app.MapPost("/v1/auth/status", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/status", (HttpContext context) => Tracked(operations, async () =>
             await WriteAsync(context, await operations.ReadAuthenticationAsync(Kind(context), context.RequestAborted))));
-        app.MapPost("/v1/auth/start", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/start", (HttpContext context) => Tracked(operations, async () =>
         {
             RequireLoginAuthority(context);
             await WriteAsync(context, await operations.StartLoginAsync(Kind(context), context.RequestAborted));
         }));
-        app.MapPost("/v1/auth/poll", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/poll", (HttpContext context) => Tracked(operations, async () =>
         {
             RequireLoginAuthority(context);
             var request = await ReadAsync<NativeLoginPoll>(context, NativeBridgeLimits.MaxControlBytes);
             var wait = TimeSpan.FromMilliseconds(Math.Clamp(request.WaitMilliseconds, 0, ProviderAuthenticationEndpoints.MaxPollWaitSeconds * 1000));
             await WriteAsync(context, await operations.PollLoginAsync(Kind(context), request.LoginId, wait, context.RequestAborted));
         }));
-        app.MapPost("/v1/auth/cancel", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/cancel", (HttpContext context) => Tracked(operations, async () =>
         {
             RequireLoginAuthority(context);
             var request = await ReadAsync<NativeLoginTarget>(context, NativeBridgeLimits.MaxControlBytes);
             await WriteAsync(context, await operations.CancelLoginAsync(Kind(context), request.LoginId, context.RequestAborted));
         }));
-        app.MapPost("/v1/auth/submit-code", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/submit-code", (HttpContext context) => Tracked(operations, async () =>
         {
             RequireLoginAuthority(context);
             // A code stays in this body: never in a log, a header, an argument or a file.
@@ -298,37 +298,37 @@ internal static class NativeWorkerHost
             await operations.AbandonLoginsAsync(context.RequestAborted);
             context.Response.StatusCode = StatusCodes.Status204NoContent;
         });
-        app.MapPost("/v1/auth/fence", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/fence", (HttpContext context) => Tracked(operations, async () =>
         {
             RequireLoginAuthority(context);
             await WriteAsync(context, await operations.FenceExternalSignInAsync(Kind(context), context.RequestAborted));
         }));
-        app.MapPost("/v1/auth/fence/release", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/fence/release", (HttpContext context) => Tracked(operations, async () =>
         {
             RequireLoginAuthority(context);
             await WriteAsync(context, await operations.ReleaseExternalSignInFenceAsync(Kind(context), Envelope(context).AuthGeneration
                 ?? throw new BridgeRefusal(StatusCodes.Status400BadRequest, NativeBridgeError.Invalid, "A fence's release names its generation."), context.RequestAborted));
         }));
-        app.MapPost("/v1/auth/erase", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/erase", (HttpContext context) => Tracked(operations, async () =>
         {
             RequireLoginAuthority(context);
             await WriteAsync(context, await operations.EraseAccountAsync(Kind(context), context.RequestAborted));
         }));
-        app.MapPost("/v1/auth/diagnose", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/diagnose", (HttpContext context) => Tracked(operations, async () =>
             await WriteAsync(context, await operations.DiagnoseAsync(context.RequestAborted))));
-        app.MapPost("/v1/auth/continuation-scope", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/auth/continuation-scope", (HttpContext context) => Tracked(operations, async () =>
         {
             var request = await ReadAsync<NativeSnapshotRequest>(context, NativeBridgeLimits.MaxControlBytes);
             await WriteAsync(context, new NativeScopeReply(await operations.ReadContinuationScopeAsync(
                 Kind(context), request.Provider, Envelope(context).ConfigurationRevision, context.RequestAborted)));
         }));
-        app.MapPost("/v1/catalog/list", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/catalog/list", (HttpContext context) => Tracked(operations, async () =>
         {
             var request = await ReadAsync<NativeSnapshotRequest>(context, NativeBridgeLimits.MaxControlBytes);
             await WriteAsync(context, await operations.ListModelsAsync(
                 Kind(context), request.Provider, Envelope(context).ConfigurationRevision, context.RequestAborted));
         }));
-        app.MapPost("/v1/catalog/model-support", (HttpContext context) => Tracked(operations, context, async () =>
+        app.MapPost("/v1/catalog/model-support", (HttpContext context) => Tracked(operations, async () =>
         {
             var request = await ReadAsync<NativeSnapshotRequest>(context, NativeBridgeLimits.MaxControlBytes);
             await WriteAsync(context, await operations.ReadModelSupportAsync(
@@ -424,7 +424,7 @@ internal static class NativeWorkerHost
             : throw new BridgeRefusal(StatusCodes.Status409Conflict, NativeBridgeError.Conflict, "This operation is not running.");
     }
 
-    private static async Task Tracked(NativeWorkerOperations operations, HttpContext context, Func<Task> work)
+    private static async Task Tracked(NativeWorkerOperations operations, Func<Task> work)
     {
         using var read = operations.Operations.BeginRead();
         await work();

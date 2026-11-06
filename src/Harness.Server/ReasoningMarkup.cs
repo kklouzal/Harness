@@ -379,7 +379,8 @@ internal sealed class ReasoningMarkupNormalizer
             text = after;
         }
         // A5: reasoning that is only whitespace (for example once its stray tokens are gone) is none.
-        var final = new Result(text, string.IsNullOrWhiteSpace(reasoning.ToString()) ? null : reasoning.ToString());
+        var reasoningText = reasoning.ToString();
+        var final = new Result(text, string.IsNullOrWhiteSpace(reasoningText) ? null : reasoningText);
         result = final;
         return final;
     }

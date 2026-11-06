@@ -115,6 +115,21 @@ internal sealed class NativeAuthenticationScopeFile
         catch { file.Dispose(); throw; }
     }
 
+    /// <summary>The record's bytes, read through the pinned descriptors, or null when none was ever written.</summary>
+    internal ReadOnlyMemory<byte>? ReadBounded()
+    {
+        try
+        {
+            using var stream = OpenRead();
+            if (stream.Length > MaximumBytes) throw new JsonException("Scope metadata exceeds its bound.");
+            var bytes = new byte[MaximumBytes + 1];
+            var length = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+            if (length > MaximumBytes) throw new JsonException("Scope metadata exceeds its bound.");
+            return bytes.AsMemory(0, length);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { return null; }
+    }
+
     private SafeFileHandle OpenPinnedDirectory(string path, int flags)
     {
         var descriptor = LinuxDirectoryDurability.OpenDirectory(path, flags);
@@ -170,12 +185,8 @@ internal sealed class ClaudeCodeAuthenticationJournal(NativeAuthenticationScopeF
         try
         {
             if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Persistent Claude authentication requires the supported Linux host.");
-            using var stream = file.OpenRead();
-            if (stream.Length > NativeAuthenticationScopeFile.MaximumBytes) throw new JsonException("Scope metadata exceeds its bound.");
-            var bytes = new byte[NativeAuthenticationScopeFile.MaximumBytes + 1];
-            var length = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
-            if (length > NativeAuthenticationScopeFile.MaximumBytes) throw new JsonException("Scope metadata exceeds its bound.");
-            using var document = JsonDocument.Parse(bytes.AsMemory(0, length), new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 2 });
+            if (file.ReadBounded() is not { } bytes) return new(0, true);
+            using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false, MaxDepth = 2 });
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object || root.EnumerateObject().Count() != 3
                 || !root.TryGetProperty("version", out var version) || !version.TryGetInt32(out var value) || value != 1
@@ -184,7 +195,6 @@ internal sealed class ClaudeCodeAuthenticationJournal(NativeAuthenticationScopeF
                 throw new JsonException("Invalid scope metadata schema.");
             return new(number, ready.GetBoolean());
         }
-        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException) { _ = exception; return new(0, true); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException)
         {
             throw new ProviderUnavailableException("Claude authentication scope metadata could not be verified.", exception);

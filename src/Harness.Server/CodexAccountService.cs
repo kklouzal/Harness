@@ -59,46 +59,6 @@ internal static class CodexAccountAuthentication
     }
 }
 
-internal sealed record CodexProviderHealth(ProviderHealthState State);
-
-internal static class CodexProviderHealthProbe
-{
-    internal static async Task<CodexProviderHealth> ProbeAsync(
-        ProviderConfig provider,
-        ICodexAccountService accountService,
-        CancellationToken cancellationToken)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(provider.RequestTimeout);
-        try
-        {
-            var account = await accountService.ReadAccountAsync(timeout.Token);
-            var authenticated = account.Type is not null || !account.RequiresOpenaiAuth;
-            return new(authenticated
-                ? ProviderHealthState.Reachable
-                : ProviderHealthState.Unavailable);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            return Unavailable();
-        }
-        catch (Exception exception) when (exception is
-            CodexStartupAdmissionException
-            or CodexAuthenticationRequiredException
-            or CodexAppServerProtocolException
-            or IOException
-            or TimeoutException
-            or InvalidOperationException
-            or System.ComponentModel.Win32Exception)
-        {
-            return Unavailable();
-        }
-    }
-
-    private static CodexProviderHealth Unavailable() =>
-        new(ProviderHealthState.Unavailable);
-}
-
 internal sealed record CodexDeviceCodeLogin(
     string LoginId,
     string VerificationUrl,

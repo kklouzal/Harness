@@ -10,8 +10,7 @@ internal interface IClaudeCodeRuntime
 // The native worker's side (Execution/NativeWorkerHost.cs): this launches the CLI, so it runs only in an owner's
 // Pod. The server speaks to it through ClaudeCodeWorkerProviderAdapter, which declares the descriptor below.
 internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, IClaudeCodeAccountService accounts) :
-    IProviderTurnExecutor, IProviderNativeContinuationCapability, IProviderModelCatalogCapability,
-    IProviderHealthCapability, IProviderAuthenticationCapability, INativeAccountOperations
+    IProviderTurnExecutor, IProviderNativeContinuationCapability, IProviderModelCatalogCapability, INativeAccountOperations
 {
     internal const string ProviderTypeName = ProviderTypes.ClaudeCode;
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(ProviderTypeName, "Claude Code",
@@ -36,9 +35,6 @@ internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, ICla
             Description: model.Description, SupportedReasoningEfforts: model.Efforts,
             IsDefault: model.Id == "default")).ToArray();
 
-    public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-        runtime.ReadAuthenticationAsync(provider, cancellationToken);
-
     public Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(CancellationToken cancellationToken) =>
         accounts.ReadAuthenticationAsync(cancellationToken);
     public Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(CancellationToken cancellationToken) =>
@@ -53,10 +49,6 @@ internal sealed class ClaudeCodeProviderAdapter(IClaudeCodeRuntime runtime, ICla
     public Task EraseAccountAsync(CancellationToken cancellationToken) => accounts.EraseAccountAsync(cancellationToken);
     internal Task<long?> FenceExternalSignInAsync(CancellationToken cancellationToken) => accounts.FenceExternalSignInAsync(cancellationToken);
     internal void ReleaseExternalSignInFence(long generation) => accounts.ReleaseExternalSignInFence(generation);
-
-    public async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-        new((await runtime.ReadAuthenticationAsync(provider, cancellationToken)).Authenticated
-            ? ProviderHealthState.Reachable : ProviderHealthState.Unavailable);
 
     public async Task<string> GetContinuationScopeAsync(ProviderConfig provider, CancellationToken cancellationToken)
     {
