@@ -96,13 +96,15 @@ internal sealed class ExecJobRecovery(
                     reader.IsDBNull(5) ? null : reader.GetInt32(5), reader.IsDBNull(6) ? null : reader.GetString(6),
                     reader.GetInt64(7), reader.GetInt64(8)));
         }
+        var childNotice = false;
         if (conversationWakeStore is not null)
             foreach (var job in interrupted)
-                await conversationWakeStore.EnqueueExecCompletionAsync(
+                childNotice |= await conversationWakeStore.EnqueueExecCompletionAsync(
                     connection, transaction, job.Id, ownerUserId, job.ConversationId,
                     job.Command, job.Status, job.CompletedAt, job.ExitCode, job.Error,
                     job.StdoutBytes, job.StderrBytes, token);
         await transaction.CommitAsync(token);
+        if (childNotice) conversationWakeStore!.ChildJobNoticeCommitted();
         foreach (var job in interrupted)
         {
             wakeSignal.SignalCompleted(job.Id);

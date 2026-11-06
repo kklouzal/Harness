@@ -254,7 +254,7 @@ internal static class FeatureEndpoints
             false, false, false, false, false, false, false, false, false, false));
     }
 
-    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, CancellationToken cancellationToken)
+    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, MemoryIndexWakeSignal indexWakeSignal, CancellationToken cancellationToken)
     {
         var connectionString = configuration.GetConnectionString("Postgres")!;
         var (refusal, owner) = await AuthorizeProviderManagementAsync(providerId, connectionString, currentIdentity, cancellationToken);
@@ -391,6 +391,8 @@ internal static class FeatureEndpoints
         {
             memoryMaintenance.RequestScheduleScan();
             memoryWakeSignal.Signal();
+            // A changed embedding profile starts a backfill sweep (MemoryStore.EnqueueBackfillAsync).
+            indexWakeSignal.Signal();
         }
         return Results.NoContent();
     }
@@ -461,10 +463,11 @@ internal static class FeatureEndpoints
     private static Task<IResult> SetDefaultGoalLedgerProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.GoalLedger, c, p, a, t);
     private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, a, t);
     private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, a, t);
-    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, MemoryMaintenanceCoordinator m, MemoryWikiWakeSignal w, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, t, () =>
+    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, MemoryMaintenanceCoordinator m, MemoryWikiWakeSignal w, MemoryIndexWakeSignal index, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, t, () =>
     {
         m.RequestScheduleScan();
         w.Signal();
+        index.Signal();
     });
     private static Task<IResult> SetDefaultSpeechToTextProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SpeechToText, c, p, a, t);
     private static Task<IResult> SetDefaultTextToSpeechProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.TextToSpeech, c, p, a, t);

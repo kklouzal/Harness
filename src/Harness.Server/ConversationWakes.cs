@@ -36,7 +36,8 @@ internal sealed class ConversationWakeStore(
     IConfiguration configuration,
     ConversationWakeSignal wakeSignal,
     ExecJobSchedulingPolicy? schedulingPolicy = null,
-    IPendingConversationRewindSource? pendingRewinds = null)
+    IPendingConversationRewindSource? pendingRewinds = null,
+    SubagentWakeSignal? subagentWake = null)
 {
     internal const int MaximumBatchSize = 16;
     internal const int MaximumContentCharacters = 2_000;
@@ -252,7 +253,9 @@ internal sealed class ConversationWakeStore(
         return (wakeId, wakeAtUtc, providerResult);
     }
 
-    internal async Task EnqueueExecCompletionAsync(
+    // Returns whether the notice was left in a running subagent child's conversation, which SubagentStore routes to the
+    // parent once the child ends: the caller then calls ChildJobNoticeCommitted after committing.
+    internal async Task<bool> EnqueueExecCompletionAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid jobId,
@@ -295,7 +298,9 @@ internal sealed class ConversationWakeStore(
                 content=EXCLUDED.content,
                 channel_origin_event_id=EXCLUDED.channel_origin_event_id
             WHERE conversation_wakes.delivered_at IS NULL
-              AND conversation_wakes.steering_run_id IS NULL;
+              AND conversation_wakes.steering_run_id IS NULL
+            RETURNING conversation_wakes.conversation_id=@conversation_id AND EXISTS(SELECT 1 FROM subagent_tasks child
+                WHERE child.child_conversation_id=@conversation_id AND child.owner_user_id=@owner_user_id);
             """, connection, transaction);
         insert.Parameters.AddWithValue("id", Guid.NewGuid());
         insert.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -305,16 +310,17 @@ internal sealed class ConversationWakeStore(
         insert.Parameters.AddWithValue(
             "wake_at", NpgsqlDbType.TimestampTz,
             completedAt.Add(ExecCompletionGracePeriod));
-        await insert.ExecuteNonQueryAsync(cancellationToken);
+        return await insert.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     // A job can finish just before the child does, or enqueue from an older
     // snapshot after its report was committed. Reconcile durable pending notices
     // independently of report state; reserved notices retain their delivery owner.
-    internal const string RouteTerminalChildJobWakesSql = """
-            WITH pending AS (
-                SELECT wake.id, task.parent_conversation_id, task.parent_execution_scope_id,
-                       parent.channel_origin_event_id
+    // The child may have ended (and been reported) before this notice committed: only the route can deliver it now.
+    internal void ChildJobNoticeCommitted() => subagentWake?.Signal();
+
+    // Undelivered job notices in a finished subagent child's conversation, each with its parent's routing identity.
+    private const string TerminalChildJobWakesSql = """
                 FROM conversation_wakes wake
                 JOIN exec_jobs job ON job.id=wake.source_id AND job.owner_user_id=wake.owner_user_id
                     AND job.conversation_id=wake.conversation_id
@@ -324,6 +330,12 @@ internal sealed class ConversationWakeStore(
                 JOIN runs parent ON parent.id=task.parent_run_id AND parent.owner_user_id=task.owner_user_id
                     AND parent.conversation_id=task.parent_conversation_id
                 WHERE wake.owner_user_id=@owner AND wake.kind='exec_job' AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
+        """;
+    internal const string RouteTerminalChildJobWakesSql = """
+            WITH pending AS (
+                SELECT wake.id, task.parent_conversation_id, task.parent_execution_scope_id,
+                       parent.channel_origin_event_id
+        """ + TerminalChildJobWakesSql + """
                 ORDER BY wake.wake_at,wake.id LIMIT 64 FOR UPDATE OF wake SKIP LOCKED
             )
             UPDATE conversation_wakes wake
@@ -332,6 +344,8 @@ internal sealed class ConversationWakeStore(
                 channel_origin_event_id=pending.channel_origin_event_id
             FROM pending WHERE wake.id=pending.id;
             """;
+    // A select-list item: whether any such notice remains (one the route skipped as locked, or beyond its batch).
+    internal const string UnroutedTerminalChildJobWakesSql = "EXISTS(SELECT 1 " + TerminalChildJobWakesSql + ")";
 
     // Called in the transaction that records the child's terminal report. The
     // durable source identity makes recovery/idempotent completion safe.

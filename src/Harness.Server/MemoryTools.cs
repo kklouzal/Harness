@@ -576,25 +576,30 @@ internal sealed partial class MemoryStore
     private readonly IProviderRegistryReader _providerRegistry;
     private readonly ProviderAdapterCatalog _providerAdapters;
 
+    private readonly MemoryIndexWakeSignal? _indexWake;
+
     [ActivatorUtilitiesConstructor]
     public MemoryStore(
         IConfiguration configuration,
         IProviderRegistryReader providerRegistry,
-        ProviderAdapterCatalog providerAdapters)
+        ProviderAdapterCatalog providerAdapters,
+        MemoryIndexWakeSignal? indexWake = null)
         : this(configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."),
-            providerRegistry, providerAdapters)
+            providerRegistry, providerAdapters, indexWake)
     {
     }
 
     internal MemoryStore(
         string connectionString,
         IProviderRegistryReader providerRegistry,
-        ProviderAdapterCatalog providerAdapters)
+        ProviderAdapterCatalog providerAdapters,
+        MemoryIndexWakeSignal? indexWake = null)
     {
         _connectionString = connectionString;
         _providerRegistry = providerRegistry;
         _providerAdapters = providerAdapters;
+        _indexWake = indexWake;
     }
 
     private int _embeddingSpaceVerificationRequested;
@@ -634,7 +639,10 @@ internal sealed partial class MemoryStore
             // A served width other than the configured one is the same direct evidence
             // the index worker uses to verify the embedding space promptly.
             if (exception is EmbeddingDimensionMismatchException)
+            {
                 Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
+                _indexWake?.Signal();
+            }
             throw unavailable;
         }
         var vector = ToVectorLiteral(queryEmbedding);
@@ -1063,9 +1071,23 @@ internal sealed partial class MemoryStore
         return count;
     }
 
+    // After a ProcessNextIndexJobAsync that found no job: how long until the earliest job in retry backoff becomes
+    // available (null when none waits). Single consumer: MemoryIndexWorker's loop.
+    internal TimeSpan? NextIndexJobDue { get; private set; }
+
     internal async Task<bool> ProcessNextIndexJobAsync(CancellationToken cancellationToken)
     {
-        var job = await _indexClaimRotation.ClaimFirstAsync(_connectionString, ClaimNextIndexJobAsync, cancellationToken);
+        // As OwnerRotation.ClaimFirstAsync, also collecting each owner's next due job.
+        IndexJob? job = null;
+        TimeSpan? due = null;
+        foreach (var owner in _indexClaimRotation.Order(await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken)))
+        {
+            _indexClaimRotation.Served(owner);
+            var claim = await ClaimNextIndexJobAsync(owner, cancellationToken);
+            if ((job = claim.Job) is not null) break;
+            if (claim.NextDue is { } next && (due is null || next < due)) due = next;
+        }
+        NextIndexJobDue = due;
         if (job is null) return false;
 
         using var work = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -1127,7 +1149,9 @@ internal sealed partial class MemoryStore
     }
 
     // A job's owner is its source message's (memory_index_jobs_owner), and its index leads with that owner.
-    private async Task<IndexJob?> ClaimNextIndexJobAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    // Without a claimable job, NextDue is how long until the owner's earliest job in retry backoff becomes available:
+    // its range of the owner/available_at index starts at now, so quarantined history is not scanned.
+    private async Task<(IndexJob? Job, TimeSpan? NextDue)> ClaimNextIndexJobAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             WITH exhausted AS (
@@ -1149,12 +1173,20 @@ internal sealed partial class MemoryStore
                 ORDER BY queued.available_at, queued.created_at, queued.source_message_id
                 FOR UPDATE OF queued SKIP LOCKED
                 LIMIT 1
+            ), claimed AS (
+                UPDATE memory_index_jobs j
+                SET locked_at = clock_timestamp(), lease_id=lease.id, updated_at = clock_timestamp()
+                FROM candidate, (SELECT gen_random_uuid() AS id) lease
+                WHERE j.source_message_id = candidate.source_message_id
+                RETURNING j.source_message_id, j.lease_id
             )
-            UPDATE memory_index_jobs j
-            SET locked_at = clock_timestamp(), lease_id=lease.id, updated_at = clock_timestamp()
-            FROM candidate, (SELECT gen_random_uuid() AS id) lease
-            WHERE j.source_message_id = candidate.source_message_id
-            RETURNING j.source_message_id, j.lease_id;
+            SELECT claimed.source_message_id, claimed.lease_id,
+                CASE WHEN claimed.source_message_id IS NULL THEN (
+                    SELECT later.available_at - clock_timestamp() FROM memory_index_jobs later
+                    WHERE later.owner_user_id=@owner AND later.available_at > clock_timestamp()
+                      AND later.quarantined_at IS NULL AND later.attempts<@history_limit
+                    ORDER BY later.available_at LIMIT 1) END
+            FROM (SELECT 1) one LEFT JOIN claimed ON TRUE;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -1162,9 +1194,10 @@ internal sealed partial class MemoryStore
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("history_limit", ProviderTelemetryContract.MaxJsonSafeInteger);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
-            ? new IndexJob(reader.GetGuid(0), reader.GetGuid(1), ownerUserId)
-            : null;
+        await reader.ReadAsync(cancellationToken);
+        return reader.IsDBNull(0)
+            ? (null, reader.IsDBNull(2) ? null : reader.GetTimeSpan(2))
+            : (new IndexJob(reader.GetGuid(0), reader.GetGuid(1), ownerUserId), null);
     }
 
     private async Task<IndexSource?> LoadSourceAsync(IndexJob job, CancellationToken cancellationToken)
@@ -1484,14 +1517,28 @@ internal sealed partial class MemoryStore
         bool Visible);
 }
 
+// Advisory and coalesced: memory_index_jobs rows remain authoritative. Producers signal after their commit.
+internal sealed class MemoryIndexWakeSignal : CoalescingWakeSignal;
+
+/// <summary>
+/// Embeds queued index jobs and runs the backfill sweep. Jobs are trigger-written by message and attachment changes,
+/// which wake this worker through DurableConversationChangeSignals; the retry and recovery endpoint, embedding-default
+/// changes and a recall's width mismatch (a verification request) signal it directly. Without work it waits for a
+/// signal, at most until the earliest job in retry backoff or the next embedding-space verification is due, and at most
+/// <see cref="IdleFallback"/>, which bounds the unsignalled rest: jobs re-queued when Dream retracts a page a rewind
+/// invalidated, leases that expire after a crash, and changes made outside this process. While a backfill sweep is
+/// incomplete it repeats every <see cref="ActiveInterval"/>.
+/// </summary>
 internal sealed class MemoryIndexWorker(
     MemoryStore memoryStore,
     EmbeddingSpaceGuard embeddingSpaceGuard,
     DatabaseInitializationReadiness readiness,
-    ILogger<MemoryIndexWorker> logger) : BackgroundService
+    ILogger<MemoryIndexWorker> logger,
+    MemoryIndexWakeSignal wake) : BackgroundService
 {
-    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan ActiveInterval = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ErrorDelay = TimeSpan.FromSeconds(5);
+    internal TimeSpan IdleFallback { get; set; } = TimeSpan.FromSeconds(60);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -1503,14 +1550,18 @@ internal sealed class MemoryIndexWorker(
                 // Verify before backfill so an adopted space generation is enqueued in this pass.
                 if (memoryStore.TakeEmbeddingSpaceVerificationRequest()) embeddingSpaceGuard.Request();
                 if (embeddingSpaceGuard.IsDue) await embeddingSpaceGuard.VerifyAsync(stoppingToken);
-                await memoryStore.EnqueueBackfillAsync(stoppingToken);
+                var swept = await memoryStore.EnqueueBackfillAsync(stoppingToken) > 0;
                 var processed = false;
                 for (var index = 0; index < 20; index++)
                 {
                     if (!await memoryStore.ProcessNextIndexJobAsync(stoppingToken)) break;
                     processed = true;
                 }
-                if (!processed) await Task.Delay(IdleDelay, stoppingToken);
+                if (processed) continue;
+                var wait = swept ? ActiveInterval : IdleFallback;
+                if (memoryStore.NextIndexJobDue is { } due && due < wait) wait = due;
+                if (embeddingSpaceGuard.UntilDue < wait) wait = embeddingSpaceGuard.UntilDue;
+                await wake.WaitIdleAsync(wait < TimeSpan.Zero ? TimeSpan.Zero : wait, ActiveInterval, TimeProvider.System, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
