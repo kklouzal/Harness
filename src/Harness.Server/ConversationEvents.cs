@@ -28,7 +28,6 @@ internal static class ConversationEvents
         ILoggerFactory loggerFactory)
     {
         var logger = loggerFactory.CreateLogger("ConversationEvents");
-        var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
         // includeOutput=false: older succeeded tool rows carry output sizes, not text (ToolOutputColumns).
         if (!FeatureEndpoints.TryParseIncludeFlag(
                 context.Request.Query.TryGetValue("includeOutput", out var includeOutputValue)
@@ -82,6 +81,8 @@ internal static class ConversationEvents
         var streaming = false;
         try
         {
+            // Resolved where the stream first needs the database, after request validation and the subscription.
+            var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
             var queryPlan = PrepareSnapshotQuery(includeToolOutput, liveWindow);
             ConversationStateSnapshot? snapshot;
             try
