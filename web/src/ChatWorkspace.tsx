@@ -672,7 +672,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const pendingQuestionExecutionId = selectedAttention?.conversationId === selectedConversationId
     ? selectedAttention?.pendingQuestion?.executionId ?? null : null
   // A pending question whose run is outside the loaded history window has no transcript anchor:
-  // its exact receipt is read and its card shown above the composer instead.
+  // its exact receipt is read and its card shown above the composer instead. Only once the history
+  // has loaded: before that every question is outside it.
   const pendingQuestionInHistory = pendingQuestionExecutionId !== null
     && toolExecutions.some((tool) => tool.id === pendingQuestionExecutionId)
   const [questionReceipt, setQuestionReceipt] = useState<{
@@ -680,7 +681,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   } | null>(null)
   const [questionReceiptReload, setQuestionReceiptReload] = useState(0)
   useEffect(() => {
-    if (!selectedConversationId || pendingQuestionExecutionId === null || pendingQuestionInHistory) return
+    if (!selectedConversationId || !conversationObserved || pendingQuestionExecutionId === null || pendingQuestionInHistory) return
     const conversationId = selectedConversationId
     const executionId = pendingQuestionExecutionId
     const controller = new AbortController()
@@ -695,7 +696,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         })
       })
     return () => controller.abort()
-  }, [selectedConversationId, pendingQuestionExecutionId, pendingQuestionInHistory, questionReceiptReload])
+  }, [selectedConversationId, conversationObserved, pendingQuestionExecutionId, pendingQuestionInHistory, questionReceiptReload])
   const currentQuestionReceipt = questionReceipt?.conversationId === selectedConversationId
     && questionReceipt.executionId === pendingQuestionExecutionId ? questionReceipt : null
   const earlierQuestion = useMemo(
