@@ -182,24 +182,30 @@ export function countVoiceDiagnostic(kind, identity = '-') {
   }
 }
 // Peak sample level per speaker (decrypted silence or a muted microphone stays near zero) and how
-// many frames reach the speech threshold.
+// many frames reach the speech threshold. Returns the frame's RMS level for the segmenter, from the
+// same pass over its samples.
 const voiceLevels = new Map()
 function recordVoiceLevel(identity, frame) {
   const data = frame?.data
-  if (!(data instanceof Int16Array)) return
+  if (!(data instanceof Int16Array)) return undefined
   let peak = 0
+  let squareSum = 0
   for (let index = 0; index < data.length; index++) {
-    const value = Math.abs(data[index])
-    if (value > peak) peak = value
+    const value = data[index]
+    squareSum += value * value
+    const magnitude = Math.abs(value)
+    if (magnitude > peak) peak = magnitude
   }
+  const rms = Math.sqrt(squareSum / data.length)
   const now = performance.now()
   voiceLastFrameAt.set(identity, now)
   voiceLevels.set(identity, Math.max(voiceLevels.get(identity) ?? 0, peak))
-  if (frameIsSpeech(frame, VOICE_VAD_THRESHOLD)) {
+  if (rms >= VOICE_VAD_THRESHOLD) {
     voiceLastLoudAt.set(identity, now)
     voiceRoomSpeechAt = now
     countVoiceDiagnostic('speech-frame', identity)
   }
+  return rms
 }
 
 // Receive repair. A participant whose frame key never got installed (the SDK installs the keys of
@@ -2439,11 +2445,10 @@ function millisecondsToSamples(milliseconds, sampleRate) {
   return Math.ceil(milliseconds * sampleRate / 1_000)
 }
 
-function frameIsSpeech(frame, threshold) {
-  if (!(frame?.data instanceof Int16Array) || frame.data.length === 0) return false
+function frameRms(frame) {
   let squareSum = 0
   for (const sample of frame.data) squareSum += sample * sample
-  return Math.sqrt(squareSum / frame.data.length) >= threshold
+  return Math.sqrt(squareSum / frame.data.length)
 }
 
 // Copy active utterances into adaptive blocks: exact initial storage, geometric
@@ -2734,7 +2739,8 @@ export class PcmUtteranceSegmenter {
     return this.preRoll.allocatedBytes + (this.active?.pcm.allocatedBytes ?? 0)
   }
 
-  *push(frame) {
+  // rms: the frame's RMS level when the caller already measured it (recordVoiceLevel).
+  *push(frame, rms) {
     if (!(frame?.data instanceof Int16Array)
         || frame.sampleRate !== this.sampleRate || frame.channels !== this.channels
         || !Number.isSafeInteger(frame.samplesPerChannel)
@@ -2748,7 +2754,7 @@ export class PcmUtteranceSegmenter {
     this.bufferBudget?.reserve(borrowedBytes)
     try {
     const bytes = pcmFrameBytes(frame)
-    const loud = frameIsSpeech(frame, this.threshold)
+    const loud = (rms ?? frameRms(frame)) >= this.threshold
     const turn = this.turn
     turn?.observe(frame.data, loud, this.active !== null)
     // Without working models, loudness and a fixed silence decide; with them, these are unused.
@@ -3054,8 +3060,8 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
     }
     state.lastReceivedAt = receivedAt
     countVoiceDiagnostic('frame', identity)
-    recordVoiceLevel(identity, item.frame)
-    for (const pcm of state.segmenter.push(item.frame)) {
+    const rms = recordVoiceLevel(identity, item.frame)
+    for (const pcm of state.segmenter.push(item.frame, rms)) {
       countVoiceDiagnostic('utterance', identity)
       await consume(identity, state, pcm)
       if (state.invalid) break
