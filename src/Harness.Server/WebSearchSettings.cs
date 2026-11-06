@@ -35,6 +35,9 @@ internal sealed class WebSearchSettingsStore
     private readonly SemaphoreSlim gate = new(1, 1);
     // Why the earlier per-account settings could not become the instance's at start, until a restart adopts them.
     private string? legacyUnadopted;
+    // The configuration this process last read and confirmed durable, or published and confirmed; null after a failure.
+    // Guarded by the gate. It lets an operation recheck its revision without reading and confirming the file again.
+    private WebSearchConfiguration? confirmed;
     private readonly Action<string, bool> synchronizeDirectory =
         (path, noFollow) => LinuxDirectoryDurability.Synchronize(path, "Web Search settings directory", noFollow);
     private readonly Action<string, string> publishFile =
@@ -65,16 +68,31 @@ internal sealed class WebSearchSettingsStore
     // The short synchronous consumer and an acknowledged settings replacement
     // are ordered by the same gate. Never hold it across network work or await
     // another store operation from inside the consumer.
-    internal async Task<T> ReadAndUseAsync<T>(Func<WebSearchConfiguration, T> consume, CancellationToken token)
+    internal Task<T> ReadAndUseAsync<T>(Func<WebSearchConfiguration, T> consume, CancellationToken token) =>
+        UseAsync(null, consume, token);
+
+    // The same, for an operation that already read revision `expected` from the file: while that is still the
+    // configuration this process confirmed and has not replaced since, it is used without reading the file again.
+    // Anything else (another revision, or a failed read or write since) reads and confirms the file as above.
+    internal Task<T> ReadAndUseAsync<T>(Guid expected, Func<WebSearchConfiguration, T> consume, CancellationToken token) =>
+        UseAsync(expected, consume, token);
+
+    private async Task<T> UseAsync<T>(Guid? expected, Func<WebSearchConfiguration, T> consume, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(consume);
         await gate.WaitAsync(token);
         try
         {
             WebSearchConfiguration configuration;
-            try { configuration = await ReadCoreAsync(token); }
-            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or KeyNotFoundException or FormatException or AggregateException)
-            { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be read safely. Check the server-only storage and reload Settings.", persistenceFailure: PrivatePersistenceCause(failure)); }
+            if (expected is { } revision && confirmed is { } current && current.Revision == revision) configuration = current;
+            else
+            {
+                confirmed = null;
+                try { configuration = await ReadCoreAsync(token); }
+                catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or KeyNotFoundException or FormatException or AggregateException)
+                { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be read safely. Check the server-only storage and reload Settings.", persistenceFailure: PrivatePersistenceCause(failure)); }
+                confirmed = configuration;
+            }
             token.ThrowIfCancellationRequested();
             return consume(configuration);
         }
@@ -95,6 +113,7 @@ internal sealed class WebSearchSettingsStore
         await gate.WaitAsync(token);
         try
         {
+            confirmed = null;
             var previous = await ReadCoreAsync(token);
             if (update.ExpectedRevision != previous.Revision)
                 throw new WebSearchException("settings_conflict", "Web Search settings changed. Reload before saving; the existing key was not changed.");
@@ -148,6 +167,7 @@ internal sealed class WebSearchSettingsStore
                 // continuation of this older update. This callback does no I/O.
                 committed?.Invoke();
                 ConfirmRootAndAncestors();
+                confirmed = configuration;
             }
             catch (Exception failure) { primary = failure; throw; }
             finally

@@ -324,6 +324,41 @@ public sealed class WebSearchServiceTests
         Assert.Equal(2, publications);
     }
 
+    [Fact]
+    public async Task ASearchReadsAndConfirmsTheSettingsFileOnce()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Linux directory persistence boundary.");
+        var confirmations = 0;
+        using var f = new Fixture(root => new(root, (path, noFollow) =>
+        {
+            if (path == root) confirmations++;
+            LinuxDirectoryDurability.Synchronize(path, "Web Search fixture directory", noFollow);
+        }, (source, target) => File.Move(source, target, overwrite: true), File.Delete));
+        var configured = await f.Configure();
+        // Network search: one read at its start; the three later revision checks use what it confirmed.
+        confirmations = 0;
+        _ = await f.Service.ExecuteAsync(f.Owner, new("Exact Query"), f.Token);
+        Assert.Equal(1, confirmations);
+        // Cached result: the same single read.
+        confirmations = 0;
+        using (var cached = JsonDocument.Parse(await f.Service.ExecuteAsync(f.Owner, new("Exact Query"), f.Token)))
+            Assert.True(cached.RootElement.GetProperty("cached").GetBoolean());
+        Assert.Equal(1, confirmations);
+        // Settings reads always confirm the stored state.
+        confirmations = 0;
+        Assert.Equal(configured.Settings.Revision, (await f.Service.SettingsAsync(f.Owner, f.Token)).Settings.Revision);
+        Assert.Equal(1, confirmations);
+        // A replacement during an operation is still seen by its later checks.
+        f.Response = async (query, token) =>
+        {
+            await f.Service.UpdateAsync(new(configured.Settings.Revision, true, "strict", "US", "en"), token);
+            return Fixture.Success(query);
+        };
+        f.Clock.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal("settings_changed", (await Assert.ThrowsAsync<WebSearchException>(
+            () => f.Service.ExecuteAsync(f.Owner, new("Other Query"), f.Token))).Code);
+    }
+
     internal sealed class Fixture : IDisposable
     {
         internal const string Key = "TEST_KEY_not_for_prompts";

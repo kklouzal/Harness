@@ -208,8 +208,10 @@ internal sealed class WebSearchService
     private Task RequireCurrent(Guid revision, CancellationToken token) =>
         WithCurrentAsync(revision, static _ => true, token);
 
+    // The operation read `revision` from the file at its start; the store rereads it only if it no longer holds that
+    // revision as the one it confirmed (a replacement, or a failure, since).
     private Task<T> WithCurrentAsync<T>(Guid revision, Func<WebSearchConfiguration, T> consume, CancellationToken token) =>
-        store.ReadAndUseAsync(config =>
+        store.ReadAndUseAsync(revision, config =>
         {
             if (config.Revision != revision) throw Changed();
             return consume(config);
