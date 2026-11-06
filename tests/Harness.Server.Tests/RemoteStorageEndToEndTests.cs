@@ -20,6 +20,24 @@ public sealed class RemoteStorageEndToEndTests
 
     public static TheoryData<string> Kinds => new() { "nfs", "smb" };
 
+    // The retirement steps on any separate mount at the project directory, for a host without the share fixtures: run in a
+    // container with a tmpfs mounted at users/<TestWorkspaces.Owner>/projects/<HARNESS_TEST_PROJECT_MOUNT_PROJECT> beneath
+    // HARNESS_TEST_PROJECT_MOUNT_WORKSPACES. Skipped otherwise.
+    [Fact]
+    public async Task AManagedCopyOnAProjectMountIsRetiredOnThatMount()
+    {
+        var workspaces = Variable("HARNESS_TEST_PROJECT_MOUNT_WORKSPACES");
+        Assert.SkipWhen(workspaces is null, "Needs a project directory that is its own mount (HARNESS_TEST_PROJECT_MOUNT_*).");
+        var project = Guid.Parse(Variable("HARNESS_TEST_PROJECT_MOUNT_PROJECT")!);
+        var conversation = Guid.NewGuid();
+        var settings = TestWorkspaces.Create(workspaces!);
+        var worktree = settings.OwnerPath(TestWorkspaces.Owner, ExecutionRootLayout.ProjectsDirectory, project.ToString("D"),
+            ExecutionRootLayout.WorktreesDirectory, conversation.ToString("D"));
+        Directory.CreateDirectory(worktree);
+        await RetiresAManagedCopyOnTheShareAsync(settings, TestWorkspaces.Owner, Guid.NewGuid(), project, conversation, worktree,
+            TestContext.Current.CancellationToken);
+    }
+
     [Theory]
     [MemberData(nameof(Kinds))]
     public async Task ProjectIsCreatedOnTheShareThroughTheServerCodePath(string kind)
