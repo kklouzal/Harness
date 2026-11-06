@@ -577,7 +577,24 @@ try {
     const row = first.locator('.accounts-row', { hasText: 'removed-account-id' })
     await row.getByText('Removing its files: waiting (share_still_mounted)').waitFor()
     assert.equal(await row.getByRole('button').count(), 0)
+    // While a row settles the list is reread, but not while the page is hidden; becoming visible rereads at once.
+    const listReads = () => server.log.filter((entry) => entry.pathname === '/api/admin/accounts' && entry.method === 'GET').length
+    const visibility = (hidden) => first.evaluate((value) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, hidden)
+    await visibility(true)
+    const hiddenReads = listReads()
+    await first.waitForTimeout(6_000)
+    assert.equal(listReads(), hiddenReads, 'no list reads while the page is hidden')
     server.removed = []
+    await visibility(false)
+    await row.waitFor({ state: 'detached' })
+    assert.equal(listReads(), hiddenReads + 1)
+    // Nothing is left settling, so the rereads stop.
+    await first.waitForTimeout(6_000)
+    assert.equal(listReads(), hiddenReads + 1, 'no list reads once nothing settles')
+    await first.evaluate(() => { delete document.hidden })
   })
 
   await check('the audit names the accounts it knows and shows any other by its ID', async () => {

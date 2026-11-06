@@ -50,7 +50,8 @@ work appears on it after a late admission.
 
 `GET /api/admin/accounts` shows each account's `settlement`: a `phase` and a bounded `blocker`, never private detail. A deletion whose
 account row the purge already removed (step 4 below) stays listed until it completes, as `{ id, removed: true, state: "deleting",
-settlement }` with no name, so a blocker in its file phase is still visible.
+settlement }` with no name, so a blocker in its file phase is still visible. Settings → Accounts rereads the list every five
+seconds while any entry is still settling and the page is visible, so a finished disablement or deletion shows without a reload.
 
 | Blocker | Meaning | What to do |
 |---|---|---|
