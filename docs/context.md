@@ -28,7 +28,7 @@ The block is recorded as a runtime-status frame (never as message content) befor
 
 Live provider load (TensorFold's server statistics) is never added to the block: the block is persisted and replayed unchanged, so a load reading would be stale at once and gives the model nothing to act on. Operators see it in the System status menu instead.
 
-A compact execution-capacity line in that block reports visible cgroup CPU, memory and PID ceilings from the sidecar. They are shared ceilings, not free resources or a safe concurrency count. The bounded local read is cached for up to 30 seconds and uses a one-second fetch deadline; unsupported/unreadable values remain unknown. It creates no model call.
+A compact execution-capacity line in that block reports visible cgroup CPU, memory and PID ceilings from the execution container. They are shared ceilings, not free resources or a safe concurrency count. The bounded local read is cached for up to 30 seconds and uses a one-second fetch deadline; unsupported/unreadable values remain unknown. It creates no model call.
 
 ## Project instructions
 

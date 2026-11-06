@@ -571,11 +571,12 @@ Open the native HTTPS sign-in link, complete sign-in in your browser, and paste 
 complete authorization code into the temporary password field. Harness forwards it
 only to the owned native login process. The browser and server do not save it in
 provider configuration, application storage or logs. Removing a provider keeps the
-workspace's shared native account; all Claude Code provider configurations use that
-same account. Cancel waits for native termination, and uncertain cleanup prevents a
-replacement writer. Pending login expires after 15 minutes. The private state volume
-is mounted into the server and its initialization container, never the execution
-sidecar or web container.
+account's native sign-in; all of that account's Claude Code provider configurations use
+it. Cancel waits for native termination, and uncertain cleanup prevents a
+replacement writer. Pending login expires after 15 minutes. The sign-in runs in a
+[Claude sign-in Pod](execution.md#claude-sign-in-pod), and the native home is mounted only
+in that owner's native-worker containers, never in the server, an execution container
+or the web container.
 
 Cancellation ends the sign-in interaction; it does not promise credential rollback.
 The native CLI may publish credentials before a cancelled, expired or failed outcome.

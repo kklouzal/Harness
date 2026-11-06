@@ -9,10 +9,10 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Configuration](configuration.md) | Deployment keys, Compose overrides, one-time imports, runtime settings, and state paths. |
 | [Architecture](architecture.md) | Components, ownership, execution scopes, persistence, provider contracts, and limitations. |
 | [Providers](providers.md) | Plugins, independent defaults, native Codex, compatibility, caching, and removal. |
-| [Execution](execution.md) | Shell/file/terminal tools, deny rules, jobs, timers, Cron, subagents, and cleanup. |
+| [Execution](execution.md) | Owner Pods, shell/file/terminal tools, devices as nodes, deny rules, jobs, timers, Cron, subagents, and cleanup. |
 | [Remote project storage](remote-storage.md) | Per-project NFS/SMB shares: layout, the storage-mount helper, validation, project creation, deletion and the offline gate, and the measured failure contract. |
 | [Coding projects](coding.md) | Projects, per-conversation branches and worktrees, checkpoints, turn commits, rewinds, git tools, plan mode, and maintenance. |
-| [Language packs](language-packs.md) | Pack format, installation onto the tools volume, language servers in the sidecar, diagnostics deltas, navigation and reported formatting. |
+| [Language packs](language-packs.md) | Pack format, installation onto the tools volume, language servers in the owner's execution container, diagnostics deltas, navigation and reported formatting. |
 | [Context and compaction](context.md) | Exact versus estimated usage, protected history, summary admission, native checkpoints, and skill exclusion. |
 | [Goals and Skill Library](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |
 | [Memory and attachments](memory.md) | Explicit memory, Wiki, indexing, dreaming, consolidation, and source retention. |
@@ -22,11 +22,15 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Channels](channels.md) | Provider-neutral authorization/delivery contracts, Cloak operations, commands, and voice. |
 | [Browser automation](browser.md) | Native Playwright actions, sessions, local pages, lifecycle, and security. |
 | [Media](media.md) | Attachments, speech, image generation, image/video model input, and UI previews. |
+| [Web Search](web-search.md) | Brave Web Search: instance-wide credentials, the agent tool, bounded evidence, caching, failure handling and private deployment state. |
+| [Web Fetch](web-fetch.md) | Reading one public page as markdown or text: the private-network guard, redirect and size bounds, conversion, pagination and caching. |
 | [Notifications](notifications.md) | Attention state, question reminders, Web Push setup, and troubleshooting. |
 | [SSH hosts](ssh.md) | Devices → SSH: Harness-held keys, host-key pinning, the `ssh` tool's fleet runs and inventory frame, and the relay through the owner's Pod. |
 | [Native desktop companion](companion.md) | Device identity and certificates, the companion proxy, enrollment and renewal, the device router, updates, and root lifecycle. |
 | [Development](development.md) | Repository map, supported toolchain, test isolation, and documentation maintenance. |
 | [HTTP and event API](api.md) | Public route catalogue, request contracts, errors, and SSE integration. |
+
+The implementation specifications behind the larger features, with their decisions and acceptance criteria, are in [`design/`](design/): [native companion](design/companion-implementation.md), [multi-user accounts](design/multi-user-implementation.md) and [SSH hosts](design/ssh-implementation.md). The guides above are the current contract where the two differ.
 
 The [Kubernetes runbook](../deploy/kubernetes/README.md) retains its deployment-specific paths and examples. Do not copy its site addresses, image tags, secret names, or old rollout assumptions without verification.
 
@@ -37,9 +41,3 @@ The [documentation archive](../review/documentation-history/README.md) contains 
 Keep future incident logs and work ledgers out of this active guide tree. Update the relevant guide when behavior changes, record operational evidence separately, and link the two only where the historical record explains a current limitation.
 
 [Project README](../README.md)
-
-## Public-web retrieval
-
-[Brave Web Search](web-search.md) covers instance-wide credentials, the agent tool, bounded evidence, caching, failure handling and private deployment state.
-
-[Web Fetch](web-fetch.md) covers reading one public page as markdown or text: the private-network guard, redirect and size bounds, conversion, pagination and caching.

@@ -51,13 +51,11 @@ First-init scripts do not rerun merely because an existing volume is restarted. 
 ```bash
 curl --fail http://localhost:8080/api/health/live
 curl --fail http://localhost:8080/api/health/ready
-curl --fail http://localhost:8080/api/runtime
-curl --fail http://localhost:8080/api/provider/status
 docker compose ps
 docker compose logs --tail=100 server
 ```
 
-Liveness identifies the responding runtime. Readiness checks database availability. Runtime status exposes execution-side availability and lifecycle data. Provider status/capabilities diagnose model reachability and supported primitives; none of these is a substitute for a bounded real tool turn or the test suite. Keep diagnostics scoped and do not paste credential-bearing logs into public issues.
+Liveness identifies the responding runtime. Readiness checks database availability. The other diagnostics need a signed-in session, so read them in the app rather than with `curl`: runtime status (`GET /api/runtime`, Administrator only) exposes execution-side availability and lifecycle data. Provider status/capabilities diagnose model reachability and supported primitives; none of these is a substitute for a bounded real tool turn or the test suite. Keep diagnostics scoped and do not paste credential-bearing logs into public issues.
 
 ## Choose an agent in Chat
 
