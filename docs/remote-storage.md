@@ -40,12 +40,14 @@ the share at the project path:
 - **Workspace layout.** `mount.nfs`, `mount.cifs` and `umount` resolve the target by path, as
   root, in a separate process, so no directory on that path may be one the workspace user could
   rename or replace by a symbolic link between the helper's checks and the mount (that would mount
-  a share over a directory of the helper's root filesystem). The workspace root and `projects` are
-  therefore `root:1654` mode `1770`: uid 1654 still creates and removes its own entries (agent
-  workspaces, local projects), but the sticky bit stops it from renaming or removing anything root
-  owns. The helper sets both on its open descriptors at start (the server's init container sets the
-  same on the workspace root), and every mount or unmount re-checks them and refuses with
-  `workspace_unsafe` (503) otherwise. Mount points are root-owned directories the helper created:
+  a share over a directory of the helper's root filesystem). The workspace root, `users`, each
+  owner's directory and that owner's `projects` are therefore `root:1654` mode `1770`: uid 1654 still
+  creates and removes its own entries (agent workspaces, local projects), but the sticky bit stops it
+  from renaming or removing anything root owns. The helper sets the workspace root and `users` on its
+  open descriptors at start (the server's init container sets the same on the workspace root), and an
+  owner's directory and `projects` whenever an operation for that owner finds them not yet secured (the
+  owner Pod's initializer secures the same); every mount or unmount re-checks the whole chain and refuses with `workspace_unsafe` (503)
+  otherwise, as it does when the backing marker `.harness-backing` is missing. Mount points are root-owned directories the helper created:
   an empty project directory it did not prepare (for example one uid 1654 created) is removed and
   created again instead of adopted, and ownership and mode are set on an open descriptor, never
   through a path.
@@ -85,8 +87,8 @@ that only this small project, not the Harness server, runs privileged.
 - The helper has no network listener, no Service, no Kubernetes API token and no RBAC. It
   listens on `/run/harness-storage/helper.sock` (host directory shared with the server Pod only),
   directory `0750 root:1654`, socket `0660 root:1654`. At every start it writes a fresh 256-bit token
-  to `/run/harness-storage/token` (`0640 root:1654`); the server re-reads it after a 401. The exec
-  sidecar mounts neither.
+  to `/run/harness-storage/token` (`0640 root:1654`); the server re-reads it after a 401. Owner Pods
+  mount neither.
 - Mount options always include `nosuid,nodev`, so share content cannot carry privilege or devices.
   `noexec` is not set: agents build and run programs in their worktrees.
 
@@ -97,17 +99,18 @@ Requests are at most 16 KiB; unknown or duplicate JSON members are refused.
 
 | Route | Result |
 |---|---|
-| `GET /v1/health` | `{protocolVersion: 1, status}` |
+| `GET /v1/health` | `{protocolVersion: 2, status}` |
 | `GET /v1/mounts` | every project mount in the helper's mount table, with its owner (no probes) |
 | `GET /v1/owners/{owner}/mounts/{id}?probe=true` | `{projectId, mounted, fileSystemType, source, responsive, probeMilliseconds, detail}` |
 | `POST /v1/owners/{owner}/mounts/{id}` `{settings, credential}` | mounts (idempotent for the same source), probes, returns the status |
 | `POST /v1/owners/{owner}/mounts/{id}/compatibility` | the git compatibility report |
 | `DELETE /v1/owners/{owner}/mounts/{id}?force=&removeMountPoint=` | `{projectId, wasMounted, forced, mountPointRemoved, detail}` |
+| `POST /v1/owners/{owner}/retire` | `{ownerId, mountPointsRemoved}`: a purged account's root-owned skeleton removed by `rmdir` alone, refused while anything is mounted beneath it |
 
-`{id}` must be a canonical lowercase UUID; the target path is computed from it and never taken
-from a request. Errors are `{error, message, field?}` with codes `invalid_request` (400),
+`{owner}` and `{id}` must be canonical lowercase UUIDs; the target path is computed from them and never
+taken from a request. Errors are `{error, message, field?}` with codes `invalid_request` (400),
 `mount_conflict` / `not_mounted` (409), `mount_failed` / `unmount_failed` / `probe_failed` (502),
-`operation_blocked` (503) and `operation_timeout` (504).
+`operation_blocked` / `workspace_unsafe` (503) and `operation_timeout` (504).
 
 Mount state comes only from `/proc/self/mountinfo`, which never touches a share. Everything that
 does touch a share runs in a child process with a deadline and is killed with SIGKILL (NFS and
@@ -330,7 +333,7 @@ helper's probe runs in a killable child.
 retransmits and logs "not responding", so they cannot bound a stall. The bound comes from the
 watchdog: a share that stays silent for `ProjectStorage:StallAbortSeconds` (30 s) is force-detached
 (`MNT_FORCE|MNT_DETACH`), which aborts in-flight NFS requests with `EIO`, so blocked threads in the
-server and processes in the sidecar fail clearly instead of hanging. The share is remounted
+server and processes in the owner's execution container fail clearly instead of hanging. The share is remounted
 automatically when it answers again (with backoff from 10 s to 5 minutes for repeated failures).
 
 Measured with `scripts/test-storage-helper` (disposable local containers on Linux 7.0: kernel

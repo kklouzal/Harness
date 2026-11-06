@@ -10,6 +10,7 @@ namespace Harness.Storage;
 /// <item><c>POST /v1/owners/{owner}/mounts/{id}</c> with <see cref="StorageMountRequest"/> → <see cref="StorageMountStatus"/>.</item>
 /// <item><c>POST /v1/owners/{owner}/mounts/{id}/compatibility</c> → <see cref="GitCompatibilityReport"/>.</item>
 /// <item><c>DELETE /v1/owners/{owner}/mounts/{id}?force=true|false&amp;removeMountPoint=true|false</c> → <see cref="StorageUnmountResult"/>.</item>
+/// <item><c>POST /v1/owners/{owner}/retire</c> → <see cref="StorageOwnerRetirement"/>.</item>
 /// </list>
 /// Failures return <see cref="StorageHelperError"/> with a stable <see cref="StorageHelperError.Error"/> code.
 /// </summary>
