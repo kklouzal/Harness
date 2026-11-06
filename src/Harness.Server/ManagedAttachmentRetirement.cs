@@ -358,6 +358,13 @@ internal static class ManagedAttachmentRetirements
     // Path: the copy's current root, null when unavailable or changed. Project: that root's project (a worktree).
     private readonly record struct CopyRoot(string? Path, Guid? Project, bool ShareOffline);
 
+    // A worktree copy may have been captured to its project share's quarantine (RetirementQuarantines), which is found only
+    // through the root's project: with the share offline, or the worktree gone (the root changed after capture), it cannot
+    // be looked at, so absence from the managed root's quarantine proves nothing.
+    private static bool ShareQuarantineUnseen(ManagedAttachmentRetirement copy, CopyRoot root) =>
+        root.ShareOffline || root.Path is null && new[] { "inbox", "outbox" }
+            .Any(area => copy.WorkspacePath.StartsWith(ExecutionRootLayout.ManagedAreaDirectory(true, area) + "/", StringComparison.Ordinal));
+
     internal static bool IsManaged(ManagedAttachmentRetirement copy) =>
         copy.Id != Guid.Empty && copy.OwnerUserId != Guid.Empty && copy.AgentId != Guid.Empty
         && copy.ConversationId != Guid.Empty && copy.ByteLength is >= 0 and <= AttachmentLimits.MediaCeilingBytes
@@ -601,6 +608,9 @@ internal static class ManagedAttachmentRetirements
                 // durable intent above survives an unknown final COMMIT so a
                 // later name cannot be adopted by automatic recovery.
                 using var quarantines = RetirementQuarantines.Open(workspaces, copy, root.Project);
+                // An offline share is unknown IO: neither its original nor its quarantine can be observed absent (docs/media.md).
+                if (root.ShareOffline)
+                    throw new AttachmentRetirementCleanupException(copy, "workspace_unavailable", quarantinePath: quarantines.Path);
                 using var source = root.Path is null ? null
                     : WorkspaceFileSystem.OpenParentIfExists(root.Path, copy.WorkspacePath);
                 if (quarantines.Holding() is not null || source is not null && source.EntryExists())
@@ -647,8 +657,8 @@ internal static class ManagedAttachmentRetirements
                         else destination.Directory.TryDeleteFile(copy.FileName);
                     }
                 }
-                // Absent from the managed root's quarantine proves nothing while the share holding the other is offline.
-                else if (captured && root.ShareOffline) error = "workspace_unavailable";
+                // Absent from the managed root's quarantine proves nothing while a share quarantine may hold it unseen.
+                else if (captured && ShareQuarantineUnseen(copy, root)) error = "workspace_unavailable";
                 if (!needsCaptureProof && error is null)
                 {
                     if (!quarantines.TryRemove())

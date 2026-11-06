@@ -3623,6 +3623,40 @@ internal sealed class DatabaseInitializer(
         return 0;
     }
 
+    // The oldest schema this migration converts. Schema 4 removed the code for older shapes (review/whole-audit-20261106/
+    // schema-r2.md S-SCAF), so an older database would be stamped current while still holding them.
+    internal const int OldestMigratableSchemaVersion = 3;
+
+    // A fresh schema (no version record and no tables), or one from OldestMigratableSchemaVersion up to this build's. A
+    // database without a version record but with tables predates versioning; a newer one belongs to a newer build.
+    private static async Task RequireMigratableAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        // In the schema this migration creates in (the first on the search path), not one later on it. Two statements: a
+        // query naming a table that exists nowhere fails when it is planned, whatever the branch.
+        bool versioned, populated;
+        await using (var probe = new NpgsqlCommand("""
+            SELECT to_regclass(format('%I.harness_schema_version', current_schema())) IS NOT NULL,
+                   to_regclass(format('%I.conversations', current_schema())) IS NOT NULL
+            """, connection, transaction))
+        await using (var reader = await probe.ExecuteReaderAsync(cancellationToken))
+        {
+            await reader.ReadAsync(cancellationToken);
+            (versioned, populated) = (reader.GetBoolean(0), reader.GetBoolean(1));
+        }
+        if (!versioned && !populated) return; // Fresh.
+        object? found = null;
+        if (versioned)
+        {
+            await using var read = new NpgsqlCommand("SELECT version FROM harness_schema_version", connection, transaction);
+            found = await read.ExecuteScalarAsync(cancellationToken);
+        }
+        if (found is int version && version is >= OldestMigratableSchemaVersion and <= SchemaVersion) return;
+        throw new InvalidOperationException(found is int newer && newer > SchemaVersion
+            ? $"The database schema version is {newer}, newer than this build's {SchemaVersion}; nothing was migrated."
+            : $"The database schema version is {(found is int older ? older : "absent")}, older than {OldestMigratableSchemaVersion}, "
+              + $"which this build cannot migrate; nothing was migrated. Migrate it with a schema-{OldestMigratableSchemaVersion} release first.");
+    }
+
     // Serialized by one advisory lock, so a repeated job cannot interleave with another.
     private const long MigrationLockKey = 0x48524E534D494752; // "HRNSMIGR"
 
@@ -3640,6 +3674,7 @@ internal sealed class DatabaseInitializer(
             guard.Parameters.AddWithValue("key", MigrationLockKey);
             await guard.ExecuteNonQueryAsync(cancellationToken);
         }
+        await RequireMigratableAsync(connection, transaction, cancellationToken);
         await using var command = new NpgsqlCommand(BootstrapSql, connection, transaction);
         var runtimeDefaults = RuntimeSettingsDefaults.FromConfiguration(configuration);
         command.Parameters.AddWithValue(
@@ -3725,7 +3760,9 @@ internal sealed class DatabaseInitializer(
         await RemoteRoots.MigrateAsync(connection, transaction, cancellationToken);
         await CommandTemplateStore.MigrateAsync(connection, transaction, cancellationToken);
         await ProviderScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
-        await McpScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
+        // The MCP routines read tables other module schemas create, so they follow them.
+        await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
+            await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
         await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (

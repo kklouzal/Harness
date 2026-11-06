@@ -9,13 +9,16 @@
 /// <c>-g</c>). A use takes the last such assignment before it; inside a function body all such
 /// assignments must agree and precede the function definition. Any other write anywhere in the
 /// text invalidates the name: an assignment inside a list, loop, conditional, subshell or function,
-/// <c>read</c>, <c>mapfile</c>/<c>readarray</c>, <c>getopts</c>, <c>printf -v</c>, <c>let</c>,
+/// <c>read</c>, <c>mapfile</c>/<c>readarray</c>, <c>getopts</c>, <c>printf -v</c>, <c>wait -p</c>, <c>let</c>,
 /// arithmetic, <c>${name:=…}</c>, <c>unset</c>, <c>export -n</c>, a <c>for</c> variable, arrays and
-/// declarations with other attributes. <c>eval</c>, <c>source</c>/<c>.</c> or a nameref anywhere
+/// declarations with other attributes, also when run through <c>command</c>, <c>builtin</c> or <c>time</c>
+/// or named by a variable that resolves to them. Words are read after quote removal (<c>"eval"</c>,
+/// <c>\eval</c>, <c>read "x"</c>). <c>eval</c>, <c>source</c>/<c>.</c>, <c>trap</c>, a <c>mapfile -C</c>
+/// callback, a nameref, or a name or option of these builtins only known at run time, anywhere,
 /// disables propagation for the whole text. Values may themselves be partially known
 /// (<c>dir="$(pwd)"</c>, <c>tool="$dir/bin/x"</c>): unknown parts stay unknown.
 /// </remarks>
-internal sealed class ShellBindings
+internal sealed partial class ShellBindings
 {
     private const int MaxResolutionDepth = 8;
     private static readonly HashSet<string> ArithmeticKinds = new(StringComparer.Ordinal)
@@ -25,7 +28,10 @@ internal sealed class ShellBindings
 
     private readonly BashSyntaxTree _tree;
     private readonly int[] _function;
-    private readonly bool _disabled;
+    // Set only while the constructor runs.
+    private bool _disabled;
+    // Commands whose builtin is named by a run-time value, until SettleComputedNames resolves them.
+    private readonly List<int> _computed = [];
     private readonly HashSet<string> _invalid = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<(int Offset, int Value)>> _definitions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<int>> _functions = new(StringComparer.Ordinal);
@@ -74,7 +80,11 @@ internal sealed class ShellBindings
                     break;
             }
         }
+        SettleComputedNames();
     }
+
+    [System.Text.RegularExpressions.GeneratedRegex("[A-Za-z_][A-Za-z0-9_]*")]
+    private static partial System.Text.RegularExpressions.Regex Identifier();
 
     internal static ShellBindings Build(BashSyntaxTree tree) => new(tree);
 
@@ -125,9 +135,16 @@ internal sealed class ShellBindings
         var attributesAllowed = true;
         foreach (var child in tree.NamedChildren(node))
         {
-            if (tree.Kind(child) != "word") continue;
-            var option = tree.Text(child);
-            if (option.Length < 2 || option[0] is not ('-' or '+')) continue;
+            if (tree.Kind(child) is "variable_name" or "variable_assignment") continue;
+            // Quotes and expansions are removed before the builtin reads its words: "-n" is an option and "x=rm" sets x.
+            var word = CommandWord.Of(BashCommandAnalyzer.EvaluateWord(tree, child));
+            var option = word.Prefix;
+            if (option.Length < 2 || option[0] is not ('-' or '+'))
+            {
+                Invalidate(word, ref disabled);
+                continue;
+            }
+            if (!word.Literal) disabled = true; // The rest of the options is only known at run time.
             if (option.AsSpan(1).Contains('n') && keyword != 0 && tree.Text(keyword) is "declare" or "typeset" or "local") disabled = true;
             if (option.AsSpan(1).IndexOfAnyExcept("rxg") >= 0) attributesAllowed = false;
         }
@@ -151,39 +168,105 @@ internal sealed class ShellBindings
         }
     }
 
+    // One word of a simple command after quote removal: its text up to the first run-time part, and whether that is all of it.
+    private readonly record struct CommandWord(string Prefix, bool Literal)
+    {
+        internal string? Text => Literal ? Prefix : null;
+
+        internal static CommandWord Of(ShellWord word)
+        {
+            var prefix = new System.Text.StringBuilder();
+            foreach (var part in word.Parts)
+            {
+                if (part.Dynamic) return new(prefix.ToString(), false);
+                prefix.Append(part.Text);
+            }
+            return new(prefix.ToString(), true);
+        }
+    }
+
     private void Command(int node, ref bool disabled)
     {
         var tree = _tree;
-        var nameNode = tree.ChildByField(node, "name");
-        if (nameNode is null) return;
-        var name = tree.Text(nameNode.Value);
-        var arguments = tree.Children(node).Where(child => tree.Field(child) == "argument").Select(tree.Text).ToArray();
+        if (tree.ChildByField(node, "name") is not { } nameNode) return;
+        // Quotes and escapes removed, as bash and the analyser read them: "eval" and \eval are eval.
+        var words = new[] { nameNode }.Concat(tree.Children(node).Where(child => tree.Field(child) == "argument"))
+            .Select(word => CommandWord.Of(BashCommandAnalyzer.EvaluateWord(tree, word))).ToList();
+        if (!Effects(node, words, ref disabled)) _computed.Add(node);
+        if (_function[node] >= 0 && UsesPositional(node))
+            (_deferred.TryGetValue(_function[node], out var list) ? list : _deferred[_function[node]] = []).Add(node);
+    }
+
+    /// <summary>
+    /// What a simple command does to this shell's variables, from its words. False when the builtin it runs is named by a
+    /// run-time value; <see cref="SettleComputedNames"/> then resolves it once every literal command has been seen.
+    /// </summary>
+    private bool Effects(int node, IReadOnlyList<CommandWord> words, ref bool disabled)
+    {
+        var index = 0;
         // `command`, `builtin` and `time` run the builtin they name in this shell, with its effects on variables.
         // Their own options are skipped; `command -v eval` only looks a name up, and disabling for it is conservative.
-        while (name is "command" or "builtin" or "time")
+        while (words[index].Text is "command" or "builtin" or "time")
         {
-            var skipped = arguments.TakeWhile(argument => argument.Length > 1 && argument[0] == '-').Count();
-            if (skipped >= arguments.Length) break;
-            name = arguments[skipped];
-            arguments = arguments[(skipped + 1)..];
+            var next = index + 1;
+            while (next < words.Count && words[next] is { Literal: true, Prefix: { Length: > 1 } option } && option[0] == '-') next++;
+            if (next >= words.Count) return true;
+            index = next;
         }
+        if (words[index].Text is not { } name) return false;
+        var arguments = words.Skip(index + 1).ToArray();
         switch (name)
         {
-            case "eval" or "source" or ".":
+            // Each runs shell code in this shell: a trap handler at a signal, a DEBUG or RETURN point, or exit.
+            case "eval" or "source" or "." or "trap":
                 disabled = true;
                 break;
-            case "read" or "mapfile" or "readarray" or "getopts" or "let" or "unset" or "wait" or "export":
+            case "declare" or "typeset" or "local" or "readonly" or "export":
+                // As a builtin's operands, not the declaration syntax (Declaration): every name it sets is unknown after it.
                 foreach (var argument in arguments)
                 {
-                    var identifier = argument.Split('=', 2)[0];
-                    if (identifier.Length > 0 && (char.IsAsciiLetter(identifier[0]) || identifier[0] == '_')
-                        && identifier.All(character => char.IsAsciiLetterOrDigit(character) || character == '_'))
-                        _invalid.Add(identifier);
+                    if (argument.Prefix.Length > 1 && argument.Prefix[0] is '-' or '+')
+                    {
+                        if (name is "declare" or "typeset" or "local" && argument.Prefix.AsSpan(1).Contains('n')) disabled = true;
+                        continue;
+                    }
+                    Invalidate(argument, ref disabled);
                 }
                 break;
-            case "printf":
-                for (var index = 0; index + 1 < arguments.Length; index++)
-                    if (arguments[index] == "-v") _invalid.Add(arguments[index + 1]);
+            case "read":
+                // -a NAME (or -aNAME) is the array it fills; its other value options name nothing. Operands are names.
+                if (Parse(arguments, "adinNptu") is not var (options, operands)) disabled = true;
+                else
+                {
+                    foreach (var (letter, value) in options) if (letter == 'a' && value is { } array) Invalidate(array, ref disabled);
+                    foreach (var operand in operands) Invalidate(operand, ref disabled);
+                }
+                break;
+            case "mapfile" or "readarray":
+                // The first operand is the array; a -C callback runs shell code in this shell.
+                if (Parse(arguments, "dnOsuCc") is not var (callbacks, filled) || callbacks.Any(option => option.Letter == 'C')) disabled = true;
+                else if (filled.Length > 0) Invalidate(filled[0], ref disabled);
+                break;
+            case "printf" or "wait":
+                // printf -v NAME and wait -p NAME assign NAME.
+                if (Parse(arguments, name == "printf" ? "v" : "p") is not var (targets, _)) disabled = true;
+                else foreach (var (_, value) in targets) if (value is { } target) Invalidate(target, ref disabled);
+                break;
+            case "unset":
+                if (Parse(arguments, "") is not var (_, unset)) disabled = true;
+                else foreach (var operand in unset) Invalidate(operand, ref disabled);
+                break;
+            case "getopts":
+                // getopts OPTSTRING NAME [ARGS]: NAME, OPTARG and OPTIND change; a run-time word before NAME may move it.
+                if (arguments.Take(2).Any(argument => !argument.Literal)) disabled = true;
+                else if (arguments.Length > 1) Invalidate(arguments[1], ref disabled);
+                _invalid.Add("OPTARG");
+                _invalid.Add("OPTIND");
+                break;
+            case "let":
+                // Arithmetic assigns numbers only, so a run-time part cannot turn a name into a command; each name may change.
+                foreach (var argument in arguments)
+                    foreach (System.Text.RegularExpressions.Match identifier in Identifier().Matches(argument.Prefix)) _invalid.Add(identifier.Value);
                 break;
             case "shift":
                 _positionalChangers.Add(_function[node]);
@@ -191,12 +274,12 @@ internal sealed class ShellBindings
             case "set":
                 {
                     // set -euo pipefail only sets options; any other operand (or --) replaces $@.
-                    for (var index = 0; index < arguments.Length; index++)
+                    for (var position = 0; position < arguments.Length; position++)
                     {
-                        var argument = arguments[index];
-                        if (argument.Length > 1 && argument[0] is '-' or '+' && argument != "--")
+                        var argument = arguments[position].Text;
+                        if (argument is { Length: > 1 } && argument[0] is '-' or '+' && argument != "--")
                         {
-                            if (argument.AsSpan(1).Contains('o')) index++;
+                            if (argument.AsSpan(1).Contains('o')) position++;
                             continue;
                         }
                         _positionalChangers.Add(_function[node]);
@@ -205,8 +288,89 @@ internal sealed class ShellBindings
                     break;
                 }
         }
-        if (_function[node] >= 0 && UsesPositional(node))
-            (_deferred.TryGetValue(_function[node], out var list) ? list : _deferred[_function[node]] = []).Add(node);
+        return true;
+    }
+
+    /// <summary>
+    /// A builtin's options and operands, read as its getopt does: each letter of <paramref name="valueOptions"/> takes the rest of
+    /// its word, or else the next word; <c>--</c> or the first non-option ends the options. Null when a word that may be an option
+    /// is only known at run time, so what it sets is unknown. A value option without its value has a null value.
+    /// </summary>
+    private static (List<(char Letter, CommandWord? Value)> Options, CommandWord[] Operands)? Parse(CommandWord[] arguments, string valueOptions)
+    {
+        var options = new List<(char Letter, CommandWord? Value)>();
+        var position = 0;
+        for (; position < arguments.Length; position++)
+        {
+            var word = arguments[position];
+            if (word is { Literal: true, Prefix: "--" }) { position++; break; }
+            if (!word.Literal && word.Prefix is "" or "-") return null;
+            if (word.Prefix.Length < 2 || word.Prefix[0] != '-') break;
+            var valued = false;
+            for (var letter = 1; letter < word.Prefix.Length && !valued; letter++)
+            {
+                options.Add((word.Prefix[letter], null));
+                if (valueOptions.IndexOf(word.Prefix[letter]) < 0) continue;
+                valued = true;
+                options[^1] = (word.Prefix[letter], letter + 1 < word.Prefix.Length || !word.Literal
+                    ? new CommandWord(word.Prefix[(letter + 1)..], word.Literal)
+                    : ++position < arguments.Length ? arguments[position] : null);
+            }
+            // The rest of a cluster that is only known at run time could be any option.
+            if (!valued && !word.Literal) return null;
+        }
+        return (options, arguments[Math.Min(position, arguments.Length)..]);
+    }
+
+    /// <summary>
+    /// Invalidates the variable an operand names (<c>x</c> or <c>x=value</c>). An operand whose name is only known at run time
+    /// may name any variable, so it disables propagation.
+    /// </summary>
+    private void Invalidate(CommandWord operand, ref bool disabled)
+    {
+        var equals = operand.Prefix.IndexOf('=');
+        if (equals < 0 && !operand.Literal)
+        {
+            disabled = true;
+            return;
+        }
+        var identifier = equals < 0 ? operand.Prefix : operand.Prefix[..equals];
+        if (identifier.Length > 0 && (char.IsAsciiLetter(identifier[0]) || identifier[0] == '_')
+            && identifier.All(character => char.IsAsciiLetterOrDigit(character) || character == '_'))
+            _invalid.Add(identifier);
+    }
+
+    // A command whose builtin is named by a variable (c=eval; $c 'x=rm'; or builtin "$c" …) has the effects of the builtin the
+    // variable resolves to. Effects only invalidate or disable, never define, so repeating until no further name resolves
+    // reaches the same result in any order; a name that does not resolve leaves its command opaque to the analyser.
+    private void SettleComputedNames()
+    {
+        // With IFS changed the analyser resolves no variable, so no computed name is known to it either.
+        if (FieldSeparatorChanged) return;
+        var tree = _tree;
+        var resolver = new ShellWordResolver(this, null, -2, ResolveVariables: true);
+        for (var changed = true; changed && !_disabled;)
+        {
+            changed = false;
+            foreach (var node in _computed.ToArray())
+            {
+                var words = new List<CommandWord>();
+                foreach (var word in new[] { tree.ChildByField(node, "name")!.Value }
+                             .Concat(tree.Children(node).Where(child => tree.Field(child) == "argument")))
+                {
+                    var written = BashCommandAnalyzer.EvaluateWord(tree, word);
+                    var resolved = written.IsLiteral ? written : BashCommandAnalyzer.EvaluateWord(tree, word, resolver);
+                    // A resolved value is split into words as the analyser splits a resolved name; splitting a quoted one
+                    // too only adds candidates.
+                    if (!written.IsLiteral && resolved.Literal is { } value)
+                        words.AddRange(value.Split([' ', '\t', '\n'], StringSplitOptions.RemoveEmptyEntries).Select(text => new CommandWord(text, true)));
+                    else words.Add(CommandWord.Of(resolved));
+                }
+                if (words.Count == 0 || !Effects(node, words, ref _disabled)) continue;
+                _computed.Remove(node);
+                changed = true;
+            }
+        }
     }
 
     /// <summary>Whether a command refers to $@, $*, $# or $1…, which depend on how it is invoked.</summary>
