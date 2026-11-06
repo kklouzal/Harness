@@ -298,6 +298,29 @@ try {
   await page.getByText('Offline historical edit', { exact: true }).waitFor()
   await idle()
   checks.push('Complete-to-partial reconnect reconciles an invisible offline edit')
+  // Every connection begins with a snapshot, which arrives while the reconnect's own history read is out. One that
+  // covers the whole history asks for no second read, unless the read holds rows that snapshot no longer has.
+  await emit('conversation-state', snapshot(true)); await idle()
+  hold = true
+  const beforeCompleteFrame = reads
+  await page.evaluate(() => window.__liveFixture.reconnect())
+  await eventually(() => held !== null)
+  await emit('conversation-state', snapshot(true))
+  await held.fulfill({ json: messages }); held = null
+  await idle()
+  assert.equal(reads, beforeCompleteFrame + 1, 'A complete snapshot during the reconnect read needs no second read')
+  hold = true
+  const beforeStaleRead = reads
+  await page.evaluate(() => window.__liveFixture.reconnect())
+  await eventually(() => held !== null)
+  const readBeforeDeletion = [...messages]
+  messages = messages.filter(row => row.id !== 'message-2')
+  await emit('conversation-state', snapshot(true))
+  await held.fulfill({ json: readBeforeDeletion }); held = null
+  await page.getByText('Durable message 2', { exact: true }).waitFor({ state: 'detached' })
+  await idle()
+  assert.equal(reads, beforeStaleRead + 2, 'A read older than the snapshot is repaired once')
+  checks.push('A reconnect reads history once when its first snapshot is complete, and still repairs a stale read')
   // Acknowledgement can arrive before an older complete durable frame.
   const preAcknowledgement = structuredClone(snapshot(true))
   await page.locator('#message').fill('Accepted local acknowledgement')

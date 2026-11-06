@@ -356,6 +356,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const conversationRowsRef = useRef({ messages, reasoningMessages, runs, toolExecutions })
   useLayoutEffect(() => { conversationRowsRef.current = { messages, reasoningMessages, runs, toolExecutions } },
     [messages, reasoningMessages, runs, toolExecutions])
+  // A coalesced history read starts after the commit of the read before it (above, the rows reference has then
+  // caught up). Started earlier, it would take that read's not yet committed rows as changed during it, and keep
+  // a row it reports deleted.
+  const historyFollowUpRef = useRef<(() => void) | null>(null)
+  const [historyFollowUp, setHistoryFollowUp] = useState(0)
+  useLayoutEffect(() => {
+    const start = historyFollowUpRef.current
+    historyFollowUpRef.current = null
+    start?.()
+  }, [historyFollowUp])
   const [compactions, setCompactionState] = useState<ConversationCompaction[]>([])
   const compactionsRef = useRef<ConversationCompaction[]>([])
   // Observed receipt authority advances synchronously before React publication,
@@ -1013,6 +1023,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     let latestSnapshot: ConversationState | null = null
     let historyReadInFlight = false
     let historyReadRequested = false
+    // A complete snapshot that arrived during a repair read, checked against that read when it lands.
+    let completeSnapshotDuringRead: ConversationState | null = null
     let loadedRest = false
     let firstHistoryRead = true
     let liveConnected = false
@@ -1135,8 +1147,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (!isCurrentLifecycle()) return
 
       receivedSnapshot = true
-      if (historyReadInFlight && (!loadState.initialRestPending || snapshot.coverage?.historyComplete === false))
-        historyReadRequested = true
+      // The first read checks a snapshot that arrives during it when it lands (the snapshot waits for it), and so does
+      // a later read for a complete one: its rows are compared with what the read returned. Only a partial window
+      // cannot vouch for older rows the read may predate, so it asks for another read.
+      if (historyReadInFlight) {
+        if (snapshot.coverage?.historyComplete === false) historyReadRequested = true
+        else if (!loadState.initialRestPending) {
+          if (snapshot.coverage?.historyComplete === true) completeSnapshotDuringRead = snapshot
+          else historyReadRequested = true
+        }
+      }
       latestSnapshot = snapshot
       invalidSnapshots = 0
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
@@ -1302,6 +1322,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const readCancellation = createLinkedReadCancellation(controller.signal)
       const readController = readCancellation.controller
       const readSignal = readController.signal
+      completeSnapshotDuringRead = null
       let readTasks: Promise<unknown>[] = []
       loadState = isBootstrap ? initialConversationLoad<ConversationState>()
         : { initialRestPending: false, pendingSnapshot: null, restFailed: false }
@@ -1377,13 +1398,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           }
           setExecJobsConversationId(conversationId)
           loadedRest = true
+          // Rows this read returned that a newer complete snapshot no longer has (or compactions it adds) need one more read.
+          const readOlderThan = (snapshot: ConversationState) =>
+            snapshotNeedsHistoryReconciliation({ messages: loadedMessages, reasoningMessages: loadedReasoning,
+              runs: loadedRuns, toolExecutions: loadedTools }, snapshot)
+            || snapshot.coverage?.compactionsComplete === true
+              && snapshot.compactions.some(row => !nextCompactions.some(known => known.id === row.id))
+          if (completeSnapshotDuringRead && readOlderThan(completeSnapshotDuringRead)) historyReadRequested = true
+          completeSnapshotDuringRead = null
           if (transition.snapshotToApply) {
-            if (snapshotNeedsHistoryReconciliation({ messages: loadedMessages, reasoningMessages: loadedReasoning,
-              runs: loadedRuns, toolExecutions: loadedTools }, transition.snapshotToApply)) historyReadRequested = true
-            if (transition.snapshotToApply.coverage?.compactionsComplete) {
-              const knownIds = new Set(nextCompactions.map(row => row.id))
-              if (transition.snapshotToApply.compactions.some(row => !knownIds.has(row.id))) historyReadRequested = true
-            }
+            if (readOlderThan(transition.snapshotToApply)) historyReadRequested = true
             applySnapshot(transition.snapshotToApply, false)
           }
           if (liveConnected && receivedSnapshot && invalidSnapshots === 0) reportedSetupFailure = false
@@ -1393,6 +1417,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         // A failed batch owns and cancels its remaining reads. They settle before
         // the one pending reconciliation may start, preventing hidden overlap.
         readController.abort()
+        // A complete snapshot that arrived meanwhile retries the failed read once.
+        if (completeSnapshotDuringRead) historyReadRequested = true
+        completeSnapshotDuringRead = null
         if (!controller.signal.aborted && isCurrentLifecycle()) {
           if (reason instanceof CompactionSnapshotProtocolError) {
             stopForProtocolFailure(reason)
@@ -1423,7 +1450,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           if (isCurrentLifecycle()) setSettledConversationId(conversationId)
           if (historyReadRequested && isCurrentLifecycle()) {
             historyReadRequested = false
-            queueMicrotask(requestHistoryReconciliation)
+            historyFollowUpRef.current = requestHistoryReconciliation
+            setHistoryFollowUp(value => value + 1)
           }
         }
       }
