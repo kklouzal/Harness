@@ -733,12 +733,15 @@ try {
     })
 
     await check('signing out after the server already ended the session signs out, without claiming otherwise', async () => {
-      // The panel's own read must settle first: refused after the server-side sign-out, it would end the session by
-      // itself before the click (correctly, but not what this check is about).
-      const profileRead = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/me')
       await page.getByRole('button', { name: /^Profile/ }).click()
-      await profileRead
       await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor()
+      // Every request the page has started (the Profile read, the cancelled sign-in's provider reload) must settle first:
+      // one refused after the server-side sign-out would end the session by itself before the click, correctly, but that
+      // is not what this check is about.
+      for (let seen = -1; seen !== isolated.log.length;) {
+        seen = isolated.log.length
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
       isolated.signOut() // Expired or revoked elsewhere: the logout POST is refused, its token now belonging to no session.
       await page.getByRole('button', { name: 'Sign out', exact: true }).click()
       await signInForm(page).waitFor()
