@@ -230,4 +230,22 @@ public sealed class LanguagePackManifestTests
         Assert.Contains("more than", Assert.Throws<InvalidOperationException>(() =>
             new LanguagePackCatalog(fits.Append((pack with { Id = "over" }, Array.Empty<byte>())))).Message);
     }
+
+    // The Settings runtime panel (web/src/languagePacks.ts readLanguagePackRuntime) requires every one of these
+    // fields; a session without agentId made the whole panel fail to load.
+    [Fact]
+    public void RuntimeSessionsCarryEveryFieldTheSettingsPanelReads()
+    {
+        var agent = Guid.NewGuid();
+        var started = DateTimeOffset.Parse("2026-11-06T10:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
+        foreach (var key in new[] { $"agent:{agent:D}", $"worktree:{agent:D}:{Guid.NewGuid():D}:{Guid.NewGuid():D}:build" })
+        {
+            var view = JsonSerializer.SerializeToNode(LanguagePackEndpoints.SessionView(new("rust", "2026.10.28", key, "running",
+                1024, started, started, 0, 2, null)), JsonSerializerOptions.Web)!.AsObject();
+            Assert.Equal(["packId", "packVersion", "root", "agentId", "state", "rssBytes", "startedAt", "lastUsedAt", "restarts",
+                "openDocuments", "error"], view.Select(field => field.Key));
+            Assert.Equal(agent, view["agentId"]!.GetValue<Guid>());
+            Assert.Equal(key.Split(':')[0], view["root"]!.GetValue<string>());
+        }
+    }
 }

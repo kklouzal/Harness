@@ -185,8 +185,6 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     /// <summary>Deletes a worktree's cache; part of the worktree-removal statement.</summary>
     internal const string DeleteSql = "DELETE FROM project_diagnostic_analyses WHERE conversation_id = @id";
 
-    internal string ConnectionString => connectionString;
-
     internal async Task<ProjectAnalysisState> LoadStateAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
@@ -240,7 +238,7 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     }
 
     /// <summary>
-    /// A turn frame's single read: the stored summary (as <see cref="LoadSummaryAsync(Guid, CancellationToken)"/>)
+    /// A turn frame's single read: the stored summary (as <see cref="LoadSummaryAsync(Guid, Guid, CancellationToken)"/>)
     /// and the project's language-pack selection (null: every installed pack), so a worktree without a
     /// summary is queued for its first analysis only when a pack applies. <c>Exists</c> is false
     /// without a branch record.
