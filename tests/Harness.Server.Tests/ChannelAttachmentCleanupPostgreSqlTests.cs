@@ -122,6 +122,35 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Assert.Equal(AttachmentLimits.MediaCeilingBytes + 1, tooLarge.ByteLength);
     }
 
+    // A download leases what its adapter says it costs, not its file's size: a Cloak download weighs more than a file
+    // at the ceiling, so it takes turns with a view at the ceiling, and runs beside a smaller one.
+    [PostgreSqlFact]
+    public async Task ADownloadHoldsTheMediaBudgetItsAdapterStatesForIt()
+    {
+        var plugin = new AttachmentPlugin("weighted bytes"u8.ToArray()) { MemoryWeight = CloakDownloadMemory.Weight };
+        await using var fixture = await NativeFixture.CreateAsync(plugin: plugin);
+        // No waiting: a download that does not fit now is requeued at once.
+        var gate = new MediaMemoryGate(maximumWaiters: 0);
+        var inbox = fixture.Factory.Services.GetRequiredService<ChannelInboxStore>();
+        var worker = CreateInboxWorker(fixture.Factory, inbox, new ChannelAttachmentIngressService(
+            fixture.Factory.Services.GetRequiredService<IConfiguration>(), fixture.Factory.Services, new ChannelAdapterCatalog([plugin]), gate));
+        var view = await gate.AcquireAsync(AttachmentLimits.MediaCeilingBytes, TimeSpan.Zero, CancellationToken.None);
+        Assert.NotNull(view);
+        await inbox.ReceiveAsync(fixture.AccountContext, TwoFiles("weighted-download"), CancellationToken.None);
+        var first = Require(await inbox.ClaimAsync(CancellationToken.None));
+        await worker.ProcessAsync(first, CancellationToken.None);
+        Assert.Equal("attachment_retry", await fixture.ScalarAsync<string>("SELECT disposition FROM channel_inbound_events WHERE id=@source", ("source", first.Id)));
+        Assert.Equal(0, plugin.DownloadCount);
+        view.Dispose();
+        using var smallerView = await gate.AcquireAsync(MediaMemoryGate.DefaultBudgetBytes - CloakDownloadMemory.Weight, TimeSpan.Zero, CancellationToken.None);
+        Assert.NotNull(smallerView);
+        await fixture.ExecAsync("UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@source", ("source", first.Id));
+        await worker.ProcessAsync(Require(await inbox.ClaimAsync(CancellationToken.None)), CancellationToken.None);
+        Assert.Equal("admitted", await fixture.ScalarAsync<string>("SELECT status FROM channel_inbound_events WHERE id=@source", ("source", first.Id)));
+        Assert.Equal(2, plugin.DownloadCount);
+        Assert.Equal(MediaMemoryGate.DefaultBudgetBytes - CloakDownloadMemory.Weight, gate.HeldBytes);
+    }
+
     private sealed class SynchronousDownload(byte[] content, long? stated = null) : IChannelInboundAttachmentsCapability
     {
         public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Func<long, Stream> openDestination,
@@ -132,6 +161,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 destination.Write(content, offset, Math.Min(64 * 1024, content.Length - offset));
             return Task.CompletedTask;
         }
+
+        public long DownloadMemoryWeight(ChannelAttachmentReference attachment) => content.Length;
     }
 
     [PostgreSqlTheory]

@@ -215,6 +215,10 @@ internal interface IChannelInboundAttachmentsCapability
         ChannelAttachmentReference attachment,
         Func<long, Stream> openDestination,
         CancellationToken cancellationToken);
+
+    // What one download holds in the server's media budget (MediaMemoryGate) from before it starts until its file is
+    // staged: the file's size, or the ceiling when unstated, or more where the adapter's own transfer costs more.
+    long DownloadMemoryWeight(ChannelAttachmentReference attachment);
 }
 
 // Outbound attachments are part of one durable ChannelDelivery. Providers such

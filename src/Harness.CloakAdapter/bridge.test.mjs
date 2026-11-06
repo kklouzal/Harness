@@ -3,7 +3,10 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
-import { readFile } from 'node:fs/promises'
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { ChannelType, Client, CloakActionError, CloakRestError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
 import { selectThreadRecoveryMessages } from './thread-recovery.mjs'
 import {
@@ -47,8 +50,8 @@ import {
   findForumPost,
   findThread,
   inspectBindingThreads,
-  forumHistoryCursor,
-  forumRecoveryBatch,
+  historyCursor,
+  historyRecoveryBatch,
   forumPostActivityAt,
   forumStarterMessage,
   groupSendOptions,
@@ -123,6 +126,7 @@ import {
   configureOutboundAttachmentLimits,
   configureInboundAttachmentLimit,
   attachmentFailureEnvelope,
+  downloadAttachmentToSpool,
   leaveVoiceSession,
   leaveExpectedVoiceRoom,
   voiceCommandChangesRoom,
@@ -674,13 +678,13 @@ test('new forum targets start now while same-process reconfiguration retains cat
   // refresh after an in-process reconnect must retain that exact state so the
   // next successful poll can consume only rows newer than the observed floor.
   target.lastError = 'transient poll failure'
-  target.postCursors.set('post', forumHistoryCursor(1_100))
+  target.postCursors.set('post', historyCursor(1_100))
   assert.equal(reconcileForumTargets(targets, command, 9_000).has(key), true)
   assert.equal(targets.get(key), target)
   assert.equal(target.scanFloor, 1_000)
-  assert.deepEqual(target.postCursors.get('post'), forumHistoryCursor(1_100))
+  assert.deepEqual(target.postCursors.get('post'), historyCursor(1_100))
   assert.equal(target.lastError, 'transient poll failure')
-  assert.deepEqual(forumRecoveryBatch([
+  assert.deepEqual(historyRecoveryBatch([
     { messageId: 'old', createdAt: new Date(1_100) },
     { messageId: 'missed-while-disconnected', createdAt: new Date(1_200) },
   ], target.postCursors.get('post')).messages.map((message) => message.messageId),
@@ -1364,6 +1368,21 @@ test('disconnect recovery selects only the exact observed interval in chronologi
   assert.deepEqual(result, { complete: true, recovered: 3, warning: null })
 })
 
+// Cloak's history wire as the pinned SDK pages it (Client.pageHistory, which fetchMessages runs): the oldest 25 rows
+// strictly after a millisecond. `rowsFor(options)` is the history the fetchMessages options name, oldest first.
+const HISTORY_WIRE_ROWS = 25
+function sdkHistory(rowsFor, wireReads = []) {
+  return (_scope, _conversation, options) => Client.prototype.pageHistory.call({
+    enqueue: (action) => action(),
+    transport: { request: async ([op, after, direction]) => {
+      assert.equal(op, Op.REQUEST_MORE_MESSAGES_FROM_CHANNEL)
+      assert.equal(direction, 2)
+      wireReads.push(after)
+      return rowsFor(options).filter((message) => message.createdAt.getTime() > after).slice(0, HISTORY_WIRE_ROWS)
+    } },
+  }, async () => (page) => page, Math.max(1, options.limit ?? 50), options, null)
+}
+
 test('disconnect recovery shares one fair account-wide read and row budget', async () => {
   const from = Date.parse('2026-09-04T10:00:00Z')
   const through = from + 2 * 60 * 60_000
@@ -1374,23 +1393,25 @@ test('disconnect recovery shares one fair account-wide read and row budget', asy
     ...base, conversationId,
   }))
   const result = await recoverDisconnectWindow({
-    fetchMessages: async (_scope, conversationId, { after }) => {
+    fetchMessages: async (_scope, conversationId, { after, limit }) => {
       calls.push(conversationId)
-      return Array.from({ length: 100 }, (_, index) => ({
+      assert.equal(limit, HISTORY_WIRE_ROWS)
+      return Array.from({ length: limit }, (_, index) => ({
         messageId: `${conversationId}-${after.getTime()}-${index}`,
         createdAt: new Date(after.getTime() + index + 1),
       }))
     },
   }, targets, from, through, () => true)
-  assert.equal(calls.length, 10)
+  // 40 one-page reads: the same 1,000 rows and wire reads as ten 100-row SDK reads.
+  assert.equal(calls.length, 40)
   assert.deepEqual(calls.slice(0, 6), ['a', 'b', 'c', 'a', 'b', 'c'])
-  assert.equal(calls.filter((value) => value === 'a').length, 4)
-  assert.equal(calls.filter((value) => value === 'b').length, 3)
-  assert.equal(calls.filter((value) => value === 'c').length, 3)
+  assert.equal(calls.filter((value) => value === 'a').length, 14)
+  assert.equal(calls.filter((value) => value === 'b').length, 13)
+  assert.equal(calls.filter((value) => value === 'c').length, 13)
   assert.equal(result.recovered, 1_000)
   assert.equal(result.complete, false)
   assert.match(result.warning, /most recent hour/)
-  assert.match(result.warning, /account-wide limit of 10 history reads\/1,000 rows/)
+  assert.match(result.warning, /account-wide limit of 40 history pages\/1,000 rows/)
 })
 
 test('disconnect recovery reports a target read failure as incomplete', async () => {
@@ -1404,52 +1425,72 @@ test('disconnect recovery reports a target read failure as incomplete', async ()
   assert.match(result.warning, /history unavailable/)
 })
 
-test('disconnect recovery reports timestamp cursor ambiguity without claiming known loss', async () => {
-  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
-    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
-  for (const boundaryAt of [1_500, 2_000]) {
-    const all = Array.from({ length: 101 }, (_, index) => ({
-      messageId: `tied-${index}`, createdAt: new Date(boundaryAt),
-    }))
-    let reads = 0
-    const result = await recoverDisconnectWindow({
-      fetchMessages: async (_scope, _channel, { after, limit }) => {
-        reads++
-        return all.filter((row) => row.createdAt > after).slice(0, limit)
-      },
-    }, [target], 1_000, 2_000, () => true)
-    assert.equal(result.recovered, 100)
-    assert.equal(result.complete, false)
-    assert.match(result.warning, /timestamp-only.*may have been missed/)
-    assert.equal(reads, boundaryAt === 2_000 ? 1 : 2)
+// A channel or thread history read through the pinned SDK's paging (sdkHistory), and what recovery ingested.
+function disconnectHistory(times, threadId = null) {
+  const rows = times.map((at, index) => ({ messageId: `row-${index + 1}`, createdAt: new Date(at) }))
+  const wireReads = []
+  const ingested = []
+  return {
+    wireReads, ingested,
+    target: { scopeId: 'server', conversationId: 'text', threadId,
+      conversationKind: 'group', routingMode: 'single', channelMode: 'text' },
+    client: { fetchMessages: sdkHistory((options) => {
+      assert.equal(options.threadId, threadId ?? undefined)
+      return rows
+    }, wireReads) },
+    ingest: (message, recovered) => { assert.equal(recovered, true); ingested.push(message.messageId); return true },
+  }
+}
+
+// Cloak's history cursor is a millisecond, and rows can share one. Ten rows of one millisecond straddle the first
+// 25-row wire page: the rest of them must still be read, once.
+test('disconnect recovery reads every row of a millisecond that a history page boundary splits', async () => {
+  for (const threadId of [null, 'thread']) {
+    const history = disconnectHistory(
+      [...Array.from({ length: 20 }, (_, index) => 1_001 + index), ...Array(10).fill(1_021)], threadId)
+    assert.deepEqual(await recoverDisconnectWindow(history.client, [history.target], 1_000, 2_000, history.ingest),
+      { complete: true, recovered: 30, warning: null })
+    assert.deepEqual(history.ingested, Array.from({ length: 30 }, (_, index) => `row-${index + 1}`))
+    // The second page starts at the boundary's millisecond again.
+    assert.deepEqual(history.wireReads, [999, 1_020])
   }
 })
 
-test('disconnect recovery accounts for timestamp pagination inside the pinned SDK', async () => {
-  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
-    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
-  // SDK 0.7.1 pages strictly after timestamps in 25-row wire batches. This
-  // response can hide a 26th tied row even though the requested limit is 100.
-  const rows = Array.from({ length: 25 }, (_, index) => ({
-    messageId: `boundary-${index}`, createdAt: new Date(1_500),
-  }))
-  rows.push({ messageId: 'later', createdAt: new Date(1_800) })
-  const result = await recoverDisconnectWindow({ fetchMessages: async () => rows },
-    [target], 1_000, 2_000, () => true)
-  assert.equal(result.recovered, 26)
+test('disconnect recovery reads the whole millisecond it reconnected in, and nothing after it', async () => {
+  const history = disconnectHistory([...Array.from({ length: 20 }, (_, index) => 1_001 + index),
+    ...Array(10).fill(2_000), ...Array(5).fill(2_001)])
+  assert.deepEqual(await recoverDisconnectWindow(history.client, [history.target], 1_000, 2_000, history.ingest),
+    { complete: true, recovered: 30, warning: null })
+  assert.deepEqual(history.ingested, Array.from({ length: 30 }, (_, index) => `row-${index + 1}`))
+  assert.deepEqual(history.wireReads, [999, 1_999])
+})
+
+// A millisecond holding a whole wire page cannot be passed by any time cursor: the recovery fails closed, reported
+// incomplete, rather than skip the rest of it.
+test('disconnect recovery fails closed on a millisecond that fills a whole history page', async () => {
+  const history = disconnectHistory(Array(30).fill(1_500))
+  const result = await recoverDisconnectWindow(history.client, [history.target], 1_000, 2_000, history.ingest)
   assert.equal(result.complete, false)
-  assert.match(result.warning, /timestamp-only/)
+  assert.equal(result.recovered, 25)
+  assert.match(result.warning, /could not advance 1 configured target cursor\(s\); messages may have been missed/)
+  assert.equal(new Set(history.ingested).size, 25)
+  assert.deepEqual(history.wireReads, [999, 1_499])
 })
 
 test('disconnect recovery does not warn for full pages wholly after its observed window', async () => {
   const target = { scopeId: 'server', conversationId: 'text', threadId: null,
     conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  let reads = 0
   const result = await recoverDisconnectWindow({
-    fetchMessages: async () => Array.from({ length: 100 }, (_, index) => ({
-      messageId: `later-${index}`, createdAt: new Date(2_001 + index),
-    })),
+    fetchMessages: async (_scope, _conversation, { limit }) => {
+      reads++
+      return Array.from({ length: limit }, (_, index) => ({
+        messageId: `later-${index}`, createdAt: new Date(2_001 + index),
+      }))
+    },
   }, [target], 1_000, 2_000, () => true)
   assert.deepEqual(result, { complete: true, recovered: 0, warning: null })
+  assert.equal(reads, 1)
 })
 
 test('disconnect recovery ignores forum parents and voice targets without false warnings', async () => {
@@ -1672,9 +1713,9 @@ test('disconnect recovery emits one strict incomplete result without a generic e
     conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
   const runtime = createBindingRuntime({
     fetchChannels: async () => [{ id: 'busy', type: ChannelType.TEXT }],
-    fetchMessages: async (_scope, _conversation, { after }) => {
+    fetchMessages: async (_scope, _conversation, { after, limit }) => {
       reads++
-      return Array.from({ length: 100 }, (_, index) => ({
+      return Array.from({ length: limit }, (_, index) => ({
         messageId: `${reads}-${index}`,
         createdAt: new Date(after.getTime() + index + 1),
       }))
@@ -1689,7 +1730,7 @@ test('disconnect recovery emits one strict incomplete result without a generic e
   runtime.disconnected(1_000)
   runtime.reconnected(100_000)
   await runtime.settled()
-  assert.equal(reads, 10)
+  assert.equal(reads, 40)
   assert.equal(events.length, 2)
   assert.equal(events[0].type, 'binding_visibility')
   assert.deepEqual(events[1], {
@@ -1775,23 +1816,23 @@ test('forum polling advances only through history rows actually observed', () =>
   const first = { messageId: 'first', createdAt: new Date(previous + 1) }
   const second = { messageId: 'second', createdAt: new Date(previous + 2) }
   const tied = { messageId: 'tied', createdAt: new Date(previous + 2) }
-  const batch = forumRecoveryBatch([
+  const batch = historyRecoveryBatch([
     { messageId: 'old', createdAt: new Date(previous) },
     first,
     { messageId: 'invalid', createdAt: null },
     { messageId: '', createdAt: new Date(previous + 2) },
     second,
-  ], forumHistoryCursor(previous))
+  ], historyCursor(previous))
   assert.deepEqual(batch.messages, [first, second])
   // The cursor names the rows read at its millisecond, which more rows may share.
   assert.deepEqual(batch.cursor, { at: previous + 2, seen: new Set(['second']) })
   // The next page starts at that millisecond again: only its unread rows are new.
-  const next = forumRecoveryBatch([second, tied], batch.cursor)
+  const next = historyRecoveryBatch([second, tied], batch.cursor)
   assert.deepEqual(next.messages, [tied])
   assert.deepEqual(next.cursor, { at: previous + 2, seen: new Set(['second', 'tied']) })
   assert.deepEqual(batch.cursor.seen, new Set(['second']))
-  assert.deepEqual(forumRecoveryBatch([], forumHistoryCursor(previous)),
-    { messages: [], cursor: forumHistoryCursor(previous) })
+  assert.deepEqual(historyRecoveryBatch([], historyCursor(previous)),
+    { messages: [], cursor: historyCursor(previous) })
   assert.equal(forumPostActivityAt({ lastActiveAt: null,
     createdAt: new Date(previous + 3) }), previous + 3)
   assert.equal(forumPostActivityAt({ lastActiveAt: null, createdAt: null }), null)
@@ -1915,7 +1956,7 @@ test('forum recovery compacts cursors outside the overlap without replaying old 
   const target = {
     scanFloor: 100,
     postCursors: new Map([
-      ['stale', forumHistoryCursor(90)], ['lagging-active', forumHistoryCursor(90)], ['future', forumHistoryCursor(130)],
+      ['stale', historyCursor(90)], ['lagging-active', historyCursor(90)], ['future', historyCursor(130)],
     ]),
     starterIds: new Set(['stale', 'lagging-active', 'future', 'orphan']),
   }
@@ -1927,16 +1968,14 @@ test('forum recovery compacts cursors outside the overlap without replaying old 
   assert.equal(target.postCursors.has('stale'), false)
   assert.equal(target.starterIds.has('stale'), false)
   assert.equal(target.starterIds.has('orphan'), false)
-  assert.deepEqual(target.postCursors.get('lagging-active'), forumHistoryCursor(90))
-  assert.deepEqual(target.postCursors.get('future'), forumHistoryCursor(130))
+  assert.deepEqual(target.postCursors.get('lagging-active'), historyCursor(90))
+  assert.deepEqual(target.postCursors.get('future'), historyCursor(130))
   assert.equal(target.postCursors.get('reactivated')?.at ?? target.scanFloor, 110)
   assert.throws(() => compactForumRecoveryState({}, [], 110), /Invalid Cloak/)
 })
 
-// A forum whose posts are listed newest first. History is read through the pinned SDK's own paging loop
-// (Client.pageHistory, which fetchMessages runs) over a wire that answers as Cloak's does: the oldest 25 rows strictly
-// after a millisecond. `times` gives each post's message times; by default one millisecond apart from `start`.
-const HISTORY_WIRE_ROWS = 25
+// A forum whose posts are listed newest first, its history read through sdkHistory. `times` gives each post's
+// message times; by default one millisecond apart from `start`.
 function recoveryForum(posts) {
   const histories = new Map(posts.map(({ postId, start, count, times }) => [postId,
     (times ?? Array.from({ length: count }, (_, index) => start + index)).map((at, index) => ({
@@ -1951,16 +1990,7 @@ function recoveryForum(posts) {
       })),
       hasMore: false,
     }),
-    fetchMessages: (_scope, _forum, options) => Client.prototype.pageHistory.call({
-      enqueue: (action) => action(),
-      transport: { request: async ([op, after, direction]) => {
-        assert.equal(op, Op.REQUEST_MORE_MESSAGES_FROM_CHANNEL)
-        assert.equal(direction, 2)
-        wireReads.push(after)
-        return histories.get(options.postId)
-          .filter((message) => message.createdAt.getTime() > after).slice(0, HISTORY_WIRE_ROWS)
-      } },
-    }, async () => (page) => page, Math.max(1, options.limit ?? 50), options, null),
+    fetchMessages: sdkHistory((options) => histories.get(options.postId), wireReads),
   }
 }
 
@@ -4981,6 +5011,29 @@ test('attachment downloads pass the supported 90-second signal and preserve time
   assert.equal('tooLarge' in attachmentFailureEnvelope(command.operationId, expired), false)
 })
 
+// SDK 0.7.1 leaves about three times a downloaded file as garbage, which an idle bridge would keep after Core's media
+// lease ends. The bridge collects it after the spool is written, and after a failed download, before it reports.
+test('an attachment download collects its garbage before it reports its outcome', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'cloak-download-'))
+  try {
+    const command = { operationId: '2e3891fa-54e1-468e-88be-16614c51f847', nativeId: 'file', scopeId: 'server' }
+    const spool = join(root, `${command.operationId}.attachment`)
+    const collected = []
+    const collect = () => collected.push(existsSync(spool) ? readFileSync(spool, 'utf8') : null)
+    let result = downloadAttachmentToSpool(command, { user: { id: 'bot' },
+      downloadAttachment: async () => ({ bytes: Buffer.from('file contents') }) }, root, collect)
+    assert.deepEqual(collected, [])
+    assert.deepEqual(await result, { type: 'attachment_result', operationId: command.operationId,
+      succeeded: true, retryable: false, byteLength: 13 })
+    assert.deepEqual(collected, ['file contents'])
+    await rm(spool)
+    result = await downloadAttachmentToSpool(command, { user: { id: 'bot' },
+      downloadAttachment: async () => ({ bytes: Buffer.alloc(INBOUND_ATTACHMENT_MAX_BYTES + 1) }) }, root, collect)
+    assert.equal(result.tooLarge, true)
+    assert.deepEqual(collected, ['file contents', null])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('DM and forum sends validate persisted native routes', async () => {
   const dm = sendFixture({ conversationKind: 'direct', conversationId: 'dm', scopeId: null,
     targetUserId: 'peer' })
@@ -5071,6 +5124,17 @@ async function invalidBridgeInput(payload, keepStdinOpen = false) {
     await closed
   }
 }
+
+// Core starts node with --expose-gc (CloakBridgeLauncher.BridgeArguments); without it a download's memory would
+// outlive its media lease, so a valid startup is refused before the bridge connects anywhere.
+test('a bridge started without exposed garbage collection refuses its startup', async () => {
+  const startup = { mode: 'runtime', token: 'a.b.secret', keystorePath: '/state/keys.json', mediaRoot: '/tmp/media',
+    commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS, inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES }
+  const { code, stdout } = await invalidBridgeInput(`${JSON.stringify(startup)}\n`, true)
+  assert.equal(code, 1)
+  assert.deepEqual(JSON.parse(stdout), { type: 'fatal', category: 'unavailable',
+    error: 'The Cloak bridge must run with node --expose-gc to return attachment download memory.' })
+})
 
 test('a fatal startup closes even while the supervisor keeps its stdin pipe open', async () => {
   const { code, stdout } = await invalidBridgeInput('{"mode":"invalid"}\n', true)
