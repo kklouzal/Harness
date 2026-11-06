@@ -88,6 +88,11 @@ async function handle(server, route, labels) {
   const reply = (body, status = 200) => { entry.status = status; return route.fulfill({ status, json: body }) }
   const empty = (status = 204) => { entry.status = status; return route.fulfill({ status }) }
   const unsafe = !['GET', 'HEAD'].includes(method)
+  // The session ends elsewhere (expiry, revocation) at the moment this page's logout arrives.
+  if (pathname === '/api/auth/logout' && server.endSessionBeforeLogout) {
+    server.endSessionBeforeLogout = false
+    server.signOut()
+  }
 
   if (!noContext.has(pathname) && server.account && context !== server.context)
     return reply({ error: 'This page belongs to an earlier session. Reload to continue.', code: 'session_context_mismatch' }, 409)
@@ -735,14 +740,10 @@ try {
     await check('signing out after the server already ended the session signs out, without claiming otherwise', async () => {
       await page.getByRole('button', { name: /^Profile/ }).click()
       await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor()
-      // Every request the page has started (the Profile read, the cancelled sign-in's provider reload) must settle first:
-      // one refused after the server-side sign-out would end the session by itself before the click, correctly, but that
-      // is not what this check is about.
-      for (let seen = -1; seen !== isolated.log.length;) {
-        seen = isolated.log.length
-        await new Promise((resolve) => setTimeout(resolve, 500))
-      }
-      isolated.signOut() // Expired or revoked elsewhere: the logout POST is refused, its token now belonging to no session.
+      // Expired or revoked elsewhere just as the person signs out: the logout POST is refused, its token now belonging
+      // to no session. Ending it any earlier lets the page's own next request (a poll, a stream reconnect) end the
+      // session first, which is correct but not what this check is about.
+      isolated.endSessionBeforeLogout = true
       await page.getByRole('button', { name: 'Sign out', exact: true }).click()
       await signInForm(page).waitFor()
       assert.equal(await page.getByText('You are still signed in').count(), 0)

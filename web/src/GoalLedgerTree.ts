@@ -55,8 +55,5 @@ export function GoalLedgerTree({ ledger, showFocus = true }: {
     showFocus && ledger.version === 3 && goals.some((goal) => goal.state === 'satisfied' || goal.state === 'cancelled')
       ? createElement('p', null, 'Satisfied and cancelled goals show their outcome only; Browse all goals lists their recorded details.') : null,
     ledger.historyAvailable ? createElement('p', null, 'Additional goals are available in goal history.') : null,
-    ledger.omittedGoalCount ? createElement('p', null, ledger.omittedGoalCount === 1
-      ? '1 additional goal is outside this working view.'
-      : `${ledger.omittedGoalCount} additional goals are outside this working view.`) : null,
   )
 }

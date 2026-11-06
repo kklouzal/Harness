@@ -433,7 +433,6 @@ const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger |
     if (!uuid(ledger.scopeId) || !isBoundedTrimmedText(ledger.focus, 1000) ||
         !(ledger.primaryGoalId == null || uuid(ledger.primaryGoalId)) ||
         !(ledger.historyAvailable === undefined || typeof ledger.historyAvailable === 'boolean') ||
-        !(ledger.omittedGoalCount === undefined || Number.isSafeInteger(ledger.omittedGoalCount) && (ledger.omittedGoalCount as number) >= 0) ||
         !Array.isArray(ledger.goals) || ledger.goals.length > 128 ||
         new TextEncoder().encode(JSON.stringify(ledger)).length > 1_048_576) return false
     const parents = new Map<string, string | null>()
