@@ -191,7 +191,7 @@ public sealed class SchemaVersionFourPostgreSqlTests
         await ExecuteAsync(cs, "DROP TABLE harness_schema_version");
         var unversioned = await Assert.ThrowsAsync<InvalidOperationException>(() => DatabaseInitializer.MigrateAsync(configuration, token));
         Assert.Contains("schema version is absent", unversioned.Message, StringComparison.Ordinal);
-        Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass('harness_schema_version') IS NOT NULL"));
+        Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass(format('%I.harness_schema_version', current_schema())) IS NOT NULL"));
     }
 
     // The schema's shape, independent of its name and of column numbers that dropped columns leave behind.
