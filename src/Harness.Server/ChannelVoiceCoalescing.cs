@@ -54,26 +54,15 @@ internal static class ChannelVoiceCoalescing
     ];
 
     internal const string SchemaSql = """
-        -- docs/channels.md#voice-turn-coalescing. On by default for voice bindings; the column is
-        -- added (and existing voice bindings turned on) once, so a later owner choice is kept.
+        -- docs/channels.md#voice-turn-coalescing. The owner chooses per voice binding.
+        ALTER TABLE channel_bindings ADD COLUMN IF NOT EXISTS voice_coalescing boolean NOT NULL DEFAULT FALSE;
+        -- Set by compare-and-set immediately before a reply's first audio reaches the bridge.
+        ALTER TABLE channel_voice_outbox ADD COLUMN IF NOT EXISTS first_audio_at timestamp with time zone;
         DO $voice_coalescing$ BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='channel_bindings'::regclass
-                AND attname='voice_coalescing' AND NOT attisdropped) THEN
-                ALTER TABLE channel_bindings ADD COLUMN voice_coalescing boolean NOT NULL DEFAULT FALSE;
-                UPDATE channel_bindings SET voice_coalescing=TRUE WHERE channel_mode='voice';
-            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='channel_bindings'::regclass
                 AND conname='channel_bindings_voice_coalescing_voice_check') THEN
                 ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_voice_coalescing_voice_check
                     CHECK (NOT voice_coalescing OR channel_mode='voice');
-            END IF;
-            -- Set by compare-and-set immediately before a reply's first audio reaches the bridge.
-            IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='channel_voice_outbox'::regclass
-                AND attname='first_audio_at' AND NOT attisdropped) THEN
-                ALTER TABLE channel_voice_outbox ADD COLUMN first_audio_at timestamp with time zone;
-                -- A delivery already playing before the marker existed may have been heard: marked
-                -- (at its claim), it is recovered as indeterminate and never superseded.
-                UPDATE channel_voice_outbox SET first_audio_at=updated_at WHERE status='playing';
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='channel_voice_outbox'::regclass
                 AND conname='channel_voice_outbox_first_audio_check') THEN
@@ -81,9 +70,6 @@ internal static class ChannelVoiceCoalescing
                     CHECK (first_audio_at IS NULL OR status IN ('playing','played','indeterminate'));
             END IF;
         END $voice_coalescing$;
-        -- A combined voice turn carries several inbound events; each one's run_id names the run that
-        -- finally carried it.
-        ALTER TABLE channel_inbound_events DROP CONSTRAINT IF EXISTS channel_inbound_events_run_id_key;
         -- One row per superseded voice turn: its id is the turn's runs.transcript_hidden_by, and
         -- generation counts the supersedes of the batch the combined turn carries.
         CREATE TABLE IF NOT EXISTS channel_voice_supersedes (

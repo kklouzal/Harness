@@ -33,49 +33,18 @@ internal static class ProviderDefaultRoles
 }
 
 /// <summary>
-/// The one migration from per-owner providers to the fixed scope: non-native rows become instance rows keeping their
-/// identifiers, generations and creator as attribution, native rows stay with their owner, and the composite foreign
-/// keys become simple keys plus the union check (spec 8.2, 19.3). It refuses, changing nothing, when historical owners
-/// hold configuration that would have to be chosen between (spec 19.1).
+/// The fixed provider scope (spec 8.2): instance rows and each owner's native rows, simple foreign keys plus the union
+/// checks, the instance defaults row, and the retirement and maintenance queues. Every migration reapplies it.
 /// </summary>
 internal static class ProviderScopeMigration
 {
-    private const string MigrationName = "provider-instance-scope-v1";
-
     internal const string StructureSql = """
-        DO $scope$
-        DECLARE item record;
-        BEGIN
-            FOR item IN SELECT conrelid::regclass AS relation, conname FROM pg_constraint
-                WHERE contype='f' AND confrelid='providers'::regclass AND cardinality(conkey)=2
-            LOOP
-                EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.relation, item.conname);
-            END LOOP;
-            FOR item IN SELECT conname FROM pg_constraint
-                WHERE contype='u' AND conrelid='providers'::regclass AND cardinality(conkey)=2
-            LOOP
-                EXECUTE format('ALTER TABLE providers DROP CONSTRAINT %I', item.conname);
-            END LOOP;
-            IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='provider_defaults'::regclass AND contype='p') THEN
-                ALTER TABLE provider_defaults DROP CONSTRAINT provider_defaults_pkey;
-            END IF;
-        END $scope$;
-        ALTER TABLE providers ALTER COLUMN owner_user_id DROP NOT NULL;
         -- Attribution only: the account that configured a shared service, never its owner (spec 9.4).
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS created_by_user_id uuid;
         -- Set when a removal is fenced: no new reference or dispatch, and the row goes once no owner depends on it.
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS retiring_at timestamptz;
-        ALTER TABLE provider_defaults ALTER COLUMN owner_user_id DROP NOT NULL;
-        ALTER TABLE provider_defaults ALTER COLUMN default_chat_provider_id DROP NOT NULL;
-        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_skill_learning_provider_id uuid;
         -- A role whose default was invalid at conversion stays unavailable, with no fallback, until an Administrator chooses one.
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS unavailable_default_roles text[] NOT NULL DEFAULT '{}';
-        DO $scope$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='provider_defaults'::regclass AND conname='provider_defaults_scope_key') THEN
-                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_scope_key UNIQUE NULLS NOT DISTINCT (owner_user_id);
-            END IF;
-        END $scope$;
         CREATE TABLE IF NOT EXISTS provider_maintenance_requests (
             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
             -- NULL: the instance defaults changed. Otherwise the shared provider whose configuration changed.
@@ -271,129 +240,9 @@ internal static class ProviderScopeMigration
     {
         await ExecuteAsync(StructureSql, connection, transaction, cancellationToken);
         await ExecuteAsync(SimpleKeysSql, connection, transaction, cancellationToken);
-        await ConvertRegistryImportsAsync(connection, transaction, cancellationToken);
-        if (!await AlreadyAppliedAsync(connection, transaction, cancellationToken))
-        {
-            await RefuseConflictsAsync(connection, transaction, cancellationToken);
-            await ConvertRowsAsync(connection, transaction, cancellationToken);
-            await using var mark = new NpgsqlCommand("INSERT INTO harness_schema_migrations (name) VALUES (@name) ON CONFLICT DO NOTHING", connection, transaction);
-            mark.Parameters.AddWithValue("name", MigrationName);
-            await mark.ExecuteNonQueryAsync(cancellationToken);
-        }
+        await ExecuteAsync("INSERT INTO provider_registry_imports (singleton) VALUES (TRUE) ON CONFLICT (singleton) DO NOTHING;",
+            connection, transaction, cancellationToken);
         await ExecuteAsync(RulesSql, connection, transaction, cancellationToken);
-    }
-
-    private static async Task<bool> AlreadyAppliedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM harness_schema_migrations WHERE name=@name)", connection, transaction);
-        command.Parameters.AddWithValue("name", MigrationName);
-        return await command.ExecuteScalarAsync(cancellationToken) is true;
-    }
-
-    /// <summary>What the migration would have to choose between; empty when one history, or several compatible ones, converts as it stands.</summary>
-    internal static async Task<IReadOnlyList<string>> FindConflictsAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, CancellationToken cancellationToken)
-    {
-        var defaults = string.Join(" UNION ALL ", ProviderDefaultRoles.Auxiliary
-            .Append(("default_chat_provider_id", ProviderDefaultRoles.InstanceChatRole))
-            .Select(role => $"""
-                SELECT '{role.Item2}' AS role, d.owner_user_id, d.{role.Item1} AS provider_id FROM provider_defaults d
-                JOIN providers p ON p.id=d.{role.Item1} AND p.type NOT IN ('codex', 'claude-code')
-                WHERE d.owner_user_id IS NOT NULL
-                """));
-        var sql = $"""
-            SELECT 'Shared provider name "' || min(p.name) || '" is configured by ' || count(DISTINCT p.owner_user_id) || ' accounts ('
-                || string_agg(DISTINCT p.owner_user_id::text, ', ') || ')'
-            FROM providers p
-            WHERE p.owner_user_id IS NOT NULL AND p.type NOT IN ('codex', 'claude-code')
-            GROUP BY lower(p.name) HAVING count(DISTINCT p.owner_user_id) > 1
-            UNION ALL
-            SELECT 'Default role "' || role || '" names different shared providers for ' || count(DISTINCT owner_user_id) || ' accounts ('
-                || string_agg(DISTINCT owner_user_id::text, ', ') || ')'
-            FROM ({defaults}) chosen
-            GROUP BY role HAVING count(DISTINCT provider_id) > 1
-            ORDER BY 1;
-            """;
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        var conflicts = new List<string>();
-        while (await reader.ReadAsync(cancellationToken)) conflicts.Add(reader.GetString(0));
-        return conflicts;
-    }
-
-    private static async Task RefuseConflictsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
-    {
-        var conflicts = await FindConflictsAsync(connection, transaction, cancellationToken);
-        if (conflicts.Count > 0)
-            throw new InstanceScopeConflictException(conflicts);
-    }
-
-    private static async Task ConvertRowsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
-    {
-        var sql = new System.Text.StringBuilder("""
-            UPDATE providers SET created_by_user_id=COALESCE(created_by_user_id, owner_user_id), owner_user_id=NULL
-            WHERE owner_user_id IS NOT NULL AND type NOT IN ('codex', 'claude-code');
-            -- Each scope keeps its own dense order, which registry mutations rely on.
-            UPDATE providers p SET display_order=ordered.position
-            FROM (SELECT id, row_number() OVER (PARTITION BY owner_user_id ORDER BY display_order, id) - 1 AS position FROM providers) ordered
-            WHERE p.id=ordered.id AND p.display_order<>ordered.position;
-            ALTER TABLE provider_defaults DISABLE TRIGGER USER;
-            INSERT INTO provider_defaults (owner_user_id) VALUES (NULL) ON CONFLICT (owner_user_id) DO NOTHING;
-
-            """);
-        foreach (var (column, role) in ProviderDefaultRoles.Auxiliary)
-        {
-            sql.Append($"""
-                UPDATE provider_defaults instance SET
-                    {column}=COALESCE(instance.{column}, (SELECT d.{column} FROM provider_defaults d
-                        JOIN providers p ON p.id=d.{column} AND p.owner_user_id IS NULL
-                        WHERE d.owner_user_id IS NOT NULL ORDER BY d.owner_user_id LIMIT 1)),
-                    unavailable_default_roles=CASE WHEN EXISTS (SELECT 1 FROM provider_defaults d
-                        JOIN providers p ON p.id=d.{column} AND p.owner_user_id IS NOT NULL WHERE d.owner_user_id IS NOT NULL)
-                        THEN array_append(instance.unavailable_default_roles, '{role}') ELSE instance.unavailable_default_roles END
-                WHERE instance.owner_user_id IS NULL;
-                UPDATE provider_defaults SET {column}=NULL WHERE owner_user_id IS NOT NULL AND {column} IS NOT NULL;
-
-                """);
-        }
-        sql.Append("""
-            -- A shared Chat default becomes the instance default; a native one stays its owner's preference (spec 19.3).
-            UPDATE provider_defaults instance SET default_chat_provider_id=COALESCE(instance.default_chat_provider_id,
-                (SELECT d.default_chat_provider_id FROM provider_defaults d
-                    JOIN providers p ON p.id=d.default_chat_provider_id AND p.owner_user_id IS NULL
-                    WHERE d.owner_user_id IS NOT NULL ORDER BY d.owner_user_id LIMIT 1))
-            WHERE instance.owner_user_id IS NULL;
-            DELETE FROM provider_defaults d USING providers p
-            WHERE d.owner_user_id IS NOT NULL AND p.id=d.default_chat_provider_id AND p.owner_user_id IS NULL;
-            ALTER TABLE provider_defaults ENABLE TRIGGER USER;
-            """);
-        await ExecuteAsync(sql.ToString(), connection, transaction, cancellationToken);
-    }
-
-    // One row for the instance. Each account's old flags merge: an import any account completed is complete.
-    private static async Task ConvertRegistryImportsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
-    {
-        await ExecuteAsync("""
-            DO $scope$
-            BEGIN
-                IF EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='provider_registry_imports'::regclass
-                    AND attname='owner_user_id' AND NOT attisdropped) THEN
-                    CREATE TEMP TABLE provider_registry_import_flags ON COMMIT DROP AS
-                        SELECT COALESCE(bool_or(chat_imported), FALSE) AS chat_imported,
-                               COALESCE(bool_or(goal_ledger_imported), FALSE) AS goal_ledger_imported,
-                               COALESCE(bool_or(compaction_imported), FALSE) AS compaction_imported,
-                               COALESCE(bool_or(embedding_imported), FALSE) AS embedding_imported
-                        FROM provider_registry_imports;
-                    DELETE FROM provider_registry_imports;
-                    ALTER TABLE provider_registry_imports DROP COLUMN owner_user_id;
-                    ALTER TABLE provider_registry_imports ADD COLUMN singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton);
-                    INSERT INTO provider_registry_imports (singleton, chat_imported, goal_ledger_imported, compaction_imported, embedding_imported)
-                    SELECT TRUE, chat_imported, goal_ledger_imported, compaction_imported, embedding_imported
-                    FROM provider_registry_import_flags;
-                    DROP TABLE provider_registry_import_flags;
-                END IF;
-            END $scope$;
-            INSERT INTO provider_registry_imports (singleton) VALUES (TRUE) ON CONFLICT (singleton) DO NOTHING;
-            """, connection, transaction, cancellationToken);
     }
 
     private static async Task ExecuteAsync(string sql, NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
@@ -401,13 +250,4 @@ internal static class ProviderScopeMigration
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
-}
-
-/// <summary>The operator must decide; the migration rolls back and the deployment stays closed (spec 19.1, 19.2).</summary>
-internal sealed class InstanceScopeConflictException(IReadOnlyList<string> conflicts) : InvalidOperationException(
-    "Instance configuration conversion refused; nothing was changed. These accounts hold conflicting configuration that would become shared, and choosing "
-    + "between them is an operator decision: " + string.Join("; ", conflicts) + ". Rename or remove the rows that should not become shared, or clear the "
-    + "conflicting defaults, using the database's migration credentials, then run the migration again.")
-{
-    internal IReadOnlyList<string> Conflicts { get; } = conflicts;
 }

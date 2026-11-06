@@ -40,8 +40,6 @@ internal sealed class SubagentStore(
             FOREIGN KEY(id,owner_user_id,child_conversation_id) REFERENCES runs(id,owner_user_id,conversation_id) ON DELETE CASCADE,
             CHECK(child_conversation_id <> parent_conversation_id)
         );
-        ALTER TABLE subagent_tasks ADD COLUMN IF NOT EXISTS cancellation_reason text;
-        ALTER TABLE subagent_tasks ADD COLUMN IF NOT EXISTS cleanup_error text;
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_scope_idx ON subagent_tasks(parent_execution_scope_id,created_at,id);
         CREATE INDEX IF NOT EXISTS subagent_tasks_unreported_idx ON subagent_tasks(created_at,id) WHERE reported_at IS NULL;
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_conversation_idx ON subagent_tasks(parent_conversation_id,created_at,id);
@@ -53,13 +51,6 @@ internal sealed class SubagentStore(
         -- A subagent's conversation does not outlive its task. This fires after the deleting statement, because a
         -- statement deleting a parent and its child together (an agent's or account's whole history) cannot have
         -- a BEFORE trigger of its own remove a row it has yet to reach: PostgreSQL refuses with 27000.
-        DROP TRIGGER IF EXISTS harness_delete_subagent_conversations_trigger ON conversations;
-        DO $superseded$ BEGIN
-            IF EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'harness_delete_subagent_conversations'
-                    AND pronamespace = current_schema()::regnamespace) THEN
-                DROP FUNCTION harness_delete_subagent_conversations();
-            END IF;
-        END $superseded$;
         CREATE OR REPLACE FUNCTION harness_delete_subagent_conversation() RETURNS trigger LANGUAGE plpgsql AS $body$
         BEGIN
             DELETE FROM conversations WHERE id=OLD.child_conversation_id AND owner_user_id=OLD.owner_user_id;

@@ -204,8 +204,8 @@ public sealed class ConversationWakePostgreSqlTests
             await connection.OpenAsync(token);
             await using (var setup = new NpgsqlCommand("""
                 INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,
-                    max_run_duration_seconds,one_shot,one_shot_run_id,schedule_offset_seconds,next_run_at)
-                VALUES(@job,@owner,@agent,@conversation,'One shot parent',60,60,true,@run,0,clock_timestamp());
+                    max_run_duration_seconds,one_shot,one_shot_run_id,next_run_at)
+                VALUES(@job,@owner,@agent,@conversation,'One shot parent',60,60,true,@run,clock_timestamp());
                 UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
                 """, connection))
             {

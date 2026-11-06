@@ -213,6 +213,20 @@ internal static class AccountDirectory
     internal static Task<IReadOnlyList<Guid>> ActiveOwnersAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM users WHERE state = 'active' ORDER BY id", cancellationToken);
 
+    /// <summary>
+    /// Active owners with queued runs, queued background jobs or undelivered wakes: one statement through a narrow
+    /// definer function (SystemProjections), so an idle claim poll does not open a transaction per account. The list is
+    /// a snapshot like <see cref="ActiveOwnersAsync"/>; each claim still holds its owner's account row.
+    /// </summary>
+    internal static Task<IReadOnlyList<Guid>> OwnersWithQueuedRunsAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_queued_runs() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithQueuedExecJobsAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_queued_exec_jobs() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithPendingWakesAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_pending_wakes() AS id ORDER BY id", cancellationToken);
+
     /// <summary>Every owner in any state, for settlement, retention and deletion maintenance only.</summary>
     internal static Task<IReadOnlyList<Guid>> AllOwnersAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM users ORDER BY id", cancellationToken);

@@ -55,13 +55,6 @@ internal static partial class CodingSchema
         ALTER TABLE projects ADD COLUMN IF NOT EXISTS storage_compatibility jsonb
             CHECK (storage_compatibility IS NULL OR jsonb_typeof(storage_compatibility) = 'object');
         DO $project_storage_kind$ BEGIN
-            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'projects'::regclass
-                AND conname = 'projects_storage_kind_check'
-                AND pg_get_constraintdef(oid) NOT LIKE '%smb%') THEN
-                ALTER TABLE projects DROP CONSTRAINT projects_storage_kind_check;
-                ALTER TABLE projects ADD CONSTRAINT projects_storage_kind_check
-                    CHECK (storage_kind IN ('local', 'nfs', 'smb'));
-            END IF;
             IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'projects'::regclass
                 AND conname = 'projects_storage_settings_kind_check') THEN
                 ALTER TABLE projects ADD CONSTRAINT projects_storage_settings_kind_check
@@ -96,15 +89,6 @@ internal static partial class CodingSchema
             CHECK (merge_commit IS NULL OR merge_commit ~ '{{ShaPattern}}');
         ALTER TABLE project_branches ADD COLUMN IF NOT EXISTS notified_tip text
             CHECK (notified_tip IS NULL OR notified_tip ~ '{{ShaPattern}}');
-        DO $project_branch_status$ BEGIN
-            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_branches'::regclass
-                AND conname = 'project_branches_status_check'
-                AND pg_get_constraintdef(oid) NOT LIKE '%merged%') THEN
-                ALTER TABLE project_branches DROP CONSTRAINT project_branches_status_check;
-                ALTER TABLE project_branches ADD CONSTRAINT project_branches_status_check
-                    CHECK (status IN ('active', 'abandoned', 'merged'));
-            END IF;
-        END $project_branch_status$;
 
         CREATE TABLE IF NOT EXISTS coding_conversations (
             conversation_id uuid PRIMARY KEY,
@@ -130,15 +114,6 @@ internal static partial class CodingSchema
         ALTER TABLE coding_conversations ADD COLUMN IF NOT EXISTS git_operation_id uuid;
         ALTER TABLE projects ADD COLUMN IF NOT EXISTS renaming_default_branch text;
         ALTER TABLE projects ADD COLUMN IF NOT EXISTS deletion_claimed_at timestamptz;
-        DO $worktree_claim_states$ BEGIN
-            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_branches'::regclass
-                AND conname = 'project_branches_worktree_state_check'
-                AND pg_get_constraintdef(oid) NOT LIKE '%removing%') THEN
-                ALTER TABLE project_branches DROP CONSTRAINT project_branches_worktree_state_check;
-                ALTER TABLE project_branches ADD CONSTRAINT project_branches_worktree_state_check
-                    CHECK (worktree_state IN ('pending', 'present', 'removing', 'reclaiming', 'removed'));
-            END IF;
-        END $worktree_claim_states$;
 
         CREATE TABLE IF NOT EXISTS coding_checkpoints (
             id uuid PRIMARY KEY,
@@ -204,8 +179,6 @@ internal static partial class CodingSchema
             due_at timestamptz NOT NULL,
             lease_id uuid,
             lease_expires_at timestamptz,
-            attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-            last_started_at timestamptz,
             last_completed_at timestamptz,
             last_error text CHECK (last_error IS NULL OR char_length(last_error) <= {{MaximumDiagnosticMessageLength}}),
             result jsonb,
@@ -213,6 +186,8 @@ internal static partial class CodingSchema
             CHECK ((lease_id IS NULL) = (lease_expires_at IS NULL))
         );
         CREATE INDEX IF NOT EXISTS coding_maintenance_due_idx ON coding_maintenance(due_at);
+        -- Schema 4: written, never read.
+        ALTER TABLE coding_maintenance DROP COLUMN IF EXISTS attempts, DROP COLUMN IF EXISTS last_started_at;
 
         CREATE TABLE IF NOT EXISTS coding_diagnostics (
             id uuid PRIMARY KEY,

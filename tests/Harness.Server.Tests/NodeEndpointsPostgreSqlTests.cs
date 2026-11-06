@@ -175,8 +175,8 @@ public sealed class NodeEndpointsPostgreSqlTests
         await using var rig = await RigAsync();
         var device = await rig.DeviceAsync("dev-01");
         await rig.SqlAsync("""
-            INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,isolated,one_shot,schedule_offset_seconds,next_run_at,node_id)
-            VALUES(gen_random_uuid(),@owner,@agent,@conversation,'p',3600,60,FALSE,FALSE,0,clock_timestamp()+interval '1 day',@device);
+            INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,isolated,one_shot,next_run_at,node_id)
+            VALUES(gen_random_uuid(),@owner,@agent,@conversation,'p',3600,60,FALSE,FALSE,clock_timestamp()+interval '1 day',@device);
             """, ("device", device));
         var cron = await rig.SelectionAsync();
         Assert.Equal("cron", cron.GetProperty("source").GetString());

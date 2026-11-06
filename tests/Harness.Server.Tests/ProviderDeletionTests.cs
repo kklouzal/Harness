@@ -103,9 +103,9 @@ public sealed class ProviderDeletionTests
         var channel = await fixture.CreateConversation();
         await fixture.Execute("""
             INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt,
-                interval_seconds, max_run_duration_seconds, schedule_offset_seconds, next_run_at, revision)
+                interval_seconds, max_run_duration_seconds, next_run_at, revision)
             VALUES (gen_random_uuid(), @owner, @scheduled_agent, @scheduled, 'Scheduled work',
-                3600, 600, 0, clock_timestamp() + interval '1 day', 7);
+                3600, 600, clock_timestamp() + interval '1 day', 7);
             INSERT INTO channel_accounts (id, state_namespace, name, type, authentication_state)
             VALUES (@account, @owner, 'Account', 'test', 'not_required');
             INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id,
@@ -236,9 +236,9 @@ public sealed class ProviderDeletionTests
         var conversation = await fixture.CreateConversation();
         await fixture.Execute("""
             INSERT INTO cron_jobs (id, owner_user_id, agent_id, conversation_id, prompt,
-                interval_seconds, max_run_duration_seconds, schedule_offset_seconds, next_run_at)
+                interval_seconds, max_run_duration_seconds, next_run_at)
             VALUES (gen_random_uuid(), @owner, @agent, @conversation, 'Scheduled work',
-                3600, 600, 0, clock_timestamp() + interval '1 day')
+                3600, 600, clock_timestamp() + interval '1 day')
             """, ("agent", conversation.AgentId), ("conversation", conversation.Id));
         await using (var editor = new NpgsqlConnection(fixture.ConnectionString))
         {

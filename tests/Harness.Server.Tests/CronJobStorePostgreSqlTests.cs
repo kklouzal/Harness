@@ -560,7 +560,6 @@ public sealed partial class CronJobStorePostgreSqlTests
                     SELECT count(*)
                     FROM cron_jobs
                     WHERE owner_user_id=@owner_user_id
-                      AND schedule_offset_seconds=0
                       AND next_run_at=@next_run_at;
                     """, connection);
                 schedules.Parameters.AddWithValue("owner_user_id", owner.Id);

@@ -430,9 +430,9 @@ public sealed class CronJobRetirementWorkerTests
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,started_at,completed_at)
                     SELECT run,@owner,conversation,'succeeded',@created,@created,@created FROM retirement_seed;
                 INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,
-                    max_run_duration_seconds,isolated,one_shot,one_shot_run_id,schedule_offset_seconds,
+                    max_run_duration_seconds,isolated,one_shot,one_shot_run_id,
                     next_run_at,created_at,updated_at)
-                    SELECT job,@owner,@agent,conversation,'Done',60,60,false,true,run,0,@created,
+                    SELECT job,@owner,@agent,conversation,'Done',60,60,false,true,run,@created,
                         @created+CASE WHEN ordinal=0 THEN interval '0' ELSE interval '1 microsecond' END,
                         @created+CASE WHEN ordinal=0 THEN interval '0' ELSE interval '1 microsecond' END
                     FROM retirement_seed;

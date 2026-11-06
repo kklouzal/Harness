@@ -199,7 +199,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task MultiUserSchemaFreshAndLegacyUpgradeKeepFalseDefaultAndGroupOnlyInvariant()
+    public async Task MultiUserSchemaKeepsFalseDefaultAndGroupOnlyInvariant()
     {
         var baseConnection = PostgreSqlFactAttribute.ConnectionString!;
         var schema = $"multi_user_schema_{Guid.NewGuid():N}";
@@ -255,26 +255,6 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await AssertMultiUserColumnsAsync(connection);
             Assert.False(await ReadStoredMultiUserAsync(connection, groupId));
             Assert.False(await ReadStoredMultiUserAsync(connection, directId));
-            // A legacy database: none of the multi-user columns exist yet.
-            await using (var legacy = new NpgsqlCommand("""
-                ALTER TABLE channel_bindings DROP COLUMN multi_user CASCADE;
-                ALTER TABLE channel_inbound_events DROP COLUMN sender_label CASCADE;
-                ALTER TABLE runs DROP COLUMN multi_user_channel CASCADE;
-                DROP FUNCTION harness_multi_user_conversation(uuid, uuid);
-                """, connection))
-                await legacy.ExecuteNonQueryAsync();
-            await TestDatabase.InitializeAsync(configuration);
-            await AssertMultiUserColumnsAsync(connection);
-            // A database from before usernames in labels: the 64-character bound widens once.
-            await using (var earlier = new NpgsqlCommand("""
-                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_sender_label_check;
-                ALTER TABLE channel_inbound_events DROP COLUMN native_user_name;
-                ALTER TABLE channel_inbound_events ADD CONSTRAINT channel_inbound_events_sender_label_check
-                    CHECK (sender_label IS NULL OR char_length(sender_label) <= 64);
-                """, connection))
-                await earlier.ExecuteNonQueryAsync();
-            await TestDatabase.InitializeAsync(configuration);
-            await TestDatabase.InitializeAsync(configuration);
             await using (var definitions = new NpgsqlCommand("""
                 SELECT string_agg(pg_get_constraintdef(oid), ' | ' ORDER BY conname) FROM pg_constraint
                 WHERE conrelid='channel_inbound_events'::regclass

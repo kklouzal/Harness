@@ -329,7 +329,7 @@ internal sealed partial class MemoryMaintenanceStore
             WHERE run.id = candidate.id
             RETURNING run.id, run.owner_user_id, run.agent_id, run.conversation_id,
                       run.kind,
-                      run.cutoff_at, run.cursor_path, run.provider_calls,
+                      run.cutoff_at, run.provider_calls,
                       run.processed_count, run.skipped_count, run.attempts, run.lease_id,
                       run.target_revision, run.target_page_count, run.provider_call_limit,
                       run.database_pages, run.candidate_count, run.ambiguous_count,
@@ -347,13 +347,13 @@ internal sealed partial class MemoryMaintenanceStore
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
             reader.IsDBNull(3) ? null : reader.GetGuid(3),
             reader.GetString(4) == "dream" ? MaintenanceKind.Dream : MaintenanceKind.Consolidate,
-            reader.GetDateTime(5), reader.IsDBNull(6) ? null : reader.GetString(6),
-            reader.GetInt32(7), reader.GetInt32(8), reader.GetInt32(9),
-            reader.GetInt32(10), reader.GetGuid(11),
-            reader.IsDBNull(12) ? null : reader.GetInt64(12), reader.GetInt32(13),
-            reader.GetInt32(14), reader.GetInt32(15), reader.GetInt32(16),
-            reader.GetInt32(17), reader.GetInt32(18), reader.GetBoolean(19),
-            reader.GetBoolean(20));
+            reader.GetDateTime(5),
+            reader.GetInt32(6), reader.GetInt32(7), reader.GetInt32(8),
+            reader.GetInt32(9), reader.GetGuid(10),
+            reader.IsDBNull(11) ? null : reader.GetInt64(11), reader.GetInt32(12),
+            reader.GetInt32(13), reader.GetInt32(14), reader.GetInt32(15),
+            reader.GetInt32(16), reader.GetInt32(17), reader.GetBoolean(18),
+            reader.GetBoolean(19));
     }
 
     internal async Task<DreamMessageBatch> LoadDreamMessageBatchAsync(
@@ -978,7 +978,8 @@ internal sealed partial class MemoryMaintenanceStore
                 WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
                   AND page.revision <= @target_revision
                   AND (state.page_id IS NULL OR state.indexed_revision <> page.revision)
-                ORDER BY page.revision, page.id
+                -- Revisions are unique within an agent's Wiki: the unique index's own order.
+                ORDER BY page.revision
                 FOR SHARE OF page
                 LIMIT @limit
             ), indexed AS (
@@ -1637,7 +1638,7 @@ internal sealed partial class MemoryMaintenanceStore
             : TransitionAsync(run, """
             UPDATE memory_maintenance_runs
             SET status = 'succeeded', completed_at = clock_timestamp(), locked_at = NULL,
-                lease_id = NULL, cursor_path = NULL, attempts = 0, last_error = NULL,
+                lease_id = NULL, attempts = 0, last_error = NULL,
                 updated_at = clock_timestamp()
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
               AND status = 'processing' AND lease_id = @lease_id;
@@ -1665,7 +1666,7 @@ internal sealed partial class MemoryMaintenanceStore
             WITH completed AS (
                 UPDATE memory_maintenance_runs
                 SET status='succeeded', completed_at=clock_timestamp(), locked_at=NULL,
-                    lease_id=NULL, cursor_path=NULL, attempts=0, last_error=NULL,
+                    lease_id=NULL, attempts=0, last_error=NULL,
                     consolidation_complete=TRUE, updated_at=clock_timestamp()
                 WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
                   AND kind='consolidate' AND status='processing' AND lease_id=@lease_id
@@ -2404,7 +2405,7 @@ internal sealed partial class MemoryMaintenanceStore
     internal sealed record MaintenanceRun(
         Guid Id, Guid OwnerUserId, Guid AgentId, Guid? ConversationId,
         MaintenanceKind Kind,
-        DateTime CutoffAt, string? CursorPath, int ProviderCalls,
+        DateTime CutoffAt, int ProviderCalls,
         int ProcessedCount, int SkippedCount, int Attempts, Guid LeaseId,
         long? TargetRevision = null, int TargetPageCount = 0,
         int ProviderCallLimit = BaselineConsolidationProviderCalls,
@@ -2415,9 +2416,9 @@ internal sealed partial class MemoryMaintenanceStore
     {
         internal MaintenanceRun(
             Guid id, Guid ownerUserId, Guid agentId, MaintenanceKind kind,
-            DateTime cutoffAt, string? cursorPath, int providerCalls,
+            DateTime cutoffAt, int providerCalls,
             int processedCount, int skippedCount, int attempts, Guid leaseId)
-            : this(id, ownerUserId, agentId, null, kind, cutoffAt, cursorPath,
+            : this(id, ownerUserId, agentId, null, kind, cutoffAt,
                 providerCalls, processedCount, skippedCount, attempts, leaseId)
         {
         }
