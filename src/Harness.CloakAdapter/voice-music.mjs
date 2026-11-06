@@ -23,9 +23,8 @@ export const MUSIC_MAX_BYTES = 96 * 1024 * 1024
 const MUSIC_FORMAT = 'bestaudio[abr<=96]/bestaudio/best'
 const MUSIC_DOWNLOAD_TIMEOUT_MS = 10 * 60_000
 const MUSIC_LIST_TIMEOUT_MS = 2 * 60_000
-// Playlist reads running at once, counted until their yt-dlp has exited (an abandoned one too):
-// each is a process, and every /playlist message would otherwise start another.
-// yt-dlp lookups (playlist reads and searches) at once.
+// yt-dlp lookups (playlist reads and searches) running at once, counted until their yt-dlp has
+// exited (an abandoned one too): each is a process, and every request would otherwise start another.
 const MUSIC_LOOKUPS_MAX = 2
 const MUSIC_SEARCH_TIMEOUT_MS = 60_000
 // Recent tracks that could not play, kept for the agent's status (cloak_music).
@@ -602,8 +601,9 @@ export function createVoiceMix(music) {
 }
 
 // One queue for the server whose voice channel the bot is in. Dependencies:
-// - media(): { serverId, player, current(), takeQueuedMs() } while voice media is ready, else null.
-//   takeQueuedMs() drops the PCM still queued in the native source and returns its duration.
+// - media(): { serverId, player, current(), queuedMs(), takeQueuedMs() } while voice media is ready,
+//   else null. queuedMs() is the duration of the PCM still queued in the native source;
+//   takeQueuedMs() drops it and returns that duration.
 // - download(videoId, signal), decode(path, offsetSeconds, gain) and
 //   listPlaylist(playlistId, limit, signal) as above; volume(serverId).
 // - removeFile(path); onError(reason) for failures nobody can be told about.

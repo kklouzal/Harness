@@ -448,6 +448,40 @@ test('a failed WAV write removes the partial file it left, and never one it did 
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+test('with onDropped, an unwritable utterance is dropped and receiving goes on', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'harness-voice-spool-'))
+  try {
+    const speakerEpoch = {}
+    const fence = () => ({ sessionId: 'session', speakerEpoch })
+    const path = join(root, 'utterance.wav')
+    const budget = new PcmBufferBudget()
+    const dropped = []
+    let published = false
+    // A full disk: the partial file is removed, the utterance is reported and dropped, nothing throws.
+    assert.equal(await prepareVoiceUtteranceSpool(path, Buffer.alloc(6_400), budget, fence,
+      () => { published = true }, { onDropped: (reason) => dropped.push(reason.code), write: async (target, bytes, options) => {
+        await writeFile(target, bytes.subarray(0, 100), options)
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      } }), null)
+    assert.deepEqual(dropped, ['ENOSPC'])
+    assert.equal(published, false)
+    assert.equal(budget.retainedBytes, 0)
+    await assert.rejects(stat(path), { code: 'ENOENT' })
+    // The next utterance is written and published as usual.
+    assert.equal(await prepareVoiceUtteranceSpool(path, Buffer.alloc(6_400), budget, fence,
+      () => { published = true }, { onDropped: (reason) => dropped.push(reason.code) }), 'session')
+    assert.equal(published, true)
+    // Ownership left unknown still fails the stream: a cleanup that failed, or a file not ours.
+    await assert.rejects(prepareVoiceUtteranceSpool(join(root, 'other.wav'), Buffer.alloc(6_400), budget, fence,
+      () => {}, { onDropped: () => dropped.push('unexpected'),
+        write: async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }) },
+        remove: async () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }) } }), AggregateError)
+    await assert.rejects(prepareVoiceUtteranceSpool(path, Buffer.alloc(6_400), budget, fence,
+      () => {}, { onDropped: () => dropped.push('unexpected') }), { code: 'EEXIST' })
+    assert.deepEqual(dropped, ['ENOSPC'])
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 test('an unreadable roster or access decision never breaks a lifecycle transition', async () => {
   let roster = [{ userId: 'allowed' }]
   let accessThrows = false

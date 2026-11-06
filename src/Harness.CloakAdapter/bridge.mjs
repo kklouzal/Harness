@@ -115,6 +115,8 @@ const voiceStatusQueue = createBoundedSerialQueue(16)
 // Activity-state writes ("Thinking…" on the bot's member row and voice tile); the SDK paces them.
 const botStateQueue = createBoundedSerialQueue(16)
 const playbackStatusQueue = createBoundedSerialQueue(16)
+// Every command queue: shutdown closes their admission and joins their admitted work.
+const commandQueues = [sendQueue, directoryQueue, voiceQueue, voiceStatusQueue, botStateQueue, playbackStatusQueue]
 let quiescing = null
 let shutdownTask = null
 let credentialToRedact = null
@@ -139,6 +141,14 @@ let musicPlaylists = null
 let musicSearch = null
 let musicDescribe = null
 const handledMusicMessages = new Set()
+// Music commands and agent music actions still running: shutdown joins them before the client goes
+// (their searches are aborted and their lookups abandoned by then), so no reply or result is lost.
+const musicOperations = new Set()
+function trackMusicOperation(operation) {
+  const settled = Promise.resolve(operation).catch(reason => emit({ type: 'error', error: safeError(reason) }))
+  musicOperations.add(settled)
+  void settled.finally(() => musicOperations.delete(settled))
+}
 // The SDK membership (VoiceConnection object) the current media was attached for.
 let voiceMediaConnection = null
 let voiceNativeOwner = null
@@ -150,15 +160,15 @@ let voiceDecoder = null
 let voiceCaptureRoom = null
 let voiceCaptureGeneration = 0
 let voiceCaptureReady = false
-// Per-speaker voice receive counters, reported to Core as 'diagnostic' events when they change
-// (counts and identities only, never audio or text).
+// Per-speaker voice receive counters of the current attachment, reported to Core as 'diagnostic'
+// events when they change (counts and identities only, never audio or text).
 const voiceDiagnostics = new Map()
 let voiceDiagnosticsReported = ''
 let voiceDiagnosticsTimer = null
 export function countVoiceDiagnostic(kind, identity = '-') {
   const key = `${kind}:${identity}`
   voiceDiagnostics.set(key, (voiceDiagnostics.get(key) ?? 0) + 1)
-  if (voiceDiagnosticsTimer === null && voiceDiagnostics.size <= 512) {
+  if (voiceDiagnosticsTimer === null) {
     voiceDiagnosticsTimer = setInterval(reportVoiceDiagnostics, 30_000)
     voiceDiagnosticsTimer.unref?.()
   }
@@ -300,6 +310,21 @@ function startVoiceReceiveRepair(session, connection, room, speakerAllowed) {
 function emitVoiceEvent(kind, connection, fields = {}) {
   emit({ type: 'voice_event', kind, scopeId: connection?.serverId ?? null,
     conversationId: connection?.channelId ?? null, occurredAt: new Date().toISOString(), ...fields })
+}
+// Receive state belongs to one attachment: its counters are reported, then everything per speaker
+// is forgotten, so the maps stay bounded by one membership's speakers, a repair backoff never
+// carries into the next session, and speech heard before a detach never holds a later reply.
+function resetVoiceReceiveState() {
+  reportVoiceDiagnostics()
+  voiceDiagnostics.clear()
+  voiceDiagnosticsReported = ''
+  voiceLevels.clear()
+  voiceLastFrameAt.clear()
+  voiceLastLoudAt.clear()
+  voiceSubscribedAt.clear()
+  voiceRepairBackoff.clear()
+  voiceRoomSpeakers = new Set()
+  voiceRoomSpeechAt = Number.NEGATIVE_INFINITY
 }
 function reportVoiceDiagnostics() {
   for (const [identity, peak] of voiceLevels) voiceDiagnostics.set(`peak:${identity}`, peak)
@@ -763,12 +788,12 @@ function validInboundAttachmentLimit(maxBytes) {
   return Number.isSafeInteger(maxBytes) && maxBytes >= 1 && maxBytes <= MAX_INBOUND_ATTACHMENT_LIMIT_BYTES
 }
 
+// Install the startup-validated limits; start() and the tests both go through these.
 export function configureInboundAttachmentLimit(maxBytes) {
   if (!validInboundAttachmentLimit(maxBytes)) throw new Error('Invalid Cloak inbound attachment limit.')
   inboundAttachmentMaxBytes = maxBytes
 }
 
-// Installs the startup-validated limits; tests install them the same way.
 export function configureOutboundAttachmentLimits(limits) {
   if (!validOutboundAttachmentLimits(limits))
     throw new Error('Invalid Cloak outbound attachment limits.')
@@ -1517,6 +1542,9 @@ export function createBindingRuntime(activeClient, {
             .filter((target) => target.threadId !== null)
             .map((target) => normalizedCloakId(target.conversationId))).size)
         for (let scopeIndex = 0; scopeIndex < scopes.length; scopeIndex++) {
+          // A stop or disconnect discards whatever the rest of the batch would observe; reconnecting
+          // probes again.
+          if (stopped || !connected) break
           const scopeId = scopes[scopeIndex]
           const normalizedScopeId = normalizedCloakId(scopeId)
           const generation = visibilityGeneration
@@ -2172,6 +2200,7 @@ async function detachVoiceMedia() {
   voiceReceiveError = null
   voiceDecoder = null
   voiceCaptureRoom = null
+  if (session) resetVoiceReceiveState()
   if (failures.length) throw new AggregateError(failures, 'Cloak voice detach completed with an operation failure.')
 }
 
@@ -3073,9 +3102,13 @@ export async function refreshAllowedVoiceSubscriptions(session, speakerAllowed, 
 // File preparation may suspend across both room changes and participant
 // depart/rejoin. Retire an invalidated complete WAV before publishing ingress;
 // the allowed identity alone does not prove the same membership still owns it.
+// With onDropped, a write that failed and left nothing behind (ENOSPC, EIO) loses only this
+// utterance: onDropped(reason) reports it and the result is null, so receiving goes on. A failed
+// cleanup or an existing file (EEXIST) still rejects: the spool's ownership is then unknown.
 export async function prepareVoiceUtteranceSpool(path, pcm, bufferBudget, readFence, publish, {
   write = writeFile,
   remove = unlink,
+  onDropped = null,
 } = {}) {
   const admitted = readFence()
   if (!admitted?.sessionId || !admitted.speakerEpoch) {
@@ -3087,14 +3120,16 @@ export async function prepareVoiceUtteranceSpool(path, pcm, bufferBudget, readFe
   catch (reason) {
     // A failed write (ENOSPC, EIO) can leave the partial file it created; never publish or keep
     // it. EEXIST means this write created nothing, so the existing file is not ours to remove.
-    if (reason?.code !== 'EEXIST') {
-      try { await remove(path) }
-      catch (cleanup) {
-        if (cleanup?.code !== 'ENOENT')
-          throw new AggregateError([reason, cleanup], 'Cloak voice spool write and its cleanup failed.')
-      }
+    if (reason?.code === 'EEXIST') throw reason
+    try { await remove(path) }
+    catch (cleanup) {
+      if (cleanup?.code !== 'ENOENT')
+        throw new AggregateError([reason, cleanup], 'Cloak voice spool write and its cleanup failed.')
     }
-    throw reason
+    if (onDropped === null) throw reason
+    countVoiceDiagnostic('spool-write-failed')
+    onDropped(reason)
+    return null
   }
   finally { bufferBudget.release(pcm.length + 44) }
   const current = readFence()
@@ -3122,7 +3157,8 @@ async function spoolVoiceUtterance(session, connection, identity, pcm, bufferBud
   await prepareVoiceUtteranceSpool(path, pcm, bufferBudget, () =>
     session === voiceMedia && voiceRuntime?.speakerAllowed(connection, identity) === true
       ? { sessionId: voiceContext?.currentId(), speakerEpoch: voiceRuntime.speakerEpoch(identity) }
-      : null, sessionId => emit(voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, nameResolver)))
+      : null, sessionId => emit(voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, nameResolver)),
+  { onDropped: reason => emit({ type: 'error', error: `A voice utterance could not be written and was dropped: ${safeError(reason)}` }) })
 }
 
 // The speaker's visible name comes from the cache only: no lookup can delay the utterance.
@@ -5675,7 +5711,7 @@ async function handleMusicCommand(msg, command) {
       await reply(`Volume set to ${command.level}/10.`)
     }
   } catch (reason) {
-    await reply(`Couldn't do that: ${reason?.message ?? 'unknown error'}`)
+    await reply(`Couldn't do that: ${safeError(reason)}`)
   }
 }
 
@@ -5923,7 +5959,7 @@ function quiesce() {
   nameResolver?.close()
   const runtimes = [bindingRuntime, threadRecoveryRuntime, voiceRuntime, forumRuntime].filter(Boolean)
   for (const runtime of runtimes) runtime.stop()
-  for (const queue of [sendQueue, directoryQueue, voiceQueue, voiceStatusQueue, playbackStatusQueue]) queue.close()
+  for (const queue of commandQueues) queue.close()
   const activeClient = client
   mediaCommandRuntime?.close()
   invalidateMediaCaptures('Cloak account is shutting down.')
@@ -5938,8 +5974,8 @@ function quiesce() {
     // keystore through completion; queued work is explicitly not dispatched.
     const joined = await Promise.allSettled([
       ...runtimes.map(runtime => runtime.settled()),
-      sendQueue.settled(), directoryQueue.settled(), directoryRuntime?.settled(), voiceQueue.settled(), voiceStatusQueue.settled(), playbackStatusQueue.settled(),
-      mediaCommandRuntime?.settled(), inboundLane?.settled(), musicClosed, musicVolumes?.settled(),
+      ...commandQueues.map(queue => queue.settled()), directoryRuntime?.settled(),
+      mediaCommandRuntime?.settled(), inboundLane?.settled(), musicClosed, musicVolumes?.settled(), ...musicOperations,
     ])
     for (const result of joined) if (result.status === 'rejected') failures.push(result.reason)
     try { await mediaCaptureLoading; await mediaCaptureRuntime?.cleanup() }
@@ -5979,8 +6015,8 @@ async function start(raw) {
   seedNativeObservedAt(config.nativeObservedAtFloor)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
-  outboundAttachmentLimits = config.outboundAttachmentLimits
-  inboundAttachmentMaxBytes = config.inboundAttachmentMaxBytes
+  configureOutboundAttachmentLimits(config.outboundAttachmentLimits)
+  configureInboundAttachmentLimit(config.inboundAttachmentMaxBytes)
   if (config.mode === 'runtime') await startMusic(config)
   const names = new VisibleNameCache()
   mediaCommandRuntime = createMediaCommandRuntime({
@@ -6265,9 +6301,8 @@ async function start(raw) {
   activeClient.on('voiceConnectionState', observeVoiceContext)
   activeClient.on('voiceKeyUpdate', ({ serverId }) => {
     countVoiceDiagnostic('key-update')
-    const keyConnection = activeClient.voiceConnection()
-    if (keyConnection?.serverId === serverId) emitVoiceEvent('key_update', keyConnection)
     const observed = activeClient.voiceConnection()
+    if (observed?.serverId === serverId) emitVoiceEvent('key_update', observed)
     if (!voiceMedia || !observed || observed.serverId !== serverId) return
     invalidateMediaCaptures('Cloak voice keys changed.')
     interruptVoicePlayback()
@@ -6280,12 +6315,10 @@ async function start(raw) {
       }
       catch (reason) {
         emit({ type: 'error', error: safeError(reason) })
+        // Rejoin the same room with fresh media, as a join command would (roster refresh included).
         const channelId = connection.channelId
         await leaveVoiceSession(activeClient)
-        const replacement = await activeClient.joinVoice(serverId, channelId, {
-          muted: false, deafened: false,
-        })
-        await attachVoiceMedia(replacement)
+        await ensureVoiceSession(activeClient, { scopeId: serverId, conversationId: channelId })
       }
     }).catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   })
@@ -6460,7 +6493,7 @@ async function start(raw) {
         if (!handledMusicMessages.has(msg.messageId)) {
           handledMusicMessages.add(msg.messageId)
           if (handledMusicMessages.size > 256) handledMusicMessages.delete(handledMusicMessages.values().next().value)
-          void handleMusicCommand(msg, music)
+          trackMusicOperation(handleMusicCommand(msg, music))
         }
         return true
       }
@@ -6770,10 +6803,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'music') {
-      void handleMusicTool(value).then(
+      trackMusicOperation(handleMusicTool(value).then(
         result => emit({ type: 'music_result', operationId: value.operationId, succeeded: true, result }),
         reason => emit({ type: 'music_result', operationId: safeCorrelationId(value?.operationId),
-          succeeded: false, error: safeError(reason) }))
+          succeeded: false, error: safeError(reason) })))
     } else if (value?.type === 'bot_state') {
       void botStateQueue.run(() => handleBotState(value)).catch((reason) => emit({
         type: 'bot_state_result', operationId: safeCorrelationId(value?.operationId),
