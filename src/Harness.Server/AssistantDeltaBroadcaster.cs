@@ -575,11 +575,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                     _boundary, reasoningCompletion is null ? 1 : 2);
                 foreach (var subscriber in _subscribers.Values)
                     subscriber.ProviderProgress.WriteReset(progressReset);
-                BroadcastCompletion(
-                    reasoningCompletion,
-                    answerCompletion,
-                    Snapshot(_reasoningText),
-                    Snapshot(_text));
+                BroadcastCompletion(reasoningCompletion, answerCompletion);
                 _runId = null;
                 _sequence = 0;
                 _reasoningSequence = 0;
@@ -616,12 +612,12 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             subscriber.Dropped = false;
         }
 
-        private void BroadcastCompletion(
-            DeltaEvent? reasoningCompletion,
-            DeltaEvent answerCompletion,
-            string reasoningSnapshot,
-            string answerSnapshot)
+        // A subscriber that cannot take the completions gets them as resets carrying the whole text. The
+        // text is copied only once one needs it: a run's reply can be megabytes.
+        private void BroadcastCompletion(DeltaEvent? reasoningCompletion, DeltaEvent answerCompletion)
         {
+            string? reasoningSnapshot = null;
+            string? answerSnapshot = null;
             foreach (var subscriber in _subscribers.Values)
             {
                 var reasoningDelivered = reasoningCompletion is null || subscriber.Channel.Writer.TryWrite(reasoningCompletion);
@@ -629,8 +625,8 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
                 {
                     while (subscriber.Channel.Reader.TryRead(out _)) { }
                     if (reasoningCompletion is not null)
-                        WriteReset(subscriber, reasoningCompletion with { Text = reasoningSnapshot });
-                    WriteReset(subscriber, answerCompletion with { Text = answerSnapshot });
+                        WriteReset(subscriber, reasoningCompletion with { Text = reasoningSnapshot ??= Snapshot(_reasoningText) });
+                    WriteReset(subscriber, answerCompletion with { Text = answerSnapshot ??= Snapshot(_text) });
                 }
                 subscriber.Dropped = false;
             }
