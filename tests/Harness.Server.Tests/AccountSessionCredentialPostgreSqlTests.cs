@@ -247,6 +247,26 @@ public sealed partial class AccountSessionPostgreSqlTests
         Assert.Equal(HttpStatusCode.Unauthorized, old.StatusCode);
     }
 
+    // The operator command builds its link from Accounts:PublicOrigin. Without one it must refuse before it changes anything: a
+    // recovery that revoked the password and then could not print its link would lock the person out with no way back in.
+    [PostgreSqlFact]
+    public async Task OperatorRecoveryWithoutAPublicOriginChangesNothing()
+    {
+        await using var fixture = await StartAsync();
+        var (id, username) = await fixture.AccountAsync();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Postgres"] = fixture.ConnectionString
+        }).Build();
+
+        Assert.Equal(78, await AccountOperatorCommand.RunAsync([AccountOperatorCommand.Recover, "--target", id.ToString("D")], configuration));
+
+        Assert.Equal(false, await ScalarAsync(fixture.ConnectionString, "SELECT password_hash IS NULL FROM user_credentials WHERE user_id=@id", id));
+        Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, "SELECT count(*) FROM account_invitations WHERE user_id=@id", id));
+        using var login = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+    }
+
     // AC02: redemption takes the account row before the invitation, as every administrative writer does. A reissue holding the
     // account and revoking its links then makes the redemption wait and find its link gone, instead of deadlocking with it.
     [PostgreSqlFact]
@@ -355,6 +375,42 @@ public sealed partial class AccountSessionPostgreSqlTests
         }
         using var limited = await user.SendAsync(HttpMethod.Put, "/api/account/recovery-email", new { email = "one-more@example.test" });
         Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+    }
+
+    // Without a credential key an SMTP password cannot be stored: the Administrator is told why, and nothing is saved. A password
+    // longer than delivery can decrypt again is refused before it is stored.
+    [PostgreSqlFact]
+    public async Task AnSmtpPasswordThatCannotBeStoredIsRefusedPlainly()
+    {
+        await using var fixture = await StartAsync();
+        var (adminId, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+        using var admin = await fixture.LoggedInAsync(adminName);
+        using (var tooLong = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings",
+            new { host = "mail.invalid", port = 587, fromAddress = "from@example.test", password = new string('p', AccountMailService.MaximumPasswordBytes + 1) }))
+            Assert.Equal(HttpStatusCode.BadRequest, tooLong.StatusCode);
+        using (var unavailable = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings",
+            new { host = "mail.invalid", port = 587, fromAddress = "from@example.test", password = "smtp password" }))
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+            Assert.Equal("credential_storage_unavailable", await CodeAsync(unavailable));
+        }
+        Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString,
+            "SELECT count(*) FROM account_audit_events WHERE actor_user_id=@id AND action='mail.settings.save'", adminId));
+    }
+
+    // Setting the role an account already has changes nothing: no revision, and not reported as applied, so the endpoint runs
+    // none of a role change's consequences (a demotion suspends the account's channel bindings).
+    [PostgreSqlFact]
+    public async Task SettingTheRoleAnAccountAlreadyHasIsNotAChange()
+    {
+        await using var fixture = await StartAsync();
+        var (admin, _) = await fixture.AccountAsync(AccountRoles.Administrator);
+        var (user, _) = await fixture.AccountAsync();
+        var store = fixture.Factory.Services.GetRequiredService<AccountStore>();
+        var revision = await ScalarAsync(fixture.ConnectionString, "SELECT authorization_revision FROM users WHERE id=@id", user);
+        Assert.Equal(AccountChange.Unchanged, await store.ChangeRoleAsync(admin, user, AccountRoles.User, CancellationToken.None));
+        Assert.Equal(revision, await ScalarAsync(fixture.ConnectionString, "SELECT authorization_revision FROM users WHERE id=@id", user));
+        Assert.Equal(AccountChange.Applied, await store.ChangeRoleAsync(admin, user, AccountRoles.Administrator, CancellationToken.None));
     }
 
     // A User on an administrative route is told it needs an Administrator, not asked to confirm a password first.

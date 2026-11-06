@@ -11,15 +11,24 @@ internal static class AccountOperatorCommand
 
     internal static bool Handles(string[] args) => args.Length > 0 && args[0] is Bootstrap or Recover;
 
-    internal static async Task<int> RunAsync(string[] args)
+    internal static Task<int> RunAsync(string[] args) =>
+        RunAsync(args, new ConfigurationBuilder().AddEnvironmentVariables().Build());
+
+    internal static async Task<int> RunAsync(string[] args, IConfiguration configuration)
     {
         var options = ParseOptions(args);
-        var configuration = new ConfigurationBuilder().AddEnvironmentVariables().Build();
         var hasTarget = options.TryGetValue("--target", out var targetText);
         if (hasTarget && !Guid.TryParse(targetText, out _)) return Usage();
 
-        var hostname = new NoManagedHostname();
-        var links = new AccountLinks(configuration, hostname);
+        var links = new AccountLinks(configuration, new NoManagedHostname());
+        // Before anything changes: a recovery revokes the old password and a bootstrap creates the account, and a link that
+        // cannot then be printed leaves the operator locked out of the first and without the new account's ID for the second.
+        try { await links.OriginAsync(CancellationToken.None); }
+        catch (InvalidOperationException failure)
+        {
+            await Console.Error.WriteLineAsync(failure.Message);
+            return 78;
+        }
         var store = new AccountStore(configuration, new PasswordHasher<HarnessAccount>(), TimeProvider.System, new AccountAuthorityRegistry());
         InvitationIssued? issued;
         if (args[0] == Bootstrap)

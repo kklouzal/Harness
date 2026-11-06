@@ -106,7 +106,7 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         }
     }
 
-    private async Task<Rig> StartAsync(bool withWorkspaces = true)
+    private async Task<Rig> StartAsync(Action<IServiceCollection>? configure = null)
     {
         var cs = schema.ConnectionString;
         await TestDatabase.EnsureMigratedAsync(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -139,6 +139,7 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
             services.AddSingleton(settings);
             services.RemoveAll<IOwnerNativeStateRetirement>();
             services.AddSingleton<IOwnerNativeStateRetirement>(runtimes);
+            configure?.Invoke(services);
         });
         _ = factory.Services;
         var shared = Guid.NewGuid();
@@ -935,6 +936,82 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         };
         Assert.Equal(["/srv/w/users/abc/projects/p1", "/srv/w/users/abc/with space"], WorkspaceFileSystem.MountPointsBeneath("/srv/w/users/abc", lines));
         Assert.Empty(WorkspaceFileSystem.MountPointsBeneath("/srv/w/users/none", lines));
+    }
+
+    /// <summary>An MCP connection that only records whether it was closed.</summary>
+    private sealed class RecordingMcpFactory : IMcpClientFactory
+    {
+        internal System.Collections.Concurrent.ConcurrentQueue<RecordingMcpSession> Sessions { get; } = new();
+
+        public Task<IMcpSession> ConnectAsync(McpConnectRequest request, CancellationToken token)
+        {
+            var session = new RecordingMcpSession();
+            Sessions.Enqueue(session);
+            return Task.FromResult<IMcpSession>(session);
+        }
+    }
+
+    private sealed class RecordingMcpSession : IMcpSession
+    {
+        private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Closed => _completion.Task.IsCompleted;
+        public string? ProtocolVersion => "2025-06-18";
+        public JsonElement? ServerInfo => null;
+        public string? Instructions => null;
+        public Task Completion => _completion.Task;
+        public McpServerFeatures Features => new(false, false, false);
+        public Task<IReadOnlyList<McpAdvertisedTool>> ListToolsAsync(CancellationToken token) => Task.FromResult<IReadOnlyList<McpAdvertisedTool>>([]);
+        public Task<McpCallResult> CallToolAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress, IMcpElicitor? elicitor, CancellationToken token) =>
+            throw new NotSupportedException();
+        public Task<McpPage<McpAdvertisedPrompt>> ListPromptsAsync(string? cursor, CancellationToken token) => throw new NotSupportedException();
+        public Task<McpPromptResult> GetPromptAsync(string name, IReadOnlyDictionary<string, string> arguments, CancellationToken token) => throw new NotSupportedException();
+        public Task<McpPage<McpResource>> ListResourcesAsync(string? cursor, CancellationToken token) => throw new NotSupportedException();
+        public Task<McpPage<McpResourceTemplate>> ListResourceTemplatesAsync(string? cursor, CancellationToken token) => throw new NotSupportedException();
+        public Task<IReadOnlyList<McpContentItem>> ReadResourceAsync(string uri, CancellationToken token) => throw new NotSupportedException();
+        public Task<McpCompletion> CompleteAsync(McpCompletionReference reference, string argument, string value, IReadOnlyDictionary<string, string>? context,
+            CancellationToken token) => throw new NotSupportedException();
+        public ValueTask DisposeAsync()
+        {
+            _completion.TrySetResult();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    // A tool call admitted before the denial can open the account's MCP session after settlement's first close took its
+    // snapshot. Settlement closes them again once the Pod is proved stopped, so none is left behind it.
+    [PostgreSqlFact]
+    public async Task AnMcpSessionOpenedWhileSettlingIsClosedBeforeTheAccountCountsAsSettled()
+    {
+        var factory = new RecordingMcpFactory();
+        await using var rig = await StartAsync(services =>
+        {
+            services.RemoveAll<IMcpClientFactory>();
+            services.AddSingleton<IMcpClientFactory>(factory);
+        });
+        var (adminId, _) = await rig.AccountAsync(AccountRoles.Administrator);
+        var (targetId, _) = await rig.AccountAsync();
+        var serverId = Guid.NewGuid();
+        var name = "settle-" + serverId.ToString("N")[..8];
+        await rig.ExecAsync("INSERT INTO mcp_servers (id, created_by_user_id, name, url) VALUES (@id, @admin, @name, 'https://mcp.example.test/mcp')",
+            ("id", serverId), ("admin", adminId), ("name", name));
+        try
+        {
+            var server = (await rig.Factory.Services.GetRequiredService<McpStore>().GetConfigAsync(serverId, Token))!;
+            var connections = rig.Factory.Services.GetRequiredService<McpConnectionManager>();
+            Assert.Equal(AccountChange.Applied,
+                await rig.Factory.Services.GetRequiredService<AccountStore>().SetDisabledAsync(adminId, targetId, disabled: true, Token));
+            rig.Runtimes.BeforeStop = owner => owner == targetId ? connections.ReconnectAsync(server, owner, Token) : Task.CompletedTask;
+
+            Assert.Null(await rig.Lifecycle.SettleOnceAsync(targetId, deleting: false, Token));
+
+            // The first connection is the account's own; the discovery session it queues after it belongs to no account.
+            Assert.True(factory.Sessions.TryPeek(out var consumer));
+            Assert.True(consumer.Closed, "the account's MCP session outlived its settlement");
+        }
+        finally
+        {
+            await McpTestServices.RemoveServerAsync(rig.Cs, name);
+        }
     }
 
     [PostgreSqlFact]

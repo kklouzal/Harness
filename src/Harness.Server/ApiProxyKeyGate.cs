@@ -22,14 +22,12 @@ internal sealed partial class ApiProxyKeyGate
     internal const string CompanionFamily = "/api/companion";
     internal const int MinimumLength = 32;
     internal const int MaximumLength = 512;
-    private const long ReportIntervalMilliseconds = 60_000;
     private static readonly string[] ExemptPaths = ["/api/health/live", "/api/health/ready"];
 
     private readonly byte[] _keyHash;
     private readonly byte[]? _companionKeyHash;
     private readonly ILogger _logger;
-    private long _unreported;
-    private long _nextReportAt;
+    private readonly RefusalReport _report = new();
 
     private ApiProxyKeyGate(byte[] keyHash, byte[]? companionKeyHash, ILogger logger)
     {
@@ -124,12 +122,7 @@ internal sealed partial class ApiProxyKeyGate
     // (such as an agent command) calling the API directly. Report it, at most once a minute.
     private void Report(HttpContext context)
     {
-        Interlocked.Increment(ref _unreported);
-        var now = Environment.TickCount64;
-        var due = Interlocked.Read(ref _nextReportAt);
-        if (now < due || Interlocked.CompareExchange(ref _nextReportAt, now + ReportIntervalMilliseconds, due) != due)
-            return;
-        var count = Interlocked.Exchange(ref _unreported, 0);
+        if (!_report.Take(out var count)) return;
         if (_logger.IsEnabled(LogLevel.Warning))
             _logger.LogWarning(
                 "Rejected {Count} API request(s) without a valid proxy key since the last report; latest {Method} {Path} from {RemoteAddress}.",
@@ -138,4 +131,26 @@ internal sealed partial class ApiProxyKeyGate
 
     [GeneratedRegex(@"\A[A-Za-z0-9+/=_-]{32,512}\z", RegexOptions.CultureInvariant)]
     private static partial Regex KeyPattern();
+}
+
+/// <summary>Counts refusals and lets one report through at most once a minute, with the count since the last.</summary>
+internal sealed class RefusalReport
+{
+    private const long IntervalMilliseconds = 60_000;
+    private long _unreported;
+    private long _nextAt;
+
+    internal bool Take(out long count)
+    {
+        Interlocked.Increment(ref _unreported);
+        var now = Environment.TickCount64;
+        var due = Interlocked.Read(ref _nextAt);
+        if (now < due || Interlocked.CompareExchange(ref _nextAt, now + IntervalMilliseconds, due) != due)
+        {
+            count = 0;
+            return false;
+        }
+        count = Interlocked.Exchange(ref _unreported, 0);
+        return true;
+    }
 }

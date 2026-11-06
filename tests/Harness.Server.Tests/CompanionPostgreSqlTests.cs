@@ -1513,7 +1513,7 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
         Assert.False(router.IsFenced(enrolled.DeviceId));
 
         await fixture.SetAccountStateAsync(fixture.Owner.Id, AccountStates.Disabled);
-        await management.AfterAccountDisabledAsync(fixture.Owner.Id, Token);
+        management.AfterAccountDisabled(fixture.Owner.Id);
         var closed = await NextFrameAsync(socket, "heartbeat");
         Assert.Equal(WebSocketMessageType.Close, closed.Type);
         Assert.Equal(WebSocketCloseStatus.PolicyViolation, closed.Close);

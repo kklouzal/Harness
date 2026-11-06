@@ -56,12 +56,7 @@ internal sealed class CompanionDeviceManagement(
     // Multi-user specification 15.4, once the account's state is committed. The fence takes effect at once; the
     // device job supervisor then cancels the account's running jobs from their rows. The device keeps its
     // heartbeat, renewal, updates and self-unregister, none of which is a call this router makes.
-    internal Task AfterAccountDisabledAsync(Guid ownerUserId, CancellationToken cancellationToken)
-    {
-        _ = cancellationToken;
-        router.FenceOwner(ownerUserId, closeSessions: true);
-        return Task.CompletedTask;
-    }
+    internal void AfterAccountDisabled(Guid ownerUserId) => router.FenceOwner(ownerUserId, closeSessions: true);
 
     // New work only: nothing a fence refused or cancelled was kept to send again, and a device's own Stop Agent
     // state is the device's to change.

@@ -20,7 +20,7 @@ internal sealed class AccountMailService(
     IConfiguration configuration, CredentialProtector protector, AccountLinks links, ILogger<AccountMailService> logger) : BackgroundService
 {
     private const string PasswordContext = "harness:account-mail-password:v1";
-    private const int MaximumPasswordBytes = 4096;
+    internal const int MaximumPasswordBytes = 4096;
     private string _connectionString => ConfigurationValue.Required(
         configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
     private readonly Channel<AccountMailMessage> _queue = Channel.CreateBounded<AccountMailMessage>(
@@ -46,12 +46,13 @@ internal sealed class AccountMailService(
 
     internal async Task SaveSettingsAsync(Guid actor, string host, int port, string? username, string? password, string fromAddress, CancellationToken cancellationToken)
     {
+        // Without a usable credential key this throws CredentialProtectionException, which names the setting.
         byte[]? protectedPassword = null;
         if (!string.IsNullOrEmpty(password))
         {
-            if (!protector.Configured)
-                throw new InvalidOperationException("Saving an SMTP password requires the credential key (Upstream:CredentialKeyPath).");
-            protectedPassword = protector.Protect(System.Text.Encoding.UTF8.GetBytes(password), PasswordContext);
+            var plaintext = System.Text.Encoding.UTF8.GetBytes(password);
+            try { protectedPassword = protector.Protect(plaintext, PasswordContext); }
+            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(plaintext); }
         }
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);

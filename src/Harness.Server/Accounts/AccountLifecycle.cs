@@ -60,7 +60,7 @@ internal sealed class AccountLifecycle(
     /// </summary>
     internal async Task AfterDisabledAsync(Guid accountId)
     {
-        await FenceNowAsync(accountId);
+        FenceNow(accountId);
         wake.Signal();
         using var deadline = new CancellationTokenSource(InlineBudget);
         try
@@ -86,10 +86,10 @@ internal sealed class AccountLifecycle(
     // own Stop Agent state is the device's, and work the Pod's generation could not prove ended stays quarantined by the coordinator.
     internal void AfterReactivated(Guid accountId) => devices.AfterAccountReactivated(accountId);
 
-    private async Task FenceNowAsync(Guid accountId)
+    private void FenceNow(Guid accountId)
     {
         workFence.Cancel(accountId);
-        await devices.AfterAccountDisabledAsync(accountId, CancellationToken.None);
+        devices.AfterAccountDisabled(accountId);
     }
 
     /// <summary>One worker pass. Returns how many accounts it visited.</summary>
@@ -234,7 +234,7 @@ internal sealed class AccountLifecycle(
         diagnostics.ForgetOwner(owner);
         // Device: the fence holds new work back and closes work sessions; DeviceJobSupervisor ends the owner's jobs from their rows.
         if (deleting) await devices.AfterAccountDeletingAsync(owner, cancellationToken);
-        else await devices.AfterAccountDisabledAsync(owner, cancellationToken);
+        else devices.AfterAccountDisabled(owner);
         // Provider: in-flight background calls and live MCP sessions. A run's own calls ended with the run; a pending sign-in with its session (NativeLoginRegistry).
         workFence.Cancel(owner);
         var mcpClosed = await WithinStepAsync(mcp.CloseOwnerAsync(owner), cancellationToken);
@@ -247,9 +247,11 @@ internal sealed class AccountLifecycle(
         if (runtime.State != OwnerRuntimeStates.Stopped) return $"runtime_{runtime.State}";
         // A terminal whose close could not be confirmed while its Pod ran can be once the Pod is proved stopped.
         if (!terminalsClosed && !await WithinStepAsync(terminals.CloseOwnerAsync(owner), cancellationToken)) return "terminals_unsettled";
-        if (!mcpClosed) return "mcp_closing";
         // Cancelled above, it may still be sending this account's data to a provider. A purge must not begin beside it.
         if (!await WithinStepAsync(workFence.WhenIdle(owner), cancellationToken)) return "background_work_live";
+        // Again, last: a tool call admitted before the denial can open a fresh session after the first close took its snapshot,
+        // and with the Pod proved stopped and background work gone, nothing of this account's is left to open another.
+        if (!await WithinStepAsync(mcp.CloseOwnerAsync(owner), cancellationToken) || !mcpClosed) return "mcp_closing";
         return await ReadUnsettledWorkAsync(owner, cancellationToken);
     }
 
