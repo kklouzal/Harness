@@ -467,7 +467,7 @@ internal sealed class RunWorker(
 
     // One claim per call. The rotation hands the next free worker to the next owner with due work,
     // whatever another owner has queued, within the existing worker count. An owner's runs keep their
-    // FIFO order. Only active accounts start work (spec 8.3).
+    // FIFO order. Only active accounts start work (spec 8.3), and only those with a queued run are visited.
     internal static async Task<RunClaim?> ClaimAsync(
         string connectionString,
         CancellationToken cancellationToken = default,
@@ -477,7 +477,7 @@ internal sealed class RunWorker(
         OwnerRotation? rotation = null)
     {
         rotation ??= new();
-        foreach (var ownerUserId in rotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, cancellationToken)))
+        foreach (var ownerUserId in rotation.Order(await AccountDirectory.OwnersWithQueuedRunsAsync(connectionString, cancellationToken)))
         {
             var claim = await ClaimForOwnerAsync(connectionString, ownerUserId, cancellationToken,
                 unsettledConversations, deletingAgents, deletingConversationRoots);
