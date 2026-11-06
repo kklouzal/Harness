@@ -682,15 +682,13 @@ internal sealed class RunWorker(
             mcpCatalog = await McpRunCatalog.LoadAsync(mcpScope.Connection, mcpScope.Transaction, claim.OwnerUserId, claim.ConversationId, claim.Id,
                 cancellationToken);
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId,
-            languageTools is null ? null : token => LanguagePackStore.AnyInstalledAsync(connectionString, token), mcpCatalog,
-            nodeTools is null ? null : async token =>
-            {
-                await using var nodeConnectionOwnerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
-                var nodeConnection = nodeConnectionOwnerDb.Connection;
-                return await NodeSelectionStore.HasNodeToolsAsync(nodeConnection, nodeConnectionOwnerDb.Transaction, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, token);
-            },
-            ssh is null ? null : token => ssh.Store.HasEnabledHostsAsync(claim.OwnerUserId, token),
-            claim.DisabledTools);
+            languageTools is null ? null : (connection, transaction, token) =>
+                LanguagePackStore.AnyInstalledAsync(connectionString, token, connection, transaction), mcpCatalog,
+            nodeTools is null ? null : (connection, transaction, token) => NodeSelectionStore.HasNodeToolsAsync(
+                connection, transaction, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, token),
+            ssh is null ? null : (connection, transaction, token) =>
+                SshStore.HasEnabledHostsAsync(connection, transaction, claim.OwnerUserId, token),
+            claim.DisabledTools, connectionString);
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {

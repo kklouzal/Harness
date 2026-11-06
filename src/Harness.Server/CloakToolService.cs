@@ -40,6 +40,10 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
     public async Task<CloakToolScope> ReadScopeAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         Scope(await ReadBindingsAsync(_connectionString, ownerUserId, conversationId, cancellationToken));
 
+    public async Task<CloakToolScope> ReadScopeAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+        Guid conversationId, CancellationToken cancellationToken) =>
+        Scope(await ReadBindingsAsync(connection, transaction, ownerUserId, conversationId, cancellationToken));
+
     // A server voice binding is a voice channel the bot can play music in (cloak_music).
     internal static CloakToolScope Scope(IReadOnlyList<Binding> bindings) =>
         bindings.Count == 0 ? CloakToolScope.None

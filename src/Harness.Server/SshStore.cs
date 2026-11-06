@@ -149,12 +149,6 @@ internal sealed partial class SshStore(string connectionString)
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    internal async Task<bool> HasEnabledHostsAsync(Guid owner, CancellationToken cancellationToken)
-    {
-        await using var scope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
-        return await HasEnabledHostsAsync(scope.Connection, scope.Transaction, owner, cancellationToken);
-    }
-
     internal async Task<IReadOnlyList<SshKeyRecord>> ListKeysAsync(Guid owner, CancellationToken cancellationToken)
     {
         await using var scope = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken);
