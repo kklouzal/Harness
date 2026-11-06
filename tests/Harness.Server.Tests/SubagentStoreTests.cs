@@ -189,6 +189,26 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // A task whose processes are known to be gone (it used no execution environment, or that was proved stopped) only lacks
+    // its recorded settlement: the parent is not told to doubt that its processes stopped.
+    [PostgreSqlFact]
+    public async Task AnUnrecordedSettlementOfAStoppedTaskDoesNotClaimItsProcessesMayRun()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            await f.Finish(child, "succeeded", "Done before its settlement failed.");
+            await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, child.Id, f.Token, stopped: true);
+            await f.Store.ReconcileAsync(f.Token);
+            using var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));
+            var report = Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray());
+            Assert.Equal("cleanup_failed", report.GetProperty("status").GetString());
+            var summary = report.GetProperty("summary").GetString();
+            Assert.Contains("nothing of this task is still running", summary, StringComparison.Ordinal);
+            Assert.DoesNotContain("do not assume its processes stopped", summary, StringComparison.Ordinal);
+        });
+    }
+
     [PostgreSqlFact]
     public async Task RecoveryBeforeReportingDoesNotPublishAnObsoleteQuarantineWarning()
     {

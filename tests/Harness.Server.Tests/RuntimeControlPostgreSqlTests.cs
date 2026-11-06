@@ -124,7 +124,7 @@ public sealed class RuntimeControlPostgreSqlTests
     {
         internal string ConnectionString => connectionString;
         internal IConfiguration Configuration => PostgresTestSupport.Configuration(connectionString, "runtime-controls", "Runtime controls");
-        internal RuntimeSettingsStore Store => new(Configuration, new RuntimeSettingsDefaults(4096));
+        internal RuntimeSettingsStore Store => new(Configuration);
         internal static async Task<Fixture> CreateAsync()
         {
             var schema = "runtime_controls_" + Guid.NewGuid().ToString("N");

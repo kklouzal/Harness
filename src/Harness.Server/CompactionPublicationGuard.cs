@@ -79,12 +79,12 @@ internal static class CompactionPublicationGuard
     // are excluded: they are not part of the counted prompt or summary policy.
     internal static async Task<(string Fingerprint, bool CloakBound, bool LanguageTools, McpRunCatalog Mcp, bool NodeTools, bool SshTools, IReadOnlySet<string> DisabledTools)> ConfigurationAsync(
         string connectionString, Guid owner, Guid conversation, Guid contextProvider, CancellationToken token,
-        NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null, Guid? runId = null)
+        NpgsqlTransaction? transaction = null, Guid? runId = null)
     {
         // A caller's transaction supplies the fence; otherwise one read-only snapshot of its own.
         await using var snapshot = transaction is null
             ? await OwnerDb.BeginAsync(connectionString, owner, token, System.Data.IsolationLevel.RepeatableRead) : null;
-        var connection = snapshot?.Connection ?? existing!;
+        var connection = snapshot?.Connection ?? transaction!.Connection!;
         var current = snapshot?.Transaction ?? transaction!;
         var fence = transaction is null ? "" : " FOR SHARE";
         var sql = $"""

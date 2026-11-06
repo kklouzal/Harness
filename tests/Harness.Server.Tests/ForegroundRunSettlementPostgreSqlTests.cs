@@ -51,6 +51,69 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // A row that references the run (a context capture, a tool row) takes key-share on it while its insert is in flight. The
+    // run's output fences exclude writers of the run row, not those foreign-key checks, so a run never waits for one.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunSavesItsOutputWhileAnotherTransactionHoldsKeyShareOnItsRow(bool native)
+    {
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        await using var capture = new NpgsqlConnection(fixture.ConnectionString);
+        await capture.OpenAsync(token);
+        Task? running = null;
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var calls = 0;
+            var executor = new DelegateTurnExecutor(async (_, request, callToken) =>
+            {
+                calls++;
+                if (native)
+                {
+                    // Completed output is saved while the provider turn is still open.
+                    await request.OutputCompletedCallback!([new(false, "Saved beside the capture.")], callToken);
+                    return new HarnessTurnResult("thread", "turn", "Saved beside the capture.", null, [],
+                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
+                }
+                // The first deferred turn is accepted with a tool call, the second ends the run.
+                return calls == 1
+                    ? new HarnessTurnResult(null, null, null, null, [new("missing", "no_such_tool", "{}")],
+                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.ToolCalls)
+                    : new HarnessTurnResult(null, null, "Saved beside the capture.", null, [],
+                        new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
+            });
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await using var captureTransaction = await capture.BeginTransactionAsync(token);
+            await using (var keyShare = new NpgsqlCommand("SELECT 1 FROM runs WHERE id=@id FOR KEY SHARE", capture, captureTransaction))
+            {
+                keyShare.Parameters.AddWithValue("id", claim.Id);
+                Assert.Equal(1, await keyShare.ExecuteScalarAsync(token));
+            }
+            running = ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: native
+                    ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
+                    : ProviderCapabilities.DeferredToolExecution,
+                providerPromptMetrics: native ? null : new RuntimeStatusPromptMetrics(),
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            // The key-share is still held: a fence that conflicts with it could only be waiting here.
+            await running.WaitAsync(TimeSpan.FromSeconds(30), token);
+            await captureTransaction.CommitAsync(token);
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Contains("Saved beside the capture.", state.Messages);
+            Assert.Equal(native ? 1 : 2, calls);
+        }
+        finally
+        {
+            await capture.CloseAsync();
+            if (running is not null) await Task.WhenAny(running, Task.Delay(TimeSpan.FromSeconds(30), CancellationToken.None));
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task DecodedNulInUnsupportedFileKeyReturnsPersistedToolFailureInsteadOfBreakingRun()
     {

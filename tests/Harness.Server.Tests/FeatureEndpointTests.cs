@@ -155,6 +155,150 @@ public sealed class FeatureEndpointTests
         }
     }
 
+    // The message, run and tool lists stay whole without `limit`; with it, pages walk back through exactly the whole list.
+    [PostgreSqlFact]
+    public async Task HistoryListPagesWalkBackThroughTheWholeList()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"history-pages-{Guid.NewGuid():N}", "History Owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                // Seven runs with equal timestamps in pairs, so the cursor order needs its id tie-break; each run has a
+                // user and an assistant message and one to three tool rows. The second run's message carries a file.
+                await using var seed = new NpgsqlCommand("""
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,completed_at)
+                    SELECT md5(@conversation::text||n)::uuid,@owner,@conversation,'succeeded',
+                        timestamp '2026-01-01'+(n/2)*interval '1 minute',timestamp '2026-01-01'+(n/2)*interval '1 minute'
+                    FROM generate_series(1,7) n;
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content,created_at)
+                    SELECT gen_random_uuid(),@owner,@conversation,md5(@conversation::text||n)::uuid,k,
+                        CASE k WHEN 0 THEN 'user' ELSE 'assistant' END,'message '||n||'.'||k,
+                        timestamp '2026-01-01'+(n/2)*interval '1 minute'
+                    FROM generate_series(1,7) n, (VALUES (0),(4)) seq(k);
+                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                        provider_call_id,command,status,stdout,stderr,requested_at,started_at,completed_at,exit_code)
+                    SELECT gen_random_uuid(),@owner,@agent,@conversation,md5(@conversation::text||n)::uuid,k,k,'call-'||n||'-'||k,
+                        'true','succeeded','','',timestamp '2026-01-01',timestamp '2026-01-01',timestamp '2026-01-01',0
+                    FROM generate_series(1,7) n, generate_series(1,3) k WHERE k <= 1 + n % 3;
+                    INSERT INTO message_attachments(id,owner_user_id,agent_id,conversation_id,message_id,ordinal,original_file_name,
+                        kind,media_type,byte_length,sha256,content,workspace_relative_path,attached_at)
+                    SELECT gen_random_uuid(),@owner,@agent,@conversation,m.id,0,'note.txt','file','text/plain',2,
+                        sha256('hi'::bytea),'hi'::bytea,'inbox/note.txt',clock_timestamp()
+                    FROM messages m WHERE m.run_id=md5(@conversation::text||2)::uuid AND m.role='user';
+                    """, connection);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("agent", conversation.AgentId);
+                seed.Parameters.AddWithValue("conversation", conversation.Id);
+                await seed.ExecuteNonQueryAsync();
+            }
+
+            async Task<JsonElement[]> Read(string list, string query = "") =>
+                (await client.GetFromJsonAsync<JsonElement[]>($"/api/conversations/{conversation.Id}/{list}{query}"))!;
+            foreach (var (list, extra, rows) in new[] { ("messages", "", 14), ("runs", "", 7), ("tool-executions", "&includeOutput=false", 14) })
+            {
+                var whole = await Read(list, extra.Length == 0 ? "" : "?" + extra[1..]);
+                Assert.Equal(rows, whole.Length);
+                var walked = new List<JsonElement>();
+                Guid? before = null;
+                while (true)
+                {
+                    var page = await Read(list, $"?limit=3{(before is { } id ? $"&beforeId={id}" : "")}{extra}");
+                    Assert.True(page.Length <= 3);
+                    walked.InsertRange(0, page);
+                    if (page.Length < 3) break;
+                    before = page[0].GetProperty("id").GetGuid();
+                }
+                Assert.Equal(whole.Select(row => row.GetRawText()), walked.Select(row => row.GetRawText()));
+
+                using (var unpaired = await client.GetAsync($"/api/conversations/{conversation.Id}/{list}?beforeId={Guid.NewGuid()}"))
+                    Assert.Equal(HttpStatusCode.BadRequest, unpaired.StatusCode);
+                foreach (var limit in new[] { 0, FeatureEndpoints.MaxHistoryPage + 1 })
+                    using (var invalid = await client.GetAsync($"/api/conversations/{conversation.Id}/{list}?limit={limit}"))
+                        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+                // A cursor from another list is not a row of this one.
+                var foreign = (await Read(list == "runs" ? "messages" : "runs"))[0].GetProperty("id").GetGuid();
+                using (var missing = await client.GetAsync($"/api/conversations/{conversation.Id}/{list}?limit=3&beforeId={foreign}"))
+                    Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    // Channel files wait in the same table: one not yet admitted, or detached by a channel edit, keeps its event. It is not
+    // the web composer's to list, count against its turn, attach or delete.
+    [PostgreSqlFact]
+    public async Task StagedFileSurfacesLeaveChannelFilesAlone()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attachments-channel-{Guid.NewGuid():N}", "Attachment Owner"));
+        var workspace = Path.Combine(Path.GetTempPath(), $"harness-attachments-{Guid.NewGuid():N}");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, workspace);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var channelIds = new List<Guid>();
+            for (var index = 0; index < AttachmentLimits.MaxFilesPerTurn; index++)
+                channelIds.Add((await UploadAttachment(client, conversation.Id, $"channel-{index}.txt", "text/plain",
+                    "from a channel"u8.ToArray())).Id);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state)
+                        VALUES(@account,@owner,'Staging','fixture','not_required');
+                    INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,
+                        native_conversation_id,native_user_id,native_message_id,content,status)
+                        VALUES(@event,@owner,@account,'staging','message','group','room','user','message','Files','received');
+                    UPDATE message_attachments SET source_channel_event_id=@event, native_source_attachment_id='native-'||id
+                    WHERE id=ANY(@ids);
+                    """, connection);
+                command.Parameters.AddWithValue("account", Guid.NewGuid());
+                command.Parameters.AddWithValue("event", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("ids", channelIds.ToArray());
+                await command.ExecuteNonQueryAsync();
+            }
+
+            // A full turn of channel files does not count against the composer's own.
+            var web = await UploadAttachment(client, conversation.Id, "web.txt", "text/plain", "from the web"u8.ToArray());
+            var listed = await client.GetFromJsonAsync<AttachmentResponse[]>($"/api/conversations/{conversation.Id}/attachments");
+            Assert.Equal(web.Id, Assert.Single(listed!).Id);
+            using (var delete = await client.DeleteAsync($"/api/conversations/{conversation.Id}/attachments/{channelIds[0]}"))
+                Assert.Equal(HttpStatusCode.NotFound, delete.StatusCode);
+            using (var attach = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
+                new { content = "", requestId = "channel-file", attachmentIds = new[] { channelIds[0] } }))
+                Assert.Equal(HttpStatusCode.Conflict, attach.StatusCode);
+            using (var admitted = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
+                new { content = "", requestId = "web-file", attachmentIds = new[] { web.Id } }))
+                Assert.Equal(HttpStatusCode.Accepted, admitted.StatusCode);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand(
+                    "SELECT count(*) FROM message_attachments WHERE id=ANY(@ids) AND message_id IS NULL", connection);
+                command.Parameters.AddWithValue("ids", channelIds.ToArray());
+                Assert.Equal((long)channelIds.Count, await command.ExecuteScalarAsync());
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task StagingEnforcesTurnQuotaAndExplicitDeleteRemovesManagedCopy()
     {

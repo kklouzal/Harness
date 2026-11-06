@@ -61,7 +61,7 @@ internal static class CompletedOutputPersistence
     {
         await using var command = new NpgsqlCommand("""
             SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner
-                AND conversation_id=@conversation AND status='running' FOR UPDATE;
+                AND conversation_id=@conversation AND status='running' FOR NO KEY UPDATE;
             """, connection, transaction);
         AddIdentity(command, claim);
         if (await command.ExecuteScalarAsync(cancellationToken) is null)

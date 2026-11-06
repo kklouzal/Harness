@@ -163,9 +163,11 @@ internal static class RunSteeringStore
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         Guid scopeId;
+        // NO KEY, as RunWorker's output fences: it excludes the steering API and every writer of the run row, not a
+        // foreign-key check of a row referencing the run.
         await using (var run = new NpgsqlCommand("""
             SELECT execution_scope_id FROM runs WHERE id=@run AND owner_user_id=@owner
-                AND conversation_id=@conversation AND status='running' FOR UPDATE;
+                AND conversation_id=@conversation AND status='running' FOR NO KEY UPDATE;
             """, connection, transaction))
         {
             AddRun(run, claim);

@@ -442,15 +442,20 @@ internal sealed class SubagentStore(
             : [];
     }
 
-    internal async Task RecordCleanupFailureAsync(Guid ownerUserId, Guid runId, CancellationToken token)
+    // stopped: nothing of the task can still be running (it used no execution environment, or that was proved stopped);
+    // only its settlement is unrecorded, which startup recovery (RecoverAsync) completes.
+    internal async Task RecordCleanupFailureAsync(Guid ownerUserId, Guid runId, CancellationToken token, bool stopped = false)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
-            UPDATE subagent_tasks SET cleanup_error='Foreground cleanup or settlement could not be confirmed. This task remains quarantined until its execution environment is proved stopped; do not assume its processes stopped.'
+            UPDATE subagent_tasks SET cleanup_error=@error
             WHERE id=@id AND owner_user_id=@owner AND settled_at IS NULL
             RETURNING owner_user_id,parent_conversation_id,true;
             """, connection);
+        command.Parameters.AddWithValue("error", stopped
+            ? "Settlement could not be recorded, but nothing of this task is still running. It is settled when Harness next starts."
+            : "Foreground cleanup or settlement could not be confirmed. This task remains quarantined until its execution environment is proved stopped; do not assume its processes stopped.");
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         await NotifyChangedParentAsync(ownerDb, command, token);

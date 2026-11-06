@@ -469,7 +469,8 @@ internal static class ManagedAttachmentRetirements
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand($"SELECT {ReceiptColumns} FROM managed_attachment_retirements WHERE attachment_id=@id AND owner_user_id=@owner AND conversation_id=@conversation", connection);
+        // The web's staged-file deletion reconciles only what it staged.
+        await using var command = new NpgsqlCommand($"SELECT {ReceiptColumns} FROM managed_attachment_retirements WHERE attachment_id=@id AND owner_user_id=@owner AND conversation_id=@conversation AND {AttachmentProvenance.WebStaged}", connection);
         command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("conversation", conversation);
         await using var reader = await command.ExecuteReaderAsync(token);

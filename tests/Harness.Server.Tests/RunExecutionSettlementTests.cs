@@ -1414,6 +1414,64 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // A run that never reached an execution environment has nothing there to wait for: when its cleanup fails (in practice
+    // a subagent's settlement), the conversation goes on at once instead of waiting for a server restart, and what it
+    // records does not claim it waits for an environment to stop.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACleanupFailureOfARunThatUsedNoExecutionEnvironmentReleasesItsConversation(bool usedGeneration)
+    {
+        var fixture = await CreateFixture();
+        var settlement = new RunExecutionSettlement();
+        try
+        {
+            var releases = 0;
+            var execution = Assert.IsType<RunExecutionSettlement.Execution>(
+                await settlement.ClaimAsync(fixture.ConnectionString, () => releases++));
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using (var command = new NpgsqlCommand("""
+                UPDATE runs SET status = 'succeeded', completed_at = clock_timestamp() WHERE id = @run;
+                INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (gen_random_uuid(), @owner, @conversation, 'queued');
+                """, connection))
+            {
+                command.Parameters.AddWithValue("run", fixture.RunId);
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                await command.ExecuteNonQueryAsync();
+            }
+            // The owner's runtime still runs the generation a run used, so only a run without one can be released now.
+            var runtimes = new TestOwnerRuntimes(new NoopExecRuntime());
+            Guid? generation = usedGeneration ? Guid.NewGuid() : null;
+            runtimes.Status = new(OwnerRuntimeStates.Ready, generation, null, null, false);
+            await settlement.RetireAsync(execution, _ => Task.FromException(new TimeoutException("Settlement timed out.")),
+                TimeSpan.Zero, CancellationToken.None,
+                () => throw new InvalidOperationException("Not pending."), () => throw new InvalidOperationException("Not proof."),
+                failure => RunWorker.SettleFailedCleanupAsync(fixture.ConnectionString, settlement, runtimes, null,
+                    new AssistantDeltaBroadcaster(), Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+                    execution.Claim, execution, generation, failure));
+            execution.Dispose();
+
+            Assert.Equal(usedGeneration ? 0 : 1, releases);
+            using (var next = await settlement.ClaimAsync(fixture.ConnectionString, () => { }))
+                Assert.Equal(!usedGeneration, next?.Claim.ConversationId == fixture.ConversationId);
+            await using var inspect = new NpgsqlCommand("SELECT error FROM runs WHERE id = @run", connection);
+            inspect.Parameters.AddWithValue("run", fixture.RunId);
+            var error = (string)(await inspect.ExecuteScalarAsync())!;
+            if (usedGeneration) Assert.Contains("proved stopped", error, StringComparison.Ordinal);
+            else
+            {
+                Assert.DoesNotContain("proved stopped", error, StringComparison.Ordinal);
+                Assert.Contains("nothing of it is still running", error, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task SettlementCancelledClaimDoesNotRetainAdmissionGate()
     {
