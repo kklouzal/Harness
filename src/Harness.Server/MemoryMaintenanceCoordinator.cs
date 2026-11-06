@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -542,7 +541,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             return false;
         }
 
-        var needsEditorialReview = MemoryWikiEditorial.Inspect(target.Page.Path, target.Page.Title, target.Page.Markdown).Issues.Length > 0
+        var needsEditorialReview = MemoryWikiEditorial.Inspect(target.Page.Path, target.Page.Markdown).Issues.Length > 0
             && Encoding.UTF8.GetByteCount(target.Page.Markdown) <= 65_536;
         if (neighborhood.Candidates.Count == 0 && !needsEditorialReview)
         {
@@ -1116,17 +1115,19 @@ internal sealed class MemoryMaintenanceCoordinator(
         LargestByteBoundedDreamPrefix(
             IReadOnlyList<MemoryMaintenanceStore.DreamMessage> messages)
     {
-        var selected = new List<MemoryMaintenanceStore.DreamMessage>();
+        // The source is a fixed envelope plus each element, comma-separated, and an element's
+        // bytes depend only on the message and its position. So the length grows by exactly one
+        // element at a time: each message is serialized once, not every prefix again.
+        var bytes = (long)Encoding.UTF8.GetByteCount(SerializeDreamSource([], 1));
+        var count = 0;
         foreach (var message in messages.Take(MaxDreamPageMessages))
         {
-            selected.Add(message);
-            if (Encoding.UTF8.GetByteCount(
-                    SerializeDreamSource(selected, 1)) <= MaxSourceUtf8Bytes)
-                continue;
-            selected.RemoveAt(selected.Count - 1);
-            break;
+            bytes += JsonSerializer.SerializeToUtf8Bytes(DreamPayload(message, count)).Length
+                + (count == 0 ? 0 : 1);
+            if (bytes > MaxSourceUtf8Bytes) break;
+            count++;
         }
-        return selected;
+        return messages.Take(count).ToArray();
     }
 
     internal static IReadOnlyList<MemoryWikiStore.WikiPage> LargestByteBoundedPagePrefix(
@@ -1152,7 +1153,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         using var document = ParseJson(json, "Dreaming returned invalid JSON.");
         var root = document.RootElement;
-        if (!HasExactProperties(root, ["edits"])
+        if (!MemoryCuratorWorker.HasExactProperties(root, ["edits"])
             || root.GetProperty("edits").ValueKind != JsonValueKind.Array)
             throw new ProviderProtocolException("Dreaming must return exactly one property, edits, containing an array.");
         var count = root.GetProperty("edits").GetArrayLength();
@@ -1167,7 +1168,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         foreach (var item in root.GetProperty("edits").EnumerateArray())
         {
             index++;
-            if (!HasExactProperties(item, ["action", "content", "evidenceMessageIds"])
+            if (!MemoryCuratorWorker.HasExactProperties(item, ["action", "content", "evidenceMessageIds"])
                 || item.GetProperty("content").ValueKind != JsonValueKind.String
                 || item.GetProperty("evidenceMessageIds").ValueKind != JsonValueKind.Array)
                 throw new ProviderProtocolException(
@@ -1222,7 +1223,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         using var document = ParseJson(json, "Memory consolidation returned invalid JSON.");
         var root = document.RootElement;
-        if (!HasExactProperties(root, ["groups"])
+        if (!MemoryCuratorWorker.HasExactProperties(root, ["groups"])
             || root.GetProperty("groups").ValueKind != JsonValueKind.Array
             || root.GetProperty("groups").GetArrayLength() > MaxConsolidationGroups)
             throw new ProviderProtocolException("Memory consolidation returned an invalid decision shape.");
@@ -1234,7 +1235,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         {
             index++;
             // Each rule names itself so the one correction can fix the exact mistake.
-            if (!HasExactProperties(group, ["keepPageId", "deletePageIds"]))
+            if (!MemoryCuratorWorker.HasExactProperties(group, ["keepPageId", "deletePageIds"]))
                 throw new ProviderProtocolException(
                     $"Memory consolidation returned an invalid group: groups[{index}] must contain exactly keepPageId and deletePageIds.");
             if (PageIdProblem(group.GetProperty("keepPageId"), out var keep) is { } keepProblem)
@@ -1276,7 +1277,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     {
         using var document = ParseJson(json, "Memory consolidation returned invalid JSON.");
         var root = document.RootElement;
-        if (!HasExactProperties(root, ["groups", "updates"]))
+        if (!MemoryCuratorWorker.HasExactProperties(root, ["groups", "updates"]))
             throw new ProviderProtocolException("Consolidation requires groups and updates arrays.");
         var deletes = ParseConsolidationDecision(JsonSerializer.Serialize(new { groups = root.GetProperty("groups") }), suppliedPages);
         var handles = ConsolidationHandles(suppliedPages);
@@ -1290,7 +1291,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         {
             index++;
             // Each rule names itself so the one correction can fix the exact mistake.
-            if (!HasExactProperties(value, ["pageId", "title", "markdown"])
+            if (!MemoryCuratorWorker.HasExactProperties(value, ["pageId", "title", "markdown"])
                 || value.GetProperty("pageId").ValueKind != JsonValueKind.String
                 || value.GetProperty("title").ValueKind != JsonValueKind.String
                 || value.GetProperty("markdown").ValueKind != JsonValueKind.String)
@@ -1321,7 +1322,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         using var document = ParseJson(
             json, "Memory consolidation returned invalid chunk JSON.");
         var root = document.RootElement;
-        if (!HasExactProperties(root, ["covered"])
+        if (!MemoryCuratorWorker.HasExactProperties(root, ["covered"])
             || root.GetProperty("covered").ValueKind is not (
                 JsonValueKind.True or JsonValueKind.False))
             throw new ProviderProtocolException(
@@ -1346,10 +1347,12 @@ internal sealed class MemoryMaintenanceCoordinator(
         JsonSerializer.Serialize(new
         {
             reviewStage = stage,
-            messages = messages.Select((message, index) => new DreamMessagePayload(
-                DreamHandle(index), message.Role, message.Origin,
-                CanonicalTimestamp(message.CreatedAt), message.Content))
+            messages = messages.Select(DreamPayload)
         });
+
+    private static DreamMessagePayload DreamPayload(MemoryMaintenanceStore.DreamMessage message, int index) =>
+        new(DreamHandle(index), message.Role, message.Origin,
+            MemoryCuratorWorker.CanonicalTimestamp(message.CreatedAt), message.Content);
 
     // Chunk-local evidence handles. Copying a 36-character UUID was the dominant
     // invalid-decision cause (live replay: one mangled hex group); Core maps back.
@@ -1376,7 +1379,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             pages = pages.Select((page, index) => new ConsolidationPagePayload(
                 ConsolidationHandle(index), MemoryCuratorWorker.CanonicalTimestamp(page.UpdatedAt),
                 page.Path, page.Title, page.Markdown)),
-            lint = pages.SelectMany(page => MemoryWikiEditorial.Inspect(page.Path, page.Title, page.Markdown).Issues).Take(24)
+            lint = pages.SelectMany(page => MemoryWikiEditorial.Inspect(page.Path, page.Markdown).Issues).Take(24)
         });
 
     // Batch-local page handles, for the same reason as DreamHandle.
@@ -1446,19 +1449,6 @@ internal sealed class MemoryMaintenanceCoordinator(
             throw new ProviderProtocolException(error, exception);
         }
     }
-
-    private static bool HasExactProperties(JsonElement element, IReadOnlyList<string> names)
-    {
-        if (element.ValueKind != JsonValueKind.Object) return false;
-        var expected = names.ToHashSet(StringComparer.Ordinal);
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var property in element.EnumerateObject())
-            if (!expected.Contains(property.Name) || !seen.Add(property.Name)) return false;
-        return seen.SetEquals(expected);
-    }
-
-    private static string CanonicalTimestamp(DateTime value) =>
-        value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
 
     // Context measurement adapters wrap endpoint transport failures in the
     // context exception family; classify by the actual cause so an unreachable

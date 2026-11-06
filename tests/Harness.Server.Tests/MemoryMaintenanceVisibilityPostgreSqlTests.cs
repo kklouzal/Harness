@@ -39,6 +39,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(1, status.DreamBacklog);
             var transcript = Assert.Single(status.Transcripts);
             Assert.Equal((kept, 1L), (transcript.ConversationId, transcript.BacklogMessages));
+            // The storage page's Dream backlog is the same count across the owner's agents.
+            var storage = await new StorageGovernanceStore(connectionString,
+                TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), TimeProvider.System).GetStatusAsync(owner.Id);
+            Assert.Equal(1, storage.DreamBacklog);
         }
         finally
         {

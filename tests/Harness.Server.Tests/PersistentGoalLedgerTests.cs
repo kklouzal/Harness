@@ -655,7 +655,7 @@ public sealed class PersistentGoalLedgerTests
         Assert.True(after.Details.Single(detail => detail.Alias == 3).Retracted);
         Assert.All(before.Details.Where(detail => detail.Alias >= 4), detail =>
             Assert.Equal(detail, after.Details.Single(updated => updated.Id == detail.Id)));
-        Assert.Equal(5, Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), result, 1).Goals).Details.Count);
+        Assert.Equal(5, Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), result, true).Goals).Details.Count);
         Assert.All(before.Details, detail => Assert.False(detail.Retracted));
         Assert.Equal("Inspected coordinate conversion.", before.Details.Single(detail => detail.Alias == 2).Text);
     }
@@ -678,7 +678,7 @@ public sealed class PersistentGoalLedgerTests
             Op("revise_goal", ("goalRef", "g1"), ("outcome", "Current work and verification")));
         Assert.Same(historical, Assert.Single(Assert.Single(bounded.Goals).Details));
         Assert.Equal(oldTarget, Assert.Single(Assert.Single(revised.Goals).Details).RelatedGoalId);
-        Assert.Empty(Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), revised, 1).Goals).Details);
+        Assert.Empty(Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), revised, true).Goals).Details);
     }
 
     [Fact]
@@ -735,7 +735,7 @@ public sealed class PersistentGoalLedgerTests
         {
             Assert.Throws<GoalLedgerUnavailableException>(() => Apply(candidate,
                 Op("set_focus", ("goalRef", "g2"), ("explanation", "Proceed"))));
-            var projection = PersistentGoalProjection.Create(Guid.NewGuid(), candidate, 0);
+            var projection = PersistentGoalProjection.Create(Guid.NewGuid(), candidate, false);
             Assert.True(Assert.Single(projection.Goals, goal => goal.Id == childId).SupportPending);
             Assert.True(Assert.Single(Assert.Single(projection.Goals, goal => goal.Id == parentId).Details).SupportPending);
             Assert.False(Assert.Single(candidate.Goals, goal => goal.Id == childId).SupportPending);
@@ -744,7 +744,7 @@ public sealed class PersistentGoalLedgerTests
                 Op("revise_detail", ("detailRef", "d3"), ("text", "Approval required.")),
                 Op("set_state", ("goalRef", "g1"), ("state", "active")),
                 Op("set_focus", ("goalRef", "g2"), ("explanation", "Proceed")));
-            Assert.False(Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), reviewed, 0).Goals,
+            Assert.False(Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), reviewed, false).Goals,
                 goal => goal.Id == childId).SupportPending);
         }
     }

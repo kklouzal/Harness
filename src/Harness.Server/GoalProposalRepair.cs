@@ -122,7 +122,7 @@ internal static partial class GoalProposalRepair
             if (Encoding.UTF8.GetByteCount(candidate) > GoalLedgerSettings.MaxProviderResponseBytes)
                 return null;
             var validated = PersistentGoalLedgerContract.Apply(candidate, state, suppliedEvidenceRefs);
-            _ = PersistentGoalProjection.Create(scopeId, validated, validated.Complete ? 0 : 1);
+            _ = PersistentGoalProjection.Create(scopeId, validated, !validated.Complete);
             return new("split_progress_at_semantic_boundary", candidate, paths, boundaries);
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException

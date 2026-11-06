@@ -124,6 +124,54 @@ public sealed partial class CronJobStorePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
+    // Agent deletion holds the schedule lock for its whole transaction. That serializes the same owner's cron mutations,
+    // but another owner's schedule takes its own key and goes on (the key used to be one for every owner).
+    [PostgreSqlFact]
+    public async Task TheScheduleLockSerializesOneOwnerWithoutStallingAnother()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var holderConfiguration = PostgresTestSupport.Configuration(connectionString, $"cron-lock-holder-{Guid.NewGuid():N}", "Cron Lock Holder");
+        var otherConfiguration = PostgresTestSupport.Configuration(connectionString, $"cron-lock-other-{Guid.NewGuid():N}", "Cron Lock Other");
+        var holder = await TestDatabase.InitializeAsync(holderConfiguration);
+        var other = await TestDatabase.InitializeAsync(otherConfiguration);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var holderProvider = (await new ProviderRegistryStore(holderConfiguration).GetDefaultChatAsync(holder.Id, token))!;
+            var otherProvider = (await new ProviderRegistryStore(otherConfiguration).GetDefaultChatAsync(other.Id, token))!;
+            var holderAgent = Guid.NewGuid();
+            var otherAgent = Guid.NewGuid();
+            await InsertAgent(connectionString, holder.Id, holderAgent);
+            await InsertAgent(connectionString, other.Id, otherAgent);
+            var store = new CronJobStore(holderConfiguration, new ConversationDeletionSettlement(holderConfiguration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var now = DateTime.UtcNow;
+
+            await using (var held = await OwnerDb.BeginAsync(connectionString, holder.Id, token))
+            {
+                await store.LockScheduleForMutationAsync(held, token);
+                var otherCreated = await store.CreateAsync(other.Id, otherAgent,
+                    new CronJobInput("Other owner.", 60, 60, false, false, otherProvider, otherProvider.Model, null), now, token)
+                    .WaitAsync(TimeSpan.FromSeconds(15), token);
+                Assert.Equal(CronMutationStatus.Succeeded, otherCreated.Status);
+
+                var sameOwner = store.CreateAsync(holder.Id, holderAgent,
+                    new CronJobInput("Same owner.", 60, 60, false, false, holderProvider, holderProvider.Model, null), now, token);
+                await TestWait.UntilAsync(async () =>
+                {
+                    await using var connection = new NpgsqlConnection(connectionString);
+                    await connection.OpenAsync(token);
+                    await using var command = new NpgsqlCommand(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=1214715)", connection);
+                    return await command.ExecuteScalarAsync(token) is true;
+                });
+                Assert.False(sameOwner.IsCompleted);
+                await held.CommitAsync(token);
+                Assert.Equal(CronMutationStatus.Succeeded, (await sameOwner.WaitAsync(TimeSpan.FromSeconds(15), token)).Status);
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, holder.Id, other.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task IsolatedQueueOwnsFreshContinuationAndSnapshotsImmutableContextMode()
     {

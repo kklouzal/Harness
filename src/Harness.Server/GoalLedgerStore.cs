@@ -128,7 +128,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             evidenceEpoch, cancellationToken, legacy.Cursor);
         var persisted = await PersistentGoalStore.LoadAsync(connection, transaction, scopeId, cancellationToken);
         var cursor = persisted.Cursor;
-        var previousLedger = PersistentGoalProjection.Create(scopeId, persisted.State, persisted.State.Complete ? 0 : 1);
+        var previousLedger = PersistentGoalProjection.Create(scopeId, persisted.State, !persisted.State.Complete);
 
         var candidates = new List<GoalLedgerObservedEvent>();
         await using (var command = new NpgsqlCommand($"""
@@ -628,7 +628,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         var previous = source.PersistentState ?? throw new InvalidOperationException("Missing canonical goal view.");
         var state = PersistentGoalLedgerContract.Apply(operations, previous,
             source.Events.Concat(source.ContextEvidence).Select(item => item.Id.ToString()).ToHashSet(StringComparer.Ordinal));
-        var projection = PersistentGoalProjection.Create(source.ScopeId, state, state.Complete ? 0 : 1);
+        var projection = PersistentGoalProjection.Create(source.ScopeId, state, !state.Complete);
         // Provider tokenization is remote IO. Prepare and measure before taking the
         // ledger lock; the transaction below still checks the exact source/revision.
         if (budget is not null)
@@ -677,10 +677,12 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             UPDATE conversation_goal_ledger_updates gl SET status='succeeded',ledger=@ledger::jsonb,
                 operations=@operations::jsonb,prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total,
                 completed_at=clock_timestamp(),error=NULL
-            WHERE id=@id AND status='pending' AND source_content_sha256=(SELECT sha256(convert_to(content,'UTF8'))
+            WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation AND status='pending'
+              AND source_content_sha256=(SELECT sha256(convert_to(content,'UTF8'))
                 FROM messages WHERE id=gl.source_message_id);
             """, connection, transaction))
         {
+            Identity(complete, ownerUserId, conversationId);
             complete.Parameters.AddWithValue("id", source.AttemptId);
             complete.Parameters.AddWithValue("ledger", GoalLedgerContract.Serialize(projection));
             complete.Parameters.AddWithValue("operations", operations);

@@ -118,6 +118,17 @@ public sealed class MediaViewToolTests
         await using var growingContent = new GrowingLengthStream([1, 2, 3, 4], initialLength: 3);
         await Assert.ThrowsAsync<IOException>(() =>
             AssistantAttachmentService.ReadFileBytesAsync(growingContent, CancellationToken.None, 3));
+        // The read fills an array of the validated length; growth past it still continues within the bound,
+        // a file that shrank returns what it held, and the read starts at the stream's current position.
+        await using var grownWithinBound = new GrowingLengthStream([1, 2, 3, 4], initialLength: 3);
+        Assert.Equal(new byte[] { 1, 2, 3, 4 },
+            await AssistantAttachmentService.ReadFileBytesAsync(grownWithinBound, CancellationToken.None, 4));
+        await using var shrunk = new GrowingLengthStream([1, 2], initialLength: 5);
+        Assert.Equal(new byte[] { 1, 2 },
+            await AssistantAttachmentService.ReadFileBytesAsync(shrunk, CancellationToken.None, 8));
+        await using var positioned = new MemoryStream([9, 1, 2, 3]) { Position = 1 };
+        Assert.Equal(new byte[] { 1, 2, 3 },
+            await AssistantAttachmentService.ReadFileBytesAsync(positioned, CancellationToken.None, 4));
     }
 
     private sealed class GrowingLengthStream(byte[] bytes, long initialLength) : MemoryStream(bytes)

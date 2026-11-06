@@ -853,21 +853,6 @@ internal sealed partial class MemoryEditQueue
         return true;
     }
 
-    internal Task<bool> RetryBatchAsync(
-        IReadOnlyList<MemoryEditRequest> requests,
-        string error,
-        CancellationToken cancellationToken = default) =>
-        TransitionBatchAsync(requests, error, """
-            UPDATE memory_write_candidates
-            SET status = 'pending', attempts = attempts + 1,
-                available_at = clock_timestamp()
-                    + make_interval(secs => LEAST(900, (attempts + 1) * 30)),
-                locked_at = NULL, lease_id = NULL,
-                last_error = @error, updated_at = clock_timestamp()
-            WHERE id = ANY(@ids) AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND status = 'processing' AND lease_id = @lease_id;
-            """, cancellationToken);
-
     internal Task<bool> RetryOrFailBatchAsync(
         IReadOnlyList<MemoryEditRequest> requests,
         string error,
@@ -986,9 +971,12 @@ internal sealed partial class MemoryEditQueue
             // in-flight curator batch. Transition every surviving member together,
             // but still reject a genuinely stale or partially stolen lease.
             await using var remaining = new NpgsqlCommand("""
-                SELECT count(*) FROM memory_write_candidates WHERE id=ANY(@ids);
+                SELECT count(*) FROM memory_write_candidates
+                WHERE id=ANY(@ids) AND owner_user_id=@owner_user_id AND agent_id=@agent_id;
                 """, connection, transaction);
             remaining.Parameters.AddWithValue("ids", ids);
+            remaining.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
+            remaining.Parameters.AddWithValue("agent_id", first.AgentId);
             var existing = (long)(await remaining.ExecuteScalarAsync(cancellationToken))!;
             if (transitioned == 0 || existing != transitioned)
             {

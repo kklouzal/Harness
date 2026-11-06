@@ -165,8 +165,6 @@ internal sealed record GoalLedger(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? PrimaryGoalId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
-    public int OmittedGoalCount { get; init; }
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool HistoryAvailable { get; init; }
 }
 
@@ -293,7 +291,7 @@ internal static class GoalLedgerContract
         return json;
     }
 
-    internal static string Render(GoalLedger ledger, long revision)
+    internal static string Render(GoalLedger ledger)
     {
         if (ledger.Version == 3) PersistentGoalProjection.Validate(ledger); else Validate(ledger);
         var builder = new StringBuilder();
@@ -386,7 +384,7 @@ internal sealed record GoalLedgerProjection(string Content, long Revision)
     public bool Equals(GoalLedgerProjection? other) => other is not null && Content == other.Content && Revision == other.Revision;
     public override int GetHashCode() => HashCode.Combine(Content, Revision);
     internal static GoalLedgerProjection From(GoalLedger ledger, long revision) =>
-        new(GoalLedgerContract.Render(ledger, revision), revision) { Ledger = ledger };
+        new(GoalLedgerContract.Render(ledger), revision) { Ledger = ledger };
 }
 
 internal sealed record GoalLedgerTextLengthViolation(string Path, int ActualCharacters,

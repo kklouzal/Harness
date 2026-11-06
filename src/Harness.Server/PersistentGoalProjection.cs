@@ -7,7 +7,7 @@ internal static class PersistentGoalProjection
     internal const int MaximumGoals = 128;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    internal static GoalLedger Create(Guid scopeId, PersistentGoalState state, int omitted)
+    internal static GoalLedger Create(Guid scopeId, PersistentGoalState state, bool historyAvailable)
     {
         var nodes = state.Goals.ToDictionary(goal => goal.Id);
         var goalRefs = state.Goals.ToDictionary(goal => goal.Id, goal => "g" + goal.Alias.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -38,7 +38,7 @@ internal static class PersistentGoalProjection
             SupportPending = PersistentGoalLedgerContract.HasPendingSupport(goal, nodes, details)
         }).ToArray();
         var projection = Compact(new GoalLedger(state.Focus, goals)
-        { Version = 3, ScopeId = scopeId, PrimaryGoalId = state.FocusGoalId, HistoryAvailable = omitted > 0 });
+        { Version = 3, ScopeId = scopeId, PrimaryGoalId = state.FocusGoalId, HistoryAvailable = historyAvailable });
         Validate(projection);
         return projection;
     }
@@ -110,7 +110,7 @@ internal static class PersistentGoalProjection
                 System.Globalization.CultureInfo.InvariantCulture, out var alias) && alias > 0;
         if (value.Version != 3 || value.ScopeId is null || value.ScopeId == Guid.Empty
             || string.IsNullOrWhiteSpace(value.Focus) || value.Focus.Length > 1000
-            || value.Goals.Count > MaximumGoals || value.OmittedGoalCount < 0
+            || value.Goals.Count > MaximumGoals
             || value.Goals.Any(goal => goal.Id is null || goal.Id == Guid.Empty
                 || !Ref(goal.GoalRef, 'g') || !Ref(goal.ParentRef, 'g')
                 || goal.ConstraintRefs is { } refs && (refs.Count > 1024 || refs.Any(reference => reference is null || !Ref(reference, 'd'))

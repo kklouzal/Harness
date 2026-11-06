@@ -902,12 +902,13 @@ internal sealed partial class MemoryStore
     // Reconciliation sweep state, owned by the single MemoryIndexWorker loop (tests drive their own
     // instances). New and edited messages are enqueued by the messages trigger; the sweep exists for
     // what the trigger cannot see: a changed default embedding profile (provider, model, width, served
-    // space) or index version, and rows indexed before such a change. Each active owner has a sweep:
-    // its generation is the digest of that owner's current profile and the index version. A changed
-    // generation restarts that owner's sweep, which visits their messages once in id order. A pass runs
-    // at most MaxBackfillBatchesPerPass batches shared between owners, starting after the last owner it
-    // reached; a completed sweep of an unchanged generation reads only the owner's profile. A restart
-    // sweeps once more (deployments may change the index version).
+    // space) or index version, and rows indexed before such a change. The embedding default is instance
+    // configuration, so each pass reads one generation (the digest of the instance profile and the index
+    // version) for every owner. Each active owner has a sweep; a generation it has not yet swept restarts
+    // it, and it visits that owner's messages once in id order. A pass runs at most
+    // MaxBackfillBatchesPerPass batches shared between owners, starting after the last owner it reached;
+    // once every sweep is complete an unchanged generation costs one read of the profile per pass. A
+    // restart sweeps once more (deployments may change the index version).
     private sealed class BackfillSweep
     {
         internal byte[]? Generation;
@@ -935,11 +936,13 @@ internal sealed partial class MemoryStore
     {
         var owners = await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken);
         foreach (var departed in _backfill.Keys.Except(owners).ToArray()) _backfill.Remove(departed);
+        if (owners.Count == 0) return 0;
+        var (generation, attempts) = await ReadBackfillGenerationAsync(cancellationToken);
         var pending = new Queue<(Guid Owner, BackfillSweep Sweep)>();
         foreach (var owner in _backfillRotation.Order(owners))
         {
             if (!_backfill.TryGetValue(owner, out var sweep)) _backfill.Add(owner, sweep = new());
-            await RefreshBackfillAsync(owner, sweep, cancellationToken);
+            await RefreshBackfillAsync(owner, sweep, generation, attempts, cancellationToken);
             if (!sweep.Complete) pending.Enqueue((owner, sweep));
         }
         var visited = 0;
@@ -952,29 +955,30 @@ internal sealed partial class MemoryStore
         return visited;
     }
 
-    private async Task RefreshBackfillAsync(Guid owner, BackfillSweep sweep, CancellationToken cancellationToken)
+    // The instance profile's vector and attempt digests. Shared configuration rows are readable without an owner.
+    private async Task<(byte[] Generation, byte[] Attempts)> ReadBackfillGenerationAsync(CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
-        var connection = ownerDb.Connection;
-        byte[] attempts;
-        await using (var generation = new NpgsqlCommand($"""
+        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
+        await using var generation = new NpgsqlCommand($"""
             WITH {EmbeddingProfilesSql}
             SELECT sha256(convert_to(@index_version::text || COALESCE(string_agg(
                        encode(profile_fingerprint,'hex'), ','), ''), 'UTF8')),
                    sha256(convert_to(COALESCE(string_agg(
                        encode(attempt_fingerprint,'hex'), ','), ''), 'UTF8'))
             FROM embedding_profiles;
-            """, connection))
-        {
-            generation.Parameters.AddWithValue("owner", owner);
-            generation.Parameters.AddWithValue("index_version", IndexVersion);
-            await using var reader = await generation.ExecuteReaderAsync(cancellationToken);
-            await reader.ReadAsync(cancellationToken);
-            var current = reader.GetFieldValue<byte[]>(0);
-            attempts = reader.GetFieldValue<byte[]>(1);
-            if (sweep.Generation is null || !current.AsSpan().SequenceEqual(sweep.Generation))
-                (sweep.Generation, sweep.Cursor, sweep.Complete) = (current, null, false);
-        }
+            """, connection);
+        generation.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, DBNull.Value);
+        generation.Parameters.AddWithValue("index_version", IndexVersion);
+        await using var reader = await generation.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return (reader.GetFieldValue<byte[]>(0), reader.GetFieldValue<byte[]>(1));
+    }
+
+    private async Task RefreshBackfillAsync(Guid owner, BackfillSweep sweep, byte[] generation, byte[] attempts,
+        CancellationToken cancellationToken)
+    {
+        if (sweep.Generation is null || !generation.AsSpan().SequenceEqual(sweep.Generation))
+            (sweep.Generation, sweep.Cursor, sweep.Complete) = (generation, null, false);
         // A changed attempt identity alone (for example the request timeout, which is not part of
         // the vector identity) rebuilds nothing, so it starts no sweep; it only re-arms the jobs that
         // exist (queued or quarantined) under the new identity, once, as the sweep's conflict rule does.
@@ -982,6 +986,7 @@ internal sealed partial class MemoryStore
         {
             if (sweep.Attempts is not null)
             {
+                await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
                 await using var rearm = new NpgsqlCommand($"""
                     WITH {EmbeddingProfilesSql}
                     UPDATE memory_index_jobs job SET
@@ -992,7 +997,7 @@ internal sealed partial class MemoryStore
                     FROM messages m JOIN embedding_profiles p ON p.profile_owner=m.owner_user_id
                     WHERE m.id=job.source_message_id AND m.owner_user_id=@owner
                       AND job.provider_fingerprint IS DISTINCT FROM p.attempt_fingerprint;
-                    """, connection);
+                    """, ownerDb.Connection);
                 rearm.Parameters.AddWithValue("owner", owner);
                 await rearm.ExecuteNonQueryAsync(cancellationToken);
             }
@@ -1347,20 +1352,20 @@ internal sealed partial class MemoryStore
         MemoryIndexFailure failure,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             UPDATE memory_index_jobs
             SET attempts = attempts + 1,
                 failure_attempts=failure_attempts+1,
                 failure_kind=CASE WHEN attempts+1>=@history_limit THEN 'permanent' ELSE @kind END,
                 failure_code=CASE WHEN attempts+1>=@history_limit THEN 'attempts_exhausted' ELSE @code END,
-                quarantined_at=CASE WHEN NOT @retryable OR failure_attempts+1>=8 OR attempts+1>=@history_limit THEN clock_timestamp() ELSE NULL END,
+                quarantined_at=CASE WHEN NOT @retryable OR failure_attempts+1>={MemoryIndexFailurePolicy.MaxAttempts} OR attempts+1>=@history_limit THEN clock_timestamp() ELSE NULL END,
                 available_at = clock_timestamp()
                     + make_interval(secs => LEAST(300, power(2, LEAST(failure_attempts, 8))::integer)),
                 locked_at = NULL,
                 lease_id = NULL,
                 last_error = CASE WHEN attempts+1>=@history_limit THEN 'Lifetime embedding failure accounting is exhausted; recovery is unavailable.' ELSE @error END,
                 updated_at = clock_timestamp()
-            WHERE source_message_id = @source_message_id AND lease_id=@lease_id AND attempts<@history_limit AND failure_attempts<8;
+            WHERE source_message_id = @source_message_id AND lease_id=@lease_id AND attempts<@history_limit AND failure_attempts<{MemoryIndexFailurePolicy.MaxAttempts};
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, job.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -1428,9 +1433,6 @@ internal sealed partial class MemoryStore
     private static string NormalizeForDiversity(string content) =>
         string.Join(' ', content.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
             .ToLowerInvariant();
-
-    private static string Bound(string value, int length) =>
-        TextBounds.Truncate(value, length);
 
     internal sealed record MemorySearchResult(
         Guid Id,

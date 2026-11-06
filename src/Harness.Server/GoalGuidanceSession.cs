@@ -30,7 +30,6 @@ internal sealed class GoalGuidanceSession
 
     internal GoalGuidanceStatus Status => GoalGuidanceStore.Status(state);
     internal Guid? CandidateId => candidate?.Frame.Id;
-    internal string? CandidateContent => candidate?.Frame.Content;
 
     private GoalGuidanceSession(GoalGuidanceStore store, Guid owner, Guid run, ProviderConfig provider,
         IProviderPromptMetricsCapability? metrics, TimeProvider time, ILogger logger,

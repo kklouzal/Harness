@@ -318,6 +318,47 @@ public sealed class MemoryMaintenanceCoordinatorTests
             [page, oversizedPage]).Select(item => item.Id));
     }
 
+    // Admission sums each element once instead of reserializing every prefix. Its bound must still be the exact
+    // length of the serialized source: this independent oracle builds the same JSON document whole.
+    [Fact]
+    public void ByteAdmissionMatchesTheWholeSerializedSourceAtItsExactBound()
+    {
+        var at = new DateTime(2026, 11, 6, 12, 0, 0, DateTimeKind.Utc);
+        var contents = new[] { "plain", "quote \" and \\ backslash", "line\nbreak\ttab", "é ü 漢字 🙂", "<tag>&amp;", "\u0001 control" };
+        var messages = Enumerable.Range(0, 300).Select(index => new MemoryMaintenanceStore.DreamMessage(
+            Guid.NewGuid(), Guid.NewGuid(), index % 3 == 0 ? "assistant" : "user", contents[index % contents.Length],
+            at.AddSeconds(index))
+        { Origin = index % 5 == 0 ? "scheduled_request" : index % 3 == 0 ? "assistant_report" : "user_request" }).ToList();
+        static int SourceBytes(IEnumerable<MemoryMaintenanceStore.DreamMessage> messages) =>
+            System.Text.Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new
+            {
+                reviewStage = 1,
+                messages = messages.Select((message, index) => new Dictionary<string, string>
+                {
+                    ["id"] = $"m{index + 1}",
+                    ["role"] = message.Role,
+                    ["origin"] = message.Origin,
+                    ["createdAt"] = message.CreatedAt.ToUniversalTime().ToString("O", System.Globalization.CultureInfo.InvariantCulture),
+                    ["content"] = message.Content
+                })
+            }));
+
+        // A last message whose padding makes the whole source exactly MaxSourceUtf8Bytes long.
+        var last = messages[0] with { Id = Guid.NewGuid(), Content = "" };
+        var padding = MemoryMaintenanceCoordinator.MaxSourceUtf8Bytes - SourceBytes([.. messages, last]);
+        Assert.True(padding > 0);
+        var exact = last with { Content = new string('x', padding) };
+        Assert.Equal(MemoryMaintenanceCoordinator.MaxSourceUtf8Bytes, SourceBytes([.. messages, exact]));
+        Assert.Equal(messages.Count + 1,
+            MemoryMaintenanceCoordinator.LargestByteBoundedDreamPrefix([.. messages, exact, Message("user", "after")]).Count);
+
+        // One more byte crosses the bound, so that message and everything after it stay out.
+        var over = exact with { Content = exact.Content + "x" };
+        Assert.Equal(messages.Select(message => message.Id),
+            MemoryMaintenanceCoordinator.LargestByteBoundedDreamPrefix([.. messages, over, Message("user", "after")])
+                .Select(message => message.Id));
+    }
+
     [Fact]
     public void PageBoundariesKeepACompleteRunTogetherWhenEarlierWorkFits()
     {

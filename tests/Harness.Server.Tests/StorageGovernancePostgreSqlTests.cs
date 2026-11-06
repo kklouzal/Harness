@@ -238,6 +238,13 @@ public sealed class StorageGovernancePostgreSqlTests
                        'scope_changed', 'server', 'applied', @recent, @recent, @recent),
                       (@failed_topology, @account, 'failed-topology',
                        'scope_changed', 'server', 'failed', @old, @old, @old);
+                    -- More old applied events than one cleanup batch holds: one pass still removes them all.
+                    INSERT INTO channel_topology_events (
+                        id, account_id, event_key, kind,
+                        native_scope_id, status, occurred_at, created_at, updated_at)
+                    SELECT gen_random_uuid(), @account, 'old-topology-' || n,
+                           'scope_changed', 'server', 'applied', @old, @old, @old
+                    FROM generate_series(1, 250) n;
                     INSERT INTO channel_message_mutations (
                         id, owner_user_id, account_id, event_key, kind,
                         native_message_id, native_conversation_id, content,
@@ -301,7 +308,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 connectionString, TestWorkspaces.Create(workspaceRoot).AgentRoots(), TimeProvider.System);
             Assert.Equal(1, await store.RemoveAbandonedStagedFilesAsync());
             Assert.Equal(1, await store.PruneDuplicateChannelPayloadsAsync());
-            Assert.Equal(1, await store.RemoveAppliedChannelTopologyEventsAsync());
+            Assert.Equal(251, await store.RemoveAppliedChannelTopologyEventsAsync());
             Assert.Equal(1, await store.RemoveTerminalChannelMessageMutationsAsync());
 
             await using var verify = new NpgsqlConnection(connectionString);

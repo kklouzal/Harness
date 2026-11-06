@@ -10,11 +10,11 @@ public sealed class MemoryWikiEditorialTests
     public void MarkdownStructureIgnoresExamplesAndAcceptsReferenceStyleLinks()
     {
         var content = "# Subject\n\n[Database][db]\n\n[db]: wiki:systems/database\n\n`[not a link](wiki:missing)`\n\n```md\n# not a heading\n[x](wiki:also-missing)\n```\n";
-        var parsed = MemoryWikiEditorial.Inspect("systems/reporting", "Reporting", content);
+        var parsed = MemoryWikiEditorial.Inspect("systems/reporting", content);
         Assert.Equal(new[] { "systems/database" }, parsed.Links);
         Assert.Equal(new[] { "Subject" }, parsed.Headings);
         Assert.DoesNotContain(parsed.Issues, issue => issue.Error);
-        Assert.Equal(new[] { "systems/database" }, MemoryWikiEditorial.Inspect("a", "A", "[x](w&#105;ki:systems/database)").Links);
+        Assert.Equal(new[] { "systems/database" }, MemoryWikiEditorial.Inspect("a", "[x](w&#105;ki:systems/database)").Links);
     }
 
     [Theory]
@@ -24,7 +24,7 @@ public sealed class MemoryWikiEditorialTests
     [InlineData("![x](wiki:systems/other)")]
     public void UnsupportedInternalLinkShapesProduceActionableErrors(string body)
     {
-        var error = Assert.Single(MemoryWikiEditorial.Inspect("systems/a", "A", body).Issues, issue => issue.Error);
+        var error = Assert.Single(MemoryWikiEditorial.Inspect("systems/a", body).Issues, issue => issue.Error);
         Assert.Equal("wiki_link_invalid", error.Code);
         Assert.Equal("systems/a", error.Path);
     }
@@ -32,10 +32,10 @@ public sealed class MemoryWikiEditorialTests
     [Fact]
     public void DatesAndChronologyAreEditorialWarningsNotInventedFactualFailures()
     {
-        var parsed = MemoryWikiEditorial.Inspect("history/project", "Project", "# History\n## 2026-01-01\nA\n## 2026-02-01\nB\n## 2026-03-01\nC\n## 2026-04-01\nD");
+        var parsed = MemoryWikiEditorial.Inspect("history/project", "# History\n## 2026-01-01\nA\n## 2026-02-01\nB\n## 2026-03-01\nC\n## 2026-04-01\nD");
         Assert.Contains(parsed.Issues, issue => issue.Code == "wiki_timeline_shape" && !issue.Error);
         Assert.DoesNotContain(parsed.Issues, issue => issue.Error);
-        Assert.DoesNotContain(MemoryWikiEditorial.Inspect("a", "A", "# Current state\nValid as of 2026-01-01; verification pending.").Issues,
+        Assert.DoesNotContain(MemoryWikiEditorial.Inspect("a", "# Current state\nValid as of 2026-01-01; verification pending.").Issues,
             issue => issue.Code == "wiki_timeline_shape");
     }
 
@@ -43,10 +43,10 @@ public sealed class MemoryWikiEditorialTests
     public void LinkAndStructureInspectionHasBoundedOutputs()
     {
         var content = string.Join('\n', Enumerable.Range(0, 65).Select(i => $"[p{i}](wiki:pages/{i})"));
-        var parsed = MemoryWikiEditorial.Inspect("pages/index", "Index", content);
+        var parsed = MemoryWikiEditorial.Inspect("pages/index", content);
         Assert.Equal(64, parsed.Links.Length);
         Assert.Contains(parsed.Issues, issue => issue.Code == "wiki_link_bound" && issue.Error);
-        Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.Inspect("a", "A", "invalid\0body"));
+        Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.Inspect("a", "invalid\0body"));
     }
 
     [Fact]
@@ -153,7 +153,7 @@ public sealed class MemoryWikiEditorialTests
     [InlineData("[Database](wiki:systems/database) <wiki:systems/database>")]
     public void CommonMarkAutolinksShareCanonicalLinkIdentityAndLimits(string markdown)
     {
-        var parsed = MemoryWikiEditorial.Inspect("systems/reporting", "Reporting", markdown);
+        var parsed = MemoryWikiEditorial.Inspect("systems/reporting", markdown);
         Assert.Equal(new[] { "systems/database" }, parsed.Links);
         Assert.DoesNotContain(parsed.Issues, issue => issue.Error);
     }
@@ -165,7 +165,7 @@ public sealed class MemoryWikiEditorialTests
     [InlineData("<wiki:systems/database?query=value>")]
     public void InvalidAutolinksCannotBypassCanonicalTargetValidation(string markdown)
     {
-        var parsed = MemoryWikiEditorial.Inspect("systems/reporting", "Reporting", markdown);
+        var parsed = MemoryWikiEditorial.Inspect("systems/reporting", markdown);
         Assert.Empty(parsed.Links);
         Assert.Contains(parsed.Issues, issue => issue.Code == "wiki_link_invalid" && issue.Error);
     }
@@ -175,7 +175,7 @@ public sealed class MemoryWikiEditorialTests
     {
         var markdown = "`<wiki:missing/inline>`\n\n```markdown\n<wiki:missing/fenced>\n```\n\n"
             + "    <wiki:missing/indented>\n\n<https://example.org/reference>\n\n<person@example.org>";
-        var parsed = MemoryWikiEditorial.Inspect("examples/syntax", "Syntax", markdown);
+        var parsed = MemoryWikiEditorial.Inspect("examples/syntax", markdown);
         Assert.Empty(parsed.Links);
         Assert.DoesNotContain(parsed.Issues, issue => issue.Error);
     }
@@ -185,7 +185,7 @@ public sealed class MemoryWikiEditorialTests
     {
         var markdown = string.Join('\n', Enumerable.Range(0, 65).Select(index => index % 2 == 0
             ? $"<wiki:topics/{index}>" : $"[Topic](wiki:topics/{index})"));
-        var parsed = MemoryWikiEditorial.Inspect("topics/index", "Index", markdown);
+        var parsed = MemoryWikiEditorial.Inspect("topics/index", markdown);
         Assert.Equal(MemoryWikiEditorial.MaxInternalLinks, parsed.Links.Length);
         Assert.Contains(parsed.Issues, issue => issue.Code == "wiki_link_bound" && issue.Error);
     }
@@ -196,7 +196,7 @@ public sealed class MemoryWikiEditorialTests
         var sentence = new string('x', 110) + " Related topic: ";
         var markdown = "# Topic\n\n## <wiki:systems/one>\n\n" + sentence + "<wiki:systems/one>"
             + "\n\n## <wiki:systems/two>\n\n" + sentence + "<wiki:systems/two>";
-        var parsed = MemoryWikiEditorial.Inspect("systems/index", "Index", markdown);
+        var parsed = MemoryWikiEditorial.Inspect("systems/index", markdown);
         Assert.Equal(new[] { "Topic", "wiki:systems/one", "wiki:systems/two" }, parsed.Headings);
         Assert.DoesNotContain(parsed.Issues, issue => issue.Code is "wiki_repeated_heading" or "wiki_repeated_paragraph");
     }

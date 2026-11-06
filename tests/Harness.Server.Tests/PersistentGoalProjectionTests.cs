@@ -36,7 +36,7 @@ public sealed class PersistentGoalProjectionTests
         var child = new PersistentGoal(childId, 2, parentId, "Test change", "active", 1,
             [new(Guid.NewGuid(), 4, "dependency", "Requires review", parentId, false, 1)], [constraintId]);
         var state = new PersistentGoalState(1, 5, childId, "Test change", [child, parent]);
-        var projection = PersistentGoalProjection.Create(Guid.NewGuid(), state, 1);
+        var projection = PersistentGoalProjection.Create(Guid.NewGuid(), state, true);
         var decoded = PersistentGoalProjection.Parse(PersistentGoalProjection.Serialize(projection));
         var projectedChild = Assert.Single(decoded.Goals, goal => goal.Id == childId);
         Assert.Equal("g2", projectedChild.GoalRef);
@@ -44,8 +44,7 @@ public sealed class PersistentGoalProjectionTests
         Assert.Equal("d3", Assert.Single(projectedChild.ConstraintRefs!));
         Assert.Equal("g1", Assert.Single(projectedChild.Details).RelatedGoalRef);
         Assert.True(decoded.HistoryAvailable);
-        Assert.Equal(0, decoded.OmittedGoalCount);
-        var rendered = GoalLedgerContract.Render(decoded, 99);
+        var rendered = GoalLedgerContract.Render(decoded);
         Assert.Contains("g2 [active] Test change (parent: g1)", rendered);
         Assert.Contains("Bound constraints: d3", rendered);
         Assert.Contains("d4 dependency: Requires review (related goal: g1)", rendered);
@@ -54,8 +53,8 @@ public sealed class PersistentGoalProjectionTests
         Assert.DoesNotContain("99", rendered);
 
         var retired = state with { Goals = [parent with { Details = [parent.Details[0] with { Retracted = true }] }, child] };
-        Assert.Empty(PersistentGoalProjection.Create(Guid.NewGuid(), retired, 0).Goals.Single(goal => goal.Id == childId).ConstraintRefs!);
-        Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalProjection.Create(Guid.NewGuid(), state with { Goals = [child] }, 0));
+        Assert.Empty(PersistentGoalProjection.Create(Guid.NewGuid(), retired, false).Goals.Single(goal => goal.Id == childId).ConstraintRefs!);
+        Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalProjection.Create(Guid.NewGuid(), state with { Goals = [child] }, false));
     }
 
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
@@ -80,7 +79,7 @@ public sealed class PersistentGoalProjectionTests
              new(Guid.NewGuid(), 34, "dependency", "Requires the parser fix", satisfiedId, false, 1)], [boundConstraint]);
         var state = new PersistentGoalState(5, 40, openId, "Release", [satisfied, cancelled, open]);
 
-        var projection = PersistentGoalProjection.Create(Guid.NewGuid(), state, 0);
+        var projection = PersistentGoalProjection.Create(Guid.NewGuid(), state, false);
         var rendered = GoalGuidance.Snapshot(projection);
 
         var closed = projection.Goals.Single(goal => goal.Id == satisfiedId);
@@ -102,7 +101,7 @@ public sealed class PersistentGoalProjectionTests
 
         // Reopening restores the retained details to the working projection.
         var reopened = state with { Goals = [satisfied with { State = "active" }, cancelled, open] };
-        Assert.Contains("CLOSED_PROGRESS_11", GoalGuidance.Snapshot(PersistentGoalProjection.Create(Guid.NewGuid(), reopened, 0)));
+        Assert.Contains("CLOSED_PROGRESS_11", GoalGuidance.Snapshot(PersistentGoalProjection.Create(Guid.NewGuid(), reopened, false)));
     }
 
     [Fact]
@@ -207,7 +206,7 @@ public sealed class PersistentGoalProjectionTests
             foreach (var goal in next.Goals) canonical[goal.Id] = goal;
             header = next with { Goals = [] };
             var current = View();
-            return Encoding.UTF8.GetByteCount(GoalGuidance.Snapshot(PersistentGoalProjection.Create(scope, current, current.Complete ? 0 : 1)));
+            return Encoding.UTF8.GetByteCount(GoalGuidance.Snapshot(PersistentGoalProjection.Create(scope, current, !current.Complete)));
         }
         PersistentGoalState View()
         {

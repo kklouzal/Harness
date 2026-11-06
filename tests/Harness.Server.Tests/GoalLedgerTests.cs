@@ -231,7 +231,7 @@ public sealed class GoalLedgerTests
 
         var ledger = GoalLedgerContract.Parse(json);
         var reparsed = GoalLedgerContract.Parse(GoalLedgerContract.Serialize(ledger));
-        var rendered = GoalLedgerContract.Render(reparsed, 7);
+        var rendered = GoalLedgerContract.Render(reparsed);
 
         Assert.Equal("Finish the goal ledger", reparsed.Focus);
         Assert.Equal(2, reparsed.Goals.Count);

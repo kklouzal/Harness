@@ -343,7 +343,7 @@ internal sealed partial class MemoryWikiStore
             if (!await reader.ReadAsync(token)) return null;
             page = ReadPage(reader);
         }
-        var info = MemoryWikiEditorial.Inspect(page.Path, page.Title, page.Markdown);
+        var info = MemoryWikiEditorial.Inspect(page.Path, page.Markdown);
         var missing = new List<string>();
         if (info.Links.Length > 0)
         {
@@ -362,7 +362,7 @@ internal sealed partial class MemoryWikiStore
             while (await reader.ReadAsync(token))
             {
                 if (reader.IsDBNull(3) || inbound.Count == 25) { incomplete = true; break; }
-                var structure = MemoryWikiEditorial.Inspect(reader.GetString(1), reader.GetString(2), reader.GetString(3));
+                var structure = MemoryWikiEditorial.Inspect(reader.GetString(1), reader.GetString(3));
                 incomplete |= structure.Issues.Any(issue => issue.Code == "wiki_link_bound");
                 if (structure.Links.Contains(page.Path, StringComparer.Ordinal))
                     inbound.Add(new(reader.GetGuid(0).ToString("D"), reader.GetString(1), reader.GetString(2)));

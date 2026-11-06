@@ -83,70 +83,72 @@ internal sealed partial class MemoryMaintenanceStore
         var sql = $"""
             INSERT INTO memory_maintenance_runs (
                 id, owner_user_id, agent_id, conversation_id, kind, cutoff_at)
+            -- The daily gates are cheap; the transcript checks below walk a conversation's messages.
+            -- Materializing the gated set keeps the walk to conversations the gates admit.
+            WITH gated AS MATERIALIZED (
+                SELECT conversation.owner_user_id, conversation.agent_id, conversation.id
+                FROM conversations conversation
+                LEFT JOIN LATERAL (
+                    SELECT
+                      max(previous.cutoff_at) FILTER (
+                        WHERE previous.status IN ('succeeded','failed')) AS last_assessment_at,
+                      max(COALESCE(previous.completed_at, previous.cutoff_at)) FILTER (
+                        WHERE previous.status='failed') AS last_failure_at
+                    FROM memory_maintenance_runs previous
+                    WHERE previous.owner_user_id=conversation.owner_user_id
+                      AND previous.conversation_id=conversation.id
+                      AND previous.kind='dream'
+                ) schedule ON TRUE
+                WHERE conversation.owner_user_id=@owner_user_id
+                  AND NOT EXISTS (
+                        SELECT 1 FROM memory_maintenance_runs active
+                        WHERE active.owner_user_id=conversation.owner_user_id
+                          AND active.conversation_id=conversation.id
+                          AND active.kind='dream'
+                          AND active.status IN ('pending','processing'))
+                  AND COALESCE(schedule.last_failure_at, '-infinity'::timestamptz)
+                        <= clock_timestamp() - interval '24 hours'
+                  -- One run per conversation per day drains everything due at its cutoff;
+                  -- completed stages become due exactly one day after that cutoff.
+                  AND COALESCE(schedule.last_assessment_at, '-infinity'::timestamptz)
+                        <= clock_timestamp() - @stage_delay
+            )
             SELECT gen_random_uuid(), conversation.owner_user_id, conversation.agent_id,
                    conversation.id, 'dream', clock_timestamp()
-            FROM conversations conversation
-            LEFT JOIN LATERAL (
-                SELECT
-                  max(previous.cutoff_at) FILTER (
-                    WHERE previous.status IN ('succeeded','failed')) AS last_assessment_at,
-                  max(COALESCE(previous.completed_at, previous.cutoff_at)) FILTER (
-                    WHERE previous.status='failed') AS last_failure_at
-                FROM memory_maintenance_runs previous
-                WHERE previous.owner_user_id=conversation.owner_user_id
-                  AND previous.conversation_id=conversation.id
-                  AND previous.kind='dream'
-            ) schedule ON TRUE
-            WHERE conversation.owner_user_id=@owner_user_id
-              AND NOT EXISTS (
-                    SELECT 1 FROM memory_maintenance_runs active
-                    WHERE active.owner_user_id=conversation.owner_user_id
-                      AND active.conversation_id=conversation.id
-                      AND active.kind='dream'
-                      AND active.status IN ('pending','processing'))
-              AND COALESCE(schedule.last_failure_at, '-infinity'::timestamptz)
-                    <= clock_timestamp() - interval '24 hours'
-              -- One run per conversation per day drains everything due at its cutoff;
-              -- completed stages become due exactly one day after that cutoff.
-              AND COALESCE(schedule.last_assessment_at, '-infinity'::timestamptz)
-                    <= clock_timestamp() - @stage_delay
-              AND (EXISTS (
-                        SELECT 1 FROM memory_dream_pages page
-                        WHERE page.owner_user_id=conversation.owner_user_id
-                          AND page.conversation_id=conversation.id
-                          AND page.stage_three_completed_at IS NULL
-                          AND page.available_at <= clock_timestamp())
-                    OR EXISTS (
-                        SELECT 1 FROM memory_dream_receipts receipt
-                        JOIN messages message ON message.id=receipt.source_message_id
-                        WHERE receipt.owner_user_id=conversation.owner_user_id
-                          AND message.conversation_id=conversation.id
-                          AND receipt.stage=1
-                          -- The legacy loader never returns a rewound message; scheduling it
-                          -- would create an empty run on every scan once the gate reopened.
-                          AND {TranscriptVisibility.MessageSql("message")}
-                          AND receipt.created_at <= clock_timestamp() - interval '24 hours'
-                          AND NOT EXISTS (
-                              SELECT 1 FROM memory_dream_receipts later
-                              WHERE later.source_message_id=receipt.source_message_id
-                                AND later.stage=2)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM memory_dream_page_messages item
-                              WHERE item.source_message_id=receipt.source_message_id))
-                    OR EXISTS (
-                        SELECT 1 FROM messages message
-                        LEFT JOIN runs source_run ON source_run.id=message.run_id
-                        WHERE message.owner_user_id=conversation.owner_user_id
-                          AND message.conversation_id=conversation.id
-                          AND message.role IN ('user','assistant')
-                          AND {TranscriptVisibility.MessageSql("message")}
-                          AND {DreamMessageEligibleSql("message", "source_run", "clock_timestamp() - @message_age")}
-                          AND NOT EXISTS (
-                              SELECT 1 FROM memory_dream_receipts receipt
-                              WHERE receipt.source_message_id=message.id AND receipt.stage=1)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM memory_dream_page_messages item
-                              WHERE item.source_message_id=message.id)))
+            FROM gated conversation
+            WHERE EXISTS (
+                    SELECT 1 FROM memory_dream_pages page
+                    WHERE page.owner_user_id=conversation.owner_user_id
+                      AND page.conversation_id=conversation.id
+                      AND page.stage_three_completed_at IS NULL
+                      AND page.available_at <= clock_timestamp())
+               -- One walk of the conversation's visible messages that are on no page finds either
+               -- kind of due evidence: a message with no stage-one receipt, or a legacy stage-one
+               -- receipt (from before pages) due for stage two. The legacy loader never returns a
+               -- rewound message; scheduling it would create an empty run on every scan.
+               OR EXISTS (
+                    SELECT 1 FROM messages message
+                    LEFT JOIN runs source_run ON source_run.id=message.run_id
+                    WHERE message.owner_user_id=conversation.owner_user_id
+                      AND message.conversation_id=conversation.id
+                      AND {TranscriptVisibility.MessageSql("message")}
+                      AND NOT EXISTS (
+                          SELECT 1 FROM memory_dream_page_messages item
+                          WHERE item.source_message_id=message.id)
+                      AND ((message.role IN ('user','assistant')
+                            AND {DreamMessageEligibleSql("message", "source_run", "clock_timestamp() - @message_age")}
+                            AND NOT EXISTS (
+                                SELECT 1 FROM memory_dream_receipts receipt
+                                WHERE receipt.source_message_id=message.id AND receipt.stage=1))
+                        OR EXISTS (
+                            SELECT 1 FROM memory_dream_receipts receipt
+                            WHERE receipt.source_message_id=message.id AND receipt.stage=1
+                              AND receipt.owner_user_id=conversation.owner_user_id
+                              AND receipt.created_at <= clock_timestamp() - interval '24 hours'
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM memory_dream_receipts later
+                                  WHERE later.source_message_id=receipt.source_message_id
+                                    AND later.stage=2))))
             ON CONFLICT (owner_user_id, conversation_id)
                 WHERE kind='dream' AND conversation_id IS NOT NULL
                   AND status IN ('pending','processing')
@@ -545,16 +547,20 @@ internal sealed partial class MemoryMaintenanceStore
                 (object?)stageOneCompletedAt ?? DBNull.Value);
             await page.ExecuteNonQueryAsync(cancellationToken);
         }
-        for (var ordinal = 0; ordinal < messages.Count; ordinal++)
+        // One statement for the whole membership (up to MaxDreamPageMessages rows), not one round trip
+        // per member while the lease and the parents' key shares are held.
+        await using (var items = new NpgsqlCommand("""
+            INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
+            SELECT @page, member.ordinal - 1, member.message_id
+            FROM unnest(@messages) WITH ORDINALITY AS member(message_id, ordinal)
+            ORDER BY member.ordinal;
+            """, connection, transaction))
         {
-            await using var item = new NpgsqlCommand("""
-                INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
-                VALUES (@page, @ordinal, @message);
-                """, connection, transaction);
-            item.Parameters.AddWithValue("page", pageId);
-            item.Parameters.AddWithValue("ordinal", ordinal);
-            item.Parameters.AddWithValue("message", messages[ordinal].Id);
-            await item.ExecuteNonQueryAsync(cancellationToken);
+            items.Parameters.AddWithValue("page", pageId);
+            items.Parameters.AddWithValue("messages", NpgsqlDbType.Array | NpgsqlDbType.Uuid,
+                messages.Select(message => message.Id).ToArray());
+            if (await items.ExecuteNonQueryAsync(cancellationToken) != messages.Count)
+                throw new InvalidOperationException("A Dreaming page did not record its whole membership.");
         }
         await transaction.CommitAsync(cancellationToken);
         return true;
@@ -2033,36 +2039,38 @@ internal sealed partial class MemoryMaintenanceStore
             skipped.Parameters.AddWithValue("stage", page.Stage);
             unprocessable = (int)(await skipped.ExecuteScalarAsync(cancellationToken))!;
         }
-        var inserted = 0;
-        foreach (var message in page.Messages)
-        {
-            await using var command = new NpgsqlCommand("""
-                INSERT INTO memory_dream_receipts (
-                    source_message_id, owner_user_id, agent_id, maintenance_run_id,
-                    outcome, content_hash, projection_version, stage, page_id)
-                SELECT message.id, @owner_user_id, @agent_id, @run_id,
-                       'processed', @content_hash, @projection_version, @stage, @page_id
-                FROM messages message
-                JOIN conversations conversation
-                  ON conversation.id = message.conversation_id
-                 AND conversation.owner_user_id = message.owner_user_id
-                 AND conversation.agent_id = @agent_id
-                WHERE message.id = @message_id
-                  AND message.owner_user_id = @owner_user_id
-                ON CONFLICT (source_message_id, stage) DO NOTHING;
-                """, connection, transaction);
-            command.Parameters.AddWithValue("message_id", message.Id);
-            command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
-            command.Parameters.AddWithValue("agent_id", run.AgentId);
-            command.Parameters.AddWithValue("run_id", run.Id);
-            command.Parameters.AddWithValue("stage", page.Stage);
-            command.Parameters.AddWithValue("page_id", page.Id);
-            command.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
-                SHA256.HashData(Encoding.UTF8.GetBytes(message.Content)));
-            command.Parameters.AddWithValue(
-                "projection_version", AttachmentIndexProjection.Version);
-            inserted += await command.ExecuteNonQueryAsync(cancellationToken);
-        }
+        // One statement for the page's receipts, in page order (as the former per-message
+        // statements were), instead of one round trip per member under the lease.
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO memory_dream_receipts (
+                source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                outcome, content_hash, projection_version, stage, page_id)
+            SELECT message.id, @owner_user_id, @agent_id, @run_id,
+                   'processed', member.content_hash, @projection_version, @stage, @page_id
+            FROM unnest(@message_ids, @content_hashes) WITH ORDINALITY
+                AS member(message_id, content_hash, ordinal)
+            JOIN messages message
+              ON message.id = member.message_id
+             AND message.owner_user_id = @owner_user_id
+            JOIN conversations conversation
+              ON conversation.id = message.conversation_id
+             AND conversation.owner_user_id = message.owner_user_id
+             AND conversation.agent_id = @agent_id
+            ORDER BY member.ordinal
+            ON CONFLICT (source_message_id, stage) DO NOTHING;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("message_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid,
+            page.Messages.Select(message => message.Id).ToArray());
+        command.Parameters.AddWithValue("content_hashes", NpgsqlDbType.Array | NpgsqlDbType.Bytea,
+            page.Messages.Select(message => SHA256.HashData(Encoding.UTF8.GetBytes(message.Content))).ToArray());
+        command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+        command.Parameters.AddWithValue("agent_id", run.AgentId);
+        command.Parameters.AddWithValue("run_id", run.Id);
+        command.Parameters.AddWithValue("stage", page.Stage);
+        command.Parameters.AddWithValue("page_id", page.Id);
+        command.Parameters.AddWithValue(
+            "projection_version", AttachmentIndexProjection.Version);
+        var inserted = await command.ExecuteNonQueryAsync(cancellationToken);
         return (inserted, unprocessable);
     }
 

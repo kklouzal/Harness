@@ -157,7 +157,7 @@ request behavior.
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
 | `GET /api/agents/{agentId}/memory-index` | — | Owned bounded queue counts and up to 100 quarantined sources with classified/current and historical attempts; does not expose source text. | [handler](../src/Harness.Server/MemoryIndexEndpoints.cs) |
-| `POST /api/agents/{agentId}/memory-index/retry` | `{ sourceMessageIds }`, 1–100 distinct UUIDs | Atomic owner-scoped recovery of quarantined, unleased sources; schedules work, not indexing completion. `404` for missing/foreign selection, `409` for changed state or exhausted lifetime accounting. | [handler](../src/Harness.Server/MemoryIndexEndpoints.cs) |
+| `POST /api/agents/{agentId}/memory-index/retry` | `{ sourceMessageIds }`, 1–100 distinct UUIDs | Atomic owner-scoped recovery of quarantined, unleased sources, or of a verified malformed Ready-state message vector cache named by its diagnostic source-message ID ([Memory](memory.md)); schedules work, not indexing completion. `404` for missing/foreign selection, `409` for changed state, a healthy Ready row, a live job, suppression, a retired index or exhausted lifetime accounting. | [handler](../src/Harness.Server/MemoryIndexEndpoints.cs) |
 | `GET /api/conversations/{conversationId}/maintenance-failures` | optional `runId` scope selector | Up to two bounded maintenance episodes for the selected owned execution scope, including pre-summary failures and resolution. | [handler](../src/Harness.Server/ConversationMaintenanceFailures.cs) |
 | `POST /api/conversations/{conversationId}/exec-jobs/{jobId}/settle` | empty | Authenticated cancel/join and durable process-settlement confirmation, without command replay. Success `{ jobId, settlementConfirmed: true }`; `409` retains an unconfirmed capacity lease. Read the job afterward for canonical metadata. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `GET /api/agents` | — | owned `[{ id, ownerUserId, name, systemPrompt, stepLimit }]`, ordered by name then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
@@ -361,12 +361,12 @@ The `conversation-state` snapshot lists pending requests as `mcpElicitations: [{
 |---|---|---|---|
 | `GET /api/agents/{agentId}/cron-jobs` | — | Owned agent schedules and current execution state. | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
 | `POST /api/agents/{agentId}/cron-jobs` | Schedule request; see `CronJobEndpoints` | Create a bounded scheduled task with provider/model/isolation/one-shot policy. | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
-| `GET /api/conversations/{conversationId}/exec-jobs` | Bounded filters/paging in `FeatureEndpoints` | Durable background-job metadata; listing alone does not acknowledge a completion notice. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `GET /api/conversations/{conversationId}/exec-jobs/{jobId}` | Status/tail options in `FeatureEndpoints` | Owned background-job detail and bounded available output. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `POST /api/conversations/{conversationId}/exec-jobs/{jobId}/cancel` | — | Request job cancellation under existing owner/scope/run controls. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `PUT /api/cron-jobs/{jobId}` | Full schedule update; see `CronJobEndpoints` | Update inactive eligible work; preserve scheduling and active-run guards. | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
 | `DELETE /api/cron-jobs/{jobId}` | — | Deletes eligible schedule/private history after execution and managed-browser retirement. Active/changed state returns `409`; unavailable/unconfirmed cleanup returns `503`, retaining rows for scoped reconciliation. | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
 | `POST /api/cron-jobs/{jobId}/cancel` | — | Request cancellation of current scheduled work; not a guarantee that every external effect is undone. | [handler](../src/Harness.Server/CronJobEndpoints.cs) |
+| `GET /api/conversations/{conversationId}/exec-jobs` | Bounded filters/paging in `FeatureEndpoints` | Durable background-job metadata; listing alone does not acknowledge a completion notice. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `GET /api/conversations/{conversationId}/exec-jobs/{jobId}` | Status/tail options in `FeatureEndpoints` | Owned background-job detail and bounded available output. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `POST /api/conversations/{conversationId}/exec-jobs/{jobId}/cancel` | — | Request job cancellation under existing owner/scope/run controls. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 
 ### Attachments and media
 

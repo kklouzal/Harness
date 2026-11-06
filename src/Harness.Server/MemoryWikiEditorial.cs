@@ -29,7 +29,7 @@ internal static class MemoryWikiEditorial
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder().UsePipeTables().UseAutoLinks().Build();
 
-    internal static WikiPageStructure Inspect(string path, string title, string markdown)
+    internal static WikiPageStructure Inspect(string path, string markdown)
     {
         if (!TextBounds.IsPersistable(markdown) || Encoding.UTF8.GetByteCount(markdown) > MemoryWikiValidation.MaxMarkdownBytes)
             throw new WikiEditorialException([new("wiki_text_invalid", path, "Supply bounded valid Unicode without NUL.", true)]);
@@ -212,7 +212,7 @@ internal static class MemoryWikiEditorial
             issues.Add(new("wiki_topic_collision", group.First().Path, "A new page and another retained write claim the same namespace/title. Choose one canonical subject page or distinct subject titles.", true));
         foreach (var op in writes.Values)
         {
-            var structure = Inspect(op.Path, op.Title!, op.Markdown!);
+            var structure = Inspect(op.Path, op.Markdown!);
             issues.AddRange(structure.Issues.Where(issue => issue.Error));
             // New topic collisions are actionable identity feedback, not a reason
             // to invent a differently spelled path for the same visible subject.
@@ -247,7 +247,7 @@ internal static class MemoryWikiEditorial
             await using (var old = new NpgsqlCommand("SELECT markdown FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent AND path=@path;", connection, transaction))
             {
                 old.Parameters.AddWithValue("owner", owner); old.Parameters.AddWithValue("agent", agent); old.Parameters.AddWithValue("path", op.Path);
-                if (await old.ExecuteScalarAsync(token) is string prior) oldLinks = Inspect(op.Path, op.Title!, prior).Links;
+                if (await old.ExecuteScalarAsync(token) is string prior) oldLinks = Inspect(op.Path, prior).Links;
             }
             foreach (var target in missing)
                 // Missing old links do not strand unrelated safe corrections.
@@ -267,7 +267,7 @@ internal static class MemoryWikiEditorial
                 {
                     issues.Add(new("wiki_link_scan_bound", "operations", "Inbound-link validation exceeds this bounded edit. Preserve existing page identities; reorganize without deleting them.", true)); break;
                 }
-                var structure = Inspect(reader.GetString(1), reader.GetString(2), reader.GetString(3));
+                var structure = Inspect(reader.GetString(1), reader.GetString(3));
                 if (structure.Issues.Any(issue => issue.Code == "wiki_link_bound"))
                     issues.Add(new("wiki_link_scan_bound", reader.GetString(1), "An existing page has more links than can be verified here. Preserve the target identity rather than assume no inbound reference.", true));
                 foreach (var target in structure.Links.Where(removed.Contains))

@@ -70,8 +70,10 @@ internal sealed record CronSchedulerAction(
 
 internal sealed class CronJobStore(IConfiguration configuration, ConversationDeletionSettlement deletion)
 {
+    // Each owner's schedule is serialized on its own key (hashtext of the owner): every taker works inside one
+    // owner, so one owner's job or agent deletion never stalls another owner's scheduling. A hash collision only
+    // serializes two owners, as the former single key serialized all of them.
     private const int ScheduleLockNamespace = 1_214_715;
-    private const int ScheduleLockKey = 1;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -140,7 +142,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockScheduleAsync(connection, transaction, cancellationToken);
+        await LockScheduleAsync(connection, transaction, ownerDb.OwnerUserId, cancellationToken);
         if (!await LockProviderSnapshotAsync(
                 connection, transaction, ownerUserId, input.Provider, cancellationToken))
             return new(CronMutationStatus.Conflict);
@@ -364,7 +366,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockScheduleAsync(connection, transaction, cancellationToken);
+        await LockScheduleAsync(connection, transaction, ownerDb.OwnerUserId, cancellationToken);
         var eligibility = requireFinished ? $"{FinishedOneShotSql} AND {NoPendingGoalObservationSql}" : "TRUE";
         await using (var command = new NpgsqlCommand($$"""
             SELECT j.conversation_id,j.agent_id,j.revision,{{eligibility}}
@@ -636,7 +638,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, scheduleOwner, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockScheduleAsync(connection, transaction, cancellationToken);
+        await LockScheduleAsync(connection, transaction, ownerDb.OwnerUserId, cancellationToken);
         // The sweep's owners are a snapshot; this action is not.
         if (!await AccountDirectory.HoldActiveAsync(connection, transaction, scheduleOwner, cancellationToken)) return new(false);
         await using var candidate = new NpgsqlCommand($$"""
@@ -946,11 +948,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return (reader.IsDBNull(0) ? null : reader.GetDateTime(0), reader.GetBoolean(1));
     }
 
-    internal Task LockScheduleForMutationAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        CancellationToken cancellationToken) =>
-        LockScheduleAsync(connection, transaction, cancellationToken);
+    internal Task LockScheduleForMutationAsync(OwnerTransaction ownerDb, CancellationToken cancellationToken) =>
+        LockScheduleAsync(ownerDb.Connection, ownerDb.Transaction, ownerDb.OwnerUserId, cancellationToken);
 
     internal async Task<CronJobRecord?> GetAsync(
         Guid ownerUserId,
@@ -1012,12 +1011,13 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
     private static async Task LockScheduleAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
+        Guid ownerUserId,
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand(
-            "SELECT pg_advisory_xact_lock(@namespace, @key)", connection, transaction);
+            "SELECT pg_advisory_xact_lock(@namespace, hashtext(@owner::text))", connection, transaction);
         command.Parameters.AddWithValue("namespace", ScheduleLockNamespace);
-        command.Parameters.AddWithValue("key", ScheduleLockKey);
+        command.Parameters.AddWithValue("owner", ownerUserId);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
