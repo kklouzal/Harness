@@ -5,7 +5,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { chown, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import net from 'node:net';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { withRuntimeFixture } from './runtime-test-fixture.mjs';
 
 let stage = 'setup';
@@ -401,6 +403,58 @@ function settled(result, status) {
   assert.equal(closedState.resetting, true);
   assert.equal((await request('/v1/execute', command(agent, randomUUID(), 'touch never-during-recovery', 5,
     { fileFence: closedState.fence }))).status, 409);
+  // TCP relay (docs/design/ssh-implementation.md section 2): the real sidecar, in this hardened container, dials
+  // from its own network and pumps bytes after 101. A server that speaks first (as SSH does) is relayed intact.
+  stage = 'tcp-relay';
+  const { control, overall } = fixture;
+  function relay(query) {
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection(path.join(control, 'runtime.sock'));
+      let received = Buffer.alloc(0);
+      const timer = setTimeout(() => { socket.destroy(); reject(new Error('relay timed out')); }, 15_000);
+      socket.on('error', error => { clearTimeout(timer); reject(error); });
+      socket.on('data', chunk => {
+        received = Buffer.concat([received, chunk]);
+        const text = received.toString('latin1');
+        const end = text.indexOf('\r\n\r\n');
+        if (end < 0) return;
+        const head = text.slice(0, end);
+        if (!head.startsWith('HTTP/1.1 101')) {
+          const length = Number(/content-length: *(\d+)/i.exec(head)?.[1] ?? 0);
+          if (received.length < end + 4 + length) return;
+          clearTimeout(timer);
+          socket.destroy();
+          resolve({ status: Number(head.split(' ')[1]), body: JSON.parse(text.slice(end + 4, end + 4 + length)) });
+          return;
+        }
+        const rest = text.slice(end + 4);
+        if (!rest.includes('banner\n')) return;
+        if (!rest.includes('ping')) { socket.write('ping'); return; }
+        clearTimeout(timer);
+        socket.destroy();
+        resolve({ status: 101, relayed: rest });
+      });
+      socket.write(`GET /v1/tcp-relay?${query} HTTP/1.1\r\nHost: harness-exec-runtime\r\nAuthorization: Bearer ${token}\r\n` +
+        'Connection: Upgrade\r\nUpgrade: harness-tcp-relay\r\n\r\n');
+    });
+  }
+  await docker(['exec', '--detach', name, 'python3', '-c',
+    "import socket\ns=socket.socket()\ns.bind(('127.0.0.1',40001))\ns.listen(1)\nc,_=s.accept()\nc.sendall(b'banner\\n')\nc.sendall(c.recv(64))\nc.close()"]);
+  let relayed;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    relayed = await relay('host=127.0.0.1&port=40001&connectTimeoutMs=2000');
+    if (relayed.status === 101) break;
+    await delay(50, undefined, { signal: overall });
+  }
+  assert.equal(relayed.status, 101, JSON.stringify(relayed));
+  assert.equal(relayed.relayed, 'banner\nping');
+  const refused = await relay('host=127.0.0.1&port=40002&connectTimeoutMs=2000');
+  assert.equal(refused.status, 502);
+  assert.equal(refused.body.code, 'refused');
+  const invalid = await relay('host=bad%20host&port=22&connectTimeoutMs=2000');
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.code, 'invalid_target');
+
   console.log(JSON.stringify({ image, imageId: await docker(['image', 'inspect', image, '--format', '{{.Id}}']),
     passed: ['prior-proof-cache-only-reclamation', 'closed-scope-no-workspace-effects', 'stale-foreground-no-workspace-effects',
       'stale-background-no-workspace-effects', 'missing-terminal-no-workspace-effects',
@@ -411,6 +465,6 @@ function settled(result, status) {
       'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
       'interactive-startup-recovery-cutover', 'interactive-generation-fence',
       'duplicate-no-replay', 'closed-scope-late-arrival', 'disconnect-join', 'forced-supervisor-death-quarantine',
-      'background-forced-supervisor-death-quarantine', 'failed-recovery-remains-closed'] }));
+      'background-forced-supervisor-death-quarantine', 'failed-recovery-remains-closed', 'tcp-relay'] }));
 
 }, { stage: () => stage });
