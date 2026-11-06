@@ -249,9 +249,8 @@ internal sealed class AccountLifecycle(
         if (!terminalsClosed && !await WithinStepAsync(terminals.CloseOwnerAsync(owner), cancellationToken)) return "terminals_unsettled";
         // Cancelled above, it may still be sending this account's data to a provider. A purge must not begin beside it.
         if (!await WithinStepAsync(workFence.WhenIdle(owner), cancellationToken)) return "background_work_live";
-        // Again, last: a tool call admitted before the denial can open a fresh session after the first close took its snapshot,
-        // and with the Pod proved stopped and background work gone, nothing of this account's is left to open another.
-        if (!await WithinStepAsync(mcp.CloseOwnerAsync(owner), cancellationToken) || !mcpClosed) return "mcp_closing";
+        // No session opened after that close's snapshot: the connection manager refuses a new one for a denied account.
+        if (!mcpClosed) return "mcp_closing";
         return await ReadUnsettledWorkAsync(owner, cancellationToken);
     }
 

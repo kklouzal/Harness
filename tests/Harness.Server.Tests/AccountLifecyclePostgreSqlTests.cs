@@ -938,7 +938,7 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.Empty(WorkspaceFileSystem.MountPointsBeneath("/srv/w/users/none", lines));
     }
 
-    /// <summary>An MCP connection that only records whether it was closed.</summary>
+    /// <summary>An MCP connection that only records that it was made.</summary>
     private sealed class RecordingMcpFactory : IMcpClientFactory
     {
         internal System.Collections.Concurrent.ConcurrentQueue<RecordingMcpSession> Sessions { get; } = new();
@@ -954,7 +954,6 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
     private sealed class RecordingMcpSession : IMcpSession
     {
         private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal bool Closed => _completion.Task.IsCompleted;
         public string? ProtocolVersion => "2025-06-18";
         public JsonElement? ServerInfo => null;
         public string? Instructions => null;
@@ -977,10 +976,10 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         }
     }
 
-    // A tool call admitted before the denial can open the account's MCP session after settlement's first close took its
-    // snapshot. Settlement closes them again once the Pod is proved stopped, so none is left behind it.
+    // A tool call admitted before the denial could otherwise open the account's MCP session after settlement's close took its
+    // snapshot, and nothing would close it. The connection manager reads the account's state inside the session's gate.
     [PostgreSqlFact]
-    public async Task AnMcpSessionOpenedWhileSettlingIsClosedBeforeTheAccountCountsAsSettled()
+    public async Task NoMcpSessionOpensForAnAccountWhileItIsSettled()
     {
         var factory = new RecordingMcpFactory();
         await using var rig = await StartAsync(services =>
@@ -1000,13 +999,22 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
             var connections = rig.Factory.Services.GetRequiredService<McpConnectionManager>();
             Assert.Equal(AccountChange.Applied,
                 await rig.Factory.Services.GetRequiredService<AccountStore>().SetDisabledAsync(adminId, targetId, disabled: true, Token));
-            rig.Runtimes.BeforeStop = owner => owner == targetId ? connections.ReconnectAsync(server, owner, Token) : Task.CompletedTask;
+            string? outcome = null;
+            rig.Runtimes.BeforeStop = async owner =>
+            {
+                if (owner != targetId) return;
+                try
+                {
+                    await connections.ReconnectAsync(server, owner, Token);
+                    outcome = "opened";
+                }
+                catch (McpException refusal) { outcome = refusal.Code; }
+            };
 
             Assert.Null(await rig.Lifecycle.SettleOnceAsync(targetId, deleting: false, Token));
 
-            // The first connection is the account's own; the discovery session it queues after it belongs to no account.
-            Assert.True(factory.Sessions.TryPeek(out var consumer));
-            Assert.True(consumer.Closed, "the account's MCP session outlived its settlement");
+            Assert.Equal("account_inactive", outcome);
+            Assert.True(factory.Sessions.IsEmpty, "an MCP session opened for an account that is not active");
         }
         finally
         {

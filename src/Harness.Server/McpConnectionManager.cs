@@ -139,6 +139,10 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             // A caller that read the configuration before a change must not replace the newer connection.
             if (entry.IsNewerThan(server)) throw RevisionConflict(server);
             await CloseAsync(entry);
+            // Settlement closes an account's sessions from a snapshot of its entries, taken after the denial committed. An entry
+            // in that snapshot is closed behind this gate; one added later reads the denial here, so none opens behind it.
+            if (consumer is { } owner && !await AccountDirectory.IsActiveAsync(store.ConnectionString, owner, token))
+                throw new McpException("account_inactive", "This account can no longer use MCP servers.");
             if (!entry.IsFor(server)) Reset(entry, server);
             var now = clock.GetUtcNow();
             // Until an Administrator signs in, an OAuth server is not contacted.
