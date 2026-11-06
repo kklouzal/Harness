@@ -369,7 +369,7 @@ internal sealed class NativeTurnSession : IAsyncDisposable
     }
 
     // Writes abort only with the connection. A cancelled turn still owes its terminal frame.
-    private async Task WriteAsync(byte[] bytes)
+    private async Task WriteAsync(ReadOnlyMemory<byte> bytes)
     {
         await _output.WriteAsync(bytes, _abort);
         await _output.FlushAsync(_abort);
