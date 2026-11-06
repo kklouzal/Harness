@@ -308,6 +308,12 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
                 "read-only sandbox. Continue planning on Harness, or ask the user to switch to Build mode (ask_user with intent request_build_mode).";
             return new(new(PolicyName, refused, ModelInputJson.Serialize(new { status = "refused", error = refused, policy = PolicyName, mode = "plan" })));
         }
+        if (operation.RemoteEffect)
+        {
+            var refused = $"{operation.ToolName} was not run: this conversation is in Plan mode, which does not run commands on other systems. " +
+                "ssh action list still works. Continue planning, or ask the user to switch to Build mode (ask_user with intent request_build_mode).";
+            return new(new(PolicyName, refused, ModelInputJson.Serialize(new { status = "refused", error = refused, policy = PolicyName, mode = "plan" })));
+        }
         var plan = CodingOverlay.PlanPath(PlanConversation(subject.WorkspaceRoot));
         // A remote tool's effects are unknown unless its owner marked it read-only in Settings.
         if (operation.Mcp is { ReadOnly: false } mcp)

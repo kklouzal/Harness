@@ -182,20 +182,20 @@ internal static class HarnessToolCatalog
     // language capabilities to conversations that do not currently have them.
     internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
         Array.AsReadOnly(All.Concat(GitTools.Definitions).Concat(CloakTools.Definitions).Concat(CloakTools.VoiceDefinitions)
-            .Concat(LanguageTools.Definitions).Concat(NodeTools.DeviceDefinitions).ToArray());
+            .Concat(LanguageTools.Definitions).Concat(NodeTools.DeviceDefinitions).Append(SshTool.ToolDefinition).ToArray());
 
-    // One stable list per (node tools, Cloak voice channel, role, Cloak binding, coding conversation,
+    // One stable list per (SSH hosts, node tools, Cloak voice channel, role, Cloak binding, coding conversation,
     // language packs installed): the role's catalogue, then git tools (coding overlay, GAP-REPORT §3.1; a
     // child shares its parent's branch and receives git_inspect only), Cloak tools (plus cloak_music for
-    // a bound voice channel), language tools, then device tools. Node tools also add the node parameters
-    // to the node-capable tools (companion specification 17.1); without them the list is unchanged.
+    // a bound voice channel), language tools, then device tools, then ssh. Node tools also add the node
+    // parameters to the node-capable tools (companion specification 17.1); without them the list is unchanged.
     private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations =
-        Enumerable.Range(0, 64).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
-            (index & 16) != 0, (index & 32) != 0)).ToArray();
+        Enumerable.Range(0, 128).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
+            (index & 16) != 0, (index & 32) != 0, (index & 64) != 0)).ToArray();
 
-    private static IReadOnlyList<HarnessToolDefinition> Combine(bool child, bool cloak, bool coding, bool language, bool voice, bool nodes)
+    private static IReadOnlyList<HarnessToolDefinition> Combine(bool child, bool cloak, bool coding, bool language, bool voice, bool nodes, bool ssh)
     {
-        if (!cloak && !coding && !language && !nodes) return child ? ChildTools : All;
+        if (!cloak && !coding && !language && !nodes && !ssh) return child ? ChildTools : All;
         var tools = (child ? ChildTools : All)
             .Concat(coding ? child ? GitTools.ChildDefinitions : GitTools.Definitions : [])
             .Concat(cloak ? CloakTools.Definitions : [])
@@ -203,13 +203,13 @@ internal static class HarnessToolCatalog
             .Concat(language ? LanguageTools.Definitions : []);
         return Array.AsReadOnly((nodes
             ? tools.Select(NodeTools.WithNodeParameters).Concat(NodeTools.DeviceDefinitions)
-            : tools).ToArray());
+            : tools).Concat(ssh ? [SshTool.ToolDefinition] : []).ToArray());
     }
 
     internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false,
-        bool languageTools = false, bool cloakVoice = false, bool nodeTools = false) =>
-        Conversations[(nodeTools ? 32 : 0) + (cloakBound && cloakVoice ? 16 : 0) + (isSubagent ? 8 : 0) + (cloakBound ? 4 : 0) + (coding ? 2 : 0)
-            + (languageTools ? 1 : 0)];
+        bool languageTools = false, bool cloakVoice = false, bool nodeTools = false, bool sshTools = false) =>
+        Conversations[(sshTools ? 64 : 0) + (nodeTools ? 32 : 0) + (cloakBound && cloakVoice ? 16 : 0) + (isSubagent ? 8 : 0) + (cloakBound ? 4 : 0)
+            + (coding ? 2 : 0) + (languageTools ? 1 : 0)];
 
     // Catalogues are rebuilt per run from the static lists plus the run's MCP snapshot, so change
     // detection compares what is advertised rather than list identity.

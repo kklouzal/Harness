@@ -226,8 +226,10 @@ public sealed class NodeRoutingTests
         var known = new HashSet<string>(HarnessToolCatalog.All.Select(tool => tool.Name)
             .Concat(GitTools.Definitions.Select(tool => tool.Name)).Concat(CloakTools.Definitions.Select(tool => tool.Name))
             .Concat(CloakTools.VoiceDefinitions.Select(tool => tool.Name)).Concat(LanguageTools.Definitions.Select(tool => tool.Name)));
-        var outside = HarnessToolCatalog.KnownTools.Where(tool => !known.Contains(tool.Name)).Select(tool => tool.Name).ToArray();
+        // ssh is the other tool outside those catalogs; its Plan-mode rule is per action (below).
+        var outside = HarnessToolCatalog.KnownTools.Where(tool => !known.Contains(tool.Name) && tool.Name != SshTool.Name).Select(tool => tool.Name).ToArray();
         Assert.Equal(NodeTools.DeviceOnly.Order(), outside.Order());
+        Assert.Contains(HarnessToolCatalog.KnownTools, tool => tool.Name == SshTool.Name);
 
         var plan = new ToolPolicySubject(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "/w/" + Guid.NewGuid().ToString("D"), Guid.NewGuid(), CodingMode.Plan);
         foreach (var name in outside)
@@ -244,8 +246,12 @@ public sealed class NodeRoutingTests
         // The existing tools keep their existing behavior for a job started in Build.
         foreach (var name in new[] { ExecStatusTool.Name, ExecCancelTool.Name, ExecHistoryTool.Name, ExecTool.Name, FileTools.ReadName })
             Assert.Null(PlanModeToolPolicy.Evaluate(plan, new(name, null, [])).Refusal);
+        // ssh run acts on another system with effects Harness cannot know; list only reads Harness's own records.
+        Assert.Equal(PlanModeToolPolicy.PolicyName, PlanModeToolPolicy.Evaluate(plan, new(SshTool.Name, null, [], RemoteEffect: true)).Refusal?.Policy);
+        Assert.Null(PlanModeToolPolicy.Evaluate(plan, new(SshTool.Name, null, [])).Refusal);
         var build = plan with { Mode = CodingMode.Build };
         Assert.Null(PlanModeToolPolicy.Evaluate(build, new(NodeTools.DesktopViewName, null, [], Device: "dev-01")).Refusal);
+        Assert.Null(PlanModeToolPolicy.Evaluate(build, new(SshTool.Name, null, [], RemoteEffect: true)).Refusal);
     }
 
     [Theory]

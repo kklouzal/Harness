@@ -154,10 +154,11 @@ internal sealed class ConversationCompactionMaintenance(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "conversation", cancellationToken);
             var configurationSnapshot = await CompactionPublicationGuard.ConfigurationAsync(
                 _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken, runId: triggerRunId);
-            var effectiveTools = ConversationToolCatalog.WithMcp(HarnessToolCatalog.ForConversation(loaded.IsSubagent,
+            var effectiveTools = ConversationToolCatalog.WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(loaded.IsSubagent,
                 configurationSnapshot.CloakBound,
                 await CodingStore.IsCodingConversationAsync(_connectionString, ownerUserId, conversationId, cancellationToken),
-                configurationSnapshot.LanguageTools, nodeTools: configurationSnapshot.NodeTools), configurationSnapshot.Mcp);
+                configurationSnapshot.LanguageTools, nodeTools: configurationSnapshot.NodeTools, sshTools: configurationSnapshot.SshTools),
+                configurationSnapshot.DisabledTools), configurationSnapshot.Mcp);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
             var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,

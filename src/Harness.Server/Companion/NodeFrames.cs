@@ -71,9 +71,18 @@ internal static class NodeFrames
 
     internal static string StateKey(string content) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
 
-    internal static async Task<bool> RecordAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId, string windowKey,
-        Guid anchorMessageId, string stateKey, string content, CancellationToken cancellationToken)
+    internal static Task<bool> RecordAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId, string windowKey,
+        Guid anchorMessageId, string stateKey, string content, CancellationToken cancellationToken) =>
+        RecordFrameAsync("node_frames", connectionString, claim, scopeId, windowKey, anchorMessageId, stateKey, content, cancellationToken);
+
+    /// <summary>
+    /// One inventory frame row (node_frames or ssh_frames, which share a shape): recorded at the run's durable input
+    /// under execution authority, retiring the scope's frames of other windows.
+    /// </summary>
+    internal static async Task<bool> RecordFrameAsync(string table, string connectionString, RunWorker.RunClaim claim, Guid scopeId,
+        string windowKey, Guid anchorMessageId, string stateKey, string content, CancellationToken cancellationToken)
     {
+        if (table is not ("node_frames" or "ssh_frames")) throw new ArgumentOutOfRangeException(nameof(table));
         await using var scope = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = scope.Connection;
         await using var command = new NpgsqlCommand($"""
@@ -85,9 +94,9 @@ internal static class NodeFrames
                 SELECT m.id FROM messages m JOIN authority ON authority.id=m.run_id
                 WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
             ), retired AS (
-                DELETE FROM node_frames f USING anchor WHERE f.scope_id=@scope AND f.window_key<>@window
+                DELETE FROM {table} f USING anchor WHERE f.scope_id=@scope AND f.window_key<>@window
             ), recorded AS (
-                INSERT INTO node_frames(scope_id,window_key,anchor_message_id,run_id,state_key,content)
+                INSERT INTO {table}(scope_id,window_key,anchor_message_id,run_id,state_key,content)
                 SELECT @scope,@window,anchor.id,@run,@key,@content FROM anchor
                 ON CONFLICT (scope_id,window_key,anchor_message_id) DO UPDATE
                     SET state_key=EXCLUDED.state_key,content=EXCLUDED.content
@@ -107,7 +116,7 @@ internal static class NodeFrames
         if (!await reader.ReadAsync(cancellationToken))
             throw new InvalidOperationException("Node frame recording returned no result.");
         if (reader.GetBoolean(0) && !reader.GetBoolean(1))
-            throw new InvalidOperationException("Node frame anchor was not the run's durable input.");
+            throw new InvalidOperationException("Inventory frame anchor was not the run's durable input.");
         return reader.GetBoolean(1);
     }
 }

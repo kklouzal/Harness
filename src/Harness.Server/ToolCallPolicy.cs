@@ -5,13 +5,15 @@ using System.Text.Json.Nodes;
 /// <param name="ProjectId">The coding project, when the conversation codes in one; selects project-scope rules
 /// and the root's versioned <c>.harness/rules</c> file.</param>
 /// <param name="Mode">The coding mode the call runs in (fixed for a run; always Build for agent roots).</param>
+/// <param name="DisabledTools">Tools an Administrator switched off for the run's channel binding, as claimed.</param>
 internal sealed record ToolPolicySubject(
     Guid OwnerUserId,
     Guid AgentId,
     Guid ConversationId,
     string WorkspaceRoot,
     Guid? ProjectId = null,
-    CodingMode Mode = CodingMode.Build);
+    CodingMode Mode = CodingMode.Build,
+    IReadOnlySet<string>? DisabledTools = null);
 
 /// <summary>A path a tool call reads or writes, as the model supplied it.</summary>
 internal sealed record ToolPathAccess(string Path, PathAccess Access);
@@ -19,8 +21,9 @@ internal sealed record ToolPathAccess(string Path, PathAccess Access);
 /// <summary>What an accepted tool call would do, described for policies before it executes.</summary>
 /// <param name="ShellCommand">Shell text the call runs: <c>exec</c> commands and <c>exec_interactive</c> start commands.</param>
 /// <param name="Device">The device label when the call targets a device; null on Harness (companion specification 17.3).</param>
+/// <param name="RemoteEffect">The call runs commands on another system with effects Harness cannot know (ssh run).</param>
 internal sealed record ToolPolicyOperation(string ToolName, string? ShellCommand, IReadOnlyList<ToolPathAccess> Paths,
-    McpToolPolicyFacts? Mcp = null, string? Device = null);
+    McpToolPolicyFacts? Mcp = null, string? Device = null, bool RemoteEffect = false);
 
 /// <summary>An MCP call's identity and its owner-set read-only flag (docs/mcp.md#policies).</summary>
 internal sealed record McpToolPolicyFacts(string ServerName, string ToolName, bool ReadOnly);

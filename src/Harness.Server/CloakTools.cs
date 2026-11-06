@@ -339,9 +339,11 @@ internal static class CloakTools
 // MCP tools (its claim-time snapshot, docs/mcp.md) follow the built-in tools.
 internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService? cloak,
     Guid ownerUserId, Guid conversationId, Func<CancellationToken, Task<bool>>? languagePacksInstalled = null,
-    McpRunCatalog? mcp = null, Func<CancellationToken, Task<bool>>? nodeTools = null)
+    McpRunCatalog? mcp = null, Func<CancellationToken, Task<bool>>? nodeTools = null,
+    Func<CancellationToken, Task<bool>>? sshTools = null, IReadOnlySet<string>? disabledTools = null)
 {
     private readonly McpRunCatalog mcp = mcp ?? McpRunCatalog.Empty;
+    private readonly IReadOnlySet<string> disabled = disabledTools ?? ChannelToolSwitches.Empty;
 
     internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false);
 
@@ -354,8 +356,9 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
         var language = languagePacksInstalled is not null && await languagePacksInstalled(cancellationToken);
         // Checked at the same points as the language tools, so it changes only at owner events.
         var nodes = nodeTools is not null && await nodeTools(cancellationToken);
-        var next = WithMcp(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
-            scope == CloakToolScope.Voice, nodes), mcp);
+        var ssh = sshTools is not null && await sshTools(cancellationToken);
+        var next = WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
+            scope == CloakToolScope.Voice, nodes, ssh), disabled), mcp);
         var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
         if (changed) Tools = next;
         return changed;
@@ -373,18 +376,22 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     {
         McpRunCatalog mcp;
         bool nodes;
+        bool ssh;
+        IReadOnlySet<string> disabled;
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken))
         {
             var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
             mcp = await McpRunCatalog.LoadAsync(connection, transaction, ownerUserId, conversationId, runId, cancellationToken);
             var (defaultNode, nodeScope) = await NodeSelectionStore.ReadSnapshotAsync(connection, transaction, ownerUserId, conversationId, runId, cancellationToken);
             nodes = await NodeSelectionStore.HasNodeToolsAsync(connection, transaction, ownerUserId, defaultNode, nodeScope, cancellationToken);
+            ssh = await SshStore.HasEnabledHostsAsync(connection, transaction, ownerUserId, cancellationToken);
+            disabled = await ChannelToolSwitches.ReadSnapshotAsync(connection, transaction, ownerUserId, conversationId, runId, cancellationToken);
         }
         var scope = CloakToolService.Scope(
             await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken));
-        return WithMcp(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None,
+        return WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None,
             await CodingStore.IsCodingConversationAsync(connectionString, ownerUserId, conversationId, cancellationToken),
-            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice, nodes), mcp);
+            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice, nodes, ssh), disabled), mcp);
     }
 }
 

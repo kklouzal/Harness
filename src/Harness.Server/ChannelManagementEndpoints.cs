@@ -28,6 +28,10 @@ internal static partial class ChannelManagementEndpoints
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory", ChannelDirectoryEndpoints.ReadAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory/users", ChannelDirectoryEndpoints.SearchUsersAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-bindings", ListBindingsAsync).RequireAdministrator();
+        endpoints.MapGet("/api/channel-bindings/tools", () => Results.Ok(new
+        {
+            tools = ChannelToolSwitches.Catalog.Select(entry => new { name = entry.Name, group = entry.Group, label = entry.Label })
+        })).RequireAdministrator();
         endpoints.MapPut("/api/channel-bindings/{bindingId:guid}/allowed-users", UpdateBindingAllowedUsersAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-bindings/{bindingId:guid}/voice/participants", ReadVoiceParticipantsAsync).RequireAdministrator();
         endpoints.MapPost("/api/channel-bindings", CreateBindingAsync).RequireAdministrator();
@@ -1056,6 +1060,7 @@ internal static partial class ChannelManagementEndpoints
                     ELSE FALSE END,
                 node_id = CASE WHEN @node_set THEN @node_id ELSE node_id END,
                 node_restricted = COALESCE(@node_restricted, node_restricted),
+                disabled_tools = COALESCE(@disabled_tools, disabled_tools),
                 -- Omitted: kept on a voice binding, on for a binding that becomes voice.
                 voice_coalescing = CASE WHEN @channel_mode = 'voice'
                     THEN COALESCE(@voice_coalescing,
@@ -1483,11 +1488,19 @@ internal static partial class ChannelManagementEndpoints
                 throw new ChannelManagementValidationException(
                     "Multi-user channels are available only for group bindings.");
             var users = NormalizeAllowedUsers(request.AllowedUsers);
+            string[]? disabledTools = null;
+            if (request.DisabledTools is not null)
+            {
+                if (request.DisabledTools.Count > ChannelToolSwitches.MaximumDisabled)
+                    throw new ChannelManagementValidationException($"At most {ChannelToolSwitches.MaximumDisabled} tools can be switched off.");
+                disabledTools = ChannelToolSwitches.Normalize(request.DisabledTools, out var toolError);
+                if (toolError is not null) throw new ChannelManagementValidationException(toolError);
+            }
             input = new(
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
                 request.ShowThinking, request.ShowTokenUsage,
                 request.RequireAgentName, users, request.ProjectId, request.AttachDiff, request.MultiUser,
-                request.VoiceCoalescing, request.NodeId, request.NodeRestricted);
+                request.VoiceCoalescing, request.NodeId, request.NodeRestricted, disabledTools);
             error = null;
             return true;
         }
@@ -2027,7 +2040,7 @@ internal static partial class ChannelManagementEndpoints
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, native_thread_id, routing_mode,
                 channel_mode, require_agent_name, show_thinking, show_token_usage,
-                project_id, attach_diff, multi_user, voice_coalescing, enabled, node_id, node_restricted)
+                project_id, attach_diff, multi_user, voice_coalescing, enabled, node_id, node_restricted, disabled_tools)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
@@ -2037,7 +2050,7 @@ internal static partial class ChannelManagementEndpoints
                 COALESCE(@show_token_usage, TRUE), @project_id,
                 COALESCE(@attach_diff, FALSE), COALESCE(@multi_user, FALSE),
                 COALESCE(@voice_coalescing, @channel_mode = 'voice'), @enabled,
-                CASE WHEN @node_set THEN @node_id END, COALESCE(@node_restricted, TRUE));
+                CASE WHEN @node_set THEN @node_id END, COALESCE(@node_restricted, TRUE), COALESCE(@disabled_tools, '{}'));
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -2085,6 +2098,7 @@ internal static partial class ChannelManagementEndpoints
         command.Parameters.AddWithValue("node_set", input.Node.Set);
         command.Parameters.Add("node_id", NpgsqlDbType.Uuid).Value = (object?)input.Node.Id ?? DBNull.Value;
         command.Parameters.Add("node_restricted", NpgsqlDbType.Boolean).Value = (object?)input.NodeRestricted ?? DBNull.Value;
+        command.Parameters.Add("disabled_tools", NpgsqlDbType.Array | NpgsqlDbType.Text).Value = (object?)input.DisabledTools ?? DBNull.Value;
     }
 
     private static async Task ReplaceAllowedUsersAsync(
@@ -2142,7 +2156,7 @@ internal static partial class ChannelManagementEndpoints
                    b.native_available, b.native_availability_reason,
                    b.native_observed_at, b.require_agent_name,
                    b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id, b.node_restricted,
-                   b.suspended_reason
+                   b.suspended_reason, b.disabled_tools
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id
@@ -2194,7 +2208,7 @@ internal static partial class ChannelManagementEndpoints
                 reader.IsDBNull(29) ? null : reader.GetString(29),
                 reader.GetBoolean(30), reader.GetBoolean(31), reader.GetBoolean(32),
                 reader.IsDBNull(33) ? null : reader.GetGuid(33), reader.GetBoolean(34),
-                reader.IsDBNull(35) ? null : reader.GetString(35)));
+                reader.IsDBNull(35) ? null : reader.GetString(35), reader.GetFieldValue<string[]>(36)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -2220,7 +2234,8 @@ internal static partial class ChannelManagementEndpoints
             row.ProjectId, row.ProjectName, row.AttachDiff, row.MultiUser, row.VoiceCoalescing,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
-                : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId, NodeRestricted: row.NodeRestricted, SuspendedReason: row.SuspendedReason)).ToArray();
+                : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId, NodeRestricted: row.NodeRestricted, SuspendedReason: row.SuspendedReason,
+            DisabledTools: row.DisabledTools)).ToArray();
     }
 
     private static ChannelAccountResponse ReadAccount(NpgsqlDataReader reader)
@@ -2464,7 +2479,9 @@ internal static partial class ChannelManagementEndpoints
         bool? MultiUser = null,
         bool? VoiceCoalescing = null,
         NodeSelectionField NodeId = default,
-        bool? NodeRestricted = null);
+        bool? NodeRestricted = null,
+        // Tools switched off for this binding (ChannelToolSwitches); omitted keeps the current set.
+        IReadOnlyList<string>? DisabledTools = null);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -2487,7 +2504,8 @@ internal static partial class ChannelManagementEndpoints
         bool? MultiUser,
         bool? VoiceCoalescing,
         NodeSelectionField Node,
-        bool? NodeRestricted);
+        bool? NodeRestricted,
+        string[]? DisabledTools);
 
     private sealed record NormalizedAllowedUser(
         string NativeUserId,
@@ -2560,7 +2578,8 @@ internal static partial class ChannelManagementEndpoints
         Guid? NodeId = null,
         NodeSummary? Node = null,
         bool NodeRestricted = true,
-        string? SuspendedReason = null);
+        string? SuspendedReason = null,
+        IReadOnlyList<string>? DisabledTools = null);
 
     private static object RotationResponse(
         ChannelConversationRotation rotation,
@@ -2619,7 +2638,8 @@ internal static partial class ChannelManagementEndpoints
         bool VoiceCoalescing,
         Guid? NodeId,
         bool NodeRestricted,
-        string? SuspendedReason);
+        string? SuspendedReason,
+        string[] DisabledTools);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,

@@ -48,7 +48,8 @@ internal sealed class RunWorker(
     CodingRunHooks? coding = null,
     LanguageToolService? languageTools = null,
     McpToolExecutor? mcpTools = null,
-    NodeToolService? nodeTools = null) : BackgroundService
+    NodeToolService? nodeTools = null,
+    SshService? ssh = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -198,7 +199,7 @@ internal sealed class RunWorker(
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
-                    languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools);
+                    languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -547,7 +548,9 @@ internal sealed class RunWorker(
                 default_node_id = CASE WHEN r.node_scope IS NULL
                     THEN (SELECT node_id FROM harness_node_selection(r.owner_user_id, r.conversation_id))
                     ELSE r.default_node_id END,
-                node_scope = COALESCE(r.node_scope, (SELECT scope FROM harness_node_selection(r.owner_user_id, r.conversation_id)))
+                node_scope = COALESCE(r.node_scope, (SELECT scope FROM harness_node_selection(r.owner_user_id, r.conversation_id))),
+                -- Its channel tool switches (ChannelToolSwitches), kept the same way.
+                disabled_tools = COALESCE(r.disabled_tools, harness_run_disabled_tools(r.owner_user_id, r.conversation_id))
             FROM candidate
             WHERE r.id = candidate.id
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
@@ -557,7 +560,7 @@ internal sealed class RunWorker(
                       candidate.isolated, (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id=r.conversation_id),
                       r.step_limit,
                       {CompactedHistoryPayload.OmitSql("r.execution_scope_id")},
-                      r.default_node_id, r.node_scope;
+                      r.default_node_id, r.node_scope, r.disabled_tools;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
@@ -579,7 +582,8 @@ internal sealed class RunWorker(
                 TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
                 reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13),
                 reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15),
-                reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17))
+                reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17),
+                reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)))
             : null;
     }
 
@@ -667,7 +671,8 @@ internal sealed class RunWorker(
         CodingRunHooks? coding = null,
         LanguageToolService? languageTools = null,
         McpToolExecutor? mcpTools = null,
-        NodeToolService? nodeTools = null)
+        NodeToolService? nodeTools = null,
+        SshService? ssh = null)
     {
         // Desktop ownership, interactive device sessions and the origin shown on the device: this run's alone.
         await using var nodeSession = nodeTools?.OpenRun(claim);
@@ -683,14 +688,16 @@ internal sealed class RunWorker(
                 await using var nodeConnectionOwnerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, token);
                 var nodeConnection = nodeConnectionOwnerDb.Connection;
                 return await NodeSelectionStore.HasNodeToolsAsync(nodeConnection, nodeConnectionOwnerDb.Transaction, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, token);
-            });
+            },
+            ssh is null ? null : token => ssh.Store.HasEnabledHostsAsync(claim.OwnerUserId, token),
+            claim.DisabledTools);
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {
             goalLedgerObserver = null; // Delegated instructions already define the bounded task.
         }
         var dynamicCatalog = claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null
-            || nodeTools is not null || mcpCatalog.Tools.Count > 0;
+            || nodeTools is not null || ssh is not null || claim.DisabledTools.Count > 0 || mcpCatalog.Tools.Count > 0;
         if (providerPromptMetrics is not null && dynamicCatalog)
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
         if (providerRuntimeSystemMessage is not null && dynamicCatalog)
@@ -800,6 +807,8 @@ internal sealed class RunWorker(
         }
         context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken, codingSession);
         context = await DeliverNodeFrameAsync(connectionString, claim, context, nodeSession, modelSupport, cancellationToken);
+        if (ssh is not null && toolCatalog.Tools.Any(tool => tool.Name == SshTool.Name))
+            context = await DeliverSshFrameAsync(connectionString, claim, context, ssh, cancellationToken);
         contextTools.Context = context;
         SkillContextSession? skillSession = null;
         if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
@@ -846,7 +855,7 @@ internal sealed class RunWorker(
                 ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
-                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media);
+                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1403,7 +1412,8 @@ internal sealed class RunWorker(
                 assistantAttachments,
                 contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
-                Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases);
+                Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
+                Ssh: ssh);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1607,7 +1617,8 @@ internal sealed class RunWorker(
         SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch,
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
-        LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission)
+        LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission,
+        SshService? ssh)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -1716,7 +1727,8 @@ internal sealed class RunWorker(
             assistantAttachments,
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
-            ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases);
+            ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
+            Ssh: ssh);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -2696,6 +2708,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, WebFetch: arguments)
                 : Malformed(error);
         }
+        if (call.Name == SshTool.Name)
+        {
+            return SshTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Ssh: arguments)
+                : Malformed(error);
+        }
         if (GitTools.IsKnown(call.Name))
         {
             return GitTools.TryParseArguments(call.Name, call.ArgumentsJson, out var arguments, out var error)
@@ -3169,7 +3187,7 @@ internal sealed class RunWorker(
             if (context.ToolPolicy is { } policy)
             {
                 var decision = await policy.EvaluateAsync(new(context.Claim.OwnerUserId, context.AgentId,
-                    context.Claim.ConversationId, context.Workspace, context.Root.ProjectId, context.Root.Mode),
+                    context.Claim.ConversationId, context.Workspace, context.Root.ProjectId, context.Root.Mode, context.Claim.DisabledTools),
                     PolicyOperation(call, mcpTarget, nodeRoute), cancellationToken);
                 if (decision.Refusal is { } refusal)
                 {
@@ -3267,6 +3285,20 @@ internal sealed class RunWorker(
                     call.ExecutionId, content, "succeeded", null, cancellationToken);
                 NotifyChanged();
                 return new(content, Success: true);
+            }
+            if (call.Ssh is { } sshArguments)
+            {
+                var service = context.Ssh ?? throw new InvalidOperationException("SSH hosts are unavailable for this run; nothing was run.");
+                var hosts = await service.Store.ListHostsAsync(context.Claim.OwnerUserId, cancellationToken);
+                var (sshContent, sshSucceeded) = sshArguments.Action == SshTool.ListAction
+                    ? (SshTool.List(hosts, sshArguments.Match), true)
+                    : await SshTool.RunAsync(service, RequireRuntime(context), context.Claim.OwnerUserId, hosts, sshArguments, cancellationToken);
+                EnsureProviderToolResultBound(sshContent);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, sshContent,
+                    sshSucceeded ? "succeeded" : "execution_failed",
+                    sshSucceeded ? null : "ssh: a target was refused or a host did not complete; see the tool receipt.", cancellationToken);
+                NotifyChanged();
+                return new(sshContent, sshSucceeded);
             }
             if (call.WebFetch is not null)
             {
@@ -4133,7 +4165,8 @@ internal sealed class RunWorker(
         // Interactive input after the start command is keystrokes, not analysable shell text.
         var shell = call.Command ?? (call.Interactive is { Action: "start" } ? call.Interactive.Command : null);
         return new(call.Call.Name, shell, paths,
-            call.Mcp is { } mcp ? new McpToolPolicyFacts(mcp.ServerName, mcp.ToolName, mcpTarget?.ReadOnly ?? false) : null);
+            call.Mcp is { } mcp ? new McpToolPolicyFacts(mcp.ServerName, mcp.ToolName, mcpTarget?.ReadOnly ?? false) : null,
+            RemoteEffect: call.Ssh is { Action: SshTool.RunAction });
     }
 
     private static string CronListProviderContent(
@@ -5396,6 +5429,26 @@ internal sealed class RunWorker(
         };
     }
 
+    // The SSH host list (SshFrames): same anchor, window and change rule as the node frame.
+    private static async Task<RunContext> DeliverSshFrameAsync(string connectionString, RunClaim claim, RunContext context,
+        SshService ssh, CancellationToken cancellationToken)
+    {
+        if (context.Frames.Any(frame => frame.Kind == RuntimeFrameKind.SshHosts && frame.AnchorMessageId == context.StatusAnchor)) return context;
+        if (SshTool.FrameContent(await ssh.Store.ListHostsAsync(claim.OwnerUserId, cancellationToken)) is not { } content) return context;
+        var key = NodeFrames.StateKey(content);
+        if (context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.SshHosts)?.SourceSha256 == key) return context;
+        if (!context.Messages.Any(message => message.Kind == HarnessMessageKind.User && message.SourceMessageId == context.StatusAnchor))
+            throw new InvalidOperationException("The SSH host frame requires the run's durable input in its context.");
+        if (!await SshFrames.RecordAsync(connectionString, claim, context.ScopeId, context.StatusWindow,
+                context.StatusAnchor, key, content, cancellationToken)) return context;
+        RuntimeStatusFrame frame = new(context.StatusAnchor, false, content, RuntimeFrameKind.SshHosts, key);
+        return context with
+        {
+            Messages = RuntimeStatusFrames.ProjectInstructionsOnly(context.Messages, [frame]),
+            Frames = [.. context.Frames, frame]
+        };
+    }
+
     // The project-diagnostics summary (ProjectDiagnosticsFrames): same anchor and window as the
     // coding notice, recorded after it, and only when the summary changed since this window's last.
     private static async Task<RunContext> DeliverProjectDiagnosticsAsync(string connectionString, RunClaim claim,
@@ -6540,8 +6593,11 @@ internal sealed class RunWorker(
         // omits compacted-prefix payloads. A form choice only; never a correctness input.
         bool OmitCompactedPayloads = false,
         // The run's node snapshot (companion specification 17.2): null means Harness.
-        Guid? DefaultNodeId = null, string NodeScope = NodeScopes.AnyDevice)
+        Guid? DefaultNodeId = null, string NodeScope = NodeScopes.AnyDevice,
+        // Tools an Administrator switched off for the run's channel binding (ChannelToolSwitches), as claimed.
+        IReadOnlySet<string>? DisabledToolSet = null)
     {
+        internal IReadOnlySet<string> DisabledTools => DisabledToolSet ?? ChannelToolSwitches.Empty;
         // A subagent child's run: its parent conversation lists it (SubagentStore.ReadListAsync).
         internal bool IsSubagent => ParentConversationId is not null;
     }
@@ -6683,7 +6739,8 @@ internal sealed class RunWorker(
         LanguageTools.DiagnosticsArguments? Diagnostics = null,
         LanguageTools.NavigateArguments? Navigate = null,
         McpToolBinding? Mcp = null,
-        NodeArguments? Node = null);
+        NodeArguments? Node = null,
+        SshTool.Arguments? Ssh = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -6736,7 +6793,8 @@ internal sealed class RunWorker(
         NodeRunSession? Nodes = null,
         MediaAdmission? Media = null,
         ProviderMediaLimits? ModelMediaLimits = null,
-        MediaMemoryLeases? MediaLeases = null)
+        MediaMemoryLeases? MediaLeases = null,
+        SshService? Ssh = null)
     {
         internal string Workspace => Root.ServerPath;
         // What this run's provider and model may be sent (companion specification 16.3).

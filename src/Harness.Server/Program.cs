@@ -288,6 +288,12 @@ builder.Services.AddSingleton<MediaAdmission>();
 builder.Services.AddSingleton<DeviceJobSupervisor>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceJobSupervisor>());
 builder.Services.AddSingleton<NodeToolService>();
+// SSH hosts (docs/design/ssh-implementation.md).
+builder.Services.AddSingleton(sp => new SshStore(ConfigurationValue.Required(
+    sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres"), "ConnectionStrings:Postgres")));
+builder.Services.AddSingleton<SshProxyRelay>();
+builder.Services.AddSingleton<SshSessions>();
+builder.Services.AddSingleton<SshService>();
 builder.Services.AddHostedService<MediaRetentionService>();
 builder.Services.AddSingleton(sp => new CompanionTrustBundleClient(
     sp.GetRequiredService<HttpsAutomationSettings>().Namespace, sp.GetRequiredService<KubernetesApiClient>()));
@@ -309,6 +315,7 @@ builder.Services.AddSingleton<DenyRuleStore>();
 builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
 // Order matters: an offline project's calls are refused before any other policy reads its tree.
 builder.Services.AddSingleton<IToolCallPolicy, ProjectStorageToolPolicy>();
+builder.Services.AddSingleton<IToolCallPolicy, ChannelToolsPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy, PlanModeToolPolicy>();
 builder.Services.AddSingleton<DenyRuleToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());
@@ -704,6 +711,7 @@ app.MapUserNotifications();
 app.MapHttpsAutomation();
 app.MapCompanion();
 app.MapCompanionOwner();
+app.MapSshEndpoints();
 app.MapNodes();
 app.MapLanguagePacks();
 app.MapMcp();
