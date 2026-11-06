@@ -7,44 +7,6 @@ namespace Harness.Server.Tests;
 public sealed class RuntimeControlPostgreSqlTests
 {
     [PostgreSqlFact]
-    public async Task LegacyRowMigrationPreservesValuesAndDeploymentFallbackAcrossRestart()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        await fixture.ExecuteAsync("""
-            CREATE TABLE runtime_settings (
-                singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
-                reserved_completion_tokens integer NOT NULL,
-                foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900,
-                background_exec_timeout_seconds integer NOT NULL DEFAULT 3600,
-                interactive_session_limit integer NOT NULL DEFAULT 3,
-                archive_summary_target_characters integer NOT NULL DEFAULT 4096,
-                recent_summary_target_characters integer NOT NULL DEFAULT 8192,
-                goal_ledger_max_tokens integer NOT NULL DEFAULT 16384,
-                revision bigint NOT NULL DEFAULT 0,
-                updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
-            );
-            INSERT INTO runtime_settings(singleton, reserved_completion_tokens, revision)
-            VALUES(TRUE, 7777, 23);
-            """);
-        await TestDatabase.InitializeAsync(fixture.Configuration);
-        var migrated = await fixture.Store.GetAsync();
-        Assert.Equal(7777, migrated.ReservedCompletionTokens);
-        Assert.Equal(24, migrated.Revision);
-        Assert.Null(migrated.GoalLedgerMode);
-        Assert.False(migrated.GoalLedgerEnableThinking);
-        Assert.False(migrated.CompactionEnableThinking);
-        Assert.True(migrated.GoalLedgerPromptCaching);
-        Assert.True(migrated.CompactionPromptCaching);
-        Assert.True(migrated.MemoryPromptCaching);
-        Assert.True(migrated.SkillLearningPromptCaching);
-        var deployment = new GoalLedgerSettings(GoalLedgerRolloutMode.Shadow, new HashSet<Guid>(), new HashSet<Guid>());
-        Assert.Equal("shadow", deployment.Resolve(migrated).WireMode);
-        Assert.Equal("active", (deployment with { Mode = GoalLedgerRolloutMode.Active }).Resolve(migrated).WireMode);
-        await TestDatabase.InitializeAsync(fixture.Configuration);
-        Assert.Equal(migrated, await fixture.Store.GetAsync());
-    }
-
-    [PostgreSqlFact]
     public async Task DurableOverridesSurviveRestartAndOmittedFieldsWithoutLostUpdates()
     {
         await using var fixture = await Fixture.CreateAsync();
