@@ -28,15 +28,14 @@ export const isEditableTurnMessage = (message: Message): message is Message & { 
   message.role === 'user' && message.runId !== null && message.runSequence === 0 && message.rewound !== true
 
 export function beginTurnEdit(message: Message & { runId: string }, messages: readonly Message[], previousDraft: string,
-  requestId: string): TurnEdit {
+  requestId: string, coding: boolean | null): TurnEdit {
   // Server timestamps trim fractional zeros, so their text does not sort chronologically.
   const hiddenTurns = messages.filter((candidate) => isEditableTurnMessage(candidate)
     && (candidate.id === message.id
       || (compareTimestamps(candidate.createdAt, message.createdAt) || compareText(candidate.id, message.id)) > 0)).length
   return {
     conversationId: message.conversationId, runId: message.runId, messageId: message.id, createdAt: message.createdAt,
-    hiddenTurns: Math.max(1, hiddenTurns), attachments: message.attachments?.length ?? 0, previousDraft, requestId,
-    coding: null,
+    hiddenTurns: Math.max(1, hiddenTurns), attachments: message.attachments?.length ?? 0, previousDraft, requestId, coding,
   }
 }
 

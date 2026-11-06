@@ -1293,10 +1293,15 @@ try {
     await check('Edit on a sent message drafts it with the file-restore notice; sending posts edit-turn and restores the draft', async () => {
       const composer = page.locator('#message')
       await composer.fill('an unsent draft')
+      const codingReads = () => state.requests.filter(item => item.method === 'GET' && item.path === `/api/conversations/${c1}/coding`).length
+      const readsBefore = codingReads()
       await page.locator('.messages article[data-role="user"]', { hasText: 'Add the coding rail.' }).getByRole('button', { name: 'Edit' }).click()
       assert.equal(await composer.inputValue(), 'Add the coding rail.')
+      // The conversation's project says it codes: the notice is right at once and the edit reads nothing to know it.
       const banner = page.locator('.turn-edit-banner')
-      await banner.getByText(/This project's files are restored to how they were before this message\./).waitFor()
+      assert.match(await banner.textContent(), /This project's files are restored to how they were before this message\./)
+      await page.waitForTimeout(300)
+      assert.equal(codingReads(), readsBefore, 'starting an edit reads no coding state')
       await composer.fill('Add the coding rail with counts.')
       state.settlingRefusals = { 'edit-turn': 1 }
       state.settlingBodies = []

@@ -181,7 +181,7 @@ import { ChatTranscript } from './ChatTranscript.tsx'
 import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
-import { codingPaths, decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
+import { decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
 import { rewindSummary, treeWait } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
@@ -2457,15 +2457,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       return
     }
     const previousDraft = editingTurn?.conversationId === conversationId ? editingTurn.previousDraft : messageContent
-    const edit = beginTurnEdit(message, messages, previousDraft, createRequestId())
-    setEditingTurn(edit)
+    // A coding conversation (one with a project) also restores its files; the conversation says which it is.
+    setEditingTurn(beginTurnEdit(message, messages, previousDraft, createRequestId(),
+      selectedConversation ? selectedConversation.projectId !== null : null))
     setComposerDrafts((current) => setComposerDraft(current, conversationId, message.content))
     setChannelError('mutation', null)
-    // Coding conversations also restore files; the notice says so once this is known.
-    void api<unknown>(codingPaths.coding(conversationId)).then(
-      () => true,
-      (reason) => reason instanceof ApiError && reason.status === 404 ? false : null,
-    ).then((coding) => setEditingTurn((current) => current?.requestId === edit.requestId ? { ...current, coding } : current))
   }
 
   function cancelSentTurnEdit() {
