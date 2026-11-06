@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
 
@@ -30,6 +31,57 @@ public sealed partial class SkillEvidenceRegressionTests
         await f.Execute("UPDATE messages SET content=content || ' The procedure was incorrect.' WHERE id=@message");
         Assert.Equal("retired", await f.Scalar("SELECT status FROM skills WHERE id=@skill", ("skill", skill.Id)));
         Assert.Equal("source_corrected", await f.Scalar("SELECT retirement_reason FROM skills WHERE id=@skill", ("skill", skill.Id)));
+    }
+
+    // A source correction cancels the runs retaining the corrected skill inside the correcting writer's transaction, and
+    // that writer cannot know which. At its commit (not before) each started run is stopped in process and its open
+    // conversation refreshed, as an explicit cancellation does. Before, neither happened: the run went on calling its
+    // provider until its next durable write, and open streams went on showing it running.
+    [PostgreSqlFact]
+    public async Task ASourceCorrectionStopsTheRetainingRunAndRefreshesItsConversationAtCommit()
+    {
+        await using var f = await Fixture.Create();
+        await f.Publish(SkillContractTests.Example);
+        var session = f.Session("correction-notice");
+        await session.SubmitAsync(await session.PrepareAsync(f.Input, "zebra archive", f.Token), f.Token);
+        await session.AcceptAsync(f.Token);
+        using var coordinator = new RunCancellationCoordinator();
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var readiness = new DatabaseInitializationReadiness();
+        readiness.MarkReady();
+        using var listener = new RunCancellationListener(PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused"),
+            readiness, coordinator, broadcaster, NullLogger<RunCancellationListener>.Instance);
+        await listener.StartAsync(f.Token);
+        try
+        {
+            await listener.Listening.WaitAsync(TimeSpan.FromSeconds(10), f.Token);
+            using var registration = coordinator.Register(f.Claim.Id, f.Token);
+            using var subscription = Assert.IsType<AssistantDeltaBroadcaster.Subscription>(
+                broadcaster.Subscribe(f.Owner, f.Claim.ConversationId));
+            // A production writer: an owner transaction of the serving role.
+            await using (var writer = await OwnerDb.BeginAsync(f.ConnectionString, f.Owner, f.Token))
+            {
+                await using var edit = new NpgsqlCommand(
+                    "UPDATE messages SET content=content || ' The procedure was incorrect.' WHERE id=@message AND owner_user_id=@owner",
+                    writer.Connection, writer.Transaction);
+                edit.Parameters.AddWithValue("message", f.Message);
+                edit.Parameters.AddWithValue("owner", f.Owner);
+                Assert.Equal(1, await edit.ExecuteNonQueryAsync(f.Token));
+                await Task.Delay(500, f.Token);
+                Assert.False(registration.Token.IsCancellationRequested);
+                Assert.False(subscription.DurableStateChanges.TryRead(out _));
+                await writer.CommitAsync(f.Token);
+            }
+            Assert.Equal("cancelled", await f.Scalar("SELECT status FROM runs WHERE id=@run"));
+            var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (registration.Token.Register(() => stopped.TrySetResult()))
+                await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10), f.Token);
+            using var noticed = CancellationTokenSource.CreateLinkedTokenSource(f.Token);
+            noticed.CancelAfter(TimeSpan.FromSeconds(10));
+            Assert.True(await subscription.DurableStateChanges.WaitToReadAsync(noticed.Token));
+            Assert.True(subscription.DurableStateChanges.TryRead(out _));
+        }
+        finally { await listener.StopAsync(CancellationToken.None); }
     }
 
     [PostgreSqlFact]
