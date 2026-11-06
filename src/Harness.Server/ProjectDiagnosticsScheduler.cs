@@ -49,7 +49,7 @@ internal sealed record ProjectDiagnosticsSchedulerOptions
 
     /// <summary>
     /// Analyses running at once across owners, at most one per owner. Each owner's checks run in that owner's own
-    /// Pod, whose sidecar runs one project check at a time, so this bounds only the server's share (captures,
+    /// Pod, whose execution container runs one project check at a time, so this bounds only the server's share (captures,
     /// listings, persists) and keeps one owner's long analysis from holding up everyone else's.
     /// </summary>
     internal int MaximumConcurrent { get; init; } = 4;

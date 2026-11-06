@@ -22,7 +22,7 @@ internal sealed record UpstreamPushResult(UpstreamPushOutcome Outcome, string Su
 /// The only server-side git (PHASE2-DESIGN D1.1): credentialed fetch and push against
 /// the configured GitHub repository, plus the credential-free ancestry check before a queued push
 /// (<see cref="IsAncestorAsync"/>), on a project's bare repository with an explicit
-/// <c>GIT_DIR</c>, never a worktree. Every other local git operation stays in the sidecar.
+/// <c>GIT_DIR</c>, never a worktree. Every other local git operation stays in the execution container.
 /// <list type="bullet">
 /// <item>The repository is opened component by component without following links, and a run is
 /// refused while <c>objects/info/alternates</c> or <c>objects/info/http-alternates</c> exists.
@@ -247,7 +247,7 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     }
 
     /// <summary>
-    /// The complete git environment: the sidecar runner's isolated base (nothing inherited), the
+    /// The complete git environment: the git runner's isolated base (as in the execution container) (nothing inherited), the
     /// repository and the credential only as a URL-scoped header. No TZ: fetch and push print no
     /// dates, and the server image need not carry the execution time zone's zoneinfo.
     /// </summary>

@@ -281,7 +281,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
     }
 
     // The worktree's persistent project-check scratch (docs/language-packs.md#project-checks) goes with
-    // it. A failure (a check still finishing in it) is logged and left to the sidecar, which prunes
+    // it. A failure (a check still finishing in it) is logged and left to the execution container, which prunes
     // scratch whose worktree is gone at the project's next check request; it never fails the pass.
     private void RemoveProjectCheckCaches(Guid ownerUserId, Guid projectId, Guid conversationId)
     {

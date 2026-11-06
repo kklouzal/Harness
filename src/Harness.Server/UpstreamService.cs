@@ -268,7 +268,7 @@ internal sealed class UpstreamService(
 
     /// <summary>
     /// Clone-from-GitHub for project creation: the projects module has created the project row and
-    /// initialized its empty bare repository through the sidecar (<c>init --bare</c>). This verifies
+    /// initialized its empty bare repository through the execution container (<c>init --bare</c>). This verifies
     /// the repository (and token), fetches the default branch into local main, and saves the
     /// upstream (the project starts with it configured). The caller then points <c>HEAD</c> at
     /// <c>refs/heads/&lt;DefaultBranch&gt;</c> and records that branch and commit as the project's main.

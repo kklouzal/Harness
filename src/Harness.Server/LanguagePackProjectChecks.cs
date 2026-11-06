@@ -49,7 +49,7 @@ internal sealed record LanguageProjectCheckRequest(ExecRootDescriptor Root, IRea
     IReadOnlyList<string>? ChangedPaths = null);
 
 /// <summary>
-/// Server client of the sidecar's <c>/v1/language/project-check</c> (ledger contract A3): runs the
+/// Server client of the execution container's <c>/v1/language/project-check</c> (ledger contract A3): runs the
 /// project checks of a coding worktree on demand and returns the normalized results. Nothing runs
 /// unless this is called; installed packs without project checks are not sent. Transport and
 /// runtime failures become one <c>unavailable</c> result per requested pack, never an exception

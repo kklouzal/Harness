@@ -4,7 +4,7 @@
 
 `web_fetch` is a Core-executed, read-only tool advertised to all parent and child agents. It fetches one public `http`/`https` URL and returns readable content: HTML converted to markdown, and text, markdown, JSON and similar textual types as text. It runs no browser or JavaScript, sends no cookies or credentials, and does not crawl or follow links on its own. Use `playwright_page` for interactive or script-rendered pages and `exec` (for example `curl -fL -o file '<url>'`) to download binaries, PDFs, images or archives into the workspace.
 
-There is no Settings switch. `web_search` is gated because it needs a stored API key and a third-party agreement; `web_fetch` needs neither, and agents can already reach public pages through the always-available `exec` and `playwright_page`. What differs is where it runs: Core can reach the database, cluster services and node network, so `web_fetch` refuses every non-public destination (below), which the execution sidecar's own tools do not do.
+There is no Settings switch. `web_search` is gated because it needs a stored API key and a third-party agreement; `web_fetch` needs neither, and agents can already reach public pages through the always-available `exec` and `playwright_page`. What differs is where it runs: Core can reach the database, cluster services and node network, so `web_fetch` refuses every non-public destination (below), which the owner's execution container's own tools do not do.
 
 ## Tool contract
 
@@ -38,7 +38,7 @@ Refused IPv4: `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10` (CGNAT), `127.0.0.0/8`,
 
 Redirects (301, 302, 303, 307, 308) are followed manually, at most five hops; each `Location` must again be a valid `http`/`https` URL without credentials, and its connection passes the same guard. Proxies are disabled so proxy settings cannot route around the check; requests use HTTP/1.1 only, because HTTP/3 would connect over QUIC outside the callback. Cookies are off and TLS certificate validation is never bypassed.
 
-The guard is address-based: a public server that itself forwards requests elsewhere is outside its scope. It does not restrict `exec` or `playwright_page`, which run in the execution sidecar under the operator's egress policy (see [Browser](browser.md)).
+The guard is address-based: a public server that itself forwards requests elsewhere is outside its scope. It does not restrict `exec` or `playwright_page`, which run in the owner's execution container under the operator's egress policy (see [Browser](browser.md)).
 
 ## Bounds
 

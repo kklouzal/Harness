@@ -201,7 +201,7 @@ internal sealed class CodingService(
     /// <summary>
     /// Creates an empty project, one imported by copy (<paramref name="importAgentId"/>), or one
     /// cloned from GitHub (<paramref name="cloneUrl"/>): the bare repository is initialized in the
-    /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
+    /// owner's execution container, the upstream service fetches the default branch and saves the upstream, then HEAD
     /// and the project's default branch and main commit follow the repository's default branch.
     /// </summary>
     internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,

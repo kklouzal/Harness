@@ -3,7 +3,7 @@ using Microsoft.AspNetCore.Http.Features;
 /// <summary>
 /// <c>/api/language-packs</c> (docs/api.md): the packs this build offers with their install state,
 /// install/uninstall operations (accepted, then run by <see cref="LanguagePackManager"/>), and the
-/// execution sidecar's language-server sessions. Packs are installation-wide tools.
+/// execution container's language-server sessions. Packs are installation-wide tools.
 /// </summary>
 internal static class LanguagePackEndpoints
 {
@@ -69,7 +69,7 @@ internal static class LanguagePackEndpoints
         return app;
     }
 
-    // One session of the caller's own Pod (the sidecar serves one owner), so its agent is the caller's own. Keys are
+    // One session of the caller's own Pod (the execution container serves one owner), so its agent is the caller's own. Keys are
     // agent:<agent> or worktree:<agent>:<project>:<conversation>:<mode>; only the kind and the agent are reported.
     internal static object SessionView(LanguageSessionStatus session)
     {
@@ -145,7 +145,7 @@ internal static class LanguagePackEndpoints
             }).ToArray(),
             defaultIgnores = manifest.DefaultIgnores,
             notes = manifest.Notes,
-            // The language server's idle grace as the sidecar applies it (the installed version's
+            // The language server's idle grace as the execution container applies it (the installed version's
             // manifest when installed); null: the runtime default, limits.idleSeconds of /runtime.
             idleSeconds = (installed?.Manifest ?? manifest).LanguageServer.IdleTimeoutMinutes * 60,
             installed = installed is null || row?.InstalledAt is null ? null : (object)new
