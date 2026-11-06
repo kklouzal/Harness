@@ -266,7 +266,7 @@ function DeviceDetails({ device, now, support, remove, removing }: {
         <div><dt>Companion address in use</dt><dd>{device.companionUrlAcknowledged ?? 'Not reported'}</dd></div>
       </dl>
     </section>
-    <section className="cron-danger-zone">
+    <section className="danger-zone">
       <div><strong>Remove registration</strong><p>Revokes this device’s identity. The companion stays installed on that computer, with its trust, and shows that it was removed.</p></div>
       <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${name}`} disabled={removing !== null} label={`Remove ${name}`} message={removalMessage(name)} onConfirm={() => remove(device.id)}>Remove registration</ConfirmButton>
     </section>
