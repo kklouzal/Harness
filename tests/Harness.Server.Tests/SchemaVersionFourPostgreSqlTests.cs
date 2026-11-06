@@ -189,7 +189,7 @@ public sealed class SchemaVersionFourPostgreSqlTests
             UNION ALL
             SELECT 'index ' || indexname || ' ' || indexdef FROM pg_indexes WHERE schemaname = current_schema()
             UNION ALL
-            SELECT 'trigger ' || tgrelid::regclass::text || ' ' || tgname || ' ' || pg_get_triggerdef(oid) || ' ' || tgenabled
+            SELECT 'trigger ' || tgrelid::regclass::text || ' ' || tgname || ' ' || pg_get_triggerdef(oid) || ' ' || tgenabled::text
             FROM pg_trigger WHERE NOT tgisinternal AND tgrelid IN (SELECT oid FROM tables)
             UNION ALL
             SELECT 'function ' || p.oid::regprocedure::text || ' ' || p.prosecdef || ' ' || COALESCE(p.proconfig::text, '') || ' '
