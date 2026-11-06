@@ -276,39 +276,67 @@ internal sealed class RunWorker(
         finally { await runtime.DisposeAsync(); }
     }
 
-    private async Task RecordRunCleanupFailureAsync(RunClaim claim, Exception exception, RunExecutionSettlement.Execution execution, RetainedExecRuntime runtime)
+    private Task RecordRunCleanupFailureAsync(RunClaim claim, Exception exception, RunExecutionSettlement.Execution execution, RetainedExecRuntime runtime) =>
+        SettleFailedCleanupAsync(_connectionString, _settlement, ownerRuntimes, subagents, deltaBroadcaster, logger,
+            claim, execution, runtime.Generation, exception);
+
+    /// <summary>
+    /// A run's cleanup failed. Its conversation stays held only while something of the run can still be running, that is
+    /// until the generation it used is proved stopped. A run that never reached an execution environment (no command,
+    /// session or browser) has nothing there to wait for: what failed is bookkeeping, which only a subagent's settlement
+    /// can fail, so it is released at once and that settlement is tried again. What is recorded says which of these holds.
+    /// </summary>
+    internal static async Task SettleFailedCleanupAsync(string connectionString, RunExecutionSettlement settlement,
+        IOwnerRuntimes ownerRuntimes, SubagentStore? subagents, AssistantDeltaBroadcaster broadcaster, ILogger logger,
+        RunClaim claim, RunExecutionSettlement.Execution execution, Guid? generation, Exception exception)
     {
-        if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception,
-            "Could not confirm foreground command/interactive cleanup for run {RunId}; its conversation stays blocked until its execution environment is proved stopped",
-            claim.Id);
-        await ReleaseWithGenerationAsync(claim, execution, runtime);
         using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
-        if (await TryRecordCleanupFailureAsync(_connectionString, claim.OwnerUserId, claim.Id, logger, diagnostic.Token))
-            deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+        bool stopped;
+        if (generation is { } used)
+        {
+            if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception,
+                "Could not confirm foreground command/interactive cleanup for run {RunId}; its conversation stays blocked until its execution environment is proved stopped",
+                claim.Id);
+            stopped = await ReleaseWithGenerationAsync(settlement, ownerRuntimes, subagents, logger, claim, execution, used);
+        }
+        else
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
+                "Cleanup of run {RunId} failed, but the run used no execution environment, so nothing of it can still be running; its conversation is released",
+                claim.Id);
+            execution.ReleaseProvedStopped();
+            stopped = true;
+            if (claim.IsSubagent && subagents is not null && await CleanupDiagnostic.TryPersistAsync(
+                    token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id, logger, diagnostic.Token))
+                return;
+        }
+        if (await TryRecordCleanupFailureAsync(connectionString, claim.OwnerUserId, claim.Id, logger, diagnostic.Token, stopped))
+            broadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         if (claim.IsSubagent && subagents is not null)
-            await CleanupDiagnostic.TryPersistAsync(token => subagents.RecordCleanupFailureAsync(claim.OwnerUserId, claim.Id, token),
+            await CleanupDiagnostic.TryPersistAsync(token => subagents.RecordCleanupFailureAsync(claim.OwnerUserId, claim.Id, token, stopped),
                 claim.Id, logger, diagnostic.Token);
     }
 
-    // The proof may already have passed: a row that left this generation only ever does so through Stopped. A run that never reached
-    // a runtime has no generation to wait for, and keeps the guard until a server restart recovers it.
-    private async Task ReleaseWithGenerationAsync(RunClaim claim, RunExecutionSettlement.Execution execution, RetainedExecRuntime runtime)
+    // Returns whether the generation was already proved stopped, which releases the conversation now. A row that left this
+    // generation only ever does so through Stopped; otherwise the generation's own stop releases it later.
+    private static async Task<bool> ReleaseWithGenerationAsync(RunExecutionSettlement settlement, IOwnerRuntimes ownerRuntimes,
+        SubagentStore? subagents, ILogger logger, RunClaim claim, RunExecutionSettlement.Execution execution, Guid generation)
     {
-        if (runtime.Generation is not { } generation) return;
         Func<Task>? settled = claim.IsSubagent && subagents is not null
             ? () => CleanupDiagnostic.TryPersistAsync(token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id, logger, CancellationToken.None)
             : null;
-        _settlement.QuarantineUntilGenerationEnds(execution, claim.OwnerUserId, generation, settled);
+        settlement.QuarantineUntilGenerationEnds(execution, claim.OwnerUserId, generation, settled);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(7));
         try
         {
-            if ((await ownerRuntimes.GetStatusAsync(claim.OwnerUserId, deadline.Token)).Generation != generation)
-                await _settlement.ReleaseAfterGenerationEndedAsync(claim.OwnerUserId, generation);
+            return (await ownerRuntimes.GetStatusAsync(claim.OwnerUserId, deadline.Token)).Generation != generation
+                && await settlement.ReleaseAfterGenerationEndedAsync(claim.OwnerUserId, generation) > 0;
         }
         catch (Exception failure) when (failure is OperationCanceledException or NpgsqlException)
         {
             // The generation's own stop still releases it.
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(failure, "Could not read generation {Generation}'s state after a failed cleanup.", generation);
+            return false;
         }
     }
 
@@ -320,8 +348,10 @@ internal sealed class RunWorker(
             broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, parent);
     }
 
+    // stopped: nothing of the run can still be running (it used no execution environment, or that was proved stopped).
     internal static Task<bool> TryRecordCleanupFailureAsync(
-        string connectionString, Guid ownerUserId, Guid runId, ILogger logger, CancellationToken cancellationToken = default) =>
+        string connectionString, Guid ownerUserId, Guid runId, ILogger logger, CancellationToken cancellationToken = default,
+        bool stopped = false) =>
         CleanupDiagnostic.TryPersistAsync(async token =>
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
@@ -333,9 +363,10 @@ internal sealed class RunWorker(
                 """, connection);
             command.Parameters.AddWithValue("id", runId);
             command.Parameters.AddWithValue("owner", ownerUserId);
-            command.Parameters.AddWithValue("error",
-                "Harness could not confirm foreground session cleanup. This conversation waits until its execution " +
-                "environment is proved stopped; queued work remains queued.");
+            command.Parameters.AddWithValue("error", stopped
+                ? "Harness could not confirm this run's cleanup, but nothing of it is still running, so this conversation continues."
+                : "Harness could not confirm foreground session cleanup. This conversation waits until its execution " +
+                  "environment is proved stopped; queued work remains queued.");
             await command.ExecuteNonQueryAsync(token);
         }, runId, logger, cancellationToken);
 

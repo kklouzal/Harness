@@ -455,7 +455,7 @@ internal sealed class RunExecutionSettlement
             // The proof stands whatever a diagnostic does, and every conversation it releases is owed that release.
             try { if (item.Settled is { } settled) await settled(); }
             catch (Exception failure) { (failures ??= []).Add(failure); }
-            item.Execution.ReleaseAfterGenerationEnded();
+            item.Execution.ReleaseProvedStopped();
         }
         if (failures is not null) throw new AggregateException("Settling released runs failed.", failures);
         return ended.Length;
@@ -670,9 +670,9 @@ internal sealed class RunExecutionSettlement
             if (release) owner.Release(Claim, released);
         }
 
-        // Cleared by proof that the generation's processes ended, or by a successful startup close_all in
-        // a fresh worker. Releasing it on a timeout could overlap live processes.
-        internal void ReleaseAfterGenerationEnded()
+        // Cleared by proof that nothing of the run can still be running: its generation's processes ended, or it never
+        // reached an execution environment. Releasing it on a timeout could overlap live processes.
+        internal void ReleaseProvedStopped()
         {
             bool release;
             lock (_gate)
