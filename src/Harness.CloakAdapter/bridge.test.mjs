@@ -624,6 +624,18 @@ test('fixed-thread discovery pages archived threads and verifies the exact paren
   }) }, 'server', 'parent', 'missing'), /did not advance/)
 })
 
+test('binding-save thread lookup matches only the exact thread ID Cloak reports', async () => {
+  // The SDK reports thread IDs undashed and lower-case, inbound messages carry that form, and Core
+  // routes by exact match. A dashed or upper-case spelling would save a binding that never routes,
+  // so channel resolution must not match it the way the visibility probe's normalized keys do.
+  const threadId = '0123456789abcdef0123456789abcdef'
+  const activeClient = { fetchThreads: async () => ({ hasMore: false, threads: [{
+    threadId, serverId: 'server', parentChannelId: 'parent', lastActiveAt: new Date(0) }] }) }
+  assert.equal((await findThread(activeClient, 'server', 'parent', threadId))?.threadId, threadId)
+  for (const spelling of ['01234567-89ab-cdef-0123-456789abcdef', threadId.toUpperCase()])
+    assert.equal(await findThread(activeClient, 'server', 'parent', spelling), null, spelling)
+})
+
 test('forum polling accepts only bounded, unique configured parent channels', () => {
   const command = { type: 'forum_targets', targets: [
     { scopeId: 'server', conversationId: 'forum' },
@@ -946,6 +958,29 @@ test('shutdown closes and joins every command queue', async () => {
   assert.deepEqual([...(listed ?? [])].sort(), [...created].sort())
   assert.match(source, /for \(const queue of commandQueues\) queue\.close\(\)/)
   assert.match(source, /\.\.\.commandQueues\.map\(queue => queue\.settled\(\)\)/)
+})
+
+test('replies keep one ordered queue that no download or channel resolution waits in', async () => {
+  // Core waits 2 minutes for a send, 30 s for typing and channel resolution; a download may take
+  // 90 s. The dispatcher must keep reply-ordered commands together and the slow reads apart.
+  const source = await readFile(new URL('./bridge.mjs', import.meta.url), 'utf8')
+  const queueOf = (handler) => {
+    const found = [...source.matchAll(new RegExp(`(\\w+)\\.run\\(\\(\\) => ${handler}\\(`, 'g'))].map((match) => match[1])
+    assert.equal(found.length, 1, handler)
+    return found[0]
+  }
+  const ordered = ['handleSend', 'handleTyping', 'handleActivity', 'handleQuestionRetire'].map(queueOf)
+  assert.deepEqual(new Set(ordered), new Set(['sendQueue']))
+  const download = queueOf('handleAttachmentDownload')
+  const resolution = queueOf('handleChannelResolve')
+  assert.notEqual(download, 'sendQueue')
+  assert.notEqual(resolution, 'sendQueue')
+  assert.notEqual(download, resolution)
+  // Each on a serial queue of its own (one download body in memory at a time).
+  const users = (queue) => [...source.matchAll(new RegExp(`\\b${queue}\\.run(Internal)?\\(`, 'g'))].length
+  assert.equal(users(download), 1)
+  assert.equal(users(resolution), 1)
+  assert.match(source, new RegExp(`^const ${download} = createBoundedSerialQueue\\(`, 'm'))
 })
 
 test('binding reconciliation coalesces target configuration with a permission signal', async () => {
@@ -4545,6 +4580,38 @@ test('large outbound text is split on unicode boundaries within the byte ceiling
   assert.ok(chunks.every((chunk) => Buffer.byteLength(chunk, 'utf8') <= 6))
   assert.deepEqual(splitForSend('abc', 1), ['a', 'b', 'c'])
   assert.throws(() => splitForSend('😀', 3), /cannot contain one Unicode character/)
+})
+
+test('outbound splitting matches the greedy per-code-point split for every byte width', () => {
+  // Independent oracle: one code point at a time, its UTF-8 length from Buffer.
+  const oracle = (content, maximumBytes) => {
+    const chunks = []
+    let current = ''
+    let currentBytes = 0
+    for (const character of content) {
+      const bytes = Buffer.byteLength(character, 'utf8')
+      if (bytes > maximumBytes) throw new Error('cannot contain one Unicode character')
+      if (currentBytes > 0 && currentBytes + bytes > maximumBytes) { chunks.push(current); current = ''; currentBytes = 0 }
+      current += character; currentBytes += bytes
+    }
+    if (current) chunks.push(current)
+    return chunks
+  }
+  // One-, two-, three- and four-byte code points, including each width's first and last.
+  const alphabet = ['a', '\u007f', '\u0080', 'é', '߿', 'ࠀ', '世', '퟿', '', '￿', '😀', '\u{10000}', '\u{10ffff}']
+  let state = 9
+  const next = (limit) => { state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0; return state % limit }
+  for (let round = 0; round < 400; round++) {
+    const content = Array.from({ length: 1 + next(60) }, () => alphabet[next(alphabet.length)]).join('')
+    for (const maximumBytes of [1, 2, 3, 4, 5, 7, 8, 13, 64, 1_000]) {
+      let expected
+      try { expected = oracle(content, maximumBytes) } catch { expected = null }
+      if (expected === null) assert.throws(() => splitForSend(content, maximumBytes), /cannot contain one Unicode character/)
+      else assert.deepEqual(splitForSend(content, maximumBytes), expected, JSON.stringify([content, maximumBytes]))
+    }
+  }
+  const largest = 'x'.repeat(524_287) + '😀' + 'y'.repeat(600_000)
+  assert.deepEqual(splitForSend(largest), oracle(largest, 524_288))
 })
 
 function receiptFixture(overrides = {}) {
