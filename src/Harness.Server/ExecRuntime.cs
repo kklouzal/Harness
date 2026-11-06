@@ -32,6 +32,14 @@ internal interface IExecRuntime
     Task<ExecLiveWork> GetLiveWorkAsync(CancellationToken cancellationToken) =>
         Task.FromResult(new ExecLiveWork(0, 0, 0));
 
+    /// <summary>The started runtime itself, so a deadline that follows (an SSH connect) does not include a cold start.</summary>
+    Task<IExecRuntime> ReadyAsync(CancellationToken cancellationToken) => Task.FromResult(this);
+
+    /// <summary>A raw TCP connection made from this runtime's network (TcpRelay); the caller owns the stream.</summary>
+    Task<(Stream? Stream, TcpRelay.Failure? Failure)> OpenTcpRelayAsync(string host, int port, TimeSpan connectTimeout,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement TCP relays; nothing was connected.");
+
     Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
         Task.FromResult<RuntimeLifecycleSnapshot?>(null);
 
@@ -119,11 +127,13 @@ internal sealed record ExecRuntimeIdentity(Guid Owner, Guid Generation, string P
 
 internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
 {
-    internal const int ControlProtocolVersion = 3;
+    // 4: GET /v1/tcp-relay (SSH hosts, docs/design/ssh-implementation.md).
+    internal const int ControlProtocolVersion = 4;
     internal const string DefaultSocketPath = "/run/harness-exec/runtime.sock";
     internal const string DefaultTokenPath = "/run/harness-exec/token";
     private readonly HttpClient _client;
     private readonly string _tokenPath;
+    private readonly string? _socketPath;
     private readonly SemaphoreSlim _tokenGate = new(1, 1);
     private volatile bool _tokenLoaded;
     private ExecFileFence? _fileFence;
@@ -294,6 +304,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     internal ExecRuntimeClient(string socketPath, string tokenPath)
     {
         _tokenPath = tokenPath;
+        _socketPath = socketPath;
         _client = new HttpClient(UnixSocketHttp.Handler(socketPath))
         {
             BaseAddress = new Uri("http://harness-exec-runtime/"),
@@ -316,6 +327,14 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<ExecLiveWork>(RuntimeJson, cancellationToken)
             ?? throw new InvalidOperationException("The execution runtime returned no live-work state.");
+    }
+
+    public async Task<(Stream? Stream, TcpRelay.Failure? Failure)> OpenTcpRelayAsync(string host, int port, TimeSpan connectTimeout,
+        CancellationToken cancellationToken)
+    {
+        if (_socketPath is null) throw new NotSupportedException("This runtime client has no control socket for relays; nothing was connected.");
+        await EnsureTokenAsync(cancellationToken);
+        return await TcpRelay.OpenAsync(_socketPath, _client.DefaultRequestHeaders.Authorization!.ToString(), host, port, connectTimeout, cancellationToken);
     }
 
     internal async Task<ExecRuntimeIdentity> GetIdentityAsync(CancellationToken cancellationToken)
@@ -841,6 +860,7 @@ internal static class ExecRuntimeHost
         app.MapGet("/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));
         app.MapGet("/v1/identity", () => Results.Ok(new ExecRuntimeIdentity(
             runtimeOwner, runtimeGeneration, runtimePodUid, ExecRuntimeClient.ControlProtocolVersion, RuntimeIdentity.Current)));
+        TcpRelay.Map(app);
         app.MapGet("/v1/live-work", () => Results.Ok(new ExecLiveWork(
             fileExecutions.State().Occupied, interactiveSessions.LiveSessionCount, playwrightSessions.LiveSessionCount)));
         app.MapGet("/v1/resources", () => Results.Ok(ExecutionResourceBudget.Read() with { Runtime = RuntimeIdentity.Current }));

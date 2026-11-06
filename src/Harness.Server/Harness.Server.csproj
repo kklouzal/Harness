@@ -19,6 +19,8 @@
     <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.23.0" />
     <!-- Account-recovery mail through an operator-configured SMTP service (docs/accounts.md). MIT. -->
     <PackageReference Include="MailKit" Version="4.17.0" />
+    <!-- SSH client for registered SSH hosts (docs/design/ssh-implementation.md): SshService.cs and SshKeys.cs only. MIT. -->
+    <PackageReference Include="SSH.NET" Version="2026.0.0" />
     <!-- MimeKit's floor has published advisories; the patched servicing release. -->
     <PackageReference Include="System.Security.Cryptography.Pkcs" Version="10.0.14" />
   </ItemGroup>

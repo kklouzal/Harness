@@ -12,7 +12,7 @@ internal static class OwnerRuntimeStates
 }
 
 /// <summary>Why a runtime is being acquired, recorded in diagnostics. Polling is not a purpose: it uses TryRunning.</summary>
-internal enum OwnerRuntimePurpose { Run, Job, Terminal, Git, Language, Media, Native, NativeLogin, Command, Diagnostics }
+internal enum OwnerRuntimePurpose { Run, Job, Terminal, Git, Language, Media, Native, NativeLogin, Command, Diagnostics, Ssh }
 
 /// <summary>An explicit, model-visible failure. There is no fallback to another runtime or to the server.</summary>
 internal sealed class OwnerRuntimeUnavailableException(string code, string message) : Exception(message)

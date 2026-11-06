@@ -133,7 +133,7 @@ async function qualifyManaged(fixture, setStage) {
   const closeRun = async selectedRun => {
     const result = await request('/v1/interactive', { action: 'close_run', agentId: agent, runId: selectedRun }, 35_000);
     assert.equal(result.status, 200, JSON.stringify(result.value));
-    assert.equal(result.value.controlProtocolVersion, 3);
+    assert.equal(result.value.controlProtocolVersion, 4);
     assert.equal(result.value.foregroundSettlementConfirmed, true);
     return result.value;
   };
@@ -283,7 +283,7 @@ async function qualifyManaged(fixture, setStage) {
     const response = await request('/v2/playwright/owners', { fileFence: fence });
     assert.equal(response.status, 200, JSON.stringify(response.value));
     const value = response.value;
-    assert.equal(value.controlProtocolVersion, 3);
+    assert.equal(value.controlProtocolVersion, 4);
     assert.deepEqual(value.fence, fence);
     assert.ok(Array.isArray(value.owners) && value.owners.length <= 8);
     const fields = ['agentId', 'conversationId', 'session', 'slotId', 'activityRevision', 'open',
@@ -315,7 +315,7 @@ async function qualifyManaged(fixture, setStage) {
       agentId: agent, conversationId: selectedConversation, fileFence: catalog.fence, expectedOwners
     }, 35_000);
     assert.equal(response.status, 200, JSON.stringify(response.value));
-    assert.equal(response.value.controlProtocolVersion, 3);
+    assert.equal(response.value.controlProtocolVersion, 4);
     for (const field of ['controlAdmitted', 'settlementConfirmed', 'resourcesRetired'])
       assert.equal(typeof response.value[field], 'boolean', field);
     return response.value;

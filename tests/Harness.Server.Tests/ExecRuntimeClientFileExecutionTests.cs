@@ -60,7 +60,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
     }
 
     private static string CleanupProtocolReply(string json) => json == "{}"
-        ? "{\"controlProtocolVersion\":3}" : "{\"controlProtocolVersion\":3," + json[1..];
+        ? "{\"controlProtocolVersion\":4}" : "{\"controlProtocolVersion\":4," + json[1..];
 
     [Fact]
     public async Task ManagedScopeCleanupMissingRecoveryIsNarrowAvailabilityFailureWithoutEffects()
@@ -188,9 +188,9 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
     }
 
     [Theory]
-    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":1,\"controlProtocolVersion\":3}")]
-    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":1,\"controlAdmitted\":false,\"controlProtocolVersion\":3}")]
-    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":0,\"controlAdmitted\":true,\"controlProtocolVersion\":3}")]
+    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":1,\"controlProtocolVersion\":4}")]
+    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":1,\"controlAdmitted\":false,\"controlProtocolVersion\":4}")]
+    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":0,\"controlAdmitted\":true,\"controlProtocolVersion\":4}")]
     public async Task ManagedCleanupRequiresExplicitAdmissionAndTheCapturedOwnerCount(string reply)
     {
         using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch

@@ -46,6 +46,12 @@ internal sealed class RetainedExecRuntime(IOwnerRuntimes owners, Guid owner, Own
         CancellationToken cancellationToken) =>
         await (await RuntimeAsync(cancellationToken)).ReadInteractiveAsync(agentId, runId, sessionId, offset, waitSeconds, cancellationToken);
 
+    public async Task<(Stream? Stream, TcpRelay.Failure? Failure)> OpenTcpRelayAsync(string host, int port, TimeSpan connectTimeout,
+        CancellationToken cancellationToken) =>
+        await (await RuntimeAsync(cancellationToken)).OpenTcpRelayAsync(host, port, connectTimeout, cancellationToken);
+
+    public async Task<IExecRuntime> ReadyAsync(CancellationToken cancellationToken) => await RuntimeAsync(cancellationToken);
+
     // A run that never reached the runtime owns nothing in it, so closing must not start a Pod to find that out.
     public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) =>
         Volatile.Read(ref _lease) is { } lease
