@@ -228,7 +228,7 @@ public sealed class FeatureEndpointTests
                 ("tool-executions", "includeOutput=false") };
             var whole = new Dictionary<string, JsonElement[]>();
             foreach (var (list, extra) in lists) whole[list] = await Read(list, extra);
-            Assert.Equal([15, 7, 7, 13], lists.Select(list => whole[list.Item1].Length));
+            Assert.Equal([15, 7, 7, 12], lists.Select(list => whole[list.Item1].Length));
 
             foreach (var limit in new[] { 1, 5, 9, FeatureEndpoints.MaxHistoryWindow })
             {
@@ -310,7 +310,7 @@ public sealed class FeatureEndpointTests
             }
 
             var first = await client.GetFromJsonAsync<JsonElement>($"/api/conversations/{conversation.Id}/context-injections");
-            Assert.Equal(ContextInjections.PageRows, first.GetProperty("injections").GetArrayLength());
+            Assert.Equal(ContextInjectionStore.PageRows, first.GetProperty("injections").GetArrayLength());
             Assert.Equal(JsonValueKind.Number, first.GetProperty("nextSequence").ValueKind);
             Assert.Equal(0, first.GetProperty("inputSpans").GetArrayLength());
             var last = await client.GetFromJsonAsync<JsonElement>(

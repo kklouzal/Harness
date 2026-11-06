@@ -1552,9 +1552,10 @@ internal static class FeatureEndpoints
 
     /// <summary>
     /// Where the newest window of at most <paramref name="limit"/> items (messages and tool rows) before the optional
-    /// <paramref name="beforeRunId"/> starts: <c>{ fromRunId }</c>, the oldest run whose rows and every newer run's (up to
-    /// the cursor) fit, and at least the newest run even when it alone does not. <c>fromRunId</c> is null when that reaches
-    /// the conversation's first run, so the window is the rest of the history. Counting stops after <c>limit + 1</c> runs.
+    /// <paramref name="beforeRunId"/> starts: <c>{ fromRunId }</c>, the oldest run whose rows, every newer run's (up to
+    /// the cursor) and the messages without a run in that time fit, and at least the newest run even when it alone does
+    /// not. <c>fromRunId</c> is null when that reaches the conversation's first run, so the window is the rest of the
+    /// history (with any messages without a run older than that run). Counting stops after <c>limit + 1</c> runs.
     /// </summary>
     private static async Task<IResult> HistoryWindowAsync(
         Guid conversationId,
@@ -1572,13 +1573,25 @@ internal static class FeatureEndpoints
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             ){HistoryWindow.CursorsExistSql};
 
-            SELECT run.id,
-                   (SELECT count(*) FROM messages message WHERE message.run_id = run.id)
-                   + (SELECT count(*) FROM tool_executions tool WHERE tool.run_id = run.id)
-            FROM runs run
-            WHERE run.conversation_id = @conversation_id AND run.owner_user_id = @owner_user_id AND {HistoryWindow.RunSql("run")}
-            ORDER BY run.created_at DESC, run.id DESC
-            LIMIT @runs;
+            WITH candidate AS MATERIALIZED (
+                SELECT run.id, run.created_at,
+                       (SELECT count(*) FROM messages message WHERE message.run_id = run.id)
+                       + (SELECT count(*) FROM tool_executions tool WHERE tool.run_id = run.id) AS items
+                FROM runs run
+                WHERE run.conversation_id = @conversation_id AND run.owner_user_id = @owner_user_id AND {HistoryWindow.RunSql("run")}
+                ORDER BY run.created_at DESC, run.id DESC
+                LIMIT @runs),
+            -- Messages without a run join the window of the runs around their time, so they count against it too.
+            loose AS MATERIALIZED (
+                SELECT message.created_at FROM messages message
+                WHERE message.conversation_id = @conversation_id AND message.owner_user_id = @owner_user_id
+                  AND message.run_id IS NULL AND message.created_at >= (SELECT min(created_at) FROM candidate)
+                  AND (@before_run_id::uuid IS NULL OR message.created_at < (SELECT cursor.created_at FROM runs cursor
+                      WHERE cursor.id = @before_run_id AND cursor.conversation_id = @conversation_id
+                        AND cursor.owner_user_id = @owner_user_id)))
+            SELECT candidate.id, candidate.items, (SELECT count(*) FROM loose WHERE loose.created_at >= candidate.created_at)
+            FROM candidate
+            ORDER BY candidate.created_at DESC, candidate.id DESC;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
@@ -1597,7 +1610,7 @@ internal static class FeatureEndpoints
         {
             runs++;
             items += reader.GetInt64(1);
-            if (from is not null && items > limit) return Results.Ok(new { fromRunId = from });
+            if (from is not null && items + reader.GetInt64(2) > limit) return Results.Ok(new { fromRunId = from });
             from = reader.GetGuid(0);
         }
         // Every run up to the cursor fit: the window reaches the start unless counting stopped early.
