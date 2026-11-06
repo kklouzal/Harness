@@ -49,6 +49,25 @@ pub(crate) fn write_machine_file(path: &std::path::Path, bytes: &[u8]) -> std::i
     platform::write_machine_file(path, bytes)
 }
 
+/// What a failed open (`changing` false), replacement or removal of the ledger says. Every local
+/// user may read the ledger, so another program can hold it open: Windows then refuses to open it
+/// with a sharing violation, and to replace or remove it with access denied, and neither names the
+/// cause. Access denied on opening it is the file's own permissions, not a holder, and keeps its
+/// text. The operation still fails as before; only its message changes.
+pub(crate) fn ledger_file_error(path: &std::path::Path, error: &std::io::Error, changing: bool) -> String {
+    held_open_message(path, error, cfg!(windows), changing).unwrap_or_else(|| error.to_string())
+}
+
+/// Windows' ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION (pinned to windows-sys in its platform
+/// module). Elsewhere these numbers are other errors.
+const ACCESS_DENIED: i32 = 5;
+const SHARING_VIOLATION: i32 = 32;
+
+fn held_open_message(path: &std::path::Path, error: &std::io::Error, windows: bool, changing: bool) -> Option<String> {
+    let held = windows && (error.raw_os_error() == Some(SHARING_VIOLATION) || changing && error.raw_os_error() == Some(ACCESS_DENIED));
+    held.then(|| format!("another program has the trust ledger ({}) open. Close that program and run setup again.", path.display()))
+}
+
 /// The ledger's directory, which may not exist yet. One that does must already be the machine's, or
 /// it may have been planted with its contents before anything here ran. A new one is created with its
 /// owner and permissions in one step, so nobody can add anything to it first.
@@ -258,7 +277,7 @@ pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Resul
         match std::fs::remove_file(&paths.ledger) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("ledger: {e}")),
+            Err(e) => return Err(format!("ledger: {}", ledger_file_error(&paths.ledger, &e, true))),
         }
         // The lock goes with the ledger. A writer waiting on it finds no ledger either way.
         if let Some(parent) = paths.ledger.parent() {
@@ -472,6 +491,9 @@ mod platform {
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE, ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
         MAXIMUM_ALLOWED,
     };
+
+    const _: () = assert!(super::ACCESS_DENIED as u32 == windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED);
+    const _: () = assert!(super::SHARING_VIOLATION as u32 == windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION);
 
     const TASK: &str = r"Harness Companion\Trust Helper";
     /// SYSTEM and Administrators full control; Users may create files and traverse; CREATOR OWNER
@@ -697,7 +719,7 @@ mod platform {
         let handle = match open_entry(path, GENERIC_READ, OPEN_EXISTING, None) {
             Ok(handle) => handle,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(super::ledger_file_error(path, &e, false)),
         };
         let (info, security) = check_machine_entry(path, &handle)?;
         if security.others_may_write()? {
@@ -1168,5 +1190,74 @@ mod windows_tests {
         Ledger::empty().save(&ledger).unwrap();
         assert!(Ledger::load(&ledger).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Any user may read the ledger, so a program can hold it open: without delete sharing it cannot be replaced, and
+    // without read sharing it cannot be read. Either way the step fails, and says what to do.
+    #[test]
+    fn a_ledger_another_program_holds_open_fails_and_says_so() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let dir = tempdir("held");
+        let data = dir.join("Harness Companion");
+        ensure_machine_directory(&data).unwrap();
+        let ledger = data.join("trust-ledger.json");
+        Ledger::empty().save(&ledger).unwrap();
+        let held = "another program has the trust ledger (";
+        {
+            let _reader = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&ledger).unwrap();
+            let error = Ledger::empty().save(&ledger).unwrap_err();
+            assert!(error.contains(held) && error.contains("trust-ledger.json") && error.contains("run setup again"), "{error}");
+            assert!(Ledger::load(&ledger).unwrap().is_some(), "a reader that shares reading still lets the ledger be read");
+        }
+        {
+            let _exclusive = std::fs::OpenOptions::new().read(true).share_mode(0).open(&ledger).unwrap();
+            let error = Ledger::load(&ledger).unwrap_err();
+            assert!(error.contains(held), "{error}");
+        }
+        Ledger::empty().save(&ledger).unwrap();
+        assert!(Ledger::load(&ledger).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ledger_error_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+    use std::path::Path;
+
+    #[test]
+    fn a_ledger_held_open_on_windows_says_so_and_nothing_else_is_renamed() {
+        let path = Path::new(r"C:\ProgramData\Harness Companion\trust-ledger.json");
+        let held = r"another program has the trust ledger (C:\ProgramData\Harness Companion\trust-ledger.json) open. Close that program and run setup again.";
+        // Replacing or removing it: a holder without delete sharing gives access denied, one without read sharing a sharing violation.
+        for code in [ACCESS_DENIED, SHARING_VIOLATION] {
+            assert_eq!(held_open_message(path, &Error::from_raw_os_error(code), true, true).as_deref(), Some(held));
+        }
+        // Opening it: only a sharing violation is a holder; access denied there is the file's own permissions.
+        assert_eq!(held_open_message(path, &Error::from_raw_os_error(SHARING_VIOLATION), true, false).as_deref(), Some(held));
+        assert_eq!(held_open_message(path, &Error::from_raw_os_error(ACCESS_DENIED), true, false), None);
+        // Not found, any other code, or an error with no code keeps its own text; elsewhere 5 and 32 mean other errors.
+        for error in [Error::from_raw_os_error(2), Error::from_raw_os_error(1224), Error::other("planted"), Error::from(ErrorKind::PermissionDenied)] {
+            assert_eq!(held_open_message(path, &error, true, true), None, "{error}");
+        }
+        for code in [ACCESS_DENIED, SHARING_VIOLATION] {
+            for changing in [false, true] {
+                assert_eq!(held_open_message(path, &Error::from_raw_os_error(code), false, changing), None);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ledger_error_here_keeps_the_systems_text() {
+        let path = Path::new("/var/lib/harness-companion/trust-ledger.json");
+        for code in [libc::EACCES, libc::EIO, libc::EPIPE] {
+            let error = Error::from_raw_os_error(code);
+            for changing in [false, true] {
+                assert_eq!(ledger_file_error(path, &error, changing), error.to_string());
+            }
+        }
     }
 }

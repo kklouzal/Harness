@@ -69,7 +69,7 @@ impl Ledger {
             crate::apply::ensure_machine_directory(parent).map_err(|e| format!("ledger directory: {e}"))?;
         }
         let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("ledger: {e}"))?;
-        crate::apply::write_machine_file(path, &bytes).map_err(|e| format!("ledger: {e}"))
+        crate::apply::write_machine_file(path, &bytes).map_err(|e| format!("ledger: {}", crate::apply::ledger_file_error(path, &e, true)))
     }
 
     pub fn instance(&self, id: &str) -> Option<&InstanceEntry> {

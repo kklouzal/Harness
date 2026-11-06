@@ -124,7 +124,7 @@ Native CLIs run only in each owner's native worker, at fixed image paths with ve
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Channels:Cloak:StatePath` | `/var/lib/harness/channels/cloak` | private per-account bot tokens, identities and keystores |
-| `Channels:Cloak:NodeExecutablePath` | `node` | Node runtime that runs the bridge |
+| `Channels:Cloak:NodeExecutablePath` | `node` | Node runtime that runs the bridge; Core passes it `--expose-gc`, which the bridge requires ([channels](channels.md#outbound-attachment-limits)) |
 | `Channels:Cloak:BridgeScriptPath` | `CloakAdapter/bridge.mjs` beside the server | bridge entry point |
 | `Channels:Cloak:SupervisorExecutablePath` | `/usr/local/bin/harness-cloak-supervisor` | static supervisor that starts each bridge process |
 | `Channels:Cloak:MediaRootPath` | `/tmp/harness-cloak-voice` | volatile per-account voice media spool |
