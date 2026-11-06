@@ -624,6 +624,18 @@ test('fixed-thread discovery pages archived threads and verifies the exact paren
   }) }, 'server', 'parent', 'missing'), /did not advance/)
 })
 
+test('binding-save thread lookup matches only the exact thread ID Cloak reports', async () => {
+  // The SDK reports thread IDs undashed and lower-case, inbound messages carry that form, and Core
+  // routes by exact match. A dashed or upper-case spelling would save a binding that never routes,
+  // so channel resolution must not match it the way the visibility probe's normalized keys do.
+  const threadId = '0123456789abcdef0123456789abcdef'
+  const activeClient = { fetchThreads: async () => ({ hasMore: false, threads: [{
+    threadId, serverId: 'server', parentChannelId: 'parent', lastActiveAt: new Date(0) }] }) }
+  assert.equal((await findThread(activeClient, 'server', 'parent', threadId))?.threadId, threadId)
+  for (const spelling of ['01234567-89ab-cdef-0123-456789abcdef', threadId.toUpperCase()])
+    assert.equal(await findThread(activeClient, 'server', 'parent', spelling), null, spelling)
+})
+
 test('forum polling accepts only bounded, unique configured parent channels', () => {
   const command = { type: 'forum_targets', targets: [
     { scopeId: 'server', conversationId: 'forum' },
