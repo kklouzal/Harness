@@ -1251,7 +1251,7 @@ public sealed partial class RunWorkerContextToolsTests
 
         internal Task ExecuteAsync(Executor executor, Metrics? metrics,
             ConversationCompactionMaintenance? maintenance = null, bool native = false,
-            bool withRuntimeStatus = false, SkillStore? skillStore = null) =>
+            bool withRuntimeStatus = false, SkillStore? skillStore = null, SshService? ssh = null) =>
             RunWorker.ExecuteClaimedRunAsync(ConnectionString, Workspaces, Claim, executor, metrics,
                 native ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
                     : ProviderCapabilities.DeferredToolExecution,
@@ -1261,7 +1261,7 @@ public sealed partial class RunWorkerContextToolsTests
                 conversationCompactionMaintenance: maintenance,
                 runtimeContextStatusService: withRuntimeStatus ? new RuntimeContextStatusService() : null,
                 providerRuntimeSystemMessage: withRuntimeStatus ? metrics : null,
-                contextStatusService: new(new()), skillStore: skillStore,
+                contextStatusService: new(new()), skillStore: skillStore, ssh: ssh,
                 execRuntime: new InProcessExecRuntime(_ => Workspaces.EnsureAgentWorkspace(User.Id, AgentId)));
 
         internal async Task<(string Status, string? Outcome)> ToolStateAsync(string callId)

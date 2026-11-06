@@ -226,7 +226,7 @@ public sealed class RunWorkerFailureTextTests
     {
         Assert.Equal(
             "Provider call timed out.",
-            RunWorker.FailureText(new TimeoutException("native detail"), "Codex"));
+            RunWorker.FailureText(new TimeoutException("native detail")));
     }
 
     [Fact]
@@ -303,11 +303,11 @@ public sealed class RunWorkerFailureTextTests
         Assert.Equal(
             $"{providerLabel} returned invalid JSON.",
             RunWorker.FailureText(new ProviderProtocolException(
-                $"{providerLabel} returned invalid JSON."), providerLabel));
+                $"{providerLabel} returned invalid JSON.")));
         Assert.Equal(
             $"{providerLabel} request is unavailable.",
             RunWorker.FailureText(new ProviderUnavailableException(
-                $"{providerLabel} request is unavailable."), providerLabel));
+                $"{providerLabel} request is unavailable.")));
     }
 
     [Fact]

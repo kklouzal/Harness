@@ -223,7 +223,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             var detection = TextualToolCall.Detect(TextualToolCallTests.ProductionReply, HarnessToolCatalog.All)!;
             Assert.Equal(TextualToolCall.ExhaustedMessage("TensorFold", detection), failure.Message);
-            Assert.Equal(failure.Message, RunWorker.FailureText(failure, label));
+            Assert.Equal(failure.Message, RunWorker.FailureText(failure));
             Assert.Equal(TextualToolCall.MaxCorrectionsPerRun + 1, requests.Count);
             Assert.Equal(0, runtime.CallCount);
             Assert.Empty(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
@@ -244,7 +244,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(new[] { "assistant", "user", "assistant", "user" },
                 last[^4..].Select(message => message.GetProperty("role").GetString()));
 
-            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId, RunWorker.FailureText(failure, label),
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.UserId, fixture.RunId, RunWorker.FailureText(failure),
                 TestContext.Current.CancellationToken);
             Assert.Equal("failed", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
             Assert.Equal(failure.Message, await ReadRunError(fixture.ConnectionString, fixture.RunId));

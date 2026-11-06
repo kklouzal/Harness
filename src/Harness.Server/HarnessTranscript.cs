@@ -675,7 +675,7 @@ internal static class HarnessReasoningReplaySql
            AND reasoning_run.provider_type IN ('llama.cpp','vllm','tensorfold'))
         """;
 
-    internal static string ToolContent(string alias) => "NULL::text";
+    internal const string ToolContent = "NULL::text";
     internal static string ToolReference(string alias) => $"""
         (SELECT jsonb_build_object('id',reasoning.id,'utf8_bytes',octet_length(reasoning.content))::text FROM reasoning_messages reasoning
          INNER JOIN runs reasoning_run ON reasoning_run.id=reasoning.run_id

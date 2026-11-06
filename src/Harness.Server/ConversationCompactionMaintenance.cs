@@ -346,7 +346,6 @@ internal sealed class ConversationCompactionMaintenance(
                     compactionProvider, cancellationToken);
             var currentRuntimeSettings = await runtimeSettings.GetAsync(cancellationToken);
             var preparedPrefix = await PreparePrefixAsync(
-                loaded.ActiveCompaction,
                 compactableGroups,
                 compactionProvider,
                 compactionAdmission,
@@ -648,7 +647,7 @@ internal sealed class ConversationCompactionMaintenance(
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_received_tool_name")},
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_received_arguments_json")},
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_correction_note")},
-                   {HarnessReasoningReplaySql.ToolContent("tool_executions")},
+                   {HarnessReasoningReplaySql.ToolContent},
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.ToolReference("tool_executions"))}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM tool_executions
             {CompactedHistoryPayload.Join("tool_executions", omitCompactedPayloads ? scopeSelection : null, isMessage: false)}
@@ -1070,7 +1069,6 @@ internal sealed class ConversationCompactionMaintenance(
     }
 
     private async Task<PreparedPrefix?> PreparePrefixAsync(
-        ActiveConversationCompaction? active,
         IReadOnlyList<ConversationHistoryGroup> groups,
         ProviderConfig provider,
         ConversationSummaryAdmission admission,

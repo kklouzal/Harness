@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
 
@@ -74,5 +76,59 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.True(await reader.ReadAsync(ct));
         // The pre-compaction frame was retired when the new window recorded its own.
         Assert.Equal((1L, 1L), (reader.GetInt64(0), reader.GetInt64(1)));
+    }
+
+    // The SSH host frame belongs to a context window like the instruction frame, so a compaction the run
+    // adopts mid-run delivers it again at the retained input; before, only the instruction frames were.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AdoptedCompactionRedeliversTheSshHostFrame(bool native)
+    {
+        await using var fixture = await Fixture.CreateAsync(native: native, largeHistory: true);
+        var ct = TestContext.Current.CancellationToken;
+        await using var relay = new SshProxyRelay(NullLogger<SshProxyRelay>.Instance);
+        var store = new SshStore(fixture.ConnectionString);
+        var ssh = new SshService(store, new CredentialProtector(RandomNumberGenerator.GetBytes(32)), new SshSessions(relay),
+            NullLogger<SshService>.Instance);
+        var (material, publicKey) = SshKeys.Generate(SshKeys.GenerateEd25519);
+        var keyId = Guid.NewGuid();
+        await store.CreateKeyAsync(fixture.User.Id, keyId, "frame-key", publicKey, ssh.ProtectKey(keyId, material), "generated", ct);
+        await store.CreateHostAsync(fixture.User.Id, Guid.NewGuid(),
+            new("frame-router", "127.0.0.1", 22, "admin", keyId, "linux", ["edge"], "test host", true), ct);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var maintenance = fixture.Maintenance(metrics, broadcaster, compactable: true);
+        var compact = new HarnessToolCall("successful-compact", ContextTools.CompactName,
+            "{\"hint\":\"Preserve the prior requirement.\"}");
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, async request =>
+        {
+            turns++;
+            var carrier = Assert.Single(request.Messages, message => message.Content?.Contains(SshFrames.BlockOpen, StringComparison.Ordinal) == true);
+            Assert.Equal(HarnessMessageKind.User, carrier.Kind);
+            Assert.Contains("frame-router", carrier.Content, StringComparison.Ordinal);
+            Assert.Contains(request.Tools!, tool => tool.Name == SshTool.Name);
+            if (turns == 1)
+            {
+                Assert.Contains(request.Messages, message => message.Content?.Contains("OLD_SOURCE_MARKER", StringComparison.Ordinal) == true);
+                if (!native) return Tools(compact);
+                Assert.True((await request.OrderedToolCallback!(new(compact, []), ct)).ContextCheckpointRequested);
+                return Done(native: true) with { AssistantContent = "", ContextCheckpoint = true };
+            }
+            Assert.DoesNotContain(request.Messages, message => message.Content?.Contains("OLD_SOURCE_MARKER", StringComparison.Ordinal) == true);
+            return Done(native);
+        });
+
+        await fixture.ExecuteAsync(executor, native ? null : metrics, maintenance, native, ssh: ssh);
+
+        Assert.Equal(2, turns);
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(ct);
+        await using var frames = new NpgsqlCommand("SELECT count(*) FROM ssh_frames WHERE run_id=@run", connection);
+        frames.Parameters.AddWithValue("run", fixture.Claim.Id);
+        // The pre-compaction frame was retired when the new window recorded its own.
+        Assert.Equal(1L, (long)(await frames.ExecuteScalarAsync(ct))!);
     }
 }

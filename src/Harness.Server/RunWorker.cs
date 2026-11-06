@@ -207,7 +207,7 @@ internal sealed class RunWorker(
             catch (OperationCanceledException exception) when (!stoppingToken.IsCancellationRequested)
             {
                 await MarkFailedAsync(
-                    _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception, providerDisplayName),
+                    _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception),
                     stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
                 await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -222,7 +222,7 @@ internal sealed class RunWorker(
             {
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
                 await MarkFailedAsync(
-                    _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception, providerDisplayName),
+                    _connectionString, claim.OwnerUserId, claim.Id, FailureText(exception),
                     stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
                 if (exception is not GoalLedgerUnavailableException)
                     await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
@@ -805,10 +805,11 @@ internal sealed class RunWorker(
             await toolCatalog.RefreshAsync(cancellationToken);
             contextTools.Coding = codingSession;
         }
-        context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken, codingSession);
-        context = await DeliverNodeFrameAsync(connectionString, claim, context, nodeSession, modelSupport, cancellationToken);
-        if (ssh is not null && toolCatalog.Tools.Any(tool => tool.Name == SshTool.Name))
-            context = await DeliverSshFrameAsync(connectionString, claim, context, ssh, cancellationToken);
+        // Every frame of a context window, at admission and again after this run adopts a compaction.
+        Task<RunContext> DeliverFramesAsync(RunContext loaded, CancellationToken token) => DeliverRunFramesAsync(
+            connectionString, claim, loaded, workspace, codingSession, nodeSession, modelSupport,
+            ssh is not null && toolCatalog.Tools.Any(tool => tool.Name == SshTool.Name) ? ssh : null, token);
+        context = await DeliverFramesAsync(context, cancellationToken);
         contextTools.Context = context;
         SkillContextSession? skillSession = null;
         if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
@@ -855,7 +856,7 @@ internal sealed class RunWorker(
                 ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
-                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh);
+                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools, nodeSession, nodeTools?.Media, ssh, DeliverFramesAsync);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -927,10 +928,10 @@ internal sealed class RunWorker(
                 claim.OwnerUserId, claim.ConversationId, claim.Id, provider, measurement, cancellationToken,
                 context.OmitCompactedPayloads);
             if (outcome.Status != "compacted") return null;
-            context = await DeliverProjectInstructionsAsync(connectionString, claim,
+            context = await DeliverFramesAsync(
                 await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy,
                     omitCompactedPayloads: true),
-                workspace, cancellationToken, codingSession);
+                cancellationToken);
             contextTools.Context = context;
             contextTools.PreviousNoOp = null;
             MediaViewTool.PreservePendingMedia(measuredMessages, context.Messages);
@@ -1117,7 +1118,7 @@ internal sealed class RunWorker(
                     && providerTimeout.IsCancellationRequested && exception is OperationCanceledException)
                     throw new ProviderCallTimeoutException(exception, transientRetries + 1);
                 throw new ProviderUnavailableException(ProviderTransientRetry.ExhaustedMessage(
-                    FailureText(exception, providerLabel), transient, transientRetries), exception);
+                    FailureText(exception), transient, transientRetries), exception);
             }
             catch (Exception exception) when (
                 exception is IHarnessProviderStreamFailure failure
@@ -1528,7 +1529,7 @@ internal sealed class RunWorker(
             }
             if (contextTools.Pending is not null)
             {
-                context = await CompleteContextCheckpointAsync(connectionString, claim, provider, workspace,
+                context = await CompleteContextCheckpointAsync(connectionString, claim, provider, DeliverFramesAsync,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
                 lastAutomaticAttemptSequence = toolSequence; // The manual attempt already evaluated this boundary.
                 MediaViewTool.PreservePendingMedia(messages, context.Messages);
@@ -1618,7 +1619,7 @@ internal sealed class RunWorker(
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
         LanguageToolService? languageTools, McpToolExecutor? mcpTools, NodeRunSession? nodeSession, MediaAdmission? mediaAdmission,
-        SshService? ssh)
+        SshService? ssh, Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -2301,7 +2302,7 @@ internal sealed class RunWorker(
                 if (goalLedgerObserver is not null)
                     goalLedgerProjection = await ObserveGoalLedgerBoundaryAsync(
                         connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
-                context = await CompleteContextCheckpointAsync(connectionString, claim, provider, executionRoot.ServerPath,
+                context = await CompleteContextCheckpointAsync(connectionString, claim, provider, deliverFrames,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
                 if (context.ProviderContinuationId is not null)
                     await ClearProviderContinuationAsync(connectionString, claim,
@@ -5272,7 +5273,7 @@ internal sealed class RunWorker(
                    {CompactedHistoryPayload.Column(payloadOmit, "te.provider_received_tool_name")},
                    {CompactedHistoryPayload.Column(payloadOmit, "te.provider_received_arguments_json")},
                    {CompactedHistoryPayload.Column(payloadOmit, "te.provider_correction_note")},
-                   {HarnessReasoningReplaySql.ToolContent("te")},
+                   {HarnessReasoningReplaySql.ToolContent},
                    {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.ToolReference("te"))}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM tool_executions te
             INNER JOIN runs active_run ON active_run.conversation_id = te.conversation_id
@@ -5404,6 +5405,17 @@ internal sealed class RunWorker(
         if (coding is null) return context;
         context = await DeliverCodingNoticeAsync(connectionString, claim, context, coding, cancellationToken);
         return await DeliverProjectDiagnosticsAsync(connectionString, claim, context, coding, cancellationToken);
+    }
+
+    // The frames a context window carries at the run's input, in their recording order: instructions (with the
+    // coding notice and diagnostics), the node list, then the SSH hosts when the run has the ssh tool.
+    private static async Task<RunContext> DeliverRunFramesAsync(string connectionString, RunClaim claim, RunContext context,
+        string workspace, CodingRunSession? coding, NodeRunSession? nodes, HarnessProviderModelSupport modelSupport, SshService? ssh,
+        CancellationToken cancellationToken)
+    {
+        context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken, coding);
+        context = await DeliverNodeFrameAsync(connectionString, claim, context, nodes, modelSupport, cancellationToken);
+        return ssh is null ? context : await DeliverSshFrameAsync(connectionString, claim, context, ssh, cancellationToken);
     }
 
     // The node list (NodeFrames): same anchor and window as the instruction frame, and only when the
@@ -6514,7 +6526,7 @@ internal sealed class RunWorker(
                 $"{providerDisplayName} returned an inconsistent turn envelope.");
     }
 
-    internal static string FailureText(Exception exception, string providerDisplayName = "Provider")
+    internal static string FailureText(Exception exception)
     {
         return exception switch
         {
@@ -6827,8 +6839,8 @@ internal sealed class RunWorker(
     }
 
     private static async Task<RunContext> CompleteContextCheckpointAsync(
-        string connectionString, RunClaim claim, ProviderConfig provider, string workspace,
-        ContextToolSession session, ConversationCompactionMaintenance? maintenance,
+        string connectionString, RunClaim claim, ProviderConfig provider,
+        Func<RunContext, CancellationToken, Task<RunContext>> deliverFrames, ContextToolSession session, ConversationCompactionMaintenance? maintenance,
         AssistantDeltaBroadcaster? broadcaster, CancellationToken cancellationToken)
     {
         var call = session.Pending
@@ -6852,8 +6864,7 @@ internal sealed class RunWorker(
         // Only an adopted compaction starts a new window; otherwise this run's
         // earlier requests already carried its input unchanged.
         if (outcome.Status == "compacted")
-            session.Context = await DeliverProjectInstructionsAsync(connectionString, claim, session.Context,
-                workspace, cancellationToken, session.Coding);
+            session.Context = await deliverFrames(session.Context, cancellationToken);
         session.ResetMeasurement();
         broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         return session.Context;

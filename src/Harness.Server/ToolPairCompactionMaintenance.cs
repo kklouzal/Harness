@@ -418,7 +418,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    raw_payload_retired_at, {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_received_tool_name")},
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_received_arguments_json")},
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_correction_note")},
-                   {HarnessReasoningReplaySql.ToolContent("tool_executions")},
+                   {HarnessReasoningReplaySql.ToolContent},
                    {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.ToolReference("tool_executions"))}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM tool_executions
             {CompactedHistoryPayload.Join("tool_executions", omitCompactedPayloads ? ExecutionScopes.ContextSelectionSql : null, isMessage: false,

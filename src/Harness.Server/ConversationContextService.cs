@@ -201,7 +201,7 @@ internal sealed class ConversationContextService(
                    te.provider_turn_id, te.assistant_message_id, te.requested_at, te.completed_at,
                    {CompactedHistoryPayload.Column(payloadOmit, "te.provider_received_tool_name")},
                    {CompactedHistoryPayload.Column(payloadOmit, "te.provider_received_arguments_json")},
-                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_correction_note")}, {HarnessReasoningReplaySql.ToolContent("te")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_correction_note")}, {HarnessReasoningReplaySql.ToolContent},
                    {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.ToolReference("te"))}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM tool_executions te
             INNER JOIN conversations c ON c.id = te.conversation_id
