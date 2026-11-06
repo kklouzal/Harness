@@ -1587,10 +1587,10 @@ internal sealed class ChannelOutboxStore(
     // This reconciliation adds the response that has no source message (a
     // terminal failure notice) and wakes presentation workers for atomically
     // projected assistant rows.
-    internal async Task ProjectResponsesAsync(CancellationToken cancellationToken)
+    internal async Task ProjectResponsesAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
     {
         var due = false;
-        foreach (var owner in await ChannelOwners.ActiveAsync(_connectionString, cancellationToken))
+        foreach (var owner in owners ?? await ActiveOwnersAsync(cancellationToken))
         {
             await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
             await using var command = new NpgsqlCommand(_projectResponsesSql, ownerDb.Connection);
@@ -2147,12 +2147,16 @@ internal sealed class ChannelOutboxStore(
         return value[..end] + "…";
     }
 
-    internal Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken) =>
-        _rotation.ClaimAsync(_connectionString, async owner =>
+    /// <summary>The owners one idle pass visits: its projection and its claim share this read.</summary>
+    internal Task<IReadOnlyList<Guid>> ActiveOwnersAsync(CancellationToken cancellationToken) =>
+        ChannelOwners.ActiveAsync(_connectionString, cancellationToken);
+
+    internal async Task<ChannelOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null) =>
+        await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken), async owner =>
         {
             await PrepareNextPresentationAsync(owner, cancellationToken);
             return await ClaimAsync(owner, cancellationToken);
-        }, cancellationToken);
+        });
 
     private async Task<ChannelOutboxItem?> ClaimAsync(Guid owner, CancellationToken cancellationToken)
     {
@@ -2512,8 +2516,9 @@ internal sealed class ChannelOutboxWorker(
                 {
                     // A single producer keeps idle polling/enrichment unchanged;
                     // only already-claimed network deliveries run concurrently.
-                    await store.ProjectResponsesAsync(stoppingToken);
-                    item = await store.ClaimAsync(stoppingToken);
+                    var owners = await store.ActiveOwnersAsync(stoppingToken);
+                    await store.ProjectResponsesAsync(stoppingToken, owners);
+                    item = await store.ClaimAsync(stoppingToken, owners);
                 }
                 catch (Exception exception) when (
                     exception is NpgsqlException or TimeoutException)

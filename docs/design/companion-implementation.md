@@ -1342,7 +1342,7 @@ Apply this to:
 
 - `media_view`, the MCP and resource live-supply paths, web uploads, and channel inbound media. `AttachmentLimits.MaxFileBytes` and its users split into the deployment ceiling and a per-model admission check. Files that are never sent to a model as media keep their current limit.
 - The per-request encoded-media budget, which scales with the effective limit using the existing base64 formula.
-- `MaxTurnBytes` (150 MiB today, below the ceiling) and the `message_attachments.byte_length` CHECK, which derives from the file limit. Uploads are stored as `bytea`, so the milestone E measurement includes reading and writing them.
+- `MaxTurnBytes` (150 MiB before this change, below the ceiling; now twice the ceiling, 512 MiB) and the `message_attachments.byte_length` CHECK, which derives from the file limit. Uploads are stored as `bytea`, so the milestone E measurement includes reading and writing them.
 - Kestrel's default 30,000,000-byte request limit, which no setting raises today: the upload endpoint sets its own limit through `IHttpMaxRequestBodySizeFeature`, as other endpoints do.
 - `client_max_body_size` in `deploy/nginx.conf` and `proxy-body-size` in `HttpsAutomation`, which become the ceiling plus multipart overhead. The existing regression test against `AttachmentLimits.MaxMultipartBytes` follows.
 - NGINX request buffering. It is on by default and would spool an upload to the web Pod's `/var/cache/nginx`, a 32 MiB `emptyDir`. Set `proxy_request_buffering off` for the upload route, and verify the ingress does not need the same, rather than enlarging a volume.

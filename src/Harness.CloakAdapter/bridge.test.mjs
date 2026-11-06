@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
+import { readFile } from 'node:fs/promises'
 import { ChannelType, CloakActionError, CloakRestError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
 import { selectThreadRecoveryMessages } from './thread-recovery.mjs'
 import {
@@ -908,6 +909,43 @@ test('binding reconciliation shares one fair 100-page thread budget across scope
   assert.deepEqual(events.map((event) => [
     event.observations[0].available, event.observations[0].reason,
   ]), [[false, 'visibility_unknown'], [false, 'visibility_unknown']])
+})
+
+test('a stopped binding runtime abandons the rest of its visibility batch', async () => {
+  let runtime
+  const probed = []
+  const events = []
+  const targets = ['server-a', 'server-b', 'server-c'].map((scopeId) => ({
+    scopeId, conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text',
+  }))
+  runtime = createBindingRuntime({
+    fetchChannels: async (scopeId) => {
+      probed.push(scopeId)
+      // Shutdown begins while the first scope is being read.
+      runtime.stop()
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+    fetchMessages: async () => [],
+  }, { emitEvent: (event) => events.push(event) })
+  runtime.configure({ type: 'binding_targets', targets })
+  for (const target of targets) runtime.permissionVerdict(target.scopeId)
+  runtime.initialReady()
+  await runtime.settled()
+  assert.deepEqual(probed, ['server-a'])
+  assert.deepEqual(events, [])
+})
+
+test('shutdown closes and joins every command queue', async () => {
+  // Admission after shutdown and joined work both depend on quiesce() reaching each queue, so the
+  // one list it walks must name every queue the bridge creates.
+  const source = await readFile(new URL('./bridge.mjs', import.meta.url), 'utf8')
+  const created = [...source.matchAll(/^const (\w+) = createBoundedSerialQueue\(/gm)].map((match) => match[1])
+  const listed = /^const commandQueues = \[([^\]]*)\]/m.exec(source)?.[1].split(',').map((name) => name.trim())
+  assert.ok(created.length >= 6)
+  assert.deepEqual([...(listed ?? [])].sort(), [...created].sort())
+  assert.match(source, /for \(const queue of commandQueues\) queue\.close\(\)/)
+  assert.match(source, /\.\.\.commandQueues\.map\(queue => queue\.settled\(\)\)/)
 })
 
 test('binding reconciliation coalesces target configuration with a permission signal', async () => {

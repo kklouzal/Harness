@@ -25,6 +25,9 @@ internal interface ICloakToolService
     // Which Cloak tools the conversation gets: cloak_music needs a bound server voice channel.
     async Task<CloakToolScope> ReadScopeAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         await IsBoundAsync(ownerUserId, conversationId, cancellationToken) ? CloakToolScope.Bound : CloakToolScope.None;
+    // The same read inside the caller's owner transaction; a service without its own reads it as above.
+    Task<CloakToolScope> ReadScopeAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+        Guid conversationId, CancellationToken cancellationToken) => ReadScopeAsync(ownerUserId, conversationId, cancellationToken);
     Task<HarnessToolResult> ExecuteAsync(RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId,
         string workspace, string toolName, CloakToolArguments arguments,
         bool supportsImages, bool supportsVideos, bool supportsAudio, CancellationToken cancellationToken);
@@ -334,16 +337,26 @@ internal static class CloakTools
     }
 }
 
+/// <summary>An availability read of the tool catalog, run inside the refresh's one owner transaction.</summary>
+internal delegate Task<bool> ToolAvailabilityProbe(NpgsqlConnection connection, NpgsqlTransaction transaction,
+    CancellationToken cancellationToken);
+
 // A boundary snapshot of the actual conversation's binding. Children use their
 // own conversation ID; a parent's channel is never inherited implicitly. The run's
 // MCP tools (its claim-time snapshot, docs/mcp.md) follow the built-in tools.
+// With a connection string, each refresh reads the Cloak scope and every probe in one owner
+// transaction (independent statements, each with its own snapshot, as separate connections had);
+// without one only the Cloak service's own read applies.
 internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService? cloak,
-    Guid ownerUserId, Guid conversationId, Func<CancellationToken, Task<bool>>? languagePacksInstalled = null,
-    McpRunCatalog? mcp = null, Func<CancellationToken, Task<bool>>? nodeTools = null,
-    Func<CancellationToken, Task<bool>>? sshTools = null, IReadOnlySet<string>? disabledTools = null)
+    Guid ownerUserId, Guid conversationId, ToolAvailabilityProbe? languagePacksInstalled = null,
+    McpRunCatalog? mcp = null, ToolAvailabilityProbe? nodeTools = null,
+    ToolAvailabilityProbe? sshTools = null, IReadOnlySet<string>? disabledTools = null, string? connectionString = null)
 {
     private readonly McpRunCatalog mcp = mcp ?? McpRunCatalog.Empty;
     private readonly IReadOnlySet<string> disabled = disabledTools ?? ChannelToolSwitches.Empty;
+    private readonly string? connectionString = connectionString
+        ?? (languagePacksInstalled is null && nodeTools is null && sshTools is null ? null
+            : throw new ArgumentException("Tool availability probes need the database.", nameof(connectionString)));
 
     internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false);
 
@@ -352,11 +365,23 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
 
     internal async Task<bool> RefreshAsync(CancellationToken cancellationToken)
     {
-        var scope = cloak is null ? CloakToolScope.None : await cloak.ReadScopeAsync(ownerUserId, conversationId, cancellationToken);
-        var language = languagePacksInstalled is not null && await languagePacksInstalled(cancellationToken);
-        // Checked at the same points as the language tools, so it changes only at owner events.
-        var nodes = nodeTools is not null && await nodeTools(cancellationToken);
-        var ssh = sshTools is not null && await sshTools(cancellationToken);
+        var scope = CloakToolScope.None;
+        bool language = false, nodes = false, ssh = false;
+        if (connectionString is null)
+        {
+            if (cloak is not null) scope = await cloak.ReadScopeAsync(ownerUserId, conversationId, cancellationToken);
+        }
+        else if (cloak is not null || languagePacksInstalled is not null || nodeTools is not null || sshTools is not null)
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+            var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
+            if (cloak is not null)
+                scope = await cloak.ReadScopeAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+            language = languagePacksInstalled is not null && await languagePacksInstalled(connection, transaction, cancellationToken);
+            // Checked at the same points as the language tools, so it changes only at owner events.
+            nodes = nodeTools is not null && await nodeTools(connection, transaction, cancellationToken);
+            ssh = sshTools is not null && await sshTools(connection, transaction, cancellationToken);
+        }
         var next = WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
             scope == CloakToolScope.Voice, nodes, ssh), disabled), mcp);
         var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
