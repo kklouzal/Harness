@@ -106,7 +106,14 @@ let checkedKeystore = null
 let stopping = false
 let terminalFailure = false
 let inputStarted = false
+// Replies, typing, activity reactions and question retirement: a conversation sees them in the
+// order Core sent them.
 const sendQueue = createBoundedSerialQueue(64)
+// Reads nothing on sendQueue is ordered against, each on its own chain so neither holds back a
+// reply nor the other: attachment downloads (up to 90 s each, one body in memory at a time) and
+// binding-save channel resolution (Core waits 30 s).
+const attachmentQueue = createBoundedSerialQueue(64)
+const channelResolveQueue = createBoundedSerialQueue(64)
 const directoryQueue = createBoundedSerialQueue(4)
 // Core admits at most 16 voice operations (MaxPendingSends); the bridge's own room-lifecycle
 // work has separate admission so a full command backlog can never drop a media release.
@@ -116,7 +123,8 @@ const voiceStatusQueue = createBoundedSerialQueue(16)
 const botStateQueue = createBoundedSerialQueue(16)
 const playbackStatusQueue = createBoundedSerialQueue(16)
 // Every command queue: shutdown closes their admission and joins their admitted work.
-const commandQueues = [sendQueue, directoryQueue, voiceQueue, voiceStatusQueue, botStateQueue, playbackStatusQueue]
+const commandQueues = [sendQueue, attachmentQueue, channelResolveQueue, directoryQueue, voiceQueue, voiceStatusQueue,
+  botStateQueue, playbackStatusQueue]
 let quiescing = null
 let shutdownTask = null
 let credentialToRedact = null
@@ -6760,12 +6768,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       else emit({ type: 'directory_result', operationId: safeCorrelationId(value?.operationId), succeeded: false,
         retryable: true, error: 'Cloak directory discovery is unavailable until the account is ready.' })
     } else if (value?.type === 'channel_resolve') {
-      void sendQueue.run(() => handleChannelResolve(value)).catch((reason) => emit({
+      void channelResolveQueue.run(() => handleChannelResolve(value)).catch((reason) => emit({
         type: 'channel_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'attachment_download') {
-      void sendQueue.run(() => handleAttachmentDownload(value)).catch((reason) => emit({
+      void attachmentQueue.run(() => handleAttachmentDownload(value)).catch((reason) => emit({
         type: 'attachment_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))

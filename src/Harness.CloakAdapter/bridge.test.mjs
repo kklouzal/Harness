@@ -948,6 +948,29 @@ test('shutdown closes and joins every command queue', async () => {
   assert.match(source, /\.\.\.commandQueues\.map\(queue => queue\.settled\(\)\)/)
 })
 
+test('replies keep one ordered queue that no download or channel resolution waits in', async () => {
+  // Core waits 2 minutes for a send, 30 s for typing and channel resolution; a download may take
+  // 90 s. The dispatcher must keep reply-ordered commands together and the slow reads apart.
+  const source = await readFile(new URL('./bridge.mjs', import.meta.url), 'utf8')
+  const queueOf = (handler) => {
+    const found = [...source.matchAll(new RegExp(`(\\w+)\\.run\\(\\(\\) => ${handler}\\(`, 'g'))].map((match) => match[1])
+    assert.equal(found.length, 1, handler)
+    return found[0]
+  }
+  const ordered = ['handleSend', 'handleTyping', 'handleActivity', 'handleQuestionRetire'].map(queueOf)
+  assert.deepEqual(new Set(ordered), new Set(['sendQueue']))
+  const download = queueOf('handleAttachmentDownload')
+  const resolution = queueOf('handleChannelResolve')
+  assert.notEqual(download, 'sendQueue')
+  assert.notEqual(resolution, 'sendQueue')
+  assert.notEqual(download, resolution)
+  // Each on a serial queue of its own (one download body in memory at a time).
+  const users = (queue) => [...source.matchAll(new RegExp(`\\b${queue}\\.run(Internal)?\\(`, 'g'))].length
+  assert.equal(users(download), 1)
+  assert.equal(users(resolution), 1)
+  assert.match(source, new RegExp(`^const ${download} = createBoundedSerialQueue\\(`, 'm'))
+})
+
 test('binding reconciliation coalesces target configuration with a permission signal', async () => {
   let fetches = 0
   const events = []
