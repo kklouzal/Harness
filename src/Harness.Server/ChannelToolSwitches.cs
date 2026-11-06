@@ -131,10 +131,11 @@ internal static class ChannelToolSwitches
     {
         error = null;
         if (names is null) return [];
-        var unknown = names.FirstOrDefault(name => name is null || !Names.Contains(name));
-        if (unknown is not null)
+        // A loop, not FirstOrDefault: a null entry would be indistinguishable from "none found" and slip through.
+        foreach (var name in names)
         {
-            error = $"'{(unknown is { Length: <= 64 } ? unknown : "?")}' is not a tool that can be switched off.";
+            if (name is not null && Names.Contains(name)) continue;
+            error = $"'{(name is { Length: <= 64 } ? name : "?")}' is not a tool that can be switched off.";
             return [];
         }
         var set = names.ToHashSet(StringComparer.Ordinal);

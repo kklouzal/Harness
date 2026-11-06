@@ -321,6 +321,81 @@ public sealed class SshIntegrationTests
     }
 
     [Fact]
+    public async Task ACancelledCommandIsReportedAsMayHaveRun()
+    {
+        Assert.SkipUnless(SshdServer.Available, "OpenSSH server is not installed.");
+        await using var server = await SshdServer.StartAsync();
+        await using var runtime = await RelayRuntime.StartAsync();
+        var (relay, sessions) = Sessions();
+        await using var _ = relay;
+        var (key, _) = await AuthorizedKeyAsync(server);
+        var host = Host(server);
+        var (client, _, failure) = await sessions.ConnectAsync(runtime, host, key, _ => true, CancellationToken.None);
+        Assert.Null(failure);
+        using (client)
+        {
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            var started = Stopwatch.StartNew();
+            var outcome = await SshSessions.ExecuteAsync(client!, host, "echo started; sleep 30", TimeSpan.FromSeconds(60), 4096, 1024, cancel.Token);
+            Assert.Equal(SshStatuses.Cancelled, outcome.Status);
+            Assert.Equal("unknown", outcome.Executed);
+            Assert.Equal("started\n", outcome.Stdout!.Text);
+            Assert.True(started.Elapsed < TimeSpan.FromSeconds(10), started.Elapsed.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task ACommandEndedBySignalReportsTheSignal()
+    {
+        Assert.SkipUnless(SshdServer.Available, "OpenSSH server is not installed.");
+        await using var server = await SshdServer.StartAsync();
+        await using var runtime = await RelayRuntime.StartAsync();
+        var (relay, sessions) = Sessions();
+        await using var _ = relay;
+        var (key, _) = await AuthorizedKeyAsync(server);
+        var host = Host(server);
+        var (client, _, failure) = await sessions.ConnectAsync(runtime, host, key, _ => true, CancellationToken.None);
+        Assert.Null(failure);
+        using (client)
+        {
+            var outcome = await SshSessions.ExecuteAsync(client!, host, "kill -KILL $$", TimeSpan.FromSeconds(30), 4096, 1024, CancellationToken.None);
+            Assert.Equal(SshStatuses.Ok, outcome.Status);
+            Assert.Equal(true, outcome.Executed);
+            Assert.Null(outcome.ExitCode);
+            Assert.Equal("KILL", outcome.ExitSignal);
+        }
+    }
+
+    // A host whose call fails unexpectedly (here: the key cannot be read from an unreachable database) is that host's
+    // result, executed false; the fleet call still reports every host instead of failing as a whole.
+    [Fact]
+    public async Task AnUnexpectedFailureBecomesThatHostsResult()
+    {
+        await using var runtime = await RelayRuntime.StartAsync();
+        var (relay, sessions) = Sessions();
+        await using var _ = relay;
+        var store = new SshStore($"Host=127.0.0.1;Port={SshdServer.FreePort()};Username=nobody;Password=x;Database=none;Timeout=2;Pooling=false");
+        var ssh = new SshService(store, new CredentialProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)), sessions,
+            NullLogger<SshService>.Instance);
+        var pin = new SshHostKeyPin("ssh-ed25519", new byte[51], "SHA256:" + new string('A', 43), DateTimeOffset.UtcNow);
+        SshHostRecord Ready(string name) => new(Guid.NewGuid(), name, "127.0.0.1", 22, "nobody", Guid.NewGuid(), "k", "linux", ["fleet"], "",
+            true, pin, null, null, null, null, 1, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        var hosts = new[] { Ready("one"), Ready("two") };
+        Assert.True(SshTool.TryParseArguments("""{"action":"run","targets":["tag:fleet"],"command":"true"}""", out var arguments, out var error), error);
+        var (content, success) = await SshTool.RunAsync(ssh, runtime, Guid.NewGuid(), hosts, arguments!, CancellationToken.None);
+        Assert.False(success);
+        var results = System.Text.Json.JsonDocument.Parse(content).RootElement.GetProperty("results").EnumerateArray().ToArray();
+        Assert.Equal(["one", "two"], results.Select(result => result.GetProperty("host").GetString()));
+        Assert.All(results, result =>
+        {
+            Assert.Equal(SshStatuses.SshFailed, result.GetProperty("status").GetString());
+            Assert.Equal(System.Text.Json.JsonValueKind.False, result.GetProperty("executed").ValueKind);
+            Assert.Contains("Nothing was run", result.GetProperty("error").GetString());
+        });
+        Assert.Equal(0, runtime.Opened);
+    }
+
+    [Fact]
     public async Task LargeOutputKeepsHeadAndTailWithinTheBudget()
     {
         Assert.SkipUnless(SshdServer.Available, "OpenSSH server is not installed.");

@@ -59,7 +59,7 @@ Every target must resolve before anything connects:
 - An unknown or ambiguous target refuses the whole call with `executed: false` and suggestions.
 - A disabled or unpinned host is reported as `unavailable`, not skipped.
 
-Hosts run up to 8 at a time per call, and an account can have at most 16 sessions open across calls. Each host gets one exec channel with no PTY, and its stdout and stderr are read together. The 64 KiB result budget is shared across hosts, with at least 2 KiB each. Within a host's share, stdout gets three quarters, and long output keeps its head and tail with a marker and the total byte count. Nothing is retried.
+Hosts run up to 8 at a time per call, and an account can have at most 16 sessions open across calls. Each host gets one exec channel with no PTY, and its stdout and stderr are read together. The output budget is about 64 KiB shared across hosts, with at least 2 KiB each, so a call to more than about 30 hosts returns more; every result stays below the 1 MiB tool-result bound. Within a host's share, stdout gets three quarters, and long output keeps its head and tail with a marker and the total byte count. Nothing is retried.
 
 | `status` | `executed` | Meaning |
 |---|---|---|
@@ -69,7 +69,7 @@ Hosts run up to 8 at a time per call, and an account can have at most 16 session
 | `unreachable` | `false` | DNS failed, the connection was refused or timed out, or there is no route, from the execution environment. A silent timeout can also mean the account's network allowlist does not include the address |
 | `host_key_changed` | `false` | The host presented another key; only the person can accept it |
 | `auth_refused` | `false` | The host refused the key; the error names the key to install |
-| `ssh_failed` | `false` | Protocol or negotiation failure before the command was sent |
+| `ssh_failed` | `false` | Protocol or negotiation failure, or an unexpected Harness failure, before the command was sent. An unexpected failure after sending reports `"unknown"` |
 | `key_unavailable` | `false` | The stored key cannot be read (no credential key, or the key changed) |
 | `execution_unavailable` | `false` | The account's execution environment could not start |
 | `connection_lost`, `cancelled` | `"unknown"` | The connection ended after the command was sent |
@@ -115,7 +115,7 @@ A run's tool calls use the run's retained execution lease, as `exec` does. Test 
 |---|---|
 | `SshKeysTests` | Generated keys and fingerprints against `ssh-keygen`, encrypted imports, refusals, the capture budget |
 | `SshToolTests` | Arguments, target resolution, listing, the frame and its bound, the binding tool catalog, the dispatch refusal |
-| `SshIntegrationTests` | A real unprivileged OpenSSH server through the real relay and sidecar route: exit codes, stderr, a changed host key, auth refused, refused and unresolvable targets, timeouts, head and tail truncation, RSA host keys, ticket misuse, a wrong destination, a wrong control token |
+| `SshIntegrationTests` | A real unprivileged OpenSSH server through the real relay and sidecar route: exit codes, signals, stderr, a changed host key, auth refused, refused and unresolvable targets, timeouts, cancellation, an unexpected per-host failure, head and tail truncation, RSA host keys, ticket misuse, a wrong destination, a wrong control token |
 | `SshPostgreSqlTests` | Store rules and isolation between owners under the restricted role, and the Devices API end to end with Test and pinning |
 | `RunWorkerPostgreSqlTests` (`Ssh…`, `SwitchedOff…`, `ASubagentChild…`) | The run loop against a real sshd: catalog placement, the frame, fleet results, a changed host key recorded, switched-off tools, subagent inheritance |
 

@@ -137,6 +137,9 @@ public sealed class SshToolTests
         Assert.Null(error);
         Assert.Empty(ChannelToolSwitches.Normalize(["rm_rf"], out error));
         Assert.Contains("'rm_rf' is not a tool", error);
+        // A JSON null entry is refused, not dropped.
+        Assert.Empty(ChannelToolSwitches.Normalize([ExecTool.Name, null!], out error));
+        Assert.Contains("is not a tool", error);
         Assert.Empty(ChannelToolSwitches.Normalize(null, out error));
         Assert.Null(error);
     }

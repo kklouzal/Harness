@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Renci.SshNet;
@@ -97,8 +98,19 @@ internal sealed class SshService(SshStore store, CredentialProtector protector, 
         var started = Stopwatch.GetTimestamp();
         SshHostOutcome outcome;
         string? mismatch;
+        var sent = new StrongBox<bool>();
         var gate = await EnterOwnerAsync(owner, cancellationToken);
-        try { (outcome, mismatch) = await RunCoreAsync(runtime, owner, host, command, timeout, stdoutBudget, stderrBudget, cancellationToken); }
+        try { (outcome, mismatch) = await RunCoreAsync(runtime, owner, host, command, timeout, stdoutBudget, stderrBudget, sent, cancellationToken); }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // One host's unexpected failure (a database read, a library fault) becomes that host's result, so a
+            // fleet call still reports what every other host did and whether this one may have run the command.
+            logger.LogWarning(exception, "An SSH call to host {HostId} failed unexpectedly.", host.Id);
+            (outcome, mismatch) = (sent.Value
+                ? new(SshStatuses.SshFailed, "unknown", Error: $"Harness failed after sending the command to {host.Name} ({exception.GetType().Name}); it may or may not have run there.")
+                : new(SshStatuses.SshFailed, false, Error: $"Harness could not open the SSH session to {host.Name} ({exception.GetType().Name}). Nothing was run."),
+                null);
+        }
         finally { gate.Release(); }
         outcome = outcome with { DurationMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds };
         try
@@ -114,7 +126,7 @@ internal sealed class SshService(SshStore store, CredentialProtector protector, 
     }
 
     private async Task<(SshHostOutcome Outcome, string? Mismatch)> RunCoreAsync(IExecRuntime runtime, Guid owner, SshHostRecord host, string command, TimeSpan timeout,
-        int stdoutBudget, int stderrBudget, CancellationToken cancellationToken)
+        int stdoutBudget, int stderrBudget, StrongBox<bool> sent, CancellationToken cancellationToken)
     {
         var (key, keyError) = await OpenKeyAsync(owner, host.KeyId, cancellationToken);
         if (key is null) return (new(SshStatuses.KeyUnavailable, false, Error: keyError + " Nothing was run."), null);
@@ -125,7 +137,10 @@ internal sealed class SshService(SshStore store, CredentialProtector protector, 
                 observed => CryptographicOperations.FixedTimeEquals(observed.Key, pin.Key), cancellationToken);
             if (failure is not null) return (failure, failure.Status == SshStatuses.HostKeyChanged ? check.Fingerprint : null);
             using (client)
+            {
+                sent.Value = true;
                 return (await SshSessions.ExecuteAsync(client!, host, command, timeout, stdoutBudget, stderrBudget, cancellationToken), null);
+            }
         }
     }
 
@@ -299,8 +314,8 @@ internal sealed class SshSessions(SshProxyRelay relay)
         var stderr = new SshCapture.Builder(stderrBudget);
         // Started before the command, so nothing it writes is buffered without bound.
         var execute = ssh.ExecuteAsync(deadline.Token);
-        var readOut = DrainAsync(ssh.OutputStream, stdout);
-        var readErr = DrainAsync(ssh.ExtendedOutputStream, stderr);
+        var readOut = Drain(ssh.OutputStream, stdout);
+        var readErr = Drain(ssh.ExtendedOutputStream, stderr);
         try
         {
             await execute;
@@ -324,16 +339,15 @@ internal sealed class SshSessions(SshProxyRelay relay)
         return new(SshStatuses.Ok, true, ssh.ExitStatus, ssh.ExitSignal, stdout.Build(), stderr.Build());
     }
 
-    private static async Task DrainAsync(Stream stream, SshCapture.Builder capture)
+    // SSH.NET 2026.0.0's output PipeStream has only a blocking Read (no ReadAsync override), so Stream.ReadAsync would
+    // hold a thread-pool thread for the whole command, up to 900 s, two per host. Each stream is read on its own
+    // thread instead; the read ends when the command completes, is cancelled or is disposed (SSH.NET disposes both).
+    private static Task Drain(Stream stream, SshCapture.Builder capture) => Task.Factory.StartNew(() =>
     {
         var buffer = new byte[16_384];
-        while (true)
-        {
-            var read = await stream.ReadAsync(buffer);
-            if (read == 0) return;
-            capture.Append(buffer.AsSpan(0, read));
-        }
-    }
+        int read;
+        while ((read = stream.Read(buffer)) > 0) capture.Append(buffer.AsSpan(0, read));
+    }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     // Both streams end when the channel closes; a reader that does not finish shortly after is abandoned, not awaited forever.
     private static async Task SettleReadersAsync(Task readOut, Task readErr)

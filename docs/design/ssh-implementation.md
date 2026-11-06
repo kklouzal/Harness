@@ -120,7 +120,7 @@ Arguments (action-specific fields only; any other field is refused, naming the a
 | `unreachable` | `false` | DNS, refused, timed out or no route, from the Pod. Cilium drops a denied address silently, so a timeout says it may also mean the account's network allowlist does not include the address |
 | `host_key_changed` | `false` | |
 | `auth_refused` | `false` | The error names the key and says to install its public key |
-| `ssh_failed` | `false` | Protocol or negotiation failure |
+| `ssh_failed` | `false` | Protocol or negotiation failure, or an unexpected Harness failure for this host (which never fails the whole call); `"unknown"` when that happened after the command was sent |
 | `execution_unavailable` | `false` | No Pod: capacity, an inactive account or no owner runtimes |
 | `connection_lost` | `"unknown"` | The connection dropped after the command was sent |
 | `cancelled` | `"unknown"` | Cancelled after the command was sent |

@@ -13,6 +13,7 @@ public sealed class SshKeysTests
     public async Task GeneratedKeysMatchOpenSsh(string kind, string algorithm)
     {
         Assert.SkipUnless(KeygenAvailable, "ssh-keygen is not installed.");
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("The ssh-keygen oracle runs on the Linux test host.");
         var (material, publicKey) = SshKeys.Generate(kind);
         Assert.Equal(algorithm, publicKey.Algorithm);
         Assert.Null(material.Passphrase);
