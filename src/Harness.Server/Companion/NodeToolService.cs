@@ -7,8 +7,9 @@ using System.Text.Json.Nodes;
 using Npgsql;
 
 /// <summary>Where one call goes, decided before policies run. Failure is a section 17.4 receipt.</summary>
+// Book is the device list the route was resolved from, which dispatch reuses instead of reading it again.
 internal sealed record NodeRoute(NodeTarget? Target, NodeReceipt? Failure, NodeArguments Arguments,
-    IReadOnlyList<ToolPathAccess>? HarnessPaths = null, NodeCopyPlan? Copy = null)
+    IReadOnlyList<ToolPathAccess>? HarnessPaths = null, NodeCopyPlan? Copy = null, NodeBook? Book = null)
 {
     internal bool RunsOnDevice => Target?.IsDevice == true || Copy is not null;
     /// <summary>The label a policy and a receipt name when a device is involved.</summary>
@@ -155,7 +156,7 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             return deviceOnly
                 ? NodeRoute.Refused(NodeReceipts.Required(toolName, NodeResolver.AvailableNodes(claim.DefaultNodeId, claim.NodeScope, book)), arguments)
                 : HarnessRoute(arguments);
-        return new(resolved.Target, null, arguments);
+        return new(resolved.Target, null, arguments, Book: book);
     }
 
     // Harness's Bash at the workspace root is unchanged, so shell and cwd have no meaning there.
@@ -223,15 +224,16 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         var paths = new List<ToolPathAccess>();
         if (!from.Target.IsDevice) paths.Add(new(copy.FromPath, PathAccess.Read));
         if (!to.Target.IsDevice) paths.Add(new(copy.ToPath, copy.ExpectedSha256 is null ? PathAccess.Write : PathAccess.ReadWrite));
-        return new(null, null, NodeArguments.None, paths, new(from.Target, copy.FromPath, to.Target, copy.ToPath, copy.ExpectedSha256));
+        return new(null, null, NodeArguments.None, paths, new(from.Target, copy.FromPath, to.Target, copy.ToPath, copy.ExpectedSha256), book);
     }
 
     /// <summary>Dispatches one device-targeted call. Device failures come back as receipts; only cancellation throws.</summary>
     internal async Task<NodeToolOutcome> ExecuteAsync(NodeRoute route, NodeToolRequest request, CancellationToken cancellationToken)
     {
-        if (route.Copy is { } copy) return await CopyAsync(copy, request, cancellationToken);
+        // Only an open terminal's route was not resolved from a book.
+        var book = route.Book ?? await Service.Books.ReadAsync(claim.OwnerUserId, cancellationToken);
+        if (route.Copy is { } copy) return await CopyAsync(copy, book, request, cancellationToken);
         var target = route.Target ?? throw new InvalidOperationException("A device tool has no resolved device.");
-        var book = await Service.Books.ReadAsync(claim.OwnerUserId, cancellationToken);
         if (Preflight(target, book, CapabilityFor(request.ToolName)) is { } refused) return NodeToolOutcome.Failed(refused);
         try
         {
@@ -318,6 +320,10 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     private async Task<CompanionCallOutcome> CallAtStepAsync(NodeTarget target, string method, object? parameters, Guid executionId, int step, TimeSpan? timeout,
         CancellationToken cancellationToken)
     {
+        // Guid.Empty marks a read that is not journaled. An effect under it would get the same call identity in every run, and the
+        // journal would refuse all but the first as a conflict.
+        if (executionId == Guid.Empty && CompanionProtocol.EffectfulMethods.Contains(method))
+            throw new InvalidOperationException($"The effectful device call {method} needs its tool execution's identity.");
         var origin = await OriginAsync(cancellationToken);
         return await Service.Calls.CallAsync(claim.OwnerUserId, target.DeviceId!.Value, new CompanionCall(method, parameters, timeout, claim.Id, origin), executionId, step, cancellationToken);
     }

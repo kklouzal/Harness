@@ -280,9 +280,12 @@ internal interface INodeBookSource
 
 internal sealed class CompanionNodeBookSource(CompanionDeviceStore devices) : INodeBookSource
 {
-    public async Task<NodeBook> ReadAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    public async Task<NodeBook> ReadAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
+        FromRows(await devices.ListDevicesAsync(ownerUserId, includeRevoked: true, cancellationToken));
+
+    /// <summary>The book of an owner's whole device list, revoked included, as <see cref="ReadAsync"/> reads it.</summary>
+    internal static NodeBook FromRows(IReadOnlyList<CompanionDevice> rows)
     {
-        var rows = await devices.ListDevicesAsync(ownerUserId, includeRevoked: true, cancellationToken);
         var labels = CompanionDeviceManagement.NodeLabels(rows);
         return new(rows.Where(device => device.State != "pending")
             .Select(device => new NodeBookEntry(device.Id, labels[device.Id], device.State, device.LastSeenAt, device.UpdateState))
