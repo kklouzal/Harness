@@ -27,32 +27,6 @@ internal static class CompanionSchema
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
 
-        -- The record from before accounts, keyed by and cascading from its owner, becomes the instance's
-        -- row in place, with the same UUID, hostnames, trust and transition state. More than one such row
-        -- means more than one Harness identity, and which one this instance is is a person's decision.
-        DO $companion_instance_scope$
-        DECLARE
-            existing bigint;
-        BEGIN
-            IF EXISTS (SELECT 1 FROM pg_attribute
-                WHERE attrelid = 'companion_instances'::regclass AND attname = 'owner_user_id' AND NOT attisdropped) THEN
-                SELECT count(*) INTO existing FROM companion_instances;
-                IF existing > 1 THEN
-                    RAISE EXCEPTION 'companion_instances holds % owner-keyed rows, and one Harness instance has one record', existing
-                        USING HINT = 'Decide which instance UUID, hostnames and trust document this Harness keeps, delete the other rows, and run the migration again.';
-                END IF;
-                ALTER TABLE companion_instances DROP COLUMN owner_user_id;
-                ALTER TABLE companion_instances ADD COLUMN singleton boolean NOT NULL DEFAULT TRUE CHECK (singleton);
-                ALTER TABLE companion_instances ADD PRIMARY KEY (singleton);
-            END IF;
-            -- Devices and bundles already name this UUID, so it replaces the one accounts generated.
-            IF EXISTS (SELECT 1 FROM pg_attribute
-                WHERE attrelid = 'companion_instances'::regclass AND attname = 'instance_id' AND NOT attisdropped) THEN
-                UPDATE harness_instance SET instance_id = source.instance_id FROM companion_instances source;
-                ALTER TABLE companion_instances DROP COLUMN instance_id;
-            END IF;
-        END
-        $companion_instance_scope$;
 
         CREATE TABLE IF NOT EXISTS companion_devices (
             id uuid PRIMARY KEY,
@@ -262,19 +236,6 @@ internal static class CompanionSchema
         -- What the device job supervisor scans every two seconds.
         CREATE INDEX IF NOT EXISTS exec_jobs_running_on_device_idx ON exec_jobs (device_id) WHERE device_id IS NOT NULL AND status = 'running';
 
-        -- Copies of an uploaded file can reach the deployment ceiling now (16.3).
-        DO $companion_retirement_bound$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'managed_attachment_retirements'::regclass
-                  AND conname = 'managed_attachment_retirements_byte_length_check'
-                  AND pg_get_constraintdef(oid) LIKE '%268435456%') THEN
-                ALTER TABLE managed_attachment_retirements DROP CONSTRAINT IF EXISTS managed_attachment_retirements_byte_length_check;
-                ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_byte_length_check
-                    CHECK (byte_length BETWEEN 0 AND 268435456);
-            END IF;
-        END
-        $companion_retirement_bound$;
 
         -- The only paths to these tables with no owner set (multi-user specification 8.2). A machine route
         -- has no owner until it finds the registration its proof must match, and instance maintenance must

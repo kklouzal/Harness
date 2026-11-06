@@ -106,69 +106,17 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         );
         """;
 
-    // Earlier schemas held one set of global rules per account. One account's rules, or identical sets, become the
-    // instance's; differing sets are an operator decision, because keeping or dropping a rule changes what is denied.
-    private const string LegacyShapeSql = """
-        ALTER TABLE deny_rules ALTER COLUMN owner_user_id DROP NOT NULL;
-        ALTER TABLE deny_rules ADD COLUMN IF NOT EXISTS created_by_user_id uuid;
-        DO $legacy$ BEGIN
-            IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='deny_rule_seeds'::regclass AND conname='deny_rule_seeds_pkey') THEN
-                ALTER TABLE deny_rule_seeds DROP CONSTRAINT deny_rule_seeds_pkey;
-                ALTER TABLE deny_rule_seeds ADD CONSTRAINT deny_rule_seeds_target_key UNIQUE NULLS NOT DISTINCT (owner_user_id, target, default_key);
-            END IF;
-        END $legacy$;
-        ALTER TABLE deny_rule_seeds ALTER COLUMN owner_user_id DROP NOT NULL;
-        """;
-
-    private const string LegacyConflictSql = """
-        WITH sets AS (
-            SELECT owner_user_id, md5(string_agg(concat_ws(chr(31), kind, effect, COALESCE(access, ''), pattern, enabled::text),
-                chr(30) ORDER BY kind, effect, access, pattern, enabled)) AS fingerprint
-            FROM deny_rules WHERE scope='global' AND owner_user_id IS NOT NULL GROUP BY owner_user_id)
-        SELECT 'Global deny rules differ between ' || count(*) || ' accounts (' || string_agg(owner_user_id::text, ', ') || ')'
-        FROM sets HAVING count(DISTINCT fingerprint) > 1;
-        """;
-
-    private const string LegacyConvertSql = """
-        DELETE FROM deny_rules rule WHERE rule.scope='global' AND rule.owner_user_id IS NOT NULL
-            AND rule.owner_user_id <> (SELECT min(kept.owner_user_id::text)::uuid FROM deny_rules kept
-                WHERE kept.scope='global' AND kept.owner_user_id IS NOT NULL);
-        UPDATE deny_rules SET created_by_user_id=owner_user_id, owner_user_id=NULL
-        WHERE scope='global' AND owner_user_id IS NOT NULL;
-        -- Every marker survives: a default already offered to any account is not offered again.
-        INSERT INTO deny_rule_seeds (owner_user_id, target, default_key, seeded_at)
-        SELECT NULL, 'global', default_key, min(seeded_at) FROM deny_rule_seeds
-        WHERE target='global' AND owner_user_id IS NOT NULL GROUP BY default_key
-        ON CONFLICT DO NOTHING;
-        DELETE FROM deny_rule_seeds WHERE target='global' AND owner_user_id IS NOT NULL;
-        DO $legacy$ BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='deny_rules'::regclass AND conname='deny_rules_scope_owner_check') THEN
-                ALTER TABLE deny_rules ADD CONSTRAINT deny_rules_scope_owner_check CHECK ((scope = 'global') = (owner_user_id IS NULL));
-            END IF;
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='deny_rule_seeds'::regclass AND conname='deny_rule_seeds_scope_owner_check') THEN
-                ALTER TABLE deny_rule_seeds ADD CONSTRAINT deny_rule_seeds_scope_owner_check CHECK ((target = 'global') = (owner_user_id IS NULL));
-            END IF;
-        END $legacy$;
-        """;
-
     private const string Columns = """
         id, scope, project_id, agent_id, kind, effect, access, pattern, note, enabled, position,
         default_key, revision, created_at, updated_at
         """;
 
-    /// <summary>Creates the tables, converts any per-account global rules, and seeds global defaults not yet offered.</summary>
+    /// <summary>Creates the tables and seeds global defaults not yet offered.</summary>
     internal static async Task MigrateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         CancellationToken cancellationToken)
     {
         await using (var schema = new NpgsqlCommand(SchemaSql, connection, transaction))
             await schema.ExecuteNonQueryAsync(cancellationToken);
-        await using (var shape = new NpgsqlCommand(LegacyShapeSql, connection, transaction))
-            await shape.ExecuteNonQueryAsync(cancellationToken);
-        await using (var conflict = new NpgsqlCommand(LegacyConflictSql, connection, transaction))
-            if (await conflict.ExecuteScalarAsync(cancellationToken) is string conflicting)
-                throw new InstanceScopeConflictException([conflicting]);
-        await using (var convert = new NpgsqlCommand(LegacyConvertSql, connection, transaction))
-            await convert.ExecuteNonQueryAsync(cancellationToken);
         foreach (var rule in DenyRuleDefaults.Global)
             await SeedAsync(connection, transaction, null, null, rule, cancellationToken);
     }

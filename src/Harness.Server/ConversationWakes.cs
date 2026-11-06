@@ -940,8 +940,8 @@ internal sealed class ConversationWakeStore(
         return new(content, wakes.Count);
     }
 
-    // Each active owner's earliest autonomous wake, the one statement an idle pass costs per owner. An
-    // owner whose earliest is not yet due has nothing PeekDueAsync could return, so it is not visited.
+    // Each active owner's earliest autonomous wake, read only for owners with an undelivered wake: an idle pass is
+    // one statement. An owner whose earliest is not yet due has nothing PeekDueAsync could return, so it is not visited.
     internal async Task<OwnerSchedule> ReadScheduleAsync(
         DateTime utcNow,
         TimeSpan maximumDelay,
@@ -949,7 +949,7 @@ internal sealed class ConversationWakeStore(
     {
         var due = new List<Guid>();
         DateTime? earliest = null;
-        foreach (var ownerUserId in await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken))
+        foreach (var ownerUserId in await AccountDirectory.OwnersWithPendingWakesAsync(_connectionString, cancellationToken))
         {
             if (await ReadNextWakeAsync(ownerUserId, cancellationToken) is not { } next) continue;
             if (earliest is null || next < earliest) earliest = next;

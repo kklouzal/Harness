@@ -12,7 +12,6 @@ using Npgsql;
 internal static class RemoteRoots
 {
     internal const int MaximumPerAccount = 32;
-    internal const string MigrationName = "2026-11-05-remote-roots-from-projects";
 
     // Serializes assignments, so two that overlap each other cannot both pass the disjointness check.
     internal const long AssignmentLockKey = 0x48524E5352525453; // "HRNSRRTS"
@@ -130,53 +129,10 @@ internal static class RemoteRoots
             : $"{Describe(target)} is not within a remote root approved for your account. Approved: {string.Join(", ", roots.Select(Describe))}.");
     }
 
-    /// <summary>
-    /// Once, at the upgrade that introduces approvals: every existing remote project's exact location becomes an approved
-    /// root of its owner, so those projects keep working. Locations of different owners that overlap stop the migration
-    /// (spec 19.1): Harness cannot choose whose they are, and approving both would keep the exposure this closes.
-    /// Settings that no longer validate are skipped and named in the migration's output; such a project never mounts.
-    /// </summary>
     internal static async Task MigrateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
     {
-        await using (var table = new NpgsqlCommand(Sql, connection, transaction))
-            await table.ExecuteNonQueryAsync(cancellationToken);
-        await using (var applied = new NpgsqlCommand("SELECT EXISTS (SELECT 1 FROM harness_schema_migrations WHERE name=@name)", connection, transaction))
-        {
-            applied.Parameters.AddWithValue("name", MigrationName);
-            if (await applied.ExecuteScalarAsync(cancellationToken) is true) return;
-        }
-        var found = new List<(Guid Owner, Guid Project, RemoteStorageLocation Location)>();
-        var skipped = new List<Guid>();
-        await using (var projects = new NpgsqlCommand(
-            "SELECT owner_user_id, id, storage_settings::text FROM projects WHERE storage_kind <> 'local' ORDER BY owner_user_id, id",
-            connection, transaction))
-        await using (var reader = await projects.ExecuteReaderAsync(cancellationToken))
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                RemoteStorageSettings? settings;
-                try { settings = JsonSerializer.Deserialize<RemoteStorageSettings>(reader.GetString(2), CodingStore.StorageJson); }
-                catch (JsonException) { settings = null; }
-                if (TryLocate(settings) is { } location) found.Add((reader.GetGuid(0), reader.GetGuid(1), location));
-                else skipped.Add(reader.GetGuid(1));
-            }
-        if (skipped.Count > 0)
-            Console.WriteLine($"Remote roots: {skipped.Count} remote project(s) have storage settings that no longer validate, so no root " +
-                $"was approved for them and they will not mount: {string.Join(", ", skipped)}.");
-        var conflicts = (from first in found
-                         from second in found
-                         where first.Owner.CompareTo(second.Owner) < 0 && Overlaps(first.Location, second.Location)
-                         select $"project {first.Project} of account {first.Owner} ({Describe(first.Location)}) and project {second.Project} of account {second.Owner} ({Describe(second.Location)})")
-            .ToArray();
-        if (conflicts.Length > 0)
-            throw new InvalidOperationException(
-                "Remote projects of different accounts use overlapping share locations, and Harness cannot decide whose they are " +
-                $"(docs/remote-storage.md, \"Approved roots\"): {string.Join("; ", conflicts)}. Delete or recreate one project of each pair " +
-                "on a separate location with the previous release, then run the migration again.");
-        foreach (var (owner, _, location) in found)
-            await InsertAsync(connection, transaction, owner, location, cancellationToken);
-        await using var mark = new NpgsqlCommand("INSERT INTO harness_schema_migrations (name) VALUES (@name) ON CONFLICT DO NOTHING", connection, transaction);
-        mark.Parameters.AddWithValue("name", MigrationName);
-        await mark.ExecuteNonQueryAsync(cancellationToken);
+        await using var table = new NpgsqlCommand(Sql, connection, transaction);
+        await table.ExecuteNonQueryAsync(cancellationToken);
     }
 
     internal static async Task InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,

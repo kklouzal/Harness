@@ -102,8 +102,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
     {
         await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
         await using var claim = new NpgsqlCommand("""
-            UPDATE coding_maintenance m SET lease_id = @lease, lease_expires_at = @expires, last_started_at = @now,
-                attempts = m.attempts + 1
+            UPDATE coding_maintenance m SET lease_id = @lease, lease_expires_at = @expires
             WHERE (m.project_id, m.task) = (
                 SELECT due.project_id, due.task FROM coding_maintenance due JOIN projects p ON p.id = due.project_id
                 WHERE p.owner_user_id = @owner AND p.state = 'ready' AND p.deletion_claimed_at IS NULL
@@ -147,7 +146,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         await using (var command = new NpgsqlCommand("""
             UPDATE coding_maintenance SET lease_id = NULL, lease_expires_at = NULL, due_at = @due,
                 last_completed_at = CASE WHEN @error IS NULL THEN @now ELSE last_completed_at END,
-                last_error = @error, attempts = CASE WHEN @error IS NULL THEN 0 ELSE attempts END,
+                last_error = @error,
                 result = COALESCE(@result::jsonb, result)
             WHERE project_id = @project AND task = @task AND lease_id = @lease;
             """, ownerDb.Connection))

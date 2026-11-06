@@ -209,7 +209,7 @@ internal sealed class ExecJobWorker(
     // One claim per call: the rotation gives the next free lane to the next owner with a job waiting.
     internal async Task<JobClaim?> ClaimAsync(CancellationToken token = default)
     {
-        foreach (var ownerUserId in _claimRotation.Order(await AccountDirectory.ActiveOwnersAsync(_connectionString, token)))
+        foreach (var ownerUserId in _claimRotation.Order(await AccountDirectory.OwnersWithQueuedExecJobsAsync(_connectionString, token)))
         {
             var claim = await ClaimForOwnerAsync(ownerUserId, token);
             if (claim is null) continue;

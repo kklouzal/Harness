@@ -93,7 +93,7 @@ public sealed partial class MemoryStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task TimeoutChangeKeepsVectorsAndLegacyLabelsAreRelabeledNotRebuilt()
+    public async Task TimeoutChangeKeepsVectors()
     {
         await using var fixture = await Fixture.CreateAsync();
         var handler = new EmbeddingHandler(_ => [1, 0, 0]);
@@ -107,38 +107,6 @@ public sealed partial class MemoryStorePostgreSqlTests
             UPDATE providers p SET request_timeout_seconds=p.request_timeout_seconds+7
             FROM provider_defaults d WHERE d.owner_user_id IS NULL AND p.id=d.default_embedding_provider_id
             """, fixture.OwnerA);
-        await store.EnqueueBackfillAsync(CancellationToken.None);
-        Assert.False(await fixture.JobExistsAsync(source));
-        Assert.Equal(memory, Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "timeout", 10, CancellationToken.None)).Id);
-
-        // A vector labelled by the former identity formula (which included the
-        // timeout) is relabelled once by the schema upgrade, not rebuilt.
-        await QueryAsync("""
-            UPDATE agent_memories m SET embedding_provider_fingerprint=harness_embedding_attempt_fingerprint(p)
-            FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
-            WHERE d.owner_user_id IS NULL AND m.owner_user_id=@owner
-            """, fixture.OwnerA);
-        await using (var connection = new NpgsqlConnection(InstanceScope.ConnectionString))
-        {
-            await connection.OpenAsync();
-            await using var transaction = await connection.BeginTransactionAsync();
-            // The former definition, as an upgraded database still has it.
-            await using (var former = new NpgsqlCommand("""
-                CREATE OR REPLACE FUNCTION harness_embedding_profile_fingerprint(p providers)
-                RETURNS bytea LANGUAGE SQL IMMUTABLE AS $former$
-                    SELECT harness_embedding_attempt_fingerprint(p) -- included p.request_timeout_seconds
-                $former$;
-                """, connection, transaction))
-                await former.ExecuteNonQueryAsync();
-            await using (var upgrade = new NpgsqlCommand(MemoryIndexSchema.Sql, connection, transaction))
-                await upgrade.ExecuteNonQueryAsync();
-            await transaction.CommitAsync();
-        }
-        Assert.Equal(true, await QueryAsync("""
-            SELECT bool_and(m.embedding_provider_fingerprint=harness_embedding_profile_fingerprint(p))
-            FROM agent_memories m JOIN provider_defaults d ON d.owner_user_id IS NULL
-            JOIN providers p ON p.id=d.default_embedding_provider_id WHERE m.owner_user_id=@owner
-            """, fixture.OwnerA));
         await store.EnqueueBackfillAsync(CancellationToken.None);
         Assert.False(await fixture.JobExistsAsync(source));
         Assert.Equal(memory, Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "timeout", 10, CancellationToken.None)).Id);

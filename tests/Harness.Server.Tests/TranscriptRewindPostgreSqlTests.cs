@@ -192,7 +192,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 new MemoryMaintenanceStore.MaintenanceRun(Guid.NewGuid(), f.Owner, f.Agent, f.Conversation,
                     MemoryMaintenanceStore.MaintenanceKind.Dream,
                     DateTime.UtcNow + MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromMinutes(1),
-                    null, 0, 0, 0, 0, Guid.NewGuid()), 50, cancellationToken: f.Token);
+                    0, 0, 0, 0, Guid.NewGuid()), 50, cancellationToken: f.Token);
             Assert.NotEmpty(dream.Messages);
             AssertVisibleOnly(dream.Messages.Select(item => item.Content), "R1 USER", "R1 FIRST ANSWER");
 

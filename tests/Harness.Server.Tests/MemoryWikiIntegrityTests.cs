@@ -226,8 +226,8 @@ public sealed class MemoryWikiIntegrityTests
             if (origin == "scheduled_request")
                 await f.Sql("""
                     INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,
-                        max_run_duration_seconds,schedule_offset_seconds,next_run_at)
-                    VALUES(@job,@owner,@agent,@c,'Original task data',60,60,0,clock_timestamp()+interval '1 day');
+                        max_run_duration_seconds,next_run_at)
+                    VALUES(@job,@owner,@agent,@c,'Original task data',60,60,clock_timestamp()+interval '1 day');
                     INSERT INTO cron_job_runs(cron_job_id,run_id,owner_user_id,agent_id,conversation_id,scheduled_for)
                     VALUES(@job,@r,@owner,@agent,@c,clock_timestamp());
                     """, ("job", Guid.NewGuid()), ("c", conversation), ("r", run));
@@ -264,7 +264,7 @@ public sealed class MemoryWikiIntegrityTests
                 """, ("r", run), ("maintenance", maintenance), ("lease", lease), ("c", conversation));
             var cutoff = Assert.IsType<DateTime>(await f.Value("SELECT cutoff_at FROM memory_maintenance_runs WHERE id=@id", ("id", maintenance)));
             var work = new MemoryMaintenanceStore.MaintenanceRun(maintenance, f.Owner, f.Agent, conversation,
-                MemoryMaintenanceStore.MaintenanceKind.Dream, cutoff, null, 0, 0, 0, 0, lease);
+                MemoryMaintenanceStore.MaintenanceKind.Dream, cutoff, 0, 0, 0, 0, lease);
             var batch = await store.LoadDreamMessageBatchAsync(work, 10, cancellationToken: f.Token);
             var initial = Assert.Single(batch.Messages, item => item.Id == message);
             Assert.Equal(origin, initial.Origin);
