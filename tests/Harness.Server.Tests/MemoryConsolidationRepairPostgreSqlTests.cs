@@ -99,10 +99,22 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         internal CancellationToken Token => TestContext.Current.CancellationToken;
         internal static async Task<VectorRepairFixture> Create(string? ownConnectionString = null)
         {
-            var cs = InstanceScope.ConnectionString!;
+            var cs = ownConnectionString ?? InstanceScope.ConnectionString!;
             var config = PostgresTestSupport.Configuration(cs, "wiki-vector-repair-" + Guid.NewGuid().ToString("N"), "Vector repair owner");
             var token = TestContext.Current.CancellationToken;
             var owner = await TestDatabase.InitializeAsync(config, token);
+            if (ownConnectionString is not null)
+            {
+                // A private schema's migration imports no configured service; this fixture needs the configured
+                // embedding default, as the instance scope imports it.
+                await using var connection = new NpgsqlConnection(cs);
+                await connection.OpenAsync(token);
+                await using var transaction = await connection.BeginTransactionAsync(token);
+                await using (var reset = new NpgsqlCommand("UPDATE provider_registry_imports SET embedding_imported=FALSE", connection, transaction))
+                    await reset.ExecuteNonQueryAsync(token);
+                await ProviderRegistryStore.ImportConfiguredServicesAsync(connection, transaction, config, token);
+                await transaction.CommitAsync(token);
+            }
             try
             {
                 var agent = Guid.NewGuid(); await InsertAgent(cs, owner.Id, agent);
