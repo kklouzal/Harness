@@ -88,6 +88,40 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         Assert.False(File.Exists(fixture.SourcePath));
     }
 
+    // A remote project's worktree copy is captured to the quarantine on its share, which is found only through the worktree's
+    // project. With the worktree gone (its root changed after capture) or the share offline, absence from the managed root's
+    // quarantine proves nothing: the receipt stays pending instead of completing over a copy left on the share.
+    [PostgreSqlFact]
+    public async Task ACapturedWorktreeCopyStaysPendingWhileItsShareQuarantineCannotBeSeen()
+    {
+        await using var fixture = await Fixture.CreateAsync("upload", project: Guid.NewGuid());
+        await fixture.RetireAsync();
+        // Captured elsewhere than the managed root's quarantine, which holds nothing.
+        File.Delete(fixture.SourcePath);
+        await fixture.ExecuteAsync("""
+            UPDATE managed_attachment_retirements SET capture_attempt_id=gen_random_uuid(),capture_started_at=clock_timestamp(),
+                captured_at=clock_timestamp() WHERE attachment_id=@id;
+            """);
+        Assert.False(File.Exists(fixture.QuarantinePath));
+
+        var removed = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
+            fixture.ConnectionString, fixture.Settings.AgentRoots(), fixture.Copy, explicitReconciliation: false, CancellationToken.None));
+        Assert.Equal("workspace_unavailable", removed.ErrorCode);
+
+        var source = new TestCodingRoots();
+        source.Bindings[fixture.Copy.ConversationId] = new(Guid.NewGuid(), fixture.Copy.ConversationId, CodingMode.Plan);
+        var offline = new ExecutionRootResolver(fixture.Settings, source, new OfflineProjectTrees());
+        var unseen = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
+            fixture.ConnectionString, offline, fixture.Copy, explicitReconciliation: true, CancellationToken.None, confirmMissingCopies: true));
+        Assert.Equal("workspace_unavailable", unseen.ErrorCode);
+        Assert.False(await fixture.ScalarAsync<bool>("SELECT completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
+
+        // Seen through the worktree's project again (here on the managed root's own mount), absence is proof.
+        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Roots, fixture.Copy,
+            explicitReconciliation: true, CancellationToken.None));
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
+    }
+
     private sealed class OfflineProjectTrees : IProjectTreeGate
     {
         public Task RequireTreeAvailableAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
