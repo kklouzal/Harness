@@ -203,7 +203,6 @@ internal static class AttachmentEndpoints
                 headLength = await input.ReadAtLeastAsync(head, head.Length, throwOnEndOfStream: false, cancellationToken);
             if (MediaViewTool.TryDetectMediaType(head.AsSpan(0, headLength)) is null) return FileTooLarge();
         }
-        if (file.Length < 0) return Invalid("File length is invalid.");
         if (!TryFileName(file.FileName, out var fileName))
             return Invalid("File name is invalid or too long for the workspace filesystem.");
         var declaredMediaType = string.IsNullOrWhiteSpace(file.ContentType)

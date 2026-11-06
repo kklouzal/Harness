@@ -32,6 +32,64 @@ internal sealed class StorageGovernanceStore
     internal const int CleanupBatchSize = 100;
     // One predicate governs status and final locked retirement selection. Age
     // does not retire files still participating in active source/run work.
+    // A memory vector whose message was dreamed through stage three on a finished page and certified by a complete
+    // consolidation after its last Dream candidate and Wiki change. Aliases: memory, message, conversation, receipt
+    // (stage 3) and dream_page. The status count and the retirement selection use exactly this predicate.
+    private const string RetirableSemanticIndexSql = """
+        receipt.outcome='processed'
+        AND receipt.content_hash=memory.content_hash
+        AND receipt.projection_version=@projection_version
+        AND dream_page.stage_three_completed_at IS NOT NULL
+        -- A stage-3 receipt proves the whole review only when no earlier stage
+        -- recorded this message as unprocessable; such a message stays indexed.
+        AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts unreviewed
+          WHERE unreviewed.source_message_id=message.id
+            AND unreviewed.outcome='unprocessable')
+        AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
+          WHERE active_candidate.owner_user_id=message.owner_user_id
+            AND active_candidate.agent_id=conversation.agent_id
+            AND active_candidate.origin='dream'
+            AND (active_candidate.dream_page_id=receipt.page_id
+              OR (active_candidate.dream_page_id IS NULL
+                AND active_candidate.evidence_message_ids @> ARRAY[message.id]))
+            AND active_candidate.status IN ('pending', 'processing'))
+        AND NOT EXISTS (SELECT 1 FROM memory_index_retirements retirement
+                        WHERE retirement.source_message_id=message.id)
+        AND NOT EXISTS (SELECT 1 FROM memory_write_candidates candidate
+          WHERE candidate.owner_user_id=message.owner_user_id
+            AND candidate.agent_id=conversation.agent_id
+            AND candidate.origin='dream'
+            AND (candidate.dream_page_id=receipt.page_id
+              OR (candidate.dream_page_id IS NULL
+                AND candidate.evidence_message_ids @> ARRAY[message.id]))
+            AND candidate.status='failed')
+        AND EXISTS (SELECT 1 FROM memory_maintenance_runs consolidation
+          WHERE consolidation.owner_user_id=message.owner_user_id
+            AND consolidation.agent_id=conversation.agent_id
+            AND consolidation.kind='consolidate' AND consolidation.status='succeeded'
+            AND consolidation.consolidation_complete
+            AND consolidation.target_revision IS NOT NULL
+            AND consolidation.skipped_count=0
+            AND consolidation.cursor_path IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM agent_memory_wiki_pages newer_page
+              WHERE newer_page.owner_user_id=consolidation.owner_user_id
+                AND newer_page.agent_id=consolidation.agent_id
+                AND newer_page.revision > consolidation.target_revision)
+            AND consolidation.cutoff_at >= GREATEST(receipt.created_at, COALESCE((
+              SELECT max(candidate.updated_at) FROM memory_write_candidates candidate
+              WHERE candidate.owner_user_id=message.owner_user_id
+                AND candidate.agent_id=conversation.agent_id
+                AND candidate.origin='dream'
+                AND (candidate.dream_page_id=receipt.page_id
+                  OR (candidate.dream_page_id IS NULL
+                    AND candidate.evidence_message_ids @> ARRAY[message.id]))),
+              receipt.created_at),
+              COALESCE((SELECT max(page.updated_at) FROM agent_memory_wiki_pages page
+                WHERE page.owner_user_id=message.owner_user_id
+                  AND page.agent_id=conversation.agent_id), receipt.created_at)))
+        """;
+
     private const string StagedEligibilitySql = """
         attachment.message_id IS NULL AND attachment.created_at<@cutoff
         AND attachment.workspace_relative_path IN (
@@ -98,51 +156,7 @@ internal sealed class StorageGovernanceStore
                     AND receipt.stage=3
                  JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
                 WHERE memory.owner_user_id=@owner AND message.created_at < @cutoff
-                  AND receipt.outcome='processed' AND receipt.content_hash=memory.content_hash
-                  AND receipt.projection_version=@projection_version
-                  AND dream_page.stage_three_completed_at IS NOT NULL
-                  AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts unreviewed
-                    WHERE unreviewed.source_message_id=message.id
-                      AND unreviewed.outcome='unprocessable')
-                  AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
-                    WHERE active_candidate.owner_user_id=@owner
-                      AND active_candidate.agent_id=conversation.agent_id
-                      AND active_candidate.origin='dream'
-                      AND (active_candidate.dream_page_id=receipt.page_id
-                        OR (active_candidate.dream_page_id IS NULL
-                          AND active_candidate.evidence_message_ids @> ARRAY[message.id]))
-                      AND active_candidate.status IN ('pending', 'processing'))
-                  AND NOT EXISTS (SELECT 1 FROM memory_write_candidates candidate
-                    WHERE candidate.owner_user_id=@owner AND candidate.agent_id=conversation.agent_id
-                      AND candidate.origin='dream'
-                      AND (candidate.dream_page_id=receipt.page_id
-                        OR (candidate.dream_page_id IS NULL
-                          AND candidate.evidence_message_ids @> ARRAY[message.id]))
-                      AND candidate.status='failed')
-                  AND EXISTS (SELECT 1 FROM memory_maintenance_runs consolidation
-                    WHERE consolidation.owner_user_id=@owner
-                      AND consolidation.agent_id=conversation.agent_id
-                      AND consolidation.kind='consolidate' AND consolidation.status='succeeded'
-                      AND consolidation.consolidation_complete
-                      AND consolidation.target_revision IS NOT NULL
-                      AND consolidation.skipped_count=0
-                      AND consolidation.cursor_path IS NULL
-                      AND NOT EXISTS (
-                        SELECT 1 FROM agent_memory_wiki_pages newer_page
-                        WHERE newer_page.owner_user_id=consolidation.owner_user_id
-                          AND newer_page.agent_id=consolidation.agent_id
-                          AND newer_page.revision > consolidation.target_revision)
-                      AND consolidation.cutoff_at >= GREATEST(receipt.created_at, COALESCE((
-                        SELECT max(candidate.updated_at) FROM memory_write_candidates candidate
-                        WHERE candidate.owner_user_id=@owner AND candidate.agent_id=conversation.agent_id
-                          AND candidate.origin='dream'
-                          AND (candidate.dream_page_id=receipt.page_id
-                            OR (candidate.dream_page_id IS NULL
-                              AND candidate.evidence_message_ids @> ARRAY[message.id]))),
-                        receipt.created_at),
-                        COALESCE((SELECT max(page.updated_at) FROM agent_memory_wiki_pages page
-                          WHERE page.owner_user_id=@owner
-                            AND page.agent_id=conversation.agent_id), receipt.created_at)))),
+                  AND {RetirableSemanticIndexSql}),
               (SELECT count(*) FROM memory_index_retirements WHERE owner_user_id=@owner),
               (SELECT count(*) FROM agent_memory_wiki_pages WHERE owner_user_id=@owner),
               (SELECT COALESCE(sum(octet_length(markdown)), 0) FROM agent_memory_wiki_pages WHERE owner_user_id=@owner),
@@ -151,6 +165,7 @@ internal sealed class StorageGovernanceStore
                  LEFT JOIN runs run ON run.id=message.run_id
                 WHERE message.owner_user_id=@owner
                   AND message.role IN ('user','assistant')
+                  AND {TranscriptVisibility.MessageSql("message")}
                   AND {MemoryMaintenanceStore.DreamMessageEligibleSql("message", "run", "'infinity'::timestamptz")}
                   AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
                     WHERE receipt.source_message_id=message.id AND receipt.stage=3
@@ -219,7 +234,7 @@ internal sealed class StorageGovernanceStore
 
     private async Task<int> RetireSemanticIndexesAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        const string selectSql = """
+        const string selectSql = $"""
             SELECT message.id, message.owner_user_id, conversation.agent_id, memory.memory_id
             FROM agent_memories memory
             JOIN messages message ON message.id=memory.source_message_id
@@ -231,58 +246,7 @@ internal sealed class StorageGovernanceStore
                 AND receipt.stage=3
             JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
             WHERE message.owner_user_id=@owner_user_id AND message.created_at < @cutoff
-              AND receipt.outcome='processed'
-              AND receipt.content_hash=memory.content_hash
-              AND receipt.projection_version=@projection_version
-              AND dream_page.stage_three_completed_at IS NOT NULL
-              -- A stage-3 receipt proves the whole review only when no earlier stage
-              -- recorded this message as unprocessable; such a message stays indexed.
-              AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts unreviewed
-                WHERE unreviewed.source_message_id=message.id
-                  AND unreviewed.outcome='unprocessable')
-              AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
-                WHERE active_candidate.owner_user_id=message.owner_user_id
-                  AND active_candidate.agent_id=conversation.agent_id
-                  AND active_candidate.origin='dream'
-                  AND (active_candidate.dream_page_id=receipt.page_id
-                    OR (active_candidate.dream_page_id IS NULL
-                      AND active_candidate.evidence_message_ids @> ARRAY[message.id]))
-                  AND active_candidate.status IN ('pending', 'processing'))
-              AND NOT EXISTS (SELECT 1 FROM memory_index_retirements retirement
-                              WHERE retirement.source_message_id=message.id)
-              AND NOT EXISTS (SELECT 1 FROM memory_write_candidates candidate
-                WHERE candidate.owner_user_id=message.owner_user_id
-                  AND candidate.agent_id=conversation.agent_id
-                  AND candidate.origin='dream'
-                  AND (candidate.dream_page_id=receipt.page_id
-                    OR (candidate.dream_page_id IS NULL
-                      AND candidate.evidence_message_ids @> ARRAY[message.id]))
-                  AND candidate.status='failed')
-              AND EXISTS (SELECT 1 FROM memory_maintenance_runs consolidation
-                WHERE consolidation.owner_user_id=message.owner_user_id
-                  AND consolidation.agent_id=conversation.agent_id
-                  AND consolidation.kind='consolidate' AND consolidation.status='succeeded'
-                  AND consolidation.consolidation_complete
-                  AND consolidation.target_revision IS NOT NULL
-                  AND consolidation.skipped_count=0
-                  AND consolidation.cursor_path IS NULL
-                  AND NOT EXISTS (
-                    SELECT 1 FROM agent_memory_wiki_pages newer_page
-                    WHERE newer_page.owner_user_id=consolidation.owner_user_id
-                      AND newer_page.agent_id=consolidation.agent_id
-                      AND newer_page.revision > consolidation.target_revision)
-                  AND consolidation.cutoff_at >= GREATEST(receipt.created_at, COALESCE((
-                    SELECT max(candidate.updated_at) FROM memory_write_candidates candidate
-                    WHERE candidate.owner_user_id=message.owner_user_id
-                      AND candidate.agent_id=conversation.agent_id
-                      AND candidate.origin='dream'
-                      AND (candidate.dream_page_id=receipt.page_id
-                        OR (candidate.dream_page_id IS NULL
-                          AND candidate.evidence_message_ids @> ARRAY[message.id]))),
-                    receipt.created_at),
-                    COALESCE((SELECT max(page.updated_at) FROM agent_memory_wiki_pages page
-                      WHERE page.owner_user_id=message.owner_user_id
-                        AND page.agent_id=conversation.agent_id), receipt.created_at)))
+              AND {RetirableSemanticIndexSql}
             ORDER BY message.created_at, message.id
             FOR UPDATE OF dream_page SKIP LOCKED
             FOR KEY SHARE OF message, conversation, agent, owner SKIP LOCKED
@@ -457,7 +421,8 @@ internal sealed class StorageGovernanceStore
         """;
 
     internal Task<int> PruneDuplicateChannelPayloadsAsync(CancellationToken cancellationToken = default) =>
-        ForEachOwnerAsync(PruneDuplicateChannelPayloadsAsync, cancellationToken);
+        ForEachOwnerAsync((owner, token) => RepeatBatchesAsync(
+            batchToken => PruneDuplicateChannelPayloadsAsync(owner, batchToken), token), cancellationToken);
 
     private async Task<int> PruneDuplicateChannelPayloadsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
@@ -498,7 +463,10 @@ internal sealed class StorageGovernanceStore
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task<int> RemoveAppliedChannelTopologyEventsAsync(CancellationToken cancellationToken = default)
+    internal Task<int> RemoveAppliedChannelTopologyEventsAsync(CancellationToken cancellationToken = default) =>
+        RepeatBatchesAsync(RemoveAppliedChannelTopologyBatchAsync, cancellationToken);
+
+    private async Task<int> RemoveAppliedChannelTopologyBatchAsync(CancellationToken cancellationToken)
     {
         const string sql = """
             DELETE FROM channel_topology_events event
@@ -526,7 +494,10 @@ internal sealed class StorageGovernanceStore
     /// the serving role has no UPDATE on them, which FOR UPDATE would need; a row another pass deleted first is
     /// simply not counted.
     /// </summary>
-    internal async Task<int> RemoveExpiredChannelReceiptsAsync(CancellationToken cancellationToken = default)
+    internal Task<int> RemoveExpiredChannelReceiptsAsync(CancellationToken cancellationToken = default) =>
+        RepeatBatchesAsync(RemoveExpiredChannelReceiptBatchAsync, cancellationToken);
+
+    private async Task<int> RemoveExpiredChannelReceiptBatchAsync(CancellationToken cancellationToken)
     {
         const string sql = """
             WITH removed AS (
@@ -550,7 +521,8 @@ internal sealed class StorageGovernanceStore
     }
 
     internal Task<int> RemoveTerminalChannelMessageMutationsAsync(CancellationToken cancellationToken = default) =>
-        ForEachOwnerAsync(RemoveTerminalChannelMessageMutationsAsync, cancellationToken);
+        ForEachOwnerAsync((owner, token) => RepeatBatchesAsync(
+            batchToken => RemoveTerminalChannelMessageMutationsAsync(owner, batchToken), token), cancellationToken);
 
     private async Task<int> RemoveTerminalChannelMessageMutationsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
@@ -576,6 +548,22 @@ internal sealed class StorageGovernanceStore
 
     internal const int MaintenanceRunRetentionDays = 30;
     internal const int MaxMaintenanceRunBatchesPerPass = 20;
+    internal const int MaxCleanupBatchesPerPass = 20;
+
+    // A class whose inflow can exceed one batch per pass (a busy channel adds receipts and topology events for
+    // every event) repeats committed batches until one comes back short, at most MaxCleanupBatchesPerPass. One
+    // batch per six-hour pass removed at most 400 rows a day, so a larger inflow left a backlog that only grew.
+    private static async Task<int> RepeatBatchesAsync(Func<CancellationToken, Task<int>> batch, CancellationToken cancellationToken)
+    {
+        var removed = 0;
+        for (var pass = 0; pass < MaxCleanupBatchesPerPass; pass++)
+        {
+            var count = await batch(cancellationToken);
+            removed += count;
+            if (count < CleanupBatchSize) break;
+        }
+        return removed;
+    }
 
     // Terminal memory-maintenance runs older than the retention window, in bounded batches. Kept:
     // every pending or processing run; runs Dream receipts (FK, ON DELETE CASCADE: the receipts are

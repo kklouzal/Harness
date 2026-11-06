@@ -398,7 +398,7 @@ internal static class ManagedAttachmentRetirements
         return await reader.ReadAsync(token) ? ManagedAttachmentRetirement.ReadReceipt(reader) : null;
     }
 
-    // Each operation owns one journal lock and at most25MiB hashing. Eight
+    // Each operation owns one journal lock and hashes at most one copy (up to the 256 MiB media ceiling). Eight
     // automatic attempts/backoff; deterministic altered copies stay blocked.
     // Explicit same-ID DELETE may inspect/reconcile again without resetting or
     // bypassing the hash/regular-file proof, even after automatic exhaustion.

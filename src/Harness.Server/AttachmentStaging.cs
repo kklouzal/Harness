@@ -63,7 +63,7 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
 
         // Reserve: read the conversation's agent and refuse an evidently full turn without locks.
         // The root (a remote project share probe of up to 20 s, a pending worktree's creation) and
-        // the copy (up to 25 MiB) are prepared before the conversation row is locked; the lock then
+        // the copy (up to the 256 MiB media ceiling) are prepared before the conversation row is locked; the lock then
         // rechecks the agent and the limits and is held only through the insert and COMMIT, which the
         // publication protocol requires (ManagedAttachmentPublication). A refused or failed staging
         // removes its copy (CreatedFile disposal or Rollback).

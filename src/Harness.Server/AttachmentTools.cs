@@ -371,15 +371,28 @@ internal sealed class AssistantAttachmentService(
         var initialLength = input.Length;
         if (initialLength > maximumBytes)
             throw new IOException($"Workspace file exceeds the {maximumBytes} byte limit.");
-        await using var output = new MemoryStream((int)initialLength);
-        var buffer = new byte[64 * 1024];
-        while (true)
+        // Read straight into an array of the remaining length: one copy of the file in memory, where a
+        // pre-sized stream and its ToArray copy held two at the peak (up to 2 x 256 MiB). A file that shrank
+        // returns what it held; one that grew while being read goes on through EOF under the same bound.
+        var content = new byte[Math.Max(0, initialLength - input.Position)];
+        var filled = 0;
+        while (filled < content.Length)
         {
-            var read = await input.ReadAsync(buffer, cancellationToken);
-            if (read == 0) break;
-            if (output.Length > maximumBytes - read)
+            var read = await input.ReadAsync(content.AsMemory(filled), cancellationToken);
+            if (read == 0) return content[..filled];
+            filled += read;
+        }
+        var buffer = new byte[64 * 1024];
+        var more = await input.ReadAsync(buffer, cancellationToken);
+        if (more == 0) return content;
+        await using var output = new MemoryStream();
+        await output.WriteAsync(content, cancellationToken);
+        while (more > 0)
+        {
+            if (output.Length > maximumBytes - more)
                 throw new IOException($"Workspace file exceeds the {maximumBytes} byte limit.");
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            await output.WriteAsync(buffer.AsMemory(0, more), cancellationToken);
+            more = await input.ReadAsync(buffer, cancellationToken);
         }
         return output.ToArray();
     }
