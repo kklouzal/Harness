@@ -3466,6 +3466,31 @@ export function createActivityPager(rowId, label) {
   }
 }
 
+// Thread and forum-post listings read by activity (most recent first, archived included, 50 rows a
+// page) through createActivityPager. visit(rows, hasMore) returns the result, or undefined to read
+// the next page; a listing longer than maximumPages is a permanent error.
+const THREAD_LISTING = Object.freeze({ rows: 'threads', id: 'threadId', invalid: 'Cloak returned an invalid thread page.' })
+const POST_LISTING = Object.freeze({ rows: 'posts', id: 'postId', invalid: 'Cloak returned an invalid forum-post page.' })
+async function readActivityListing(listing, label, maximumPages, fetchPage, visit) {
+  let before
+  const pager = createActivityPager((row) => row?.[listing.id], label)
+  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
+    const page = await fetchPage({
+      sort: 'activity', includeArchived: true, limit: 50,
+      ...(before === undefined ? {} : { before }),
+    })
+    const rows = page?.[listing.rows]
+    if (!Array.isArray(rows) || rows.length > 50 || typeof page.hasMore !== 'boolean')
+      throw new Error(listing.invalid)
+    const result = visit(rows, page.hasMore)
+    if (result !== undefined) return result
+    before = pager.next(rows)
+  }
+  const error = new Error(`Cloak ${label} exceeded its bounded page limit.`)
+  error.retryable = false
+  throw error
+}
+
 export async function findThread(
   activeClient, serverId, parentChannelId, threadId,
   maximumPages = MAX_THREAD_DISCOVERY_PAGES,
@@ -3475,28 +3500,14 @@ export async function findThread(
       || !Number.isSafeInteger(maximumPages) || maximumPages < 1) {
     throw new Error('Invalid Cloak thread-discovery target.')
   }
-  let before
-  const pager = createActivityPager((thread) => thread?.threadId, 'thread discovery')
-  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
-    const page = await activeClient.fetchThreads(serverId, parentChannelId, {
-      sort: 'activity', includeArchived: true, limit: 50,
-      ...(before === undefined ? {} : { before }),
-    })
-    if (!page || !Array.isArray(page.threads) || page.threads.length > 50
-        || typeof page.hasMore !== 'boolean')
-      throw new Error('Cloak returned an invalid thread page.')
-    const found = page.threads.find((thread) => thread?.threadId === threadId)
-    if (found) {
+  return readActivityListing(THREAD_LISTING, 'thread discovery', maximumPages,
+    (options) => activeClient.fetchThreads(serverId, parentChannelId, options), (threads, hasMore) => {
+      const found = threads.find((thread) => thread?.threadId === threadId)
+      if (!found) return hasMore ? undefined : null
       if (found.serverId !== serverId || found.parentChannelId !== parentChannelId)
         throw new Error('Cloak returned a thread under the wrong parent channel.')
       return found
-    }
-    if (!page.hasMore) return null
-    before = pager.next(page.threads)
-  }
-  const error = new Error('Cloak thread discovery exceeded its bounded page limit.')
-  error.retryable = false
-  throw error
+    })
 }
 
 export function forumStarterMessage(post, activeClient = null) {
@@ -3555,33 +3566,21 @@ export async function fetchForumRecoveryPosts(
   }
   const posts = []
   const seen = new Set()
-  let before
-  const pager = createActivityPager((post) => post?.postId, 'forum recovery scan')
-  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
-    const page = await activeClient.fetchForumPosts(serverId, forumChannelId, {
-      sort: 'activity', includeArchived: true, limit: 50,
-      ...(before === undefined ? {} : { before }),
-    })
-    if (!page || !Array.isArray(page.posts) || page.posts.length > 50
-        || typeof page.hasMore !== 'boolean')
-      throw new Error('Cloak returned an invalid forum-post page.')
-    for (const post of page.posts) {
-      if (validString(post?.postId) && !seen.has(post.postId)) {
-        seen.add(post.postId)
-        posts.push(post)
+  return readActivityListing(POST_LISTING, 'forum recovery scan', maximumPages,
+    (options) => activeClient.fetchForumPosts(serverId, forumChannelId, options), (page, hasMore) => {
+      for (const post of page) {
+        if (validString(post?.postId) && !seen.has(post.postId)) {
+          seen.add(post.postId)
+          posts.push(post)
+        }
       }
-    }
-    const unpinnedTimes = page.posts
-      .filter((post) => post?.pinned !== true)
-      .map(forumPostActivityAt)
-      .filter((timestamp) => timestamp !== null)
-    if (!page.hasMore || minimumActiveAt == null
-        || unpinnedTimes.some((timestamp) => timestamp <= minimumActiveAt)) return posts
-    before = pager.next(page.posts)
-  }
-  const error = new Error('Cloak forum recovery scan exceeded its bounded page limit.')
-  error.retryable = false
-  throw error
+      const unpinnedTimes = page
+        .filter((post) => post?.pinned !== true)
+        .map(forumPostActivityAt)
+        .filter((timestamp) => timestamp !== null)
+      return !hasMore || minimumActiveAt == null
+        || unpinnedTimes.some((timestamp) => timestamp <= minimumActiveAt) ? posts : undefined
+    })
 }
 
 export async function findForumPost(
@@ -3593,24 +3592,9 @@ export async function findForumPost(
       || !Number.isSafeInteger(maximumPages) || maximumPages < 1) {
     throw new Error('Invalid Cloak forum-post recovery target.')
   }
-  let before
-  const pager = createActivityPager((post) => post?.postId, 'forum-post recovery')
-  for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
-    const page = await activeClient.fetchForumPosts(serverId, forumChannelId, {
-      sort: 'activity', includeArchived: true, limit: 50,
-      ...(before === undefined ? {} : { before }),
-    })
-    if (!page || !Array.isArray(page.posts) || page.posts.length > 50
-        || typeof page.hasMore !== 'boolean')
-      throw new Error('Cloak returned an invalid forum-post page.')
-    const found = page.posts.find((post) => post?.postId === postId)
-    if (found) return found
-    if (!page.hasMore) return null
-    before = pager.next(page.posts)
-  }
-  const error = new Error('Cloak forum-post recovery exceeded its bounded page limit.')
-  error.retryable = false
-  throw error
+  return readActivityListing(POST_LISTING, 'forum-post recovery', maximumPages,
+    (options) => activeClient.fetchForumPosts(serverId, forumChannelId, options),
+    (posts, hasMore) => posts.find((post) => post?.postId === postId) ?? (hasMore ? undefined : null))
 }
 
 export function compactForumRecoveryState(target, posts, nextScanFloor) {
