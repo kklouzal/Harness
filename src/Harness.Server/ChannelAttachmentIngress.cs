@@ -91,37 +91,43 @@ internal sealed class ChannelAttachmentIngressService(
             // The whole file is in memory from here until it is staged. An unstated size might be the ceiling.
             using var lease = await _memory.AcquireAsync(reference.ByteLength ?? AttachmentLimits.MediaCeilingBytes, MediaMemoryGate.BackgroundWait, cancellationToken)
                 ?? throw new ChannelAttachmentUnavailableException("The server has too much media in memory to fetch this attachment now.", retryable: true);
-            byte[] bytes;
-            try
-            {
-                await using var buffer = new MemoryStream();
-                await using (var bounded = new AttachmentWriteStream(
-                                 buffer, AttachmentLimits.MediaCeilingBytes,
-                                 static () => new ChannelAttachmentTooLargeException("A channel attachment exceeds the per-file size limit.")))
-                    await capability.DownloadAsync(
-                        account, reference, bounded, cancellationToken);
-                bytes = buffer.ToArray();
-            }
+            ReadOnlyMemory<byte> bytes;
+            try { bytes = await DownloadAsync(capability, account, reference, cancellationToken); }
             catch (ChannelAttachmentTooLargeException exception)
             {
                 skipped.Add(new(reference.FileName, exception.ByteLength, ChannelSkippedAttachment.FileSize));
                 continue;
             }
-            if (!AttachmentLimits.FitsFileLimit(bytes))
+            if (!AttachmentLimits.FitsFileLimit(bytes.Span))
             {
-                skipped.Add(new(reference.FileName, bytes.LongLength, ChannelSkippedAttachment.FileSize));
+                skipped.Add(new(reference.FileName, bytes.Length, ChannelSkippedAttachment.FileSize));
                 continue;
             }
-            if (totalBytes + bytes.LongLength > AttachmentLimits.MaxTurnBytes)
+            if (totalBytes + bytes.Length > AttachmentLimits.MaxTurnBytes)
             {
-                skipped.Add(new(reference.FileName, bytes.LongLength, ChannelSkippedAttachment.TurnSize));
+                skipped.Add(new(reference.FileName, bytes.Length, ChannelSkippedAttachment.TurnSize));
                 continue;
             }
-            totalBytes += bytes.LongLength;
+            totalBytes += bytes.Length;
             result.Add(await InsertAsync(receipt, reference, conversationId, agentId,
                 bytes, cancellationToken));
         }
         return new(result.AsReadOnly(), skipped.AsReadOnly());
+    }
+
+    /// <summary>
+    /// One file's downloaded bytes, bounded by the media ceiling. They stay in the download buffer: copying them out
+    /// would hold the file twice, which at the ceiling is another 256 MiB beside the one the memory gate counts.
+    /// </summary>
+    internal static async Task<ReadOnlyMemory<byte>> DownloadAsync(IChannelInboundAttachmentsCapability capability,
+        ChannelAccountContext account, ChannelAttachmentReference reference, CancellationToken cancellationToken)
+    {
+        var buffer = new MemoryStream();
+        await using (var bounded = new AttachmentWriteStream(
+                         buffer, AttachmentLimits.MediaCeilingBytes,
+                         static () => new ChannelAttachmentTooLargeException("A channel attachment exceeds the per-file size limit.")))
+            await capability.DownloadAsync(account, reference, bounded, cancellationToken);
+        return buffer.GetBuffer().AsMemory(0, checked((int)buffer.Length));
     }
 
     // Files a command turn carries (an MCP prompt's images and audio), staged under the event like its
@@ -329,7 +335,7 @@ internal sealed class ChannelAttachmentIngressService(
         ChannelAttachmentReference reference,
         Guid conversationId,
         Guid agentId,
-        byte[] bytes,
+        ReadOnlyMemory<byte> bytes,
         CancellationToken cancellationToken)
     {
         var (kind, mediaType) = AttachmentMedia.Classify(
@@ -376,7 +382,7 @@ internal sealed class ChannelAttachmentIngressService(
         }
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
             relative, workspace, bytes, cancellationToken);
-        var hash = SHA256.HashData(bytes);
+        var hash = SHA256.HashData(bytes.Span);
         try
         {
             await using var command = new NpgsqlCommand(sql, connection, transaction);
@@ -387,9 +393,9 @@ internal sealed class ChannelAttachmentIngressService(
             command.Parameters.AddWithValue("name", reference.FileName);
             command.Parameters.AddWithValue("kind", kind);
             command.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
-            command.Parameters.AddWithValue("length", bytes.LongLength);
+            command.Parameters.AddWithValue("length", (long)bytes.Length);
             command.Parameters.AddWithValue("sha256", hash);
-            command.Parameters.AddWithValue("content", bytes);
+            command.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>>("content", NpgsqlTypes.NpgsqlDbType.Bytea) { TypedValue = bytes });
             command.Parameters.AddWithValue("path", relative);
             command.Parameters.AddWithValue("event", receipt.Id);
             command.Parameters.AddWithValue("native_id", reference.NativeId);
@@ -397,7 +403,7 @@ internal sealed class ChannelAttachmentIngressService(
             await ManagedAttachmentPublication.CommitAsync(
                 connection, transaction, _connectionString, createdFile,
                 new(id, receipt.OwnerUserId, agentId, conversationId, reference.FileName,
-                    kind, mediaType, bytes.LongLength, hash, relative,
+                    kind, mediaType, bytes.Length, hash, relative,
                     ChannelEventId: receipt.Id, NativeAttachmentId: reference.NativeId),
                 cancellationToken);
             return id;
