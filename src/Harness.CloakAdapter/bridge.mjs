@@ -3706,19 +3706,25 @@ export function parseRecoveredServerControl(content, commands) {
 export function splitForSend(content, maximumBytes = MAX_SEND_CHUNK_BYTES) {
   if (!validString(content, MAX_PROJECTED_CONTENT_CHARS) || !Number.isInteger(maximumBytes)
       || maximumBytes < 1) throw new Error('Invalid Cloak outbound content.')
+  if (Buffer.byteLength(content, 'utf8') <= maximumBytes) return [content]
+  // Greedy split at code point boundaries. validString admits only well-formed UTF-16, so a high
+  // surrogate always starts a 4-byte pair.
   const chunks = []
-  let current = ''
-  let currentBytes = 0
-  for (const character of content) {
-    const bytes = Buffer.byteLength(character, 'utf8')
+  let start = 0
+  let chunkBytes = 0
+  for (let index = 0; index < content.length;) {
+    const unit = content.charCodeAt(index)
+    const units = unit >= 0xD800 && unit <= 0xDBFF ? 2 : 1
+    const bytes = units === 2 ? 4 : unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3
     if (bytes > maximumBytes)
       throw new Error('Cloak outbound byte ceiling cannot contain one Unicode character.')
-    if (currentBytes > 0 && currentBytes + bytes > maximumBytes) {
-      chunks.push(current); current = ''; currentBytes = 0
+    if (chunkBytes > 0 && chunkBytes + bytes > maximumBytes) {
+      chunks.push(content.slice(start, index)); start = index; chunkBytes = 0
     }
-    current += character; currentBytes += bytes
+    chunkBytes += bytes
+    index += units
   }
-  if (current) chunks.push(current)
+  chunks.push(content.slice(start))
   return chunks
 }
 

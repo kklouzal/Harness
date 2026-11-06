@@ -4547,6 +4547,38 @@ test('large outbound text is split on unicode boundaries within the byte ceiling
   assert.throws(() => splitForSend('😀', 3), /cannot contain one Unicode character/)
 })
 
+test('outbound splitting matches the greedy per-code-point split for every byte width', () => {
+  // Independent oracle: one code point at a time, its UTF-8 length from Buffer.
+  const oracle = (content, maximumBytes) => {
+    const chunks = []
+    let current = ''
+    let currentBytes = 0
+    for (const character of content) {
+      const bytes = Buffer.byteLength(character, 'utf8')
+      if (bytes > maximumBytes) throw new Error('cannot contain one Unicode character')
+      if (currentBytes > 0 && currentBytes + bytes > maximumBytes) { chunks.push(current); current = ''; currentBytes = 0 }
+      current += character; currentBytes += bytes
+    }
+    if (current) chunks.push(current)
+    return chunks
+  }
+  // One-, two-, three- and four-byte code points, including each width's first and last.
+  const alphabet = ['a', '\u007f', '\u0080', 'é', '߿', 'ࠀ', '世', '퟿', '', '￿', '😀', '\u{10000}', '\u{10ffff}']
+  let state = 9
+  const next = (limit) => { state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0; return state % limit }
+  for (let round = 0; round < 400; round++) {
+    const content = Array.from({ length: 1 + next(60) }, () => alphabet[next(alphabet.length)]).join('')
+    for (const maximumBytes of [1, 2, 3, 4, 5, 7, 8, 13, 64, 1_000]) {
+      let expected
+      try { expected = oracle(content, maximumBytes) } catch { expected = null }
+      if (expected === null) assert.throws(() => splitForSend(content, maximumBytes), /cannot contain one Unicode character/)
+      else assert.deepEqual(splitForSend(content, maximumBytes), expected, JSON.stringify([content, maximumBytes]))
+    }
+  }
+  const largest = 'x'.repeat(524_287) + '😀' + 'y'.repeat(600_000)
+  assert.deepEqual(splitForSend(largest), oracle(largest, 524_288))
+})
+
 function receiptFixture(overrides = {}) {
   return { messageId: 'persisted', authorId: 'bot', createdAt: new Date('2026-09-06T00:00:00Z'),
     isDM: false, serverId: 'server', channelId: 'channel', ...overrides }
