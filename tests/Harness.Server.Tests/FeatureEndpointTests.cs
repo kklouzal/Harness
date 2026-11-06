@@ -326,6 +326,89 @@ public sealed class FeatureEndpointTests
         }
     }
 
+    // A page and its spans are read in one snapshot: injections committed after the page's rows were read cannot make
+    // the spans' own last-page test disagree with the page, which would end the record with no spans.
+    [PostgreSqlFact]
+    public async Task ContextInjectionLastPageCarriesItsSpansWhenInjectionsCommitDuringTheRead()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"injection-snapshot-{Guid.NewGuid():N}", "Injection Owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = Guid.NewGuid();
+            var message = Guid.NewGuid();
+            const string injections = """
+                INSERT INTO context_injections(owner_user_id,conversation_id,run_id,provider_request,kind,label,carrier,
+                    anchor_kind,anchor_id,position,content,content_chars,content_sha256,dedupe_key)
+                SELECT @owner,@conversation,@run,1,'prefix','Notice '||n,'user_prefix','message',@message,'before',
+                    'notice '||n,length('notice '||n),sha256(('notice '||n)::bytea),sha256(('key '||n)::bytea)
+                FROM generate_series(@first,@last) n;
+                """;
+            void Bind(NpgsqlCommand command, int first, int last)
+            {
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                command.Parameters.AddWithValue("run", run);
+                command.Parameters.AddWithValue("message", message);
+                command.Parameters.AddWithValue("first", first);
+                command.Parameters.AddWithValue("last", last);
+            }
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            // A wake turn's user message is one span; five injections are one page.
+            await using (var seed = new NpgsqlCommand($"""
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,request_id,created_at,completed_at)
+                VALUES (@run,@owner,@conversation,'succeeded','wake:snapshot',clock_timestamp(),clock_timestamp());
+                INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                VALUES (@message,@owner,@conversation,@run,0,'user','Wake up.');
+                {injections}
+                """, connection))
+            {
+                Bind(seed, 1, 5);
+                await seed.ExecuteNonQueryAsync();
+            }
+
+            // Hold the read at its spans statement, the only one that reads input appends, after its rows were read.
+            await using var writer = await connection.BeginTransactionAsync();
+            await using (var hold = new NpgsqlCommand("LOCK TABLE conversation_input_appends IN ACCESS EXCLUSIVE MODE;", connection, writer))
+                await hold.ExecuteNonQueryAsync();
+            var read = client.GetFromJsonAsync<JsonElement>($"/api/conversations/{conversation.Id}/context-injections");
+            await using (var waiting = new NpgsqlCommand("""
+                SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation='conversation_input_appends'::regclass AND NOT granted);
+                """, connection, writer))
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(30);
+                while (!(bool)(await waiting.ExecuteScalarAsync())!)
+                {
+                    Assert.False(read.IsCompleted, "The read finished without reading input appends.");
+                    Assert.True(DateTime.UtcNow < deadline, "The read never reached its spans statement.");
+                    await Task.Delay(20);
+                }
+            }
+            // More than a page commits while the read waits.
+            await using (var more = new NpgsqlCommand(injections, connection, writer))
+            {
+                Bind(more, 6, 6 + ContextInjectionStore.PageRows);
+                await more.ExecuteNonQueryAsync();
+            }
+            await writer.CommitAsync();
+
+            var page = await read;
+            Assert.Equal(5, page.GetProperty("injections").GetArrayLength());
+            Assert.Equal(JsonValueKind.Null, page.GetProperty("nextSequence").ValueKind);
+            var span = Assert.Single(page.GetProperty("inputSpans").EnumerateArray());
+            Assert.Equal("wake_turn", span.GetProperty("origin").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     // Channel files wait in the same table: one not yet admitted, or detached by a channel edit, keeps its event. It is not
     // the web composer's to list, count against its turn, attach or delete.
     [PostgreSqlFact]
