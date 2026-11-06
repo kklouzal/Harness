@@ -329,10 +329,16 @@ public sealed class McpMultiUserPostgreSqlTests
     private sealed class SwitchableFactory(IMcpClientFactory inner) : IMcpClientFactory
     {
         internal volatile bool Failing;
+        /// <summary>The protocol version each connection pinned (null: it probed).</summary>
+        internal System.Collections.Concurrent.ConcurrentQueue<string?> Pins { get; } = new();
 
-        public Task<IMcpSession> ConnectAsync(McpConnectRequest request, CancellationToken token) => Failing
-            ? throw new InvalidOperationException($"could not reach {request.Server.Url.AbsoluteUri} for this owner")
-            : inner.ConnectAsync(request, token);
+        public Task<IMcpSession> ConnectAsync(McpConnectRequest request, CancellationToken token)
+        {
+            Pins.Enqueue(request.PinnedProtocolVersion);
+            return Failing
+                ? throw new InvalidOperationException($"could not reach {request.Server.Url.AbsoluteUri} for this owner")
+                : inner.ConnectAsync(request, token);
+        }
     }
 
     [PostgreSqlFact]
@@ -403,6 +409,68 @@ public sealed class McpMultiUserPostgreSqlTests
         await JsonAsync(await adminClient.PutAsJsonAsync($"/api/mcp/servers/{id}", new { expectedRevision = 1, enabled = false, credential = new { action = "keep" } }), HttpStatusCode.OK);
         var off = await JsonAsync(await CommandAsync(aliceClient, conversation.Id, "mcp", "reconnect shared"), HttpStatusCode.OK);
         Assert.Equal("mcp_server_disabled", off.GetProperty("disposition").GetString());
+    }
+
+    // docs/mcp.md: a server on an older revision is reconnected with its negotiated version pinned, and only a Test, a
+    // Reconnect or a failed pinned attempt probes again, so a server that changed its protocol is learned again.
+    [PostgreSqlFact]
+    public async Task OwnersPinTheLearnedEraAndATestProbesAgain()
+    {
+        var (admin, alice) = (await AccountAsync("mcp-admin", AccountRoles.Administrator), await AccountAsync("mcp-alice", AccountRoles.User));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+        reference.Tools = [McpReferenceServer.Tool("echo")];
+        SwitchableFactory? connector = null;
+        await using var factory = Host([admin, alice], services =>
+        {
+            services.RemoveAll<McpConnectionManager>();
+            services.AddSingleton(provider => new McpConnectionManager(provider.GetRequiredService<McpStore>(),
+                connector = new SwitchableFactory(provider.GetRequiredService<IMcpClientFactory>()), TimeProvider.System,
+                NullLogger<McpConnectionManager>.Instance, provider.GetRequiredService<McpOAuthSettings>(),
+                provider.GetRequiredService<McpOAuthRefreshGates>()));
+        });
+        using var adminClient = ClientOf(factory, admin);
+        var id = await ServerAsync(adminClient, reference.Url);
+        await TestAsync(adminClient, id);
+        var store = factory.Services.GetRequiredService<McpStore>();
+        var config = (await store.GetConfigAsync(id, Token))!;
+        Assert.NotNull(config.ProtocolEra);
+        Assert.NotEqual("2026-07-28", config.ProtocolEra);
+        Assert.All(connector!.Pins, Assert.Null);
+
+        var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+        connector.Pins.Clear();
+        Assert.False((await connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token)).IsError);
+        Assert.Equal([config.ProtocolEra], connector.Pins);
+
+        connector.Pins.Clear();
+        await TestAsync(adminClient, id);
+        Assert.NotEmpty(connector.Pins);
+        Assert.All(connector.Pins, Assert.Null);
+    }
+
+    // Only the instance's discovery session acts on list changes. An owner's consuming session must not open a 2026-07-28
+    // subscriptions/listen stream: each would hold one more connection to the server per owner for the session's lifetime.
+    [PostgreSqlFact]
+    public async Task OwnersSessionsOpenNoListChangeStream()
+    {
+        var (admin, alice, bob) = (await AccountAsync("mcp-admin", AccountRoles.Administrator), await AccountAsync("mcp-alice", AccountRoles.User),
+            await AccountAsync("mcp-bob", AccountRoles.User));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026);
+        reference.Tools = [McpReferenceServer.Tool("echo")];
+        await using var factory = Host([admin, alice, bob]);
+        using var adminClient = ClientOf(factory, admin);
+        var id = await ServerAsync(adminClient, reference.Url);
+        await TestAsync(adminClient, id);
+        int Listens() => reference.Methods.Count(method => method == "subscriptions/listen");
+        for (var waited = 0; Listens() == 0 && waited < 100; waited++) await Task.Delay(100, Token);
+        Assert.Equal(1, Listens()); // the discovery session's
+
+        var config = (await factory.Services.GetRequiredService<McpStore>().GetConfigAsync(id, Token))!;
+        var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+        foreach (var owner in new[] { alice, bob })
+            Assert.False((await connections.CallAsync(config, owner.Id, "echo", Echo, null, null, Token)).IsError);
+        await Task.Delay(TimeSpan.FromSeconds(1), Token); // a listen is sent in the background right after connecting
+        Assert.Equal(1, Listens());
     }
 
     // Spec 16.3 through the lifecycle's own settlement, so a missing call fails here. A session closed is one a later call has to open again.

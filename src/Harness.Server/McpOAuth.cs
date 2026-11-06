@@ -346,18 +346,19 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
 
     /// <summary>
     /// Completes a sign-in with the authorization response (the callback's or a pasted address's
-    /// query). The flow is consumed by its state first, so a response is used at most once; then the
-    /// SDK validates state and iss and exchanges the code. Returns the signed-in server's id.
+    /// query). The flow is consumed by its state (and, on a server's paste route, that server) first, so
+    /// a response is used at most once and one pasted into the wrong server's route stays usable on its
+    /// own; then the SDK validates state and iss and exchanges the code. Returns the signed-in server's id.
     /// </summary>
     internal async Task<Guid> CompleteAsync(Initiator initiator, Guid? serverId, string? state, string? code, string? issuer, string? error,
         string? errorDescription, CancellationToken token)
     {
         if (string.IsNullOrEmpty(state) || state.Length > 2048)
             throw McpException.InvalidField("state", "The authorization response has no state; paste the complete address from the browser.");
-        var consumed = await ConsumeAsync(initiator, state, token)
-            ?? throw new McpException("sign_in_stale", "This sign-in is unknown or was already used. Start the sign-in again.");
-        if (serverId is { } expected && consumed.ServerId != expected)
-            throw new McpException("sign_in_stale", "This sign-in belongs to another MCP server. Start the sign-in again.");
+        var consumed = await ConsumeAsync(initiator, serverId, state, token)
+            ?? throw new McpException("sign_in_stale", serverId is null
+                ? "This sign-in is unknown or was already used. Start the sign-in again."
+                : "This sign-in is unknown, was already used, or belongs to another MCP server (paste it where it was started).");
         if (!consumed.Current)
             throw new McpException("sign_in_stale", "This sign-in expired (sign-ins last ten minutes). Start it again.");
         // A callback for a server that was changed or replaced since cannot overwrite its credential.
@@ -399,15 +400,17 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
     private sealed record Consumed(Guid Id, Guid ServerId, bool Current, long Revision, long Generation);
 
     // Only its initiating session can use a flow up; for anyone else it does not exist.
-    private async Task<Consumed?> ConsumeAsync(Initiator initiator, string state, CancellationToken token)
+    private async Task<Consumed?> ConsumeAsync(Initiator initiator, Guid? serverId, string state, CancellationToken token)
     {
         await using var connection = await SystemDb.OpenAsync(store.ConnectionString, token);
         await using var command = new NpgsqlCommand("""
             UPDATE mcp_oauth_flows SET consumed_at=clock_timestamp()
             WHERE state_sha256=@state AND initiated_by_user_id=@user AND initiating_session_id=@session AND consumed_at IS NULL
+              AND (@server::uuid IS NULL OR server_id=@server)
             RETURNING id, server_id, expires_at > clock_timestamp(), configuration_revision, credential_generation
             """, connection);
         command.Parameters.AddWithValue("state", Sha256(state));
+        command.Parameters.Add(new NpgsqlParameter("server", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = serverId ?? (object)DBNull.Value });
         command.Parameters.AddWithValue("user", initiator.UserId);
         command.Parameters.AddWithValue("session", initiator.SessionId);
         await using var reader = await command.ExecuteReaderAsync(token);

@@ -9,7 +9,7 @@ internal sealed record McpPromptCommand(Guid ServerId, string ServerName, string
 /// The command source <see cref="CommandSources.Mcp"/>: the prompts of the MCP servers that are on in a
 /// conversation, as turn commands below built-ins and global templates (<see cref="CommandTemplateCatalog"/>),
 /// and their expansion. Prompts are user-triggered, so they follow the server switch, not the per-tool
-/// selection; the owner's <c>offer_prompts</c> switch hides a server's prompts everywhere. Expansion calls
+/// selection; the server's <c>offer_prompts</c> switch (an Administrator's) hides a server's prompts everywhere. Expansion calls
 /// <c>prompts/get</c> (at most <see cref="Timeout"/>) and renders its messages as one delimited user turn;
 /// images, audio and binary resources travel as the turn's attachments.
 /// </summary>
@@ -25,7 +25,7 @@ internal sealed class McpPromptCatalog(McpStore store, McpConnectionManager conn
         var diagnostics = new List<CommandDiagnostic>();
         foreach (var (prompt, completions) in await store.ListConversationPromptsAsync(route.OwnerUserId, route.ConversationId, token))
         {
-            if (prompt.CommandError is { } error || prompt.CommandName is null)
+            if (prompt.CommandError is not null || prompt.CommandName is null)
             {
                 diagnostics.Add(CommandDiagnostic.Error(CommandSources.Mcp, null, prompt.CommandName,
                     $"MCP server '{prompt.ServerName}' prompt '{TextBounds.BoundDiagnostic(prompt.Name, 100)}': {prompt.CommandError}"));

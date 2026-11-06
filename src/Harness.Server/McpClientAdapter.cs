@@ -40,12 +40,14 @@ internal sealed record McpCompletionReference(string Type, string Value);
 
 internal sealed record McpCompletion(IReadOnlyList<string> Values, int? Total, bool HasMore);
 
-/// <param name="ListsChanged">Called when the server reports that its tool or prompt list changed.</param>
+/// <param name="ListsChanged">Called when the server reports that its tool or prompt list changed. Null for a session that acts
+/// on no list change (an owner's consuming session: only the discovery session re-lists), which then registers no handlers and
+/// opens no 2026-07-28 <c>subscriptions/listen</c> stream, so it holds no second connection to the server.</param>
 /// <param name="OAuth">The OAuth hooks of an <c>oauth</c> server's connection, else null.</param>
 /// <param name="InitializationTimeout">The whole connect budget, including an interactive sign-in;
 /// null uses the server's connect timeout.</param>
 internal sealed record McpConnectRequest(McpServerConfig Server, McpStaticCredential? Credential,
-    string? PinnedProtocolVersion, Func<ValueTask> ListsChanged, McpOAuthOptions? OAuth = null,
+    string? PinnedProtocolVersion, Func<ValueTask>? ListsChanged, McpOAuthOptions? OAuth = null,
     TimeSpan? InitializationTimeout = null);
 
 /// <summary>
@@ -55,7 +57,7 @@ internal sealed record McpConnectRequest(McpServerConfig Server, McpStaticCreden
 /// validation, refresh and step-up; Harness supplies the redirect, the client identity, the token
 /// cache, the browser step and scope additions.
 /// </summary>
-/// <param name="Client">The owner's pre-registered client; null lets the SDK use CIMD or registration.</param>
+/// <param name="Client">The client an Administrator pre-registered for the server; null lets the SDK use CIMD or registration.</param>
 /// <param name="ClientMetadataUrl">The CIMD document URL, used only when the authorization server supports it.</param>
 /// <param name="Authorize">The browser step: receives the authorization URL and returns the redirect's
 /// code, state and iss.</param>
@@ -172,7 +174,7 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
             var session = new SdkSession(http);
             session.Client = await McpClient.CreateAsync(transport, ClientOptions(request, request.InitializationTimeout ?? timeout, session),
                 NullLoggerFactory.Instance, token);
-            session.StartListening(request.ListsChanged);
+            if (request.ListsChanged is not null) session.StartListening();
             return session;
         }
         catch
@@ -238,11 +240,13 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         InitializationTimeout = timeout,
         Handlers = new McpClientHandlers
         {
-            NotificationHandlers =
-            [
-                new(NotificationMethods.ToolListChangedNotification, async (_, _) => await request.ListsChanged()),
-                new(NotificationMethods.PromptListChangedNotification, async (_, _) => await request.ListsChanged())
-            ],
+            NotificationHandlers = request.ListsChanged is { } changed
+                ?
+                [
+                    new(NotificationMethods.ToolListChangedNotification, async (_, _) => await changed()),
+                    new(NotificationMethods.PromptListChangedNotification, async (_, _) => await changed())
+                ]
+                : [],
             ElicitationHandler = session.ElicitAsync
         }
     };
@@ -328,7 +332,7 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
 
         // On 2026-07-28 list changes arrive only on a subscriptions/listen stream; legacy sessions
         // deliver them on their own stream to the notification handlers above.
-        internal void StartListening(Func<ValueTask> listsChanged)
+        internal void StartListening()
         {
             var tools = Client.ServerCapabilities.Tools?.ListChanged == true;
             var prompts = Client.ServerCapabilities.Prompts?.ListChanged == true;
