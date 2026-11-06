@@ -138,7 +138,7 @@ internal enum MediaKind { Image, Video, Wav }
 /// <summary>What a file is, as far as compression needs to know, and what an attempt produced.</summary>
 internal sealed record MediaFacts(MediaKind Kind, int Width, int Height, double DurationSeconds, double? FrameRate, bool HasAudio, int Channels, int SampleRate, long Bytes);
 
-/// <summary>One bounded instruction for the sidecar: numbers and names, never paths or argv.</summary>
+/// <summary>One bounded instruction for the execution container: numbers and names, never paths or argv.</summary>
 internal sealed record MediaCompressionAttempt(
     Guid JobId, string Kind, string SourceFormat, string OutputName, int TimeoutSeconds,
     int? Width = null, int? Height = null, int? Quality = null, long? VideoBitsPerSecond = null, int? FramesPerSecond = null,

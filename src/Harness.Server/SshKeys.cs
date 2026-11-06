@@ -9,7 +9,7 @@ using Renci.SshNet.Common;
 /// <summary>
 /// SSH user keys Harness holds for an account (docs/design/ssh-implementation.md section 3). The stored form is
 /// the PEM text SSH.NET reads plus an optional passphrase, encrypted with the credential key; it is never returned,
-/// logged or sent to the execution sidecar.
+/// logged or sent to an owner's execution container.
 /// </summary>
 internal static class SshKeys
 {

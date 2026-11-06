@@ -35,7 +35,7 @@ internal sealed class SshProxyRelay(ILogger<SshProxyRelay> logger) : IAsyncDispo
         internal int Port { get; } = port;
         internal TimeSpan ConnectTimeout { get; } = connectTimeout;
         internal DateTimeOffset Expires { get; } = expires;
-        /// <summary>The sidecar's reason, set before the SOCKS failure reply, so SSH.NET's generic proxy error can be explained.</summary>
+        /// <summary>The execution runtime's reason, set before the SOCKS failure reply, so SSH.NET's generic proxy error can be explained.</summary>
         internal TcpRelay.Failure? Failure { get; set; }
     }
 

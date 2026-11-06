@@ -90,7 +90,7 @@ public sealed class RemoteStorageValidationException(string field, string messag
 /// </summary>
 public static class RemoteStorageValidation
 {
-    /// <summary>The fixed workspace identity: server, sidecar and agent commands all run as 1654.</summary>
+    /// <summary>The fixed workspace identity: server, execution containers and agent commands all run as 1654.</summary>
     public const int WorkspaceUid = 1654;
     public const int WorkspaceGid = 1654;
     public const int MaximumOptions = 16;

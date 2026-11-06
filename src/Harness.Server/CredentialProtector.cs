@@ -8,7 +8,7 @@ using System.Text;
 /// associated data, under a key the operator provisions as a server-only file
 /// (<c>Upstream:CredentialKeyPath</c>: base64 of 32 random bytes, for example a Kubernetes Secret
 /// mounted only into the server container). A database copy or backup therefore does not reveal
-/// credentials, the key never enters the execution sidecar, the database or the environment inherited
+/// credentials, the key never enters an owner's execution container, the database or the environment inherited
 /// by child processes, and no API ever returns a credential. Without a configured key, credentials
 /// cannot be saved or used. Callers own their plaintext format, bounds and failure wording.
 /// </summary>
