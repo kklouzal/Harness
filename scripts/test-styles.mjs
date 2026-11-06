@@ -177,6 +177,7 @@ try {
       need(resolve('borderTopColor', 'var(--color-control-border)'), token(surface), 3, `control border on ${surface}`)
     need(getComputedStyle(document.querySelector('input'), '::placeholder').color, token('color-inset'), 4.5, 'placeholder on field')
     for (const fill of ['color-accent', 'color-accent-hover']) need(token('color-on-accent'), token(fill), 4.5, `on-accent on ${fill}`)
+    for (const text of ['color-danger-zone-title', 'color-danger-zone-text']) need(token(text), token('color-error-surface'), 4.5, `${text} on color-error-surface`)
     return failures
   })
   await check('text and field-boundary tokens meet WCAG AA on every surface', async () => assert.deepEqual(await contrastReport(), []))

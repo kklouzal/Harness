@@ -88,6 +88,11 @@ async function handle(server, route, labels) {
   const reply = (body, status = 200) => { entry.status = status; return route.fulfill({ status, json: body }) }
   const empty = (status = 204) => { entry.status = status; return route.fulfill({ status }) }
   const unsafe = !['GET', 'HEAD'].includes(method)
+  // The session ends elsewhere (expiry, revocation) at the moment this page's logout arrives.
+  if (pathname === '/api/auth/logout' && server.endSessionBeforeLogout) {
+    server.endSessionBeforeLogout = false
+    server.signOut()
+  }
 
   if (!noContext.has(pathname) && server.account && context !== server.context)
     return reply({ error: 'This page belongs to an earlier session. Reload to continue.', code: 'session_context_mismatch' }, 409)
@@ -218,7 +223,7 @@ async function handle(server, route, labels) {
     server.managed = server.managed.map((row) => ({ ...row, state: pathname.endsWith('/disable') ? 'disabled' : 'active' }))
     return empty()
   }
-  if (pathname === '/api/admin/audit') return reply([])
+  if (pathname === '/api/admin/audit') return reply(server.audit ?? [])
   if (pathname === '/api/admin/mail-settings') return reply({ configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null })
   if (pathname === '/api/settings') return reply({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
   if (pathname === '/api/goal-ledger/status') return reply({ mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null, providerReason: null, fallback: null })
@@ -374,6 +379,8 @@ try {
     for (const name of ['Settings', 'Channel Bindings']) assert.equal(await nav(first, name).count(), 0, name)
     await first.goto(`${origin}/#/settings`)
     await first.getByRole('heading', { name: 'Settings requires an Administrator' }).waitFor()
+    // It points to every section this User has.
+    await first.getByText('your own work is under Chat, Cron, Agents, Devices, Memory Wiki, Skill Library and Account.').waitFor()
     await first.goto(`${origin}/#/channel-bindings`)
     await first.getByRole('heading', { name: 'Channel Bindings requires an Administrator' }).waitFor()
     assert.equal(await first.locator('[data-view="settings"]').count(), 0, 'No Settings controller is mounted')
@@ -498,6 +505,7 @@ try {
     await first.waitForFunction(() => [...document.querySelectorAll('.accounts-row textarea')].some((area) => area.value === '192.168.20.0/24'))
     assert.equal(await row.getByRole('button', { name: 'Save allowlist' }).isDisabled(), true)
     await first.getByText('Email recovery (SMTP)').waitFor()
+    assert.equal(server.log.filter((entry) => entry.pathname === '/api/admin/audit').length, 0, 'The audit is read when it is opened')
     await first.locator('.accounts-audit summary').click()
     await first.getByText('No audit events are recorded yet.').waitFor()
   })
@@ -570,6 +578,18 @@ try {
     await row.getByText('Removing its files: waiting (share_still_mounted)').waitFor()
     assert.equal(await row.getByRole('button').count(), 0)
     server.removed = []
+  })
+
+  await check('the audit names the accounts it knows and shows any other by its ID', async () => {
+    const unknown = 'ffffffff-0000-4000-8000-000000000009'
+    server.audit = [{ id: 9, at: stamp, actorUserId: accounts.alice.id, action: 'account.create', targetUserId: unknown, resourceClass: 'account', outcome: 'success' }]
+    await first.reload()
+    await first.getByRole('button', { name: /^Accounts/ }).click()
+    await first.locator('.accounts-audit summary').click()
+    const row = first.locator('.accounts-audit tbody tr')
+    await row.getByRole('cell', { name: 'alice', exact: true }).waitFor()
+    await row.getByRole('cell', { name: unknown, exact: true }).waitFor()
+    server.audit = []
   })
 
   await check('an antiforgery refusal refreshes the token, tells the person, and retries nothing', async () => {
@@ -720,7 +740,10 @@ try {
     await check('signing out after the server already ended the session signs out, without claiming otherwise', async () => {
       await page.getByRole('button', { name: /^Profile/ }).click()
       await page.getByRole('button', { name: 'Sign out', exact: true }).waitFor()
-      isolated.signOut() // Expired or revoked elsewhere: the logout POST is refused, its token now belonging to no session.
+      // Expired or revoked elsewhere just as the person signs out: the logout POST is refused, its token now belonging
+      // to no session. Ending it any earlier lets the page's own next request (a poll, a stream reconnect) end the
+      // session first, which is correct but not what this check is about.
+      isolated.endSessionBeforeLogout = true
       await page.getByRole('button', { name: 'Sign out', exact: true }).click()
       await signInForm(page).waitFor()
       assert.equal(await page.getByText('You are still signed in').count(), 0)

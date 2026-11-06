@@ -380,7 +380,7 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           <label htmlFor="settings-https-companion-hostname">Companion hostname</label>
           <input aria-describedby="settings-https-companion-help" autoCapitalize="none" autoComplete="off" disabled={!httpsAutomation.supported || httpsSaving} id="settings-https-companion-hostname" maxLength={253} placeholder="harness-companion.example.internal" spellCheck={false} type="text" value={httpsCompanionHostname} onChange={(event) => { invalidateHttpsRead(); setHttpsCompanionHostname(event.target.value); setHttpsNotice(null) }} />
           <p className="muted" id="settings-https-companion-help">The DNS name companions connect to. It must differ from the hostname above{companion?.externalAddress ? <>: point its DNS record to the companion proxy address <strong>{companion.externalAddress}</strong></> : ''}. Changing it moves connected companions after each one has verified the new name; the old name keeps working until then, for at most 30 days.</p>
-          {clearingCompanion && <p className="https-warning" role="alert">Saving with this field empty clears the companion hostname. Devices become unavailable, and registered computers cannot reach Harness until a name is saved again.</p>}
+          {clearingCompanion && <p className="warning-notice" role="alert">Saving with this field empty clears the companion hostname. Devices become unavailable, and registered computers cannot reach Harness until a name is saved again.</p>}
           {httpsAutomation.configured && <dl className="https-certificate-details">
             <div><dt>HTTPS address</dt><dd>{httpsAutomation.httpsUrl}</dd></div>
             <div><dt>Certificate expires</dt><dd>{httpsAutomation.notAfter ? new Date(httpsAutomation.notAfter).toLocaleString() : 'Issuing…'}</dd></div>
@@ -411,10 +411,10 @@ function CompanionHttpsStatus({ companion, trust }: { companion: HttpsCompanionS
   if (!companion && !trust) return null
   const transition = transitionRootGeneration(trust)
   return <>
-    {companion?.proxyCertificateStale && <p className="https-warning" role="alert">The companion proxy has not loaded its renewed certificate: devices still report the previous one. Check the harness-companion-proxy Pod’s log.</p>}
-    {trust?.phase === 'blocked' && <p className="https-warning" role="alert">The root replacement is blocked, and the current root stays in use: {trust.failure ?? 'the reason was not reported.'}</p>}
-    {trust?.rotatorFailure && <p className="https-warning" role="alert">The root rotator’s last run failed: {trust.rotatorFailure}</p>}
-    {trust?.rootExpiryWarning && <p className="https-warning" role="alert">The Harness root expires {shownDate(trust.rootNotAfter, 'soon')} and its replacement has not started. The root rotator should have started it.</p>}
+    {companion?.proxyCertificateStale && <p className="warning-notice" role="alert">The companion proxy has not loaded its renewed certificate: devices still report the previous one. Check the harness-companion-proxy Pod’s log.</p>}
+    {trust?.phase === 'blocked' && <p className="warning-notice" role="alert">The root replacement is blocked, and the current root stays in use: {trust.failure ?? 'the reason was not reported.'}</p>}
+    {trust?.rotatorFailure && <p className="warning-notice" role="alert">The root rotator’s last run failed: {trust.rotatorFailure}</p>}
+    {trust?.rootExpiryWarning && <p className="warning-notice" role="alert">The Harness root expires {shownDate(trust.rootNotAfter, 'soon')} and its replacement has not started. The root rotator should have started it.</p>}
     <dl aria-label="Companion and root status" className="https-certificate-details">
       {companion?.hostname && <div><dt>Companion address</dt><dd>{companion.url ?? companion.hostname}{companion.state === 'provisioning' ? ' · certificate provisioning' : ''}{companion.message && companion.state !== 'ready' ? ` · ${companion.message}` : ''}</dd></div>}
       {companion?.previousHostname && <div><dt>Devices moving from</dt><dd>{companion.previousHostname}</dd></div>}

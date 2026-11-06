@@ -195,7 +195,7 @@ export function NodeSelectField({ id, assignment, value, onChange, disabled = fa
     {error && <small className="node-select-note" role="alert">{error}</small>}
     {note && <small className="node-select-note" role="status">{note}</small>}
     {multiUser && !coding && (!restricted
-      ? <p className="node-select-warning" role="alert">{multiUserEveryDeviceWarning}</p>
-      : value !== null && <p className="node-select-warning" role="alert">{multiUserDeviceWarning(chosen?.label ?? 'that computer')}</p>)}
+      ? <p className="warning-notice node-select-warning" role="alert">{multiUserEveryDeviceWarning}</p>
+      : value !== null && <p className="warning-notice node-select-warning" role="alert">{multiUserDeviceWarning(chosen?.label ?? 'that computer')}</p>)}
   </div>
 }

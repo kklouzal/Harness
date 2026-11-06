@@ -28,6 +28,12 @@ export const isAdministrativeView = (view: WorkspaceViewId): boolean => administ
 export const visibleWorkspaceViewIds = (role: 'User' | 'Administrator'): readonly WorkspaceViewId[] =>
   role === 'Administrator' ? workspaceViewIds : workspaceViewIds.filter((view) => !isAdministrativeView(view))
 
+/** Where a User's own work is, as prose ("Chat, Cron and Account"): every view a User has except Help. */
+export function userWorkViewsText(): string {
+  const labels = visibleWorkspaceViewIds('User').filter((view) => view !== 'help').map((view) => workspaceViews[view].label)
+  return labels.length > 1 ? `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)}` : labels.join('')
+}
+
 export const workspaceClasses = {
   frame: 'workspace-frame',
   pane: 'workspace-pane',

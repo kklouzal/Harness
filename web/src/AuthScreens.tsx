@@ -4,7 +4,7 @@ import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import type { CapabilityLink } from './capabilityFragment.ts'
 import { BrandMark } from './icons.tsx'
 
-const PASSWORD_HINT = 'Use at least 15 characters. A long phrase works well.'
+export const PASSWORD_HINT = 'Use at least 15 characters. A long phrase works well.'
 
 export function AuthScreenFrame({ title, children }: { title: string; children: ReactNode }) {
   return <main className="auth-screen">

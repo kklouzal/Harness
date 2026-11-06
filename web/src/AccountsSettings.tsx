@@ -46,7 +46,7 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
     {invitation && <InvitationLink close={() => setInvitation(null)} invitation={invitation} />}
     <CreateAccountForm onCreated={(issued, username) => { setInvitation({ ...issued, username }); void load() }} request={request} />
     <section aria-labelledby="accounts-list-title" className={workspaceClasses.surface}>
-      <WorkspaceSurfaceHeader actions={<CountBadge count={accounts?.length ?? 0} label={`${accounts?.length ?? 0} accounts`} />} title="Accounts" titleId="accounts-list-title" />
+      <WorkspaceSurfaceHeader actions={<CountBadge count={accounts?.length ?? 0} label={`${accounts?.length ?? 0} ${accounts?.length === 1 ? 'account' : 'accounts'}`} />} title="Accounts" titleId="accounts-list-title" />
       {listError && <div className="error" role="alert"><span>{listError}</span><button onClick={() => void load()} type="button">Retry</button></div>}
       {accounts === null && !listError && <p className="muted" role="status">Loading accounts…</p>}
       {accounts?.length === 0 && <p className="muted">No accounts exist yet.</p>}
@@ -58,7 +58,7 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
         </li>)}
       </ul>}
     </section>
-    <AuditList request={request} />
+    <AuditList accounts={accounts} request={request} />
     <MailSettingsForm request={request} />
   </>
 }
@@ -297,7 +297,9 @@ function RemoteRootsForm({ account, request }: { account: ManagedAccount; reques
   </form>
 }
 
-function AuditList({ request }: { request: typeof api }) {
+/** Read when first opened, like an account row's remote roots: most visits to Accounts never look at it. */
+function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null; request: typeof api }) {
+  const [opened, setOpened] = useState(false)
   const [entries, setEntries] = useState<AuditEntry[] | null>(null)
   const [more, setMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -319,11 +321,15 @@ function AuditList({ request }: { request: typeof api }) {
     }
   }, [request])
   useEffect(() => {
+    if (!opened) return
     const abort = new AbortController()
     void read(null, abort.signal)
     return () => abort.abort()
-  }, [read])
-  return <details className={`${workspaceClasses.surface} accounts-audit`}>
+  }, [opened, read])
+  // An account the list names reads as its username; any other (removed, or the list not loaded) by its ID.
+  const usernames = new Map(accounts?.flatMap((account) => 'removed' in account ? [] : [[account.id, account.username] as const]))
+  const who = (id: string | null, none: string) => id === null ? none : usernames.get(id) ?? <code>{id}</code>
+  return <details className={`${workspaceClasses.surface} accounts-audit`} onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }}>
     <summary><strong>Audit</strong> <small className="muted">Who changed what, without content</small></summary>
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void read(null)} type="button">Retry</button></div>}
     {entries === null && !error && <p className="muted" role="status">Loading audit events…</p>}
@@ -335,8 +341,8 @@ function AuditList({ request }: { request: typeof api }) {
         <td data-label="When">{formatLocalDateTime(entry.at)}</td>
         <td data-label="Action"><code>{entry.action}</code></td>
         <td data-label="Outcome">{entry.outcome}</td>
-        <td data-label="Actor"><code>{entry.actorUserId ?? 'system'}</code></td>
-        <td data-label="Target"><code>{entry.targetUserId ?? 'none'}</code></td>
+        <td data-label="Actor">{who(entry.actorUserId, 'system')}</td>
+        <td data-label="Target">{who(entry.targetUserId, 'none')}</td>
       </tr>)}</tbody>
     </table>}
     {more && entries && <div className="form-actions"><button disabled={busy} onClick={() => void read(entries.at(-1)!.id)} type="button">{busy ? 'Loading…' : 'Show older events'}</button></div>}

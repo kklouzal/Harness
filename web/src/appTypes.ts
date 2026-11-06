@@ -544,7 +544,6 @@ export type ConversationGoalLedger = {
     version?: number
     scopeId?: string
     primaryGoalId?: string | null
-    omittedGoalCount?: number
     historyAvailable?: boolean
     focus: string
     goals: GoalLedgerGoal[]

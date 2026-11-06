@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { accountPaths, decodeOwnProfile, decodeOwnSessions, type OwnProfile, type OwnSession } from './accountApi.ts'
 import { ProvidersPanel } from './AccountProviders.tsx'
+import { PASSWORD_HINT } from './AuthScreens.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import type { StorageGovernanceStatus } from './appTypes.ts'
 import {
@@ -93,7 +94,7 @@ function ProfilePanel() {
     <DisplayNameForm current={session.user.displayName} username={session.user.username} role={session.user.role} />
     <ChangePasswordForm username={session.user.username} />
     {session.emailRecovery && <RecoveryEmailForm confirmed={profile?.recoveryEmailConfirmed ?? false} />}
-    <section className="cron-danger-zone">
+    <section className="danger-zone">
       <div><strong>Sign out of this browser</strong><p>Closes this page’s private content in every tab and removes this session’s unsent drafts. Durable work such as cron jobs keeps running.</p>
         {signOutError && <p className="error" role="alert">{signOutError}</p>}</div>
       <button className="danger-button" disabled={signingOut} onClick={() => void signOut()} type="button">{signingOut ? 'Signing out…' : 'Sign out'}</button>
@@ -161,7 +162,7 @@ function ChangePasswordForm({ username }: { username: string }) {
       <label>Current password<input autoComplete="current-password" disabled={busy} onChange={(event) => setCurrent(event.target.value)} required type="password" value={current} /></label>
       <label>New password<input autoComplete="new-password" disabled={busy} onChange={(event) => setNext(event.target.value)} required type="password" value={next} /></label>
       <label>Repeat the new password<input autoComplete="new-password" disabled={busy} onChange={(event) => setRepeat(event.target.value)} required type="password" value={repeat} /></label>
-      <p className="muted">Use at least 15 characters. A long phrase works well.</p>
+      <p className="muted">{PASSWORD_HINT}</p>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="form-actions"><button disabled={busy || !current || !next || !repeat} type="submit">{busy ? 'Changing…' : 'Change password'}</button></div>
     </form>
@@ -227,7 +228,7 @@ function SessionsPanel() {
   }
   const others = sessions?.filter((session) => !session.current).length ?? 0
   return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface}>
-    <WorkspaceSurfaceHeader actions={<CountBadge count={sessions?.length ?? 0} label={`${sessions?.length ?? 0} active sessions`} />}
+    <WorkspaceSurfaceHeader actions={<CountBadge count={sessions?.length ?? 0} label={`${sessions?.length ?? 0} active ${sessions?.length === 1 ? 'session' : 'sessions'}`} />}
       description="Ending a session signs out that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
     {sessions === null && !error && <p className="muted" role="status">Loading sessions…</p>}
