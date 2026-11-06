@@ -23,6 +23,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Browser automation](browser.md) | Native Playwright actions, sessions, local pages, lifecycle, and security. |
 | [Media](media.md) | Attachments, speech, image generation, image/video model input, and UI previews. |
 | [Notifications](notifications.md) | Attention state, question reminders, Web Push setup, and troubleshooting. |
+| [SSH hosts](ssh.md) | Devices → SSH: Harness-held keys, host-key pinning, the `ssh` tool's fleet runs and inventory frame, and the relay through the owner's Pod. |
 | [Native desktop companion](companion.md) | Device identity and certificates, the companion proxy, enrollment and renewal, the device router, updates, and root lifecycle. |
 | [Development](development.md) | Repository map, supported toolchain, test isolation, and documentation maintenance. |
 | [HTTP and event API](api.md) | Public route catalogue, request contracts, errors, and SSE integration. |

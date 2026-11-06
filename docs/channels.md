@@ -51,6 +51,12 @@ when actually available; stable IDs remain authoritative. A missing/failed roste
 is shown as unavailable, not an empty room. The page polls lightweight participant
 metadata while visible instead of downloading full voice transcripts.
 
+### Tools per binding
+
+The binding form's **Tools** section lists every built-in tool, grouped, with a checkbox each. All are on for a new binding. An Administrator switches individual tools off for that binding, for example `exec`, `ssh` or the device tools on a voice channel that other people talk to. Harness stores the tools that are off (`disabledTools`), so a tool added in a later release starts on.
+
+A run takes the binding's set when it is claimed (`runs.disabled_tools`), as it takes its node selection, so a change applies from the next run. A sub-conversation takes its binding's set, and a subagent child takes its parent run's set, so delegating cannot reach a switched-off tool. Those tools are left out of the catalog and are also refused at dispatch (`policy: "channel_tools"`), because a model can name a tool it was not offered. MCP tools are not in this list: the bound conversation's MCP selection controls them. The groups and labels come from `GET /api/channel-bindings/tools`.
+
 Drafts and pending saves remain owned while switching pages; an intentional new
 binding draft also survives directory refreshes. Choosing another account for a
 new draft resets its address/editor. Write-only credential drafts are cleared

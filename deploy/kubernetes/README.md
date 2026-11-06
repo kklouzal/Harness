@@ -435,14 +435,14 @@ directories so nothing writes a local copy.
 
 ## GitHub upstream credential key
 
-Project upstream tokens are stored encrypted in PostgreSQL under a key that only the server container mounts, from the optional Secret `harness-upstream-credential-key` (file `credential-key`, mode `0440`, group `1654`). Create it once before entering tokens; never commit it to this manifest:
+Project upstream tokens and [SSH private keys](../../docs/ssh.md) are stored encrypted in PostgreSQL under a key that only the server container mounts, from the optional Secret `harness-upstream-credential-key` (file `credential-key`, mode `0440`, group `1654`). Create it once before entering tokens; never commit it to this manifest:
 
 ```bash
 kubectl -n harness create secret generic harness-upstream-credential-key \
   --from-literal=credential-key="$(openssl rand -base64 32)"
 ```
 
-Without the Secret the server starts normally and upstreams work for public repositories (fetch only). Back the key up with the database: replacing it makes saved tokens unreadable until they are re-entered. The server needs outbound HTTPS to `github.com` and `api.github.com`. See the [feature guide](../../docs/upstream.md).
+Without the Secret the server starts normally and upstreams work for public repositories (fetch only); Devices → SSH cannot create keys. Back the key up with the database: replacing it makes saved tokens unreadable until they are re-entered. The server needs outbound HTTPS to `github.com` and `api.github.com`. See the [feature guide](../../docs/upstream.md).
 
 ## MCP server egress
 
