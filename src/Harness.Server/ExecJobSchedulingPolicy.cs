@@ -2,8 +2,8 @@ using System.Globalization;
 using System.Text.Json;
 using Npgsql;
 
-// Admission limits share the execution sidecar's cgroup ceiling; they reserve
-// scheduler slots, not CPU, memory, or application-level service readiness.
+// Installation-wide admission limits: they bound the node's aggregate background load across every owner's Pod
+// (multi-user design, capacity), not one Pod's, and reserve scheduler slots, not CPU, memory, or service readiness.
 internal sealed record ExecJobSchedulingPolicy(
     int FiniteConcurrency, int ServiceConcurrency, int MaxQueued, int MaxOutstandingPerOwner)
 {
