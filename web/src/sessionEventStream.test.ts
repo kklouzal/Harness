@@ -35,6 +35,19 @@ test('one oversized event ends the connection instead of growing without bound',
   assert.throws(() => feed(`data: ${'x'.repeat(32)}`), /exceeded/)
   const lines = createEventStreamParser(() => assert.fail('nothing completes'), 16)
   assert.throws(() => { for (let index = 0; index < 8; index += 1) lines('data: xxxx\n') }, /exceeded/)
+  const pieces = createEventStreamParser(() => assert.fail('nothing completes'), 16)
+  assert.throws(() => { for (const character of `data: ${'x'.repeat(32)}`) pieces(character) }, /exceeded/)
+})
+
+test('a line that arrives over many chunks is one line, whatever ends it', () => {
+  const value = 'x'.repeat(5_000)
+  for (const end of ['\n', '\r', '\r\n']) {
+    const events: Array<{ data: string }> = []
+    const feed = createEventStreamParser((event) => events.push(event))
+    const stream = `event: snapshot${end}data: ${value}${end}${end}data: next${end}${end}`
+    for (let index = 0; index < stream.length; index += 97) feed(stream.slice(index, index + 97))
+    assert.deepEqual(events.map((event) => event.data), [value, 'next'], JSON.stringify(end))
+  }
 })
 
 function stream() {
