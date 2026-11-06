@@ -168,6 +168,32 @@ public sealed class SchemaVersionFourPostgreSqlTests
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }
 
+    // Schema 4 removed the conversion code for older shapes, so an older database (or one from before version records) is
+    // refused untouched instead of being stamped current; a newer one is a newer build's and is not stamped back.
+    [PostgreSqlFact]
+    public async Task MigrationRefusesSchemasItCannotConvertAndChangesNothing()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var configuration = PostgresTestSupport.Configuration(schema.ConnectionString, $"schema4-refuse-{Guid.NewGuid():N}", "Refuse");
+        await TestDatabase.InitializeAsync(configuration, token);
+        var cs = schema.ConnectionString;
+
+        foreach (var version in new[] { 2, DatabaseInitializer.SchemaVersion + 1 })
+        {
+            await ExecuteAsync(cs, "UPDATE harness_schema_version SET version = @version", ("version", version));
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => DatabaseInitializer.MigrateAsync(configuration, token));
+            Assert.Contains($"schema version is {version},", refused.Message, StringComparison.Ordinal);
+            Assert.Equal(version, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        }
+
+        await ExecuteAsync(cs, "DROP TABLE harness_schema_version");
+        var unversioned = await Assert.ThrowsAsync<InvalidOperationException>(() => DatabaseInitializer.MigrateAsync(configuration, token));
+        Assert.Contains("schema version is absent", unversioned.Message, StringComparison.Ordinal);
+        Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass('harness_schema_version') IS NOT NULL"));
+    }
+
     // The schema's shape, independent of its name and of column numbers that dropped columns leave behind.
     private static async Task<string[]> CatalogAsync(string connectionString)
     {

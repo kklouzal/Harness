@@ -3623,6 +3623,26 @@ internal sealed class DatabaseInitializer(
         return 0;
     }
 
+    // The oldest schema this migration converts. Schema 4 removed the code for older shapes (review/whole-audit-20261106/
+    // schema-r2.md S-SCAF), so an older database would be stamped current while still holding them.
+    internal const int OldestMigratableSchemaVersion = 3;
+
+    // A fresh schema (no version record and no tables), or one from OldestMigratableSchemaVersion up to this build's. A
+    // database without a version record but with tables predates versioning; a newer one belongs to a newer build.
+    private static async Task RequireMigratableAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT CASE WHEN to_regclass('harness_schema_version') IS NOT NULL THEN (SELECT version FROM harness_schema_version)
+                        WHEN to_regclass('conversations') IS NULL THEN 0 END
+            """, connection, transaction);
+        var found = await command.ExecuteScalarAsync(cancellationToken);
+        if (found is int version && (version == 0 || version is >= OldestMigratableSchemaVersion and <= SchemaVersion)) return;
+        throw new InvalidOperationException(found is int newer && newer > SchemaVersion
+            ? $"The database schema version is {newer}, newer than this build's {SchemaVersion}; nothing was migrated."
+            : $"The database schema version is {(found is int older ? older : "absent")}, older than {OldestMigratableSchemaVersion}, "
+              + $"which this build cannot migrate; nothing was migrated. Migrate it with a schema-{OldestMigratableSchemaVersion} release first.");
+    }
+
     // Serialized by one advisory lock, so a repeated job cannot interleave with another.
     private const long MigrationLockKey = 0x48524E534D494752; // "HRNSMIGR"
 
@@ -3640,6 +3660,7 @@ internal sealed class DatabaseInitializer(
             guard.Parameters.AddWithValue("key", MigrationLockKey);
             await guard.ExecuteNonQueryAsync(cancellationToken);
         }
+        await RequireMigratableAsync(connection, transaction, cancellationToken);
         await using var command = new NpgsqlCommand(BootstrapSql, connection, transaction);
         var runtimeDefaults = RuntimeSettingsDefaults.FromConfiguration(configuration);
         command.Parameters.AddWithValue(
