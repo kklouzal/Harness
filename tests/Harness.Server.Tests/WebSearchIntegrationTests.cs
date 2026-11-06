@@ -30,7 +30,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         using var search = new WebSearchServiceTests.Fixture();
         try
         {
-            await search.Service.UpdateAsync(fixture.UserId, new(Guid.Empty, true, "moderate", "US", "en", "replace", WebSearchServiceTests.Fixture.Key), TestContext.Current.CancellationToken);
+            await search.Service.UpdateAsync(new(Guid.Empty, true, "moderate", "US", "en", "replace", WebSearchServiceTests.Fixture.Key), TestContext.Current.CancellationToken);
             if (transportCancellation) search.Response = (_, _) => throw new TaskCanceledException("PRIVATE_PROVIDER_ERROR");
             else if (fail) search.Response = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
             { Content = new StringContent(WebSearchServiceTests.Fixture.Key + " PRIVATE_PROVIDER_ERROR") });

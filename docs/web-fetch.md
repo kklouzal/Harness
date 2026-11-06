@@ -61,7 +61,7 @@ The converter is project-owned. No existing dependency parses HTML (Markdig conv
 
 ## Cache
 
-In-memory only, 15 minutes, at most 32 pages or 8 Mi characters of converted text. The key is the owner plus the URL without its fragment, so `start` pages share one snapshot and owners never share entries. Failures are not cached. `refresh: true` fetches again and replaces the entry.
+In-memory only, 15 minutes of elapsed (monotonic) time, so a wall-clock step neither extends nor shortens it; at most 32 pages or 8 Mi characters of converted text. The key is the owner plus the URL without its fragment, so `start` pages share one snapshot and owners never share entries. Failures are not cached. `refresh: true` fetches again and replaces the entry.
 
 ## Failures
 

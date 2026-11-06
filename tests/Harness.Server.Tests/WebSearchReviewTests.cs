@@ -243,7 +243,7 @@ public sealed class WebSearchReviewTests
         var failure = await Assert.ThrowsAsync<IOException>(() => f.Store.ReadAndUseAsync<bool>(_ => throw original, f.Token));
         Assert.Same(original, failure);
         Assert.Equal(saved.Settings.Revision, (await f.Store.ReadAsync(f.Token)).Revision);
-        Assert.True((await f.Service.UpdateAsync(f.Owner, new(saved.Settings.Revision, true, "strict", "US", "en"), f.Token)).Settings.Enabled);
+        Assert.True((await f.Service.UpdateAsync(new(saved.Settings.Revision, true, "strict", "US", "en"), f.Token)).Settings.Enabled);
     }
 
     [Fact]
@@ -252,8 +252,7 @@ public sealed class WebSearchReviewTests
         using var f = new WebSearchServiceTests.Fixture();
         await f.Configure();
         await f.Service.ExecuteAsync(f.Owner, new("q"), f.Token);
-        await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner,
-            new(Guid.Empty, false, "moderate", "US", "en", "remove"), f.Token));
+        await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(new(Guid.Empty, false, "moderate", "US", "en", "remove"), f.Token));
         using var result = JsonDocument.Parse(await f.Service.ExecuteAsync(f.Owner, new("q"), f.Token));
         Assert.True(result.RootElement.GetProperty("cached").GetBoolean());
         Assert.Equal(1, f.Calls);

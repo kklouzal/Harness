@@ -42,7 +42,7 @@ internal sealed class WebFetchService : IDisposable
     private readonly TimeSpan _operationTimeout;
     private readonly SemaphoreSlim _active = new(MaximumConcurrent, MaximumConcurrent);
     private readonly object _sync = new();
-    private readonly Dictionary<string, WebFetchDocument> _cache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CacheEntry> _cache = new(StringComparer.Ordinal);
     private long _cacheChars;
     private int _waiting;
 
@@ -353,8 +353,8 @@ internal sealed class WebFetchService : IDisposable
     {
         lock (_sync)
         {
-            if (!_cache.TryGetValue(key, out var document)) return null;
-            if (_clock.GetUtcNow() - document.FetchedAt < CacheLifetime) return document;
+            if (!_cache.TryGetValue(key, out var entry)) return null;
+            if (_clock.GetElapsedTime(entry.StoredAt) < CacheLifetime) return entry.Document;
             Remove(key);
             return null;
         }
@@ -364,23 +364,26 @@ internal sealed class WebFetchService : IDisposable
     {
         lock (_sync)
         {
-            var now = _clock.GetUtcNow();
-            foreach (var expired in _cache.Where(item => now - item.Value.FetchedAt >= CacheLifetime)
+            foreach (var expired in _cache.Where(item => _clock.GetElapsedTime(item.Value.StoredAt) >= CacheLifetime)
                          .Select(item => item.Key).ToArray())
                 Remove(expired);
             Remove(key);
             while (_cache.Count > 0 && (_cache.Count >= MaximumCacheEntries
                                         || _cacheChars + document.Content.Length > MaximumCacheChars))
-                Remove(_cache.MinBy(item => item.Value.FetchedAt).Key);
-            _cache[key] = document;
+                Remove(_cache.MinBy(item => item.Value.StoredAt).Key);
+            _cache[key] = new(document, _clock.GetTimestamp());
             _cacheChars += document.Content.Length;
         }
     }
 
     private void Remove(string key)
     {
-        if (_cache.Remove(key, out var old)) _cacheChars -= old.Content.Length;
+        if (_cache.Remove(key, out var old)) _cacheChars -= old.Document.Content.Length;
     }
+
+    // StoredAt is a monotonic timestamp (TimeProvider.GetTimestamp): a wall-clock step neither extends nor
+    // shortens the 15-minute lifetime. FetchedAt stays wall time, for the result's fetched_at.
+    private sealed record CacheEntry(WebFetchDocument Document, long StoredAt);
 
     public void Dispose()
     {
