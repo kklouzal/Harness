@@ -171,26 +171,15 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         int? deviceCaptureRetentionDays = null);
 }
 
-internal sealed class RuntimeSettingsStore(IConfiguration configuration, RuntimeSettingsDefaults defaults) : IRuntimeSettingsStore
+internal sealed class RuntimeSettingsStore(IConfiguration configuration) : IRuntimeSettingsStore
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
+    // DatabaseInitializer seeds the single row before any reader starts, and nothing deletes it, so a read only reads.
     public async Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default)
     {
         const string sql = """
-            INSERT INTO runtime_settings (
-                singleton, reserved_completion_tokens,
-                foreground_exec_timeout_seconds, background_exec_timeout_seconds,
-                interactive_session_limit,
-                archive_summary_target_characters, recent_summary_target_characters)
-            VALUES (
-                TRUE, @default_reserved_completion_tokens,
-                @default_foreground_exec_timeout_seconds, @default_background_exec_timeout_seconds,
-                @default_interactive_session_limit,
-                @default_archive_summary_target_characters, @default_recent_summary_target_characters)
-            ON CONFLICT (singleton) DO NOTHING;
-
             SELECT reserved_completion_tokens, foreground_exec_timeout_seconds,
                    background_exec_timeout_seconds, interactive_session_limit,
                    archive_summary_target_characters,
@@ -204,16 +193,10 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
 
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("default_reserved_completion_tokens", defaults.ReservedCompletionTokens);
-        command.Parameters.AddWithValue("default_foreground_exec_timeout_seconds", defaults.ForegroundExecTimeoutSeconds);
-        command.Parameters.AddWithValue("default_background_exec_timeout_seconds", defaults.BackgroundExecTimeoutSeconds);
-        command.Parameters.AddWithValue("default_interactive_session_limit", defaults.InteractiveSessionLimit);
-        command.Parameters.AddWithValue("default_archive_summary_target_characters", defaults.ArchiveSummaryTargetCharacters);
-        command.Parameters.AddWithValue("default_recent_summary_target_characters", defaults.RecentSummaryTargetCharacters);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
-            throw new InvalidOperationException("Runtime settings initialization returned no record.");
+            throw new InvalidOperationException("The runtime settings row is missing; database initialization seeds it.");
         }
         return Read(reader);
     }

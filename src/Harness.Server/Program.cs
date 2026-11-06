@@ -60,7 +60,6 @@ builder.Services.AddSingleton<ServerRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton<ProviderRetirementProcessor>();
 builder.Services.AddHostedService<ProviderMaintenanceWorker>();
-builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 // The coding store is the execution-root source: a conversation with a coding row runs in its
 // worktree, every other conversation in its agent workspace.

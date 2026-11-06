@@ -89,7 +89,7 @@ public sealed class RuntimeSettingsTests
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         await EnsureSchema(connectionString);
         var configuration = PostgresTestSupport.Configuration(connectionString, "settings-test", "Settings Test");
-        var store = new RuntimeSettingsStore(configuration, new RuntimeSettingsDefaults(4096));
+        var store = new RuntimeSettingsStore(configuration);
         var original = await store.GetAsync();
         var value = original.ReservedCompletionTokens == 2048 ? 2049 : 2048;
         var updated = await store.UpdateAsync(value, 1200, 7200, 5, 2048, 4096, 12000, original.Revision);
