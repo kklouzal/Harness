@@ -576,25 +576,30 @@ internal sealed partial class MemoryStore
     private readonly IProviderRegistryReader _providerRegistry;
     private readonly ProviderAdapterCatalog _providerAdapters;
 
+    private readonly MemoryIndexWakeSignal? _indexWake;
+
     [ActivatorUtilitiesConstructor]
     public MemoryStore(
         IConfiguration configuration,
         IProviderRegistryReader providerRegistry,
-        ProviderAdapterCatalog providerAdapters)
+        ProviderAdapterCatalog providerAdapters,
+        MemoryIndexWakeSignal? indexWake = null)
         : this(configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."),
-            providerRegistry, providerAdapters)
+            providerRegistry, providerAdapters, indexWake)
     {
     }
 
     internal MemoryStore(
         string connectionString,
         IProviderRegistryReader providerRegistry,
-        ProviderAdapterCatalog providerAdapters)
+        ProviderAdapterCatalog providerAdapters,
+        MemoryIndexWakeSignal? indexWake = null)
     {
         _connectionString = connectionString;
         _providerRegistry = providerRegistry;
         _providerAdapters = providerAdapters;
+        _indexWake = indexWake;
     }
 
     private int _embeddingSpaceVerificationRequested;
@@ -634,7 +639,10 @@ internal sealed partial class MemoryStore
             // A served width other than the configured one is the same direct evidence
             // the index worker uses to verify the embedding space promptly.
             if (exception is EmbeddingDimensionMismatchException)
+            {
                 Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
+                _indexWake?.Signal();
+            }
             throw unavailable;
         }
         var vector = ToVectorLiteral(queryEmbedding);
@@ -1514,10 +1522,12 @@ internal sealed class MemoryIndexWakeSignal : CoalescingWakeSignal;
 
 /// <summary>
 /// Embeds queued index jobs and runs the backfill sweep. Jobs are trigger-written by message and attachment changes,
-/// which wake this worker through DurableConversationChangeSignals; the retry and recovery endpoints, embedding
-/// configuration changes and Dream page retraction signal it directly. Without work it waits for a signal, at most
-/// until the earliest job in retry backoff or the next embedding-space verification is due, and at most
-/// <see cref="IdleFallback"/>; while a backfill sweep is incomplete it repeats every <see cref="ActiveInterval"/>.
+/// which wake this worker through DurableConversationChangeSignals; the retry and recovery endpoint, embedding-default
+/// changes and a recall's width mismatch (a verification request) signal it directly. Without work it waits for a
+/// signal, at most until the earliest job in retry backoff or the next embedding-space verification is due, and at most
+/// <see cref="IdleFallback"/>, which bounds the unsignalled rest: jobs re-queued when Dream retracts a page a rewind
+/// invalidated, leases that expire after a crash, and changes made outside this process. While a backfill sweep is
+/// incomplete it repeats every <see cref="ActiveInterval"/>.
 /// </summary>
 internal sealed class MemoryIndexWorker(
     MemoryStore memoryStore,

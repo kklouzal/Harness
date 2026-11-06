@@ -204,6 +204,36 @@ public sealed partial class GoalLedgerDynamicWorkerTests
         finally { await worker.StopAsync(CancellationToken.None); }
     }
 
+    // Evidence the provider-load gate deferred sits before its owner's rotation cursor. The pass after the recheck
+    // delay scans past the cursor and finds nothing, so it rescans at the active interval, not the idle fallback.
+    [PostgreSqlFact]
+    public async Task EvidenceDeferredByProviderLoadIsRescannedAtTheActiveIntervalAfterTheRecheck()
+    {
+        await using var fixture = await Fixture.CreateAsync(ProviderTypes.TensorFold);
+        var snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":1}}""";
+        var clock = new TensorFoldServerStatsTests.ManualClock();
+        var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(snapshot));
+        var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(stats,
+            NullLogger<TensorFoldServerStatsReader>.Instance, clock), NullLogger<BackgroundProviderLoadGate>.Instance, clock);
+        var time = new GoalLedgerRefreshSessionTests.ManualTimeProvider();
+        using var worker = fixture.CreateWorker(ActiveMode(), time, gate, WorkerWake.NeverPoll);
+        var token = TestContext.Current.CancellationToken;
+        await worker.StartAsync(token);
+        try
+        {
+            await WaitUntil(() => Task.FromResult(time.Due == BackgroundProviderLoadGate.RecheckDelay), token);
+            Assert.Equal(0, fixture.Plugin.Calls);
+            snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":0}}""";
+            clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
+            time.Advance(BackgroundProviderLoadGate.RecheckDelay);
+            await WaitUntil(() => Task.FromResult(time.Due is not null && time.Due > BackgroundProviderLoadGate.RecheckDelay), token);
+            Assert.Equal(BackgroundProviderLoadGate.RecheckDelay + GoalLedgerPendingWorker.ActiveInterval, time.Due);
+            time.Advance(GoalLedgerPendingWorker.ActiveInterval);
+            await WaitUntil(() => Task.FromResult(fixture.Plugin.Calls == 1), token);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
     // Evidence waiting only for its conversation's run keeps the active cadence: the run's end, here a bare update with
     // no signal (as from a trigger), is picked up within it.
     [PostgreSqlFact]

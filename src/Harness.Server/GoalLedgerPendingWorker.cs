@@ -59,6 +59,9 @@ internal sealed class GoalLedgerPendingWorker(
     private bool runBlocked;
     // Observation was disabled at this pass; enabling it is a runtime-settings read, rechecked at the active interval.
     private bool observerDisabled;
+    // An owner's scan this pass started after its cursor and found nothing: the scopes before the cursor (one deferred
+    // by provider load or a storage failure, say) are rescanned at the active interval, as they were by the 2 s poll.
+    private bool rotationWrapped;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -75,7 +78,7 @@ internal sealed class GoalLedgerPendingWorker(
                     failureDelay = TimeSpan.FromSeconds(2);
                     if (progressed) await Task.Yield();
                     else if (loadDeferred) await Task.Delay(BackgroundProviderLoadGate.RecheckDelay, timeProvider, stoppingToken);
-                    else await wakeSignal.WaitIdleAsync(runBlocked || observerDisabled ? ActiveInterval : IdleFallback,
+                    else await wakeSignal.WaitIdleAsync(runBlocked || observerDisabled || rotationWrapped ? ActiveInterval : IdleFallback,
                         ActiveInterval, timeProvider, stoppingToken);
                 }
                 catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
@@ -94,14 +97,17 @@ internal sealed class GoalLedgerPendingWorker(
     {
         loadDeferred = false;
         runBlocked = false;
+        rotationWrapped = false;
         observerDisabled = !await observer.EnabledAsync(token);
         if (observerDisabled) return false;
         foreach (var owner in ownerRotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, token)))
         {
-            var (work, blocked) = await ReadPendingAsync(connectionString, owner, afterScopes.GetValueOrDefault(owner), token);
+            var after = afterScopes.GetValueOrDefault(owner);
+            var (work, blocked) = await ReadPendingAsync(connectionString, owner, after, token);
             runBlocked |= blocked;
             if (work is null)
             {
+                rotationWrapped |= after != Guid.Empty;
                 afterScopes.Remove(owner);
                 continue;
             }

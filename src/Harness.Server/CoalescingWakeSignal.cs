@@ -4,6 +4,8 @@ internal abstract class CoalescingWakeSignal : IDisposable
 
     internal void Signal()
     {
+        // Already pending: the common case for frequent producers, without the exception Release would throw.
+        if (_pending.CurrentCount != 0) return;
         try
         {
             _pending.Release();
