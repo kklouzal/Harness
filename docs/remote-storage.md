@@ -33,7 +33,7 @@ the share at the project path:
   get `EACCES` at the project path instead of writing a local tree that would split the history.
   The helper refuses to mount over a project directory that already has local content.
 - Renames between the share and local storage fail with `EXDEV`; temporary files must be created
-  on the mount they are published into. The file tools stage in
+  on the mount they are published into. The file tools and `node_copy` stage in
   `projects/<id>/worktrees/.harness-staging`, which is on the share
   ([file publication](execution.md#output-and-file-operations)), and retired attachment copies are
   quarantined in `projects/<id>/worktrees/.harness-retirements` beside it

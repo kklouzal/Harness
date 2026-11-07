@@ -91,8 +91,11 @@ internal sealed partial class NodeRunSession
     }
 
     // Atomic within the workspace, without following links. An existing file is replaced only against
-    // its expected digest, matching file.write on a device.
-    private static async Task<string?> PublishToWorkspaceAsync(string local, string relativePath, string? expectedSha256, string workspace, CancellationToken cancellationToken)
+    // its expected digest, matching file.write on a device. The bytes are prepared in the workspace's
+    // publication staging (WorkspaceFileSystem.OpenPublicationStaging), which no workspace writer can
+    // reach, so the published file is exactly the copy the receipt reports. beforePublish is a test seam.
+    internal static async Task<string?> PublishToWorkspaceAsync(string local, string relativePath, string? expectedSha256, string workspace,
+        CancellationToken cancellationToken, Func<Task>? beforePublish = null)
     {
         if (Path.IsPathFullyQualified(relativePath)) return WorkspacePathNormalization.OutsideWorkspaceMessage(workspace);
         using var parent = WorkspaceFileSystem.OpenParent(workspace, relativePath, createParents: true);
@@ -107,12 +110,13 @@ internal sealed partial class NodeRunSession
             return $"{relativePath} already exists on Harness; nothing was copied. Pass expected_sha256 {current} to replace it.";
         if (expectedSha256 is not null && current != expectedSha256)
             return $"{relativePath} on Harness has digest {current ?? "(absent)"}, not expected_sha256; nothing was copied.";
-        var temporary = $".node-copy-{Guid.NewGuid():N}";
+        using var staging = WorkspaceFileSystem.OpenPublicationStaging(workspace);
+        var temporary = WorkspaceFileSystem.NewStagingName();
         Exception? failure = null;
         var published = false;
         try
         {
-            await using (var output = parent.CreateNewFile(temporary, bufferSize: 256 * 1024))
+            await using (var output = staging.CreateNewFile(temporary, bufferSize: 256 * 1024))
             {
                 await using (var input = File.OpenRead(local))
                     await input.CopyToAsync(output, cancellationToken);
@@ -123,8 +127,14 @@ internal sealed partial class NodeRunSession
                     WorkspaceFileSystem.DirectoryHandle.PreserveMode(replaced, output);
                 }
             }
+            if (beforePublish is not null) await beforePublish();
             // Replaces only what was checked above: a file that appeared since is a conflict, not a casualty.
-            parent.Publish(temporary, parent.FileName, overwrite: current is not null);
+            try { parent.PublishFrom(staging, temporary, overwrite: current is not null); }
+            catch (IOException exception) when (current is null && WorkspaceFileSystem.IsAlreadyExists(exception))
+            {
+                failure = exception;
+                return $"{relativePath} appeared on Harness while it was being copied; nothing was copied.";
+            }
             published = true;
         }
         catch (Exception exception)
@@ -134,7 +144,7 @@ internal sealed partial class NodeRunSession
         }
         finally
         {
-            WorkspaceFileSystem.CleanupTemporaryFile(parent, temporary, failure, published);
+            WorkspaceFileSystem.CleanupTemporaryFile(staging, temporary, failure, published);
         }
         return null;
     }

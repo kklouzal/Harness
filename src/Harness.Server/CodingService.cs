@@ -369,14 +369,24 @@ internal sealed class CodingService(
         using var info = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
             [.. ExecutionRootLayout.ProjectSegments(projectId), ExecutionRootLayout.RepositoryDirectory]);
         using var directory = info.EnsureDirectory("info", "repository info");
+        // repo.git/info is granted to no sandbox (only Harness-chosen git runs there), so a temporary beside the
+        // destination cannot be substituted.
         var temporary = $".exclude-{Guid.NewGuid():N}";
-        using (var stream = directory.CreateNewFile(temporary))
+        try
         {
-            stream.Write(Encoding.UTF8.GetBytes(
-                "# Harness runtime directories (not project content)\n" + string.Join('\n', GitEngine.ExcludedRuntimePatterns) + "\n"));
-            stream.Flush(flushToDisk: true);
+            using (var stream = directory.CreateNewFile(temporary))
+            {
+                stream.Write(Encoding.UTF8.GetBytes(
+                    "# Harness runtime directories (not project content)\n" + string.Join('\n', GitEngine.ExcludedRuntimePatterns) + "\n"));
+                stream.Flush(flushToDisk: true);
+            }
+            directory.Replace(temporary, "exclude");
         }
-        directory.Publish(temporary, "exclude", overwrite: true);
+        catch (Exception failure)
+        {
+            WorkspaceFileSystem.CleanupTemporaryFile(directory, temporary, failure);
+            throw;
+        }
     }
 
     private async Task<Guid?> AnyAgentAsync(Guid ownerUserId, CancellationToken cancellationToken)
