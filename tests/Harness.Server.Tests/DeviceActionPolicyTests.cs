@@ -1044,6 +1044,12 @@ public sealed class DeviceActionPolicyTests
     [InlineData("windows", "pwsh", "New-Alias -Name x -Value Stop-Computer -Scope Global", "catastrophic")]
     [InlineData("windows", "pwsh", "Set-Alias x $command", "catastrophic")]
     [InlineData("windows", "pwsh", "Set-Alias x Get-ChildItem", "")]
+    // The Alias: drive defines aliases too (review/whole-audit-20261106/D13-residual.md; before, these ran freely).
+    [InlineData("windows", "pwsh", "New-Item alias:x -Value Remove-Item", "delete")]
+    [InlineData("windows", "pwsh", @"Set-Item -Path Alias:\x -Value rd", "delete")]
+    [InlineData("windows", "pwsh", "ni -Path 'alias:off' -Value Stop-Computer", "catastrophic")]
+    [InlineData("windows", "pwsh", "New-Item alias:x -Value $command", "catastrophic")]
+    [InlineData("windows", "pwsh", "Set-Item alias:ll Get-ChildItem", "")]
     [InlineData("windows", "cmd", @"doskey x=rmdir /s /q C:\Users\ann\Documents", "delete")]
     [InlineData("windows", "cmd", "doskey ls=dir $*", "")]
     public void AliasesAreReadWhereTheyAreDefined(string os, string shell, string command, string expected) =>
