@@ -251,11 +251,14 @@ internal sealed class ChannelInboxStore(
         return null;
     }
 
+    // Prepared, as the outbox's poll statements are: an idle pass claims for every channel owner every two seconds, and
+    // planning the claim (1.3 ms) costs about twenty times running it.
     private async Task<ChannelInboundReceipt?> ClaimAsync(Guid owner, CancellationToken cancellationToken, string sql = ClaimSql)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner);
+        await command.PrepareAsync(cancellationToken);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(
@@ -1546,6 +1549,9 @@ internal sealed class ChannelOutboxStore(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
+    // The idle pass runs these and the claim each second for every channel owner, and planning each (1.5-6 ms) costs more
+    // than running it (0.1-0.5 ms), so they run prepared: after five executions on a pooled connection PostgreSQL keeps
+    // their generic plan (review/whole-audit-20261106/last.md).
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
     private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
     private readonly OwnerRotation _rotation = new();
@@ -1597,6 +1603,7 @@ internal sealed class ChannelOutboxStore(
             await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
             await using var command = new NpgsqlCommand(_projectResponsesSql, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);
+            await command.PrepareAsync(cancellationToken);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             due |= await reader.ReadAsync(cancellationToken)
                 && (reader.GetBoolean(0) || reader.GetBoolean(1));
@@ -1623,6 +1630,7 @@ internal sealed class ChannelOutboxStore(
             await using var command = new NpgsqlCommand(_presentationSelectSql, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("maximum_age", MaximumReplyAge);
+            await command.PrepareAsync(cancellationToken);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
                 source = new(
@@ -2165,34 +2173,48 @@ internal sealed class ChannelOutboxStore(
             return await ClaimAsync(owner, cancellationToken);
         });
 
+    // Before each claim, in its transaction: a reply still queued an hour after it was written fails unsent
+    // (MaximumReplyAge) and stops holding later replies of its address, and a send whose lease ran out becomes
+    // uncertain. Outbox lock order: a statement that may wait on several channel_outbox rows first locks every row it
+    // changes in id order (locked), as route settlement (ChannelRouteLifecycle.SettleDeliverySql) and an account's
+    // release do; a statement that locks one row, or skips locked rows (the claim's candidate), waits on no second
+    // row. So two of them cannot each hold a row the other waits for (review/whole-audit-20261106/last.md).
+    internal const string ExpireSql = """
+        WITH locked AS MATERIALIZED (
+            SELECT id FROM channel_outbox
+            WHERE owner_user_id=@owner
+              AND (status='queued' AND created_at < statement_timestamp() - @maximum_age
+                   OR status='sending' AND lease_until < clock_timestamp())
+            ORDER BY id
+            FOR UPDATE
+        ), stale AS (
+            UPDATE channel_outbox
+            SET status='failed', presentation_pending=FALSE, lease_until=NULL,
+                last_error=@stale_error, updated_at=clock_timestamp()
+            WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND status='queued'
+              AND created_at < statement_timestamp() - @maximum_age
+        ), recovered AS (
+            UPDATE channel_outbox
+            SET status='indeterminate', lease_until=NULL,
+                dispatched_at=COALESCE(dispatched_at, clock_timestamp()),
+                last_error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
+                updated_at=clock_timestamp()
+            WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND status='sending' AND lease_until < clock_timestamp()
+            RETURNING id, attempt_count
+        )
+        UPDATE channel_delivery_attempts d
+        SET outcome='indeterminate',
+            error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
+            completed_at=clock_timestamp()
+        FROM recovered r
+        WHERE d.outbox_id=r.id AND d.attempt_number=r.attempt_count
+          AND d.outcome='sending';
+        """;
+
     private async Task<ChannelOutboxItem?> ClaimAsync(Guid owner, CancellationToken cancellationToken)
     {
-        // stale: a reply still queued an hour after it was written fails unsent (MaximumReplyAge), and stops
-        // holding later replies of its address in this same claim.
         const string sql = """
-            WITH stale AS (
-                UPDATE channel_outbox
-                SET status='failed', presentation_pending=FALSE, lease_until=NULL,
-                    last_error=@stale_error, updated_at=clock_timestamp()
-                WHERE owner_user_id=@owner AND status='queued'
-                  AND created_at < statement_timestamp() - @maximum_age
-            ), recovered AS (
-                UPDATE channel_outbox
-                SET status='indeterminate', lease_until=NULL,
-                    dispatched_at=COALESCE(dispatched_at, clock_timestamp()),
-                    last_error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
-                    updated_at=clock_timestamp()
-                WHERE owner_user_id=@owner AND status='sending' AND lease_until < clock_timestamp()
-                RETURNING id, attempt_count
-            ), recovered_attempts AS (
-                UPDATE channel_delivery_attempts d
-                SET outcome='indeterminate',
-                    error='Harness restarted or lost storage while a channel send was in progress; delivery is unknown.',
-                    completed_at=clock_timestamp()
-                FROM recovered r
-                WHERE d.outbox_id=r.id AND d.attempt_number=r.attempt_count
-                  AND d.outcome='sending'
-            ), candidate AS (
+            WITH candidate AS (
                 SELECT o.id FROM channel_outbox o
                 WHERE o.owner_user_id=@owner
                   -- The admitting route generation, never whoever holds this address now.
@@ -2262,10 +2284,18 @@ internal sealed class ChannelOutboxStore(
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
-        command.Parameters.AddWithValue("owner", owner);
-        command.Parameters.AddWithValue("maximum_age", MaximumReplyAge);
-        command.Parameters.AddWithValue("stale_error", StaleReplyError);
+        // One round trip: the expiry, then the claim.
+        await using var batch = new NpgsqlBatch(connection, transaction);
+        var expire = new NpgsqlBatchCommand(ExpireSql);
+        expire.Parameters.AddWithValue("owner", owner);
+        expire.Parameters.AddWithValue("maximum_age", MaximumReplyAge);
+        expire.Parameters.AddWithValue("stale_error", StaleReplyError);
+        var claim = new NpgsqlBatchCommand(sql);
+        claim.Parameters.AddWithValue("owner", owner);
+        claim.Parameters.AddWithValue("maximum_age", MaximumReplyAge);
+        batch.BatchCommands.Add(expire);
+        batch.BatchCommands.Add(claim);
+        await batch.PrepareAsync(cancellationToken);
         Guid id;
         Guid accountId;
         string channelType;
@@ -2280,8 +2310,11 @@ internal sealed class ChannelOutboxStore(
         string sourceNativeUserId;
         Guid? sourceMessageId;
         ChannelAttachmentUpload? generated = null;
-        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        await using (var reader = await batch.ExecuteReaderAsync(cancellationToken))
         {
+            while (reader.FieldCount == 0 && await reader.NextResultAsync(cancellationToken))
+            {
+            }
             if (!await reader.ReadAsync(cancellationToken))
             {
                 await reader.DisposeAsync();
@@ -2613,8 +2646,12 @@ internal sealed class ChannelOutboxStore(
         const string sql = """
             UPDATE channel_outbox
             SET available_at=clock_timestamp(), updated_at=clock_timestamp()
-            WHERE owner_user_id=@owner AND account_id=@account_id AND status='queued'
-              AND last_error=@error AND available_at > clock_timestamp();
+            -- Locked in id order first (the outbox lock order, ExpireSql).
+            WHERE id=ANY(ARRAY(SELECT id FROM channel_outbox
+                    WHERE owner_user_id=@owner AND account_id=@account_id AND status='queued'
+                      AND last_error=@error AND available_at > clock_timestamp()
+                    ORDER BY id FOR UPDATE))
+              AND status='queued' AND last_error=@error AND available_at > clock_timestamp();
             """;
         var released = 0;
         foreach (var owner in await ChannelOwners.OfConnectionAsync(_connectionString, accountId, cancellationToken))

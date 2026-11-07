@@ -230,6 +230,9 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("queue_limit", _scheduling.MaxQueued);
         command.Parameters.AddWithValue("finite_limit", _scheduling.FiniteConcurrency);
         command.Parameters.AddWithValue("service_limit", _scheduling.ServiceConcurrency);
+        // Prepared: planning the claim costs ten times running it, and PostgreSQL keeps its generic plan
+        // (review/whole-audit-20261106/last.md).
+        await command.PrepareAsync(token);
         await using var reader = await command.ExecuteReaderAsync(token);
         JobClaim? claim = await reader.ReadAsync(token)
             ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),

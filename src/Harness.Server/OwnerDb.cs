@@ -37,9 +37,15 @@ internal sealed class OwnerTransaction : IAsyncDisposable
     /// <summary>Returns the transaction to its owner's context.</summary>
     internal Task UseOwnerContextAsync(CancellationToken cancellationToken) => ApplyAsync(OwnerUserId.ToString("D"), cancellationToken);
 
-    private async Task ApplyAsync(string owner, CancellationToken cancellationToken)
+    /// <summary>The owner's context, and with <paramref name="genericPlans"/> generic plans, in the same round trip.</summary>
+    internal Task StartAsync(bool genericPlans, CancellationToken cancellationToken) =>
+        ApplyAsync(OwnerUserId.ToString("D"), cancellationToken, genericPlans);
+
+    private async Task ApplyAsync(string owner, CancellationToken cancellationToken, bool genericPlans = false)
     {
-        await using var command = new NpgsqlCommand("SELECT set_config('harness.owner_user_id', @owner, TRUE)", Connection, Transaction);
+        await using var command = new NpgsqlCommand(genericPlans
+            ? "SELECT set_config('harness.owner_user_id', @owner, TRUE), set_config('plan_cache_mode', 'force_generic_plan', TRUE)"
+            : "SELECT set_config('harness.owner_user_id', @owner, TRUE)", Connection, Transaction);
         command.Parameters.AddWithValue("owner", owner);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -116,8 +122,19 @@ internal static class OwnerDb
         IsolationLevel isolationLevel = IsolationLevel.ReadCommitted) =>
         OpenAsync(connectionString, ownerUserId, commitOnDispose: true, isolationLevel, cancellationToken);
 
+    /// <summary>
+    /// A <see cref="ScopeAsync"/> for one statement that a worker's idle pass reads for each owner and whose planning costs
+    /// several times its execution. The caller prepares it, and this scope runs it on its generic plan, so a pooled
+    /// connection plans it once for every owner: PostgreSQL's own choice (plan_cache_mode auto) keeps planning it again
+    /// for an owner with few rows (review/whole-audit-20261106/last.md). The setting covers every statement in the scope,
+    /// so it holds that one statement only.
+    /// </summary>
+    internal static Task<OwnerTransaction> GenericPlanScopeAsync(string connectionString, Guid ownerUserId, CancellationToken cancellationToken) =>
+        OpenAsync(connectionString, ownerUserId, commitOnDispose: true, IsolationLevel.ReadCommitted, cancellationToken, genericPlans: true);
+
     private static async Task<OwnerTransaction> OpenAsync(
-        string connectionString, Guid ownerUserId, bool commitOnDispose, IsolationLevel isolationLevel, CancellationToken cancellationToken)
+        string connectionString, Guid ownerUserId, bool commitOnDispose, IsolationLevel isolationLevel, CancellationToken cancellationToken,
+        bool genericPlans = false)
     {
         if (ownerUserId == Guid.Empty)
             throw new InvalidOperationException("A private database operation requires an owner.");
@@ -131,7 +148,7 @@ internal static class OwnerDb
             await connection.DisposeAsync();
             throw;
         }
-        return await BeginOnAsync(connection, ownerUserId, commitOnDispose, isolationLevel, cancellationToken);
+        return await BeginOnAsync(connection, ownerUserId, commitOnDispose, isolationLevel, cancellationToken, genericPlans);
     }
 
     /// <summary>
@@ -145,13 +162,14 @@ internal static class OwnerDb
             : BeginOnAsync(connection, ownerUserId, commitOnDispose: false, IsolationLevel.ReadCommitted, cancellationToken);
 
     private static async Task<OwnerTransaction> BeginOnAsync(
-        NpgsqlConnection connection, Guid ownerUserId, bool commitOnDispose, IsolationLevel isolationLevel, CancellationToken cancellationToken)
+        NpgsqlConnection connection, Guid ownerUserId, bool commitOnDispose, IsolationLevel isolationLevel, CancellationToken cancellationToken,
+        bool genericPlans = false)
     {
         try
         {
             var transaction = await connection.BeginTransactionAsync(isolationLevel, cancellationToken);
             var scope = new OwnerTransaction(connection, transaction, ownerUserId, commitOnDispose);
-            await scope.UseOwnerContextAsync(cancellationToken);
+            await scope.StartAsync(genericPlans, cancellationToken);
             return scope;
         }
         catch

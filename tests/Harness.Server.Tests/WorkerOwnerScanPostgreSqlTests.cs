@@ -112,6 +112,45 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         Assert.InRange(waiting.Delay, TimeSpan.FromSeconds(3) - TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(3));
     }
 
+    // The cron and wake schedule reads, which every idle pass runs for each owner, plan once per pooled connection and run on
+    // that generic plan for every owner (review/whole-audit-20261106/last.md): PostgreSQL's own choice kept planning them
+    // again for each owner with few rows, and planning cost more than running them.
+    [PostgreSqlFact]
+    public async Task IdleScheduleReadsRunOnOneGenericPlanForEveryOwner()
+    {
+        await using var fixture = await Scan.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        var later = DateTime.UtcNow.AddHours(1);
+        foreach (var name in new[] { "plan-a", "plan-b" })
+            await fixture.WakeAsync(await fixture.OwnerAsync(name), later);
+        // One physical connection, so the reads' prepared statements are the ones this test inspects.
+        var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString + ";Maximum Pool Size=1", "scan-plan", "plan");
+        using var signal = new ConversationWakeSignal();
+        var wakes = new ConversationWakeStore(configuration, signal);
+        var cron = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(),
+            new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+        for (var pass = 0; pass < 4; pass++)
+        {
+            Assert.Empty((await wakes.ReadScheduleAsync(DateTime.UtcNow, TimeSpan.FromSeconds(5), token)).DueOwners);
+            Assert.Empty((await cron.ReadScheduleAsync(DateTime.UtcNow, TimeSpan.FromSeconds(30), token)).DueOwners);
+        }
+
+        await using var connection = new NpgsqlConnection(OwnerDb.Resolve(configuration.GetConnectionString("Postgres")!));
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT statement LIKE '%wake_times%', statement LIKE '%MIN(wake.wake_at)%', generic_plans, custom_plans
+            FROM pg_prepared_statements WHERE NOT from_sql
+            """, connection);
+        var plans = new List<(bool Cron, bool Wake, long Generic, long Custom)>();
+        await using (var reader = await command.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                plans.Add((reader.GetBoolean(0), reader.GetBoolean(1), reader.GetInt64(2), reader.GetInt64(3)));
+        // Four passes over two owners: eight executions of each, none planned for its owner.
+        Assert.Equal((8L, 0L), plans.Where(plan => plan.Cron).Select(plan => (plan.Generic, plan.Custom)).Single());
+        Assert.Equal((8L, 0L), plans.Where(plan => plan.Wake).Select(plan => (plan.Generic, plan.Custom)).Single());
+    }
+
     private sealed class Scan : IAsyncDisposable
     {
         private readonly string _schema;
