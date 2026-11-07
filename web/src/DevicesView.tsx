@@ -338,7 +338,9 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
     event.preventDefault()
     if (!state || saving) return
     const paths = state.folders.map(folder => folder.path)
-    const check = checkApprovedFolder(state.os, state.home, draft, paths)
+    const check = paths.length >= state.maxFolders
+      ? { ok: false as const, error: `${name} already has ${state.maxFolders} approved folders; remove one first.` }
+      : checkApprovedFolder(state.os, state.home, draft, paths)
     if (!check.ok) { setFieldError(check.error); field.current?.focus(); return }
     setFieldError(null)
     if (await save([...paths, check.path], `Added ${check.path}.`)) setDraft('')

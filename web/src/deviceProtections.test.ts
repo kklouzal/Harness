@@ -129,13 +129,18 @@ test('device cards sit beside their shown tool call in the live store, apart fro
 
 test('approved folders decode the device’s list with its OS, home and defaults', () => {
   assert.equal(approvedFoldersPath(id(4)), `/api/devices/${id(4)}/approved-folders`)
-  const body = { deviceId: id(4), os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp'],
+  const body = { deviceId: id(4), os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp'], maxFolders: 64,
     folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: '2026-11-07T10:00:00Z' }] }
-  assert.deepEqual(readApprovedFolders(body, id(4)), { os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp'],
+  assert.deepEqual(readApprovedFolders(body, id(4)), { os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp'], maxFolders: 64,
     folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: '2026-11-07T10:00:00Z' }] })
-  assert.deepEqual(readApprovedFolders({ ...body, os: null, home: null, defaults: [] }, id(4)).os, null)
+  assert.equal(readApprovedFolders({ ...body, os: null, home: null, defaults: [] }, id(4)).os, null)
+  // The server's path semantics: Windows in any case, every other OS POSIX.
+  assert.equal(readApprovedFolders({ ...body, os: 'Windows' }, id(4)).os, 'windows')
+  assert.equal(readApprovedFolders({ ...body, os: 'macos' }, id(4)).os, 'macos')
+  assert.equal(readApprovedFolders({ ...body, os: 'freebsd' }, id(4)).os, 'linux')
   assert.throws(() => readApprovedFolders(body, id(5)), /could not be read/, 'another device’s list')
-  assert.throws(() => readApprovedFolders({ ...body, os: 'freebsd' }, id(4)))
+  assert.throws(() => readApprovedFolders({ ...body, maxFolders: 0 }, id(4)))
+  assert.throws(() => readApprovedFolders({ ...body, maxFolders: undefined }, id(4)))
   assert.throws(() => readApprovedFolders({ ...body, folders: [{ path: '/x', createdBy: 'admin', createdAt: '2026-11-07T10:00:00Z' }] }, id(4)))
   assert.throws(() => readApprovedFolders({ ...body, defaults: undefined }, id(4)))
 })

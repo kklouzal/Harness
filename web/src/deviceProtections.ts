@@ -178,28 +178,34 @@ export type DevicePathOs = 'windows' | 'linux' | 'macos'
 
 /** A device's folders with what decides them: its reported OS and home (null until it reports them) and their defaults. */
 export type DeviceApprovedFolders = {
+  /** The path semantics of the reported OS: Windows, or POSIX (macOS keeps its own example path). */
   os: DevicePathOs | null
   home: string | null
   folders: ApprovedFolder[]
   /** `<home>/Harness` and the OS temp folders; empty while the OS or home is unknown. */
   defaults: string[]
+  /** The most folders the device may have. */
+  maxFolders: number
 }
 
-/** The server's bounds (DeviceApprovedFolders): folders per device and characters per path. */
-export const MAX_APPROVED_FOLDERS = 64
+/** The server's bound on characters per folder path (DeviceApprovedFolders.MaxPathLength). */
 export const MAX_FOLDER_PATH = 1_024
 
 export const approvedFoldersPath = (deviceId: string): string => `/api/devices/${encodeURIComponent(deviceId)}/approved-folders`
 
 const folderPath = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_FOLDER_PATH
-const devicePathOses: readonly DevicePathOs[] = ['windows', 'linux', 'macos']
 
-/** `GET`/`PUT /api/devices/{id}/approved-folders`: `{ deviceId, os, home, folders: [{ path, createdBy, createdAt }], defaults }`. */
+/** The server's path semantics for a reported OS (DeviceApprovedFolders.IsWindows): Windows in any case, else POSIX. */
+const pathOs = (os: string): DevicePathOs => os.toLowerCase() === 'windows' ? 'windows' : os.toLowerCase() === 'macos' ? 'macos' : 'linux'
+
+/** `GET`/`PUT /api/devices/{id}/approved-folders`: `{ deviceId, os, home, folders: [{ path, createdBy, createdAt }], defaults, maxFolders }`. */
 export function readApprovedFolders(value: unknown, deviceId: string): DeviceApprovedFolders {
   const invalid = (): never => { throw new Error('The approved folders could not be read.') }
   const body = isRecord(value) ? value : invalid()
-  if (body.deviceId !== deviceId || !(body.os === null || isOneOf(devicePathOses, body.os)) || !(body.home === null || folderPath(body.home))
-      || !Array.isArray(body.folders) || body.folders.length > MAX_APPROVED_FOLDERS
+  const maxFolders = body.maxFolders
+  if (body.deviceId !== deviceId || !(body.os === null || typeof body.os === 'string' && body.os.length > 0)
+      || !(body.home === null || folderPath(body.home)) || typeof maxFolders !== 'number' || !Number.isSafeInteger(maxFolders) || maxFolders < 1
+      || !Array.isArray(body.folders) || body.folders.length > maxFolders
       || !Array.isArray(body.defaults) || !body.defaults.every(folderPath)) invalid()
   const folders = (body.folders as unknown[]).map((item): ApprovedFolder => {
     if (!isRecord(item) || !folderPath(item.path) || !isOneOf(approvedFolderOrigins, item.createdBy)
@@ -207,7 +213,8 @@ export function readApprovedFolders(value: unknown, deviceId: string): DeviceApp
     const folder = item as { path: string; createdBy: ApprovedFolderOrigin; createdAt: string }
     return { path: folder.path, createdBy: folder.createdBy, createdAt: folder.createdAt }
   })
-  return { os: body.os as DevicePathOs | null, home: body.home as string | null, folders, defaults: body.defaults as string[] }
+  return { os: body.os === null ? null : pathOs(body.os as string), home: body.home as string | null, folders, defaults: body.defaults as string[],
+    maxFolders: maxFolders as number }
 }
 
 export const approvedFolderOriginLabels: Record<ApprovedFolderOrigin, string> = {

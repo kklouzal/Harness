@@ -71,9 +71,10 @@ function fixture() {
     /** Answers to these ids are refused with 409 (the card stopped waiting elsewhere). */
     stale: new Set(),
     folders: {
-      [linuxDevice]: { os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp', '/var/tmp'],
+      // A small limit, so the editor's refusal at the limit is reachable.
+      [linuxDevice]: { os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 4,
         folders: [folder('/home/me/Harness'), folder('/tmp'), folder('/var/tmp')] },
-      [windowsDevice]: { os: 'windows', home: 'C:\\Users\\me', defaults: ['C:\\Users\\me\\Harness', 'C:\\Users\\me\\AppData\\Local\\Temp'],
+      [windowsDevice]: { os: 'windows', home: 'C:\\Users\\me', maxFolders: 64, defaults: ['C:\\Users\\me\\Harness', 'C:\\Users\\me\\AppData\\Local\\Temp'],
         folders: [folder('C:\\Users\\me\\Harness'), folder('C:\\Users\\me\\AppData\\Local\\Temp')] },
     },
   }
@@ -417,7 +418,7 @@ try {
       await section.getByText('This folder is already approved.').waitFor()
       assert.deepEqual(puts(), [])
     })
-    await check(`${label}: adding saves the normalised folder and removing saves the list without it`, async () => {
+    await check(`${label}: adding saves the normalised folder up to the device's limit, and removing saves the list without it`, async () => {
       const section = page.getByRole('region', { name: 'Approved folders' })
       const field = section.getByLabel('Add a folder')
       await field.fill('/home/me//projects/')
@@ -427,6 +428,10 @@ try {
       assert.deepEqual(puts().at(-1), [linuxDevice, { folders: ['/home/me/Harness', '/tmp', '/var/tmp', '/home/me/projects'] }])
       const list = section.getByRole('list', { name: 'Approved folders on dev-01' })
       assert.deepEqual(await list.locator('li small').allTextContents(), ['Default', 'Default', 'Default', 'Added here'])
+      await field.fill('/home/me/more')
+      await field.press('Enter')
+      await section.getByText('dev-01 already has 4 approved folders; remove one first.').waitFor()
+      assert.equal(puts().length, 1, 'nothing is sent beyond the limit')
       await section.getByRole('button', { name: 'Remove /tmp' }).click()
       await section.getByRole('status').getByText('Removed /tmp.').waitFor()
       assert.deepEqual(puts().at(-1), [linuxDevice, { folders: ['/home/me/Harness', '/var/tmp', '/home/me/projects'] }])
