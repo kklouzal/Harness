@@ -6,9 +6,9 @@ import {
 import { windowTranscript } from './transcriptWindow.ts'
 
 type Row = { key: string; kind: string }
-// The row at the scroller's top and its offset in the content; the row element is kept, since React keeps a keyed row's
-// node through prepends and merges, so restoring needs no query of the transcript.
-type Anchor = { key: string; row: HTMLElement; contentTop: number }
+// The row at the scroller's top and its offset in the content; the row element is kept while its scroller is mounted,
+// since React keeps a keyed row's node through prepends and merges, so restoring needs no query of the transcript.
+type Anchor = { key: string; row: HTMLElement | null; contentTop: number }
 const topThreshold = 32
 
 // Only mounted rows are inspected, using binary search rather than measuring
@@ -31,7 +31,7 @@ function captureAnchor(element: HTMLElement): Anchor | null {
 // Content coordinates, so only layout movement above the anchor moves the position: writing a previous viewport offset
 // would cancel the reader's own scroll in progress (an animated keyboard scroll).
 function restoreAnchor(element: HTMLElement, anchor: Anchor): Anchor {
-  const row = element.contains(anchor.row) ? anchor.row
+  const row = anchor.row && element.contains(anchor.row) ? anchor.row
     : element.querySelector<HTMLElement>(`[data-transcript-key="${CSS.escape(anchor.key)}"]`)
   if (!row) return anchor
   const contentTop = row.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop
@@ -58,8 +58,8 @@ export function useChatHistory<T extends Row>(
   const messagesRef = useRef<HTMLDivElement | null>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const scroll = useRef(createChatScrollState())
-  // The scroller last observed, and whether it was hidden then (display: none resets its position).
-  const observed = useRef<{ element: HTMLElement | null; hidden: boolean }>({ element: null, hidden: false })
+  // The browser reset the scroller's position since the last observation: it was mounted, or hidden (display: none).
+  const reset = useRef(false)
   const inputEnd = useRef<number | null>(null)
   const anchor = useRef<Anchor | null>(null)
   const [selection, setSelection] = useState<{ key: string; start: string | null } | null>(null)
@@ -107,14 +107,18 @@ export function useChatHistory<T extends Row>(
   const observe = () => {
     const element = messagesRef.current
     if (!element) return
-    if (element.clientHeight === 0) { observed.current.hidden = true; return }
-    const restored = observed.current.element !== element || observed.current.hidden
-    observed.current = { element, hidden: false }
+    if (element.clientHeight === 0) { reset.current = true; return }
+    const restored = reset.current
+    reset.current = false
     const current = latest.current
     const before = scroll.current
     if (before.conversationKey !== current.conversationKey) anchor.current = null
     const now = performance.now()
-    const decision = observeChatScroll(before, current.conversationKey, element, now, restored)
+    let decision = observeChatScroll(before, current.conversationKey, element, now, restored)
+    // A reveal of older history (loadOlder) places the view itself, at its anchor. Arriving near the bottom meanwhile, by a
+    // clamp or scroll anchoring while its rows change, is not the reader returning there: locking would cancel the reveal.
+    if (revealing.current && !before.locked && decision.state.locked && before.conversationKey === current.conversationKey)
+      decision = { state: { ...decision.state, locked: false }, scrollTop: null, readerMoved: false }
     scroll.current = applyChatScroll(decision, element)
     if (!scroll.current.locked) {
       // Hold the reading position against layout above it (older rows, a block opening or closing, a release).
@@ -152,6 +156,7 @@ export function useChatHistory<T extends Row>(
   const scrollerRef = useCallback((element: HTMLDivElement | null) => {
     messagesRef.current = element
     if (!element) return
+    reset.current = true
     const onObserve = () => listeners.current.observe()
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY >= 0) return
@@ -163,8 +168,19 @@ export function useChatHistory<T extends Row>(
       if (!scrollsUp(event.key, event.shiftKey) || inTextField(event.target)) return
       if (event.target === document.body || event.target instanceof Node && element.contains(event.target)) listeners.current.input()
     }
-    const onTouchStart = () => listeners.current.input(true)
-    const onTouchEnd = () => listeners.current.release()
+    // A touch ends where it started, also when that node has left the document since (a streamed or live row replaced
+    // under the finger), whose events no longer reach the scroller: so its end is heard at its start node.
+    const onTouchStart = (event: TouchEvent) => {
+      listeners.current.input(true)
+      const target = event.target ?? element
+      const onTouchEnd = () => {
+        target.removeEventListener('touchend', onTouchEnd)
+        target.removeEventListener('touchcancel', onTouchEnd)
+        listeners.current.release()
+      }
+      target.addEventListener('touchend', onTouchEnd, { passive: true })
+      target.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    }
     // The scrollbar (a press on the scroller outside its content box) and middle-button autoscroll.
     const onPointerDown = (event: PointerEvent) => {
       if (event.button === 1 || event.target === element && (event.offsetX >= element.clientWidth || event.offsetY >= element.clientHeight))
@@ -176,8 +192,6 @@ export function useChatHistory<T extends Row>(
     element.addEventListener('scroll', onObserve, { passive: true })
     element.addEventListener('wheel', onWheel, { passive: true })
     element.addEventListener('touchstart', onTouchStart, { passive: true })
-    element.addEventListener('touchend', onTouchEnd, { passive: true })
-    element.addEventListener('touchcancel', onTouchEnd, { passive: true })
     element.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('keydown', onKey)
     return () => {
@@ -185,12 +199,12 @@ export function useChatHistory<T extends Row>(
       element.removeEventListener('scroll', onObserve)
       element.removeEventListener('wheel', onWheel)
       element.removeEventListener('touchstart', onTouchStart)
-      element.removeEventListener('touchend', onTouchEnd)
-      element.removeEventListener('touchcancel', onTouchEnd)
       element.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKey)
       if (inputEnd.current !== null) { clearTimeout(inputEnd.current); inputEnd.current = null }
       if (messagesRef.current === element) messagesRef.current = null
+      // Hold no node of the unmounted transcript: the hook outlives it (another page, a subagent's transcript).
+      if (anchor.current) anchor.current = { ...anchor.current, row: null }
     }
   }, [])
 
